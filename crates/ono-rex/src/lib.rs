@@ -30,7 +30,8 @@ pub enum Status {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
     pub status: Status,
-    pub reported_at: u64,
+    /// Rex's updated_at for this record, preserved across reads and stream events.
+    pub updated_at: u64,
 }
 
 pub type Records = BTreeMap<RecordId, Report>;
@@ -85,6 +86,10 @@ pub trait MuxDriver {
     fn enter(&self, tab: &TabId) -> Result<(), Self::Error>;
     /// Subscribe before reconciling. Preserve report and exit order across the stream.
     fn events(&self) -> Result<Self::Events, Self::Error>;
+
+    /// Read all current records directly from Rex before paste, each Enter and on
+    /// hook confirmation. A missing reply is an error, never cached or empty data.
+    /// On error, withhold input. For confirmation, keep the tab submitted and retry.
     fn program_status_records(&self, tab: &TabId) -> Result<Records, Self::Error>;
     fn reconcile(&self) -> Result<Snapshot, Self::Error>;
 }
