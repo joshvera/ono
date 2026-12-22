@@ -102,7 +102,7 @@ ended { reason: normal | crashed | host_rebooted, stranded: bool, evidence }
 ```
 
 Each event carries an id, the session id and a per-session sequence number. `turn` is the id of the `working`
-event that opened the turn. `evidence` is what Rex reported: the exit code, the signal, or none. `stranded` means a turn
+event that opened the turn. If `onod` saw no such event, an ending uses its own event id, which no stop can name. `evidence` is what Rex reported: the exit code, the signal, or none. `stranded` means a turn
 was open when the tab ended, or `onod` was not running and cannot rule it out.
 
 **Agents declare their own state.** Claude Code, Codex, `agy` and Pi all report it to the terminal with
@@ -115,8 +115,8 @@ need review" question at startup under the id `startup/hooks`. Two things are de
 
 - **The turn follows only the main record.** Another record never starts or ends a turn.
 - **The gate decides whether `onod` may type.** It is open only when the main record is `idle`, `done`
-  or `error`, no record is `blocked`, no approval is waiting and the tab's delivery state is `free`
-  ("Writing a prompt", below).
+  or `error`, no record is `blocked`, no approval is waiting, the tab's delivery state is `free`
+  ("Writing a prompt", below) and it has no hold ("Text that comes back").
   `ready` is sent each time the gate opens. `blocked { on: kind, record }` is sent each time a record
   becomes blocked, and `unblocked { record }` when it stops being blocked.
 
@@ -174,9 +174,9 @@ record with the stored one:
 | Main record now | `onod` records |
 |---|---|
 | Same time as stored | nothing for the turn |
-| Newer, `working` or `blocked` | `working` if it is working; the turn is **possibly open** |
+| Newer, `working` or `blocked` | `working` if it is working; the turn is **possibly open**. It may be the turn from before or another, so it gets a new id and the old one is retired. |
 | Newer, `done` or `error` | `turn_ended { completed }` or `turn_ended { errored }` |
-| Newer, `idle` | `turn_ended { unknown }`. In Claude Code the tab is also `held`, even if no `working` was seen ("Text that comes back"). |
+| Newer, `idle` | `turn_ended { unknown }`. In Claude Code this also sets a hold, even if no `working` was seen ("Text that comes back"). |
 | Missing from a live tab | `turn_ended { unknown }`; the gate stays closed until it returns |
 | Tab missing | `ended`, stranded |
 
@@ -262,7 +262,9 @@ from the paste until its turn has been seen:
 | `submitted(a)` | Taken; its turn has not been seen yet | `free` when its turn has been seen, or on a person's `clear` |
 | `unconfirmed(a)` | Abandoned. The text may be in the composer, sent or lost, or never pasted. | `dirty(a)` on any `settle` for `a` |
 | `dirty(a)` | The composer may still hold our text | `free` on a person's `clear` |
-| `held(t)` | Turn `t` was interrupted and its prompt may be back in the composer ("Text that comes back") | `free` when a person's prompt starts a turn, on a person's `clear`, or after `onod` has emptied the composer |
+
+Beside this state, a Claude Code tab can have a **hold**: an interrupted prompt may be back in the composer. It is
+set whatever the delivery state is, and closes the gate too ("Text that comes back").
 
 - **Only `free` lets a delivery start**, so a retry can never race its own Enter.
 - **Taken** means the agent's prompt hook reported a prompt with this attempt's marker:
@@ -297,8 +299,9 @@ from the paste until its turn has been seen:
 - **Before the paste and before each Enter, `onod` reads the tab's records from Rex**, not its own last
   state, and types only if the gate is open apart from this attempt. If Rex does not answer or the event
   stream is down, it does not type. Otherwise the text or the Enter could answer a dialog.
-  - **It first handles every event up to that read**, then decides again from the new state, `held` included. `typing`
-    is written before the read, and taken back if a check before the paste fails. The stream has caught up when, for
+  - **It first handles every event up to that read**, then decides again from the new state, holds included. `typing`
+    is written before the read, and is provisional until the paste. A hold set in that time cancels it in the same
+    transaction and stays; so does any other failed check. Then the answer is `Busy` and nothing was typed. The stream has caught up when, for
     each record, it has delivered a report or removal at least as new as the one read. If that takes longer than half a second, `onod` does not type.
     Otherwise a turn that started and was interrupted a moment ago looks like a tab at rest.
   - What changes between the read and the key can still be hit: a dialog that opens, or a turn a person
@@ -362,7 +365,8 @@ the `working` event that opened it, so a request that arrives late cannot stop t
 3. **It presses Esc once**, only if that turn is still open, the main record says `working` and no record is `blocked`.
    If a check fails, it takes the reservation back and presses nothing.
 4. **It writes down whether Rex confirmed the key.** If the reply is lost, or `onod` restarts while the stop is reserved,
-   the stop is `uncertain`: Esc may or may not have been sent. Neither a confirmed nor an uncertain one is ever repeated.
+   the stop is `uncertain`: Esc may or may not have been sent. Neither a confirmed nor an uncertain one is ever repeated
+   for the same turn id.
 
 It answers with what it knows, and a repeated request gets the same answer until the turn is over:
 
@@ -371,12 +375,17 @@ It answers with what it knows, and a repeated request gets the same answer until
 | `sent` | Rex confirmed the key. This does not say that the turn stopped. |
 | `uncertain` | Esc may have been sent. It is not sent again. |
 | `already_over` | That turn has ended |
+| `lost` | `onod` lost sight of that turn in a gap, before any Esc for it. It may still run under a new id. Nothing was pressed. |
 | `blocked` | The agent is asking something. Esc would answer it, so a person has to. Nothing was pressed. |
 | `unavailable` | Rex did not answer, or its events did not catch up. Nothing was pressed, and a later request may try again. |
 
 **Only the turn's own ending shows that it stopped.** `turn_ended` may just as well say `completed`, if the turn was
 faster. If it is still open ten seconds later, `ono-web` shows that the stop did not work, and nothing is
 pressed again.
+
+**After a gap, one turn can have two ids**, since `onod` cannot tell a repeated `working` from a new turn. A stop for the old id presses
+nothing. A new request that names the new id may press Esc again, even if the same turn already got one. That needs a fresh request
+and a read that still says `working`. Refusing it instead could leave a new turn that nobody can stop.
 
 **The turn is checked at the read, not at the key.** Between the two, a question can open, which Esc then declines. The turn can
 also end and a person can start another, which Esc then stops. Both need that to happen within the moment between
@@ -386,25 +395,26 @@ the read and the key.
 
 If Claude Code is interrupted before it has shown any output, it puts the prompt back in its composer and reports
 `idle`. The next paste is then added to the old text, and both are sent. `onod` cannot see whether that
-happened, so in Claude Code every turn that ends in `idle` moves a `free` tab to `held`, and so does every newer `idle`
-found after a restart or a gap. Codex, `agy` and Pi
+happened, so in Claude Code every turn that ends in `idle` sets a **hold** on the tab, and so does every newer `idle`
+found after a restart or a gap. It is kept beside the delivery state, so nothing `onod` is doing at that moment can hide
+it. Its id is that of the `turn_ended` event, always a new one, so an old `clear` never lifts a later hold. Codex, `agy` and Pi
 leave the composer empty.
 
-- **After its own stop, `onod` empties the composer** with one Ctrl+C, and the tab is `free` again. In tests this
+- **After its own stop, `onod` empties the composer** with one Ctrl+C, which lifts the hold. In tests this
   removed all of a text of several lines and did nothing to an empty composer
   ([measurements](../research/2026-12-22-turn-endings.md#emptying-claude-codes-composer)). All of this must hold:
-  - Rex confirmed the Esc. After an `uncertain` one, the tab stays `held`.
+  - Rex confirmed the Esc. After an `uncertain` one, the hold stays.
   - `onod` has run without a restart or a gap in the event stream since that Esc. The record that stops a second
     Esc survives a restart; the permission to press Ctrl+C does not.
-  - The interruption is that turn's, and the tab was not already `held` before it.
-  - A fresh read, with every event up to it handled, still shows this same interruption as the latest, the
-    main record `idle` and no record `blocked`. Ctrl+C during a turn would stop that turn.
-- **It is never pressed twice**, because a second one quits Claude Code. If Rex does not confirm it, the tab stays `held`.
-- **After a person's Esc it does not press it**, since they may be editing that text. A `held` tab waits for the person:
-  their next prompt frees it, or a `clear` in `ono-web`, which names the turn. A coordinator gets `Busy { held }`.
-- **A person's prompt frees the tab only if it really started a turn:** when its hook arrives, a fresh read says `working`, newer
-  than the interruption, and the hook is still waiting for its answer. Esc during the hook kills it, and the text may be back.
-- **A turn that Claude Code starts by itself frees nothing**, since it leaves the composer as it was.
+  - The interruption is that turn's, and the tab had no hold before it.
+  - A fresh read, with every event up to it handled, still shows this same `idle`, and no record `blocked`. If any
+    turn has started since, even one that is over, the hold stays. Ctrl+C during a turn would stop that turn.
+- **It is never pressed twice**, because a second one quits Claude Code. If Rex does not confirm it, the hold stays.
+- **After a person's Esc it does not press it**, since they may be editing that text. The hold waits for the person:
+  their next prompt lifts it, or a `clear` in `ono-web`, which names the hold and, if there is one, the attempt. A coordinator gets `Busy { held }`.
+- **A person's prompt lifts a hold only if it really started a turn:** when its hook arrives, a fresh read says `working`, newer
+  than the interruption, and the hook is still waiting for its answer when the hold is lifted. Esc during the hook kills it, and the text may be back.
+- **A turn that Claude Code starts by itself lifts nothing**, since it leaves the composer as it was.
 - **`/clear` also ends in `idle`.** Its `SessionStart` hook says so. That turn counts as `completed` and holds nothing.
 
 Three limits. The person can start or stop a turn between the read and a key, as above. If `onod`
@@ -778,7 +788,7 @@ RFD0102 and are not listed. `AxoDaemonManager` (1,802 lines, a separate package)
 
 ## 7. What the models check
 
-`node tools/spock/check.mjs` runs 71 models with Spock v0.18.0. Nine are searched in full and hold:
+`node tools/spock/check.mjs` runs 75 models with Spock v0.18.0. Nine are searched in full and hold:
 
 | Model | States | Shows |
 |---|--:|---|
@@ -787,12 +797,12 @@ RFD0102 and are not listed. `AxoDaemonManager` (1,802 lines, a separate package)
 | `turns_while_onod_is_down` | 10,911,797 | One session with up to two supervised turns, and a coordinator's own turns, with `onod` stopping and starting: whenever `onod` runs, a live session with a supervised turn that is resting has a logged end for its current turn, completed or unknown, and one that is blocked has a logged block. Logged includes already ingested. |
 | `signals_arrive` | 156 | Without faults or blocks, if turns end and starting, promotion, ingestion and delivery keep getting their chance, every owed signal is eventually settled. A signal about the coordinator's own turn is dropped instead and is no longer owed. |
 | `delivery` | 12,365,840 | One tab with a person at it, two messages and up to three attempts, with `onod` restarts, swallowed Enters, late hooks, status events that lag behind them, lost replies, repeated clears, settling, and a role that leaves and returns: the composer never holds two of our texts, no prompt is pasted while the agent is about to start on the last one, nothing is typed into a dialog that was already open, `Delivered` is true, and a message is taken twice only if every earlier attempt was given up on. It takes for granted that a person clears a tab only when nothing is about to start in it |
-| `stop` | 5,845 | Up to three turns, with late events, repeated requests, lost replies and `onod` restarts: Esc reaches only the turn that was named, never a question that was already open, and at most once, and the stored result is true. Reading the tab and pressing the key are one step |
-| `composer` | 343,457 | Up to four turns in Claude Code, started by a person, `onod` or the agent itself, with late events, uncertain keys and restarts: no prompt joins an interrupted one, a person's text is not emptied unless `onod` stopped the same turn, Ctrl+C never hits a turn, and it follows only a confirmed Esc with no gap since. Here too, a read and its key are one step. It leaves out drafts, and takes for granted that no interruption is hidden as described in section 2 |
-| `subagents` | 142,212 | Up to three Codex turns and three subagents, with restarts and a closing tab: each turn that ended with subagents running gets one notice, `finished` and "none running" are true, and an ended tab owes nothing |
+| `stop` | 644,290 | Up to three turns, with late events, repeated requests, lost replies and `onod` restarts: Esc reaches only the turn that was named, never a question that was already open, and at most once for each turn id, and the stored result is true. After a gap `onod` does not know which turn it sees. Reading the tab and pressing the key are one step |
+| `composer` | 627,924 | Up to four turns in Claude Code, started by a person, `onod` or the agent itself, with late events, uncertain keys and restarts: no prompt joins an interrupted one, a person's text is not emptied unless `onod` stopped the same turn, Ctrl+C never hits a turn, and it follows only a confirmed Esc with no gap since. Here too, a read and its key are one step. It leaves out drafts, and takes for granted that no interruption is hidden as described in section 2 |
+| `subagents` | 142,212 | Up to three Codex turns and three subagents, with restarts and a closing tab: each turn that ended with subagents running gets at most one notice, `finished` and "none running" are true, and an ended tab owes nothing. If `onod` misses a stop hook without a gap, the notice waits until the tab ends or `onod` restarts |
 | `placement` | 35 | Ownership and placement change independently; an explicit placement is honored, then the project's default, then its name |
 
-Fifty-five more each remove one rule, or one assumption about the agents or the person, and must fail in the stated way:
+Fifty-eight more each remove one rule, or one assumption about the agents or the person, and must fail in the stated way:
 
 | Rule removed | What breaks |
 |---|---|
@@ -831,17 +841,20 @@ Fifty-five more each remove one rule, or one assumption about the agents or the 
 | Events up to the read are handled before Esc | the same |
 | Esc only while the agent works | it answers a question |
 | A stop is written down before the key | Esc is pressed twice |
+| A gap retires the turn's id | Esc stops another turn |
 | A lost reply is `uncertain` | the log says that nothing was sent |
-| An interrupted turn keeps the tab closed | the next prompt joins the old one |
+| An interrupted turn sets a hold | the next prompt joins the old one |
 | The same for one found after a restart | the same |
-| Only a person's prompt reopens the tab | the same |
-| A clear names its turn | the same |
+| Only a person's prompt lifts it | the same |
+| A clear names its hold | the same |
+| Each hold gets a new id, also after a turn `onod` did not see | the same |
+| A hold cancels a delivery that is not pasted yet | the same |
 | No interruption is hidden by a later turn (assumed) | the same |
 | `onod` empties the composer only after its own stop | a person's text is emptied |
-| It leaves a tab alone that was already held | the same |
+| It leaves a tab alone that already had a hold | the same |
 | Events up to the read are handled before a paste | the next prompt joins the old one |
 | Events up to the read are handled before Ctrl+C | a person's text is emptied |
-| Ctrl+C only while the agent rests | it stops a turn |
+| Ctrl+C only if no turn has started since | it stops a turn |
 | Only a confirmed Esc allows Ctrl+C | it is pressed after an uncertain one |
 | A gap ends that permission | it is pressed long after the stop |
 | A restart settles owed notices as `unknown` | subagents that still run are called finished |
@@ -852,15 +865,15 @@ Fifty-five more each remove one rule, or one assumption about the agents or the 
 | Explicit placement wins | the request is ignored |
 | The project's default comes before its name | the default is ignored |
 
-The last seven are witnesses. Six show that the case is reached at all: an Esc is sent, a notice names an
+The last eight are witnesses. Six show that the case is reached at all: an Esc is sent, a notice names an
 earlier turn while another runs, a tab `onod` emptied is
 prompted again, a coordinator does end
 with mail waiting, a session spawned, readied and then promoted does receive it, and a message that
-was given up on and released is delivered after the role comes back. The seventh shows
-the limit stated in section 2: a turn can pass unseen while `onod` is down.
+was given up on and released is delivered after the role comes back. The other two show limits: one turn can
+get two Escs after a gap, and, as section 2 says, a turn can pass unseen while `onod` is down.
 
 **Not modeled:** whether Esc works, a stop together with a delivery, when a hook is answered, explicit supervisors, mailbox limits and ordering, launch prompts, more than one
-project or host, questions in Codex, subagents that start others, when a person's prompt hook frees a held tab, a dialog that opens between the read and the key, a question in the middle of a managed turn and
+project or host, questions in Codex, subagents that start others, how a person's prompt hook lifts a hold, the hold together with the delivery states, a dialog that opens between the read and the key, a question in the middle of a managed turn and
 `blocked` as proof after a gap, a queue of more than two late status events, whether a stuck tab
 is ever freed, delivery and the mailbox in one model, which tab a hook belongs to, several status records in one tab, a question before the first turn, project context, repeated or faked reports and the extra
 signals they cause, failed and interrupted turns as separate outcomes, and time. The models replace a

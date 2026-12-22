@@ -1,7 +1,9 @@
 // RFD 0001, "Stopping a turn": Esc must stop the turn that was meant, or do nothing.
 //
 // `turn` and `agent` are what really happens in the tab. `reports` are Rex's events on their way, so
-// `seen_turn` and `view` can lag behind. `log` is on disk and `answer` is the last one sent.
+// `current` and `view` can lag behind. `onod` gives a turn an id when it sees `working` begin. After a gap,
+// a newer `working` may be the old turn or another one, so it gets a new id. `is` maps ids to real
+// turns, which `onod` does not know. `log` is on disk.
 //
 // Reading the tab and pressing the key are one step here. In reality the turn can end and another
 // start in between, a limit the RFD states. Whether Esc works is not modeled either.
@@ -13,8 +15,12 @@ const CATCH_UP_FIRST: Bool;
 const ONLY_WHILE_WORKING: Bool;
 const WRITE_BEFORE_KEY: Bool;
 const LOST_REPLY_IS_UNCERTAIN: Bool;
+const GAP_RETIRES_IDS: Bool;
+const IDS: Int;
 
 type Turn = 0..=TURNS;
+
+type Id = 0..=IDS;
 
 type Agent =
     | Resting
@@ -38,15 +44,21 @@ struct Stop {
     agent: Agent,
     reports: Seq<Report>,
     onod_up: Bool,
-    seen_turn: Turn,
+    // Something changed that `onod` did not hear of.
+    missed: Bool,
+    last_id: Id,
+    // The id of the open turn, or 0.
+    current: Id,
+    is: Map<Id, Turn>,
     view: Agent,
     // Requests can arrive late and more than once, so they stay here.
-    asked: Set<Turn>,
-    log: Map<Turn, Entry>,
+    asked: Set<Id>,
+    log: Map<Id, Entry>,
     // History.
-    presses: Map<Turn, 0..=2>,
+    presses: Map<Id, 0..=2>,
     wrong_turn: Bool,
     answered_dialog: Bool,
+    twice: Bool,
 }
 
 impl Stop {
@@ -56,13 +68,17 @@ impl Stop {
             agent: Resting,
             reports: [],
             onod_up: true,
-            seen_turn: 0,
+            missed: false,
+            last_id: 0,
+            current: 0,
+            is: {t -> 0 for t: Id},
             view: Resting,
             asked: {},
-            log: {t -> Nothing for t: Turn},
-            presses: {t -> 0 for t: Turn},
+            log: {t -> Nothing for t: Id},
+            presses: {t -> 0 for t: Id},
             wrong_turn: false,
             answered_dialog: false,
+            twice: false,
         }
     }
 
@@ -79,7 +95,10 @@ impl Stop {
                 reports: self.reports.push(Report { turn, agent }),
             }
         } else {
-            now
+            Stop {
+                ..now,
+                missed: true,
+            }
         }
     }
 
@@ -103,26 +122,47 @@ impl Stop {
         self.becomes(self.turn, Resting)
     }
 
-    action hear_report(self) -> Stop {
-        require self.onod_up && self.reports.len() > 0;
-        let r = self.reports.head();
-        Self {
+    fn sees_a_new_turn(self, turn: Turn) -> Stop {
+        Stop {
             ..self,
-            reports: self.reports.tail(),
-            seen_turn: r.turn,
-            view: r.agent,
+            last_id: self.last_id + 1,
+            current: self.last_id + 1,
+            is: self.is.update(self.last_id + 1, turn),
         }
     }
 
-    action ask_to_stop(self, t: Turn) -> Stop {
-        require self.onod_up && t > 0 && t == self.seen_turn && !(t in self.asked);
+    action hear_report(self) -> Stop {
+        require self.onod_up && self.reports.len() > 0;
+        let r = self.reports.head();
+        let now = Stop {
+            ..self,
+            reports: self.reports.tail(),
+            view: r.agent,
+        };
+        if r.agent == Resting {
+            Stop {
+                ..now,
+                current: 0,
+            }
+        } else {
+            if self.current == 0 {
+                require self.last_id < IDS;
+                now.sees_a_new_turn(r.turn)
+            } else {
+                now
+            }
+        }
+    }
+
+    action ask_to_stop(self, t: Id) -> Stop {
+        require self.onod_up && t > 0 && t == self.current && !(t in self.asked);
         Self {
             ..self,
             asked: self.asked | {t},
         }
     }
 
-    action reserve(self, t: Turn) -> Stop {
+    action reserve(self, t: Id) -> Stop {
         require self.onod_up && t in self.asked && self.log[t] == Nothing;
         Self {
             ..self,
@@ -132,12 +172,12 @@ impl Stop {
 
     // `onod` reads the tab from Rex, handles every report up to that read, and presses the key.
     // The reply to the key can be lost, whether or not the key arrived.
-    action press_escape(self, t: Turn, arrives: Bool, replied: Bool) -> Stop {
+    action press_escape(self, t: Id, arrives: Bool, replied: Bool) -> Stop {
         require self.onod_up && t in self.asked;
         require arrives || !replied;
         require if WRITE_BEFORE_KEY { self.log[t] == Reserved } else { self.log[t] == Nothing };
         require !CATCH_UP_FIRST || self.reports.len() == 0;
-        require t == self.seen_turn || !STOP_NAMES_TURN;
+        require t == self.current || !STOP_NAMES_TURN;
         require self.view == Working || (!ONLY_WHILE_WORKING && self.view == Asking);
         require self.presses[t] < 2;
         let now = Stop {
@@ -156,8 +196,13 @@ impl Stop {
             Stop {
                 ..now,
                 presses: self.presses.update(t, self.presses[t] + 1),
-                wrong_turn: self.wrong_turn || (self.agent != Resting && self.turn != t),
+                wrong_turn: self.wrong_turn || (self.agent != Resting && self.turn != self.is[t]),
                 answered_dialog: self.answered_dialog || self.agent == Asking,
+                twice:
+                    self.twice
+                    || exists u: Id {
+                        u != t && self.is[u] == self.is[t] && self.presses[u] > 0
+                    },
             }
         } else {
             now
@@ -165,18 +210,19 @@ impl Stop {
     }
 
     // The key went out and `onod` died before it could write that down.
-    action press_escape_and_die(self, t: Turn) -> Stop {
+    action press_escape_and_die(self, t: Id) -> Stop {
         let pressed = self.press_escape(t, true, true);
         Stop {
             ..pressed,
             log: self.log,
             onod_up: false,
+            missed: self.reports.len() > 0,
             reports: [],
         }
     }
 
     // The read or the check failed, so no key went out and a later request may try again.
-    action withdraw(self, t: Turn) -> Stop {
+    action withdraw(self, t: Id) -> Stop {
         require self.onod_up && self.log[t] == Reserved;
         Self {
             ..self,
@@ -189,19 +235,33 @@ impl Stop {
         Self {
             ..self,
             onod_up: false,
+            missed: self.reports.len() > 0,
             reports: [],
         }
     }
 
-    // The restart reads the tab. How it recognizes the turn is in `ono-otp.spock`.
+    // Rex's record is newer than the stored one, or it is the same.
     action boot_onod(self) -> Stop {
         require !self.onod_up;
-        Self {
+        let up = Stop {
             ..self,
             onod_up: true,
-            seen_turn: self.turn,
+            missed: false,
             view: self.agent,
-            log: {t -> if self.log[t] == Reserved { Uncertain } else { self.log[t] } for t: Turn},
+            log: {t -> if self.log[t] == Reserved { Uncertain } else { self.log[t] } for t: Id},
+        };
+        if !self.missed || (!GAP_RETIRES_IDS && self.current != 0 && self.agent != Resting) {
+            up
+        } else {
+            if self.agent == Resting {
+                Stop {
+                    ..up,
+                    current: 0,
+                }
+            } else {
+                require self.last_id < IDS;
+                up.sees_a_new_turn(self.turn)
+            }
         }
     }
 
@@ -214,7 +274,7 @@ impl Stop {
             self.hear_report(),
             self.stop_onod(),
             self.boot_onod(),
-            any t: Turn {
+            any t: Id {
                 self.ask_to_stop(t),
                 self.reserve(t),
                 self.withdraw(t),
@@ -235,22 +295,27 @@ impl Stop {
     }
 
     fn escape_is_pressed_once(self) -> Bool {
-        all t: Turn {
+        all t: Id {
             self.presses[t] <= 1
         }
     }
 
     // `Sent` is only said of a key that arrived, and `Nothing` only if none went out.
     fn the_log_is_truthful(self) -> Bool {
-        all t: Turn {
+        all t: Id {
             (self.log[t] == Sent ==> self.presses[t] > 0)
             && (self.onod_up && self.log[t] == Nothing ==> self.presses[t] == 0)
         }
     }
 
+    // Witness for a limit: after a gap, one turn can have two ids, and get one Esc for each.
+    fn no_turn_gets_two_escapes(self) -> Bool {
+        !self.twice
+    }
+
     // Witness.
     fn no_escape_is_sent(self) -> Bool {
-        all t: Turn {
+        all t: Id {
             self.presses[t] == 0
         }
     }
@@ -264,6 +329,8 @@ model stop {
     const ONLY_WHILE_WORKING = true;
     const WRITE_BEFORE_KEY = true;
     const LOST_REPLY_IS_UNCERTAIN = true;
+    const GAP_RETIRES_IDS = true;
+    const IDS = 4;
     init = Stop::init;
     next = Stop::next;
     invariants = [
@@ -305,6 +372,19 @@ model lost_reply_counts_as_not_sent {
     ..stop;
     const LOST_REPLY_IS_UNCERTAIN = false;
     expect = invariant(Stop::the_log_is_truthful);
+}
+
+model id_survives_a_gap {
+    ..stop;
+    const GAP_RETIRES_IDS = false;
+    invariants = [Stop::only_the_named_turn_is_stopped];
+    expect = invariant(Stop::only_the_named_turn_is_stopped);
+}
+
+model one_turn_with_two_ids {
+    ..stop;
+    invariants = [Stop::no_turn_gets_two_escapes];
+    expect = invariant(Stop::no_turn_gets_two_escapes);
 }
 
 model an_escape_is_sent {

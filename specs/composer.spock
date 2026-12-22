@@ -20,12 +20,17 @@ const ONLY_A_PERSONS_PROMPT_LIFTS: Bool;
 const CLEAR_NAMES_TURN: Bool;
 const CATCH_UP_BEFORE_PASTE: Bool;
 const CATCH_UP_BEFORE_WIPE: Bool;
-const WIPE_ONLY_AT_REST: Bool;
+const WIPE_ONLY_THE_LATEST_IDLE: Bool;
 const ONLY_A_SURE_ESCAPE_WIPES: Bool;
 const A_GAP_ENDS_THE_WIPE: Bool;
+const HOLD_CANCELS_A_PASTE: Bool;
+const EACH_HOLD_HAS_A_FRESH_ID: Bool;
 const NOTHING_HIDES_AN_INTERRUPTION: Bool;
 
 type Turn = 0..=TURNS;
+
+// `onod` names a hold after the `turn_ended` event that caused it, since it may not have seen the turn start.
+type Ending = 0..=TURNS;
 
 type Source =
     | Person
@@ -37,10 +42,11 @@ type Report =
     | Finishes
     | Stops(Turn)
 
+// Kept beside the delivery state, so nothing `onod` is doing can hide an interruption.
 type Slot =
     | Free
-    | Held(Turn)
-    | Wiping(Turn)
+    | Held(Ending)
+    | Wiping(Ending)
 
 struct Box {
     turn: Turn,
@@ -53,12 +59,15 @@ struct Box {
     onod_up: Bool,
     reports: Seq<Report>,
     slot: Slot,
+    last_ending: Ending,
+    // A delivery is written down as `typing`, and not pasted yet.
+    pasting: Bool,
     heard: Turn,
     // Turns `onod` sent Esc to, on disk; those where the key arrived; and the one it may still wipe after, or 0.
     stopped: Set<Turn>,
     arrived: Set<Turn>,
     may_wipe: Turn,
-    clears: Set<Turn>,
+    clears: Set<Ending>,
     // History.
     glued: Bool,
     lost_theirs: Bool,
@@ -81,6 +90,8 @@ impl Box {
             onod_up: true,
             reports: [],
             slot: Free,
+            last_ending: 0,
+            pasting: false,
             heard: 0,
             stopped: {},
             arrived: {},
@@ -184,23 +195,38 @@ impl Box {
                     slot: Free,
                 }
             } else {
-                now
+                match self.slot {
+                    Wiping(e) => if WIPE_ONLY_THE_LATEST_IDLE {
+                        Box {
+                            ..now,
+                            slot: Held(e),
+                        }
+                    } else {
+                        now
+                    },
+                    _ => now,
+                }
             },
             Finishes => now,
-            Stops(t) => Box {
-                ..now,
-                heard: t,
-                slot:
-                    if !INTERRUPTION_HOLDS {
-                        Free
-                    } else {
-                        if (t == self.may_wipe && !(was_held && HELD_TEXT_IS_KEPT))
-                        || !WIPE_ONLY_OWN_STOPS {
-                            Wiping(t)
+            Stops(t) => {
+                let e = self.last_ending + 1;
+                Box {
+                    ..now,
+                    heard: t,
+                    last_ending: e,
+                    pasting: self.pasting && !HOLD_CANCELS_A_PASTE,
+                    slot:
+                        if !INTERRUPTION_HOLDS {
+                            Free
                         } else {
-                            Held(t)
-                        }
-                    },
+                            if (t == self.may_wipe && !(was_held && HELD_TEXT_IS_KEPT))
+                            || !WIPE_ONLY_OWN_STOPS {
+                                Wiping(e)
+                            } else {
+                                Held(e)
+                            }
+                        },
+                }
             },
         }
     }
@@ -210,18 +236,36 @@ impl Box {
         self.reports.len() == 0
     }
 
-    action onod_prompts(self) -> Box {
-        require self.onod_up && self.slot == Free;
+    // The delivery passed the gate as `onod` knew it. Reports can still arrive before the paste.
+    action onod_reserves(self) -> Box {
+        require self.onod_up && self.slot == Free && !self.pasting && self.turn < TURNS;
+        Self {
+            ..self,
+            pasting: true,
+        }
+    }
+
+    action onod_pastes(self) -> Box {
+        require self.onod_up && self.pasting;
         require self.caught_up() || !CATCH_UP_BEFORE_PASTE;
         require !self.working && self.reports.len() < QUEUE && self.turn < TURNS;
         let now = Box {
             ..self,
+            pasting: false,
             glued: self.glued || self.text,
             text: false,
             theirs: false,
             prompted_after_wipe: self.prompted_after_wipe || self.wiped,
         };
         now.starts(Onod)
+    }
+
+    action onod_withdraws(self) -> Box {
+        require self.onod_up && self.pasting;
+        Self {
+            ..self,
+            pasting: false,
+        }
     }
 
     // `sure` means Rex confirmed the key. Without that it may or may not have arrived.
@@ -241,14 +285,15 @@ impl Box {
     action onod_wipes(self, replied: Bool, arrives: Bool) -> Box {
         require self.onod_up && (arrives || !replied);
         require self.caught_up() || !CATCH_UP_BEFORE_WIPE;
-        require !self.working || !WIPE_ONLY_AT_REST;
-        any t: Turn {
-            require self.slot == Wiping(t);
+        require !WIPE_ONLY_THE_LATEST_IDLE
+        || (!self.working && (self.idle_after == self.heard || !CATCH_UP_BEFORE_WIPE));
+        any e: Ending {
+            require self.slot == Wiping(e);
             let now = Box {
                 ..self,
-                slot: if replied { Free } else { Held(t) },
+                slot: if replied { Free } else { Held(e) },
                 may_wipe: 0,
-                wiped_unsure: self.wiped_unsure || t in self.unsure,
+                wiped_unsure: self.wiped_unsure || self.heard in self.unsure,
             };
             if arrives {
                 Box {
@@ -282,16 +327,24 @@ impl Box {
     action boot_onod(self) -> Box {
         require !self.onod_up;
         let missed = self.idle_after != 0 && self.idle_after != self.heard;
+        let e = if EACH_HOLD_HAS_A_FRESH_ID || self.last_ending == 0 {
+            self.last_ending + 1
+        } else {
+            self.last_ending
+        };
         Self {
             ..self,
             onod_up: true,
+            // A delivery that was not pasted yet becomes `unconfirmed`, which is in `delivery.spock`.
+            pasting: false,
             heard: if missed { self.idle_after } else { self.heard },
+            last_ending: if missed && RESTART_HOLDS { e } else { self.last_ending },
             slot:
                 if missed && RESTART_HOLDS {
-                    Held(self.idle_after)
+                    Held(e)
                 } else {
                     match self.slot {
-                        Wiping(t) => Held(t),
+                        Wiping(w) => Held(w),
                         _ => self.slot,
                     }
                 },
@@ -300,7 +353,7 @@ impl Box {
 
     // ─── The person in `ono-web` ─────────────────────────────────────────────
 
-    action person_clears(self, t: Turn) -> Box {
+    action person_clears(self, t: Ending) -> Box {
         require self.slot == Held(t) && !(t in self.clears) && !self.working;
         Self {
             ..self,
@@ -311,7 +364,7 @@ impl Box {
     }
 
     // Clears stay, so an old copy can arrive again.
-    action clear_arrives(self, t: Turn) -> Box {
+    action clear_arrives(self, t: Ending) -> Box {
         require self.onod_up && t in self.clears;
         require match self.slot {
             Held(u) => t == u || !CLEAR_NAMES_TURN,
@@ -333,7 +386,9 @@ impl Box {
             self.turn_is_interrupted(false, true),
             self.turn_is_interrupted(false, false),
             self.hear_report(),
-            self.onod_prompts(),
+            self.onod_reserves(),
+            self.onod_pastes(),
+            self.onod_withdraws(),
             self.onod_presses_escape(true, true),
             self.onod_presses_escape(false, true),
             self.onod_presses_escape(false, false),
@@ -379,9 +434,11 @@ model composer {
     const CLEAR_NAMES_TURN = true;
     const CATCH_UP_BEFORE_PASTE = true;
     const CATCH_UP_BEFORE_WIPE = true;
-    const WIPE_ONLY_AT_REST = true;
+    const WIPE_ONLY_THE_LATEST_IDLE = true;
     const ONLY_A_SURE_ESCAPE_WIPES = true;
     const A_GAP_ENDS_THE_WIPE = true;
+    const HOLD_CANCELS_A_PASTE = true;
+    const EACH_HOLD_HAS_A_FRESH_ID = true;
     const NOTHING_HIDES_AN_INTERRUPTION = true;
     init = Box::init;
     next = Box::next;
@@ -442,9 +499,9 @@ model wiping_on_old_reports {
     expect = invariant(Box::a_persons_text_is_never_wiped);
 }
 
-model wiping_during_a_turn {
+model wiping_after_a_later_turn_began {
     ..composer;
-    const WIPE_ONLY_AT_REST = false;
+    const WIPE_ONLY_THE_LATEST_IDLE = false;
     expect = invariant(Box::wiping_never_hits_a_turn);
 }
 
@@ -460,6 +517,18 @@ model wipe_survives_a_gap {
     const A_GAP_ENDS_THE_WIPE = false;
     invariants = [Box::only_a_sure_and_recent_stop_is_wiped];
     expect = invariant(Box::only_a_sure_and_recent_stop_is_wiped);
+}
+
+model hold_waits_for_the_paste {
+    ..composer;
+    const HOLD_CANCELS_A_PASTE = false;
+    expect = invariant(Box::no_prompt_joins_an_old_one);
+}
+
+model old_clear_after_an_unseen_turn {
+    ..composer;
+    const EACH_HOLD_HAS_A_FRESH_ID = false;
+    expect = invariant(Box::no_prompt_joins_an_old_one);
 }
 
 model hidden_interruption {

@@ -52,9 +52,9 @@ One short lane, before anything runs in parallel. Everyone else builds against i
 - [ ] `ono-harnesses::event`: the lifecycle events; `Delivery { message, session, attempt, text }`, with
   the same `attempt` on a retry without a final answer, and a new one after `resend` or `release`; `DeliveryResult`;
   `Unresolved { message, session, attempt }`; `Settle { message, session, attempt, read | resend | release }`;
-  `Clear { session, attempt | turn }`; `Busy { held }`; `turn`, `subagents` (a number or
+  `Clear { session, attempt?, hold? }`, at least one of them; `Busy { held }`; `turn`, `subagents` (a number or
   `unknown`) and `asked` on `turn_ended`; `subagents_ended { turn, finished | unknown }`; `evidence` on `ended`;
-  `Stop { session, turn }` and `StopResult`: `sent`, `uncertain`, `already_over`, `blocked` or `unavailable`; and `Assignment { role, projectId, projectName, instructions, revision }`.
+  `Stop { session, turn }` and `StopResult`: `sent`, `uncertain`, `already_over`, `lost`, `blocked` or `unavailable`; and `Assignment { role, projectId, projectName, instructions, revision }`.
   `ts-rs` output committed.
 - [ ] `packages/ono-otp/src/contract.ts`: `State`, `Input`, `Effect` and the typed errors, plus the
   query and command interface `ono-mcp` calls. P1-otp implements it and P1-mcp builds against it.
@@ -203,13 +203,18 @@ it runs long, ship Claude Code and Codex and let the other two follow.
     and the new turn goes on. Stop at a permission dialog: `blocked`, and the dialog is still open.
   - [ ] Stop a silent Claude Code turn with a prompt of several lines, then deliver another. The model receives only
     the second. Kill `onod` between the Esc and the Ctrl+C, once with the turn already over
-    and once still running afterwards: the tab ends up `held` and nothing more is pressed. The same after an `uncertain` stop.
+    and once still running afterwards: the tab ends up with a hold and nothing more is pressed. The same after an `uncertain` stop.
   - [ ] Press Esc by hand in a silent Claude Code turn, with a delivery waiting. It answers `Busy { held }`, the text
     stays, and a background subagent that finishes changes neither. The person's next prompt frees the tab. Repeat with
     `clear`, and with `onod` down during the Esc. `/clear` holds nothing.
   - [ ] Hold back Rex's events while a person sends a prompt and presses Esc before any output, then deliver. Nothing is
-    pasted, and the tab is `held` once the events arrive. With the events never arriving, it answers `Busy`.
-  - [ ] Press Esc while the prompt hook of a person's prompt still runs in a `held` tab. The tab stays `held`.
+    pasted, and the tab has a hold once the events arrive. The same if they arrive after `typing` was written and before the
+    catch-up limit. With the events never arriving, it answers `Busy`.
+  - [ ] Hold a tab and clear it, but delay the clear. Stop `onod` for a whole turn the person interrupts, start it, then let the
+    old clear arrive. The new hold stays. The same with the tab `dirty` from an earlier attempt.
+  - [ ] Stop `onod` during a turn, let that turn go on and report `working` again, and in a second run let another turn start.
+    A stop for the old id answers `lost` and presses nothing. One for the new id presses Esc.
+  - [ ] Press Esc while the prompt hook of a person's prompt still runs in a tab with a hold. The hold stays.
   - [ ] Let a background subagent finish in Claude Code between a paste and its confirmation. Its own prompt does
     not count as a person's.
   - [ ] End a Codex turn with a subagent running, and one with a question. `turn_ended` says so, and
