@@ -96,7 +96,8 @@ One short lane, before anything runs in parallel. Everyone else builds against i
   interrupted twice, and being hung up on. The reason table has three new cases.
 - [x] Record what Rex reports for ⌘W in the app. [Done](../research/2026-12-22-closing-a-tab-in-rex.md): a closed tab stays hidden for about a minute.
 - [ ] The same by hand for a split pane, a whole session, and quitting the app, and with each real harness in a turn. Measure
-  how long Rex keeps a tab, and find out whether hooks from a hidden tab still arrive.
+  how long Rex keeps a tab, find out whether hooks from a hidden tab still arrive, and check on the wire that the
+  answers to `session.attach` and `session.attach_all` carry the `seq` of the events.
 
 **Done when** the bindings compile on both sides, the Rex and hook questions have recorded answers, and
 the delivery model holds, with a control that fails for each rule it checks.
@@ -268,12 +269,16 @@ it runs long, ship Claude Code and Codex and let the other two follow.
   - [ ] Close, crash and `kill -9` a tab. Each reports its reason.
   - [ ] Close a tab in the app during a turn, with a delivery waiting. It answers `Busy { closing }`, and `ended`, stranded, comes when
     Rex lets go. Repeat with Undo after the turn has finished unseen: its outcome arrives, the session goes on and the delivery is typed.
-  - [ ] Restart `onod` while a tab is hidden, then undo. The session was never `ended`. Without the undo, it ends after two minutes.
-    With Rex not answering at all, nothing ends.
+  - [ ] Restart `onod` while a tab is hidden, then undo. The session was never `ended`. Without the undo, it ends when `block_closed`
+    arrives, which can be sooner than two minutes. With Rex not answering at all, nothing ends.
   - [ ] Close a tab, let its turn finish hidden and undo, all while `onod` is slow to read Rex's list. The outcome and a `ready` still arrive,
     and the next prompt is typed. Do the same with one pane of a split.
-  - [ ] Break the event stream while a tab is hidden, so that its `block_closed` is lost. It ends two minutes after the reconnect. Undo and close
-    it again during that wait, and it ends no earlier than two minutes after the last close.
+  - [ ] Break the event stream while a tab is hidden, and reconnect only after Rex has let go of it, so that `block_closed` is lost. It ends two
+    minutes after the reconnect.
+  - [ ] Break the stream while a tab is hidden, and reconnect while Rex still keeps it. Undo, then close it again. The wait starts again at the second close, and
+    `block_closed` ends the tab if it arrives first.
+  - [ ] The same with a whole session, and with the event stream stalled after the reconnect while reads still answer. Nothing ends until the stream
+    has caught up. A tab that comes back meanwhile is open again.
   - [ ] Retry a taken attempt while its tab is closing. The answer is `Delivered`.
   - [ ] Reboot the machine once, by hand, with a turn open.
 
