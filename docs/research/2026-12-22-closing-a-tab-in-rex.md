@@ -28,9 +28,23 @@ at once. The cases below used that call from a script, one run each.
 | The program exited with code 7 | no `child_exited`; `client.undo_close` then failed with `nothing to undo`; `block_closed` came at about the time the script left |
 | `client.undo_close` after 18 seconds | `window_created` with the old window id; the same block id; the last status, with the time it was reported, can be read again |
 
+## Which events tell of it
+
+Also with that call, in throwaway sessions:
+
+| What | Events |
+|---|---|
+| A tab closes | `window_closed`, `session_view_changed` |
+| It comes back | `window_created`, `block_owner_changed` with the reason `take`, `session_view_changed` |
+| A pane of a split closes | only `session_view_changed` |
+| It comes back | `session_view_changed` and `block_owner_changed` with the reason `take`, even if the same client owned it before |
+| A session closes and comes back | `session_destroyed`, then `session_created` with the same id |
+
+`session_view_changed` carries a revision, the same that `session.view` returns. It also comes with a change of focus.
+
 `rex api describe session.close_window` and `client.undo_close` have the details.
 
 ## Not covered
 
-Real agents, closing one pane of a split, closing a session, quitting the app, the exact time Rex keeps a tab, and whether hooks
+Real agents, closing a split pane or a session by hand in the app, quitting the app, the exact time Rex keeps a tab, and whether hooks
 from a hidden tab still arrive.
