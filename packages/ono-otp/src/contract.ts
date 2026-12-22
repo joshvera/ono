@@ -36,7 +36,8 @@ export type Session = {
   placement: Placement | null;
   sequence: number;
   ready: boolean;
-  // ID of the opening working event. A stop reply never closes a turn.
+  // Last observed opening working ID. It may be stale after a host restart.
+  // A stop reply never closes a turn or retargets a stop to a replacement ID.
   activeTurn: string | null;
   // A later turn may start before the earlier turn's subagents end.
   awaitingSubagents: ReadonlyMap<string, number>;
@@ -77,6 +78,8 @@ export type Submission = { id: string } & (
 
 export type CancelResult =
   | { status: "cancelled" | "unconfirmed" }
+  // For a linked turn known to have ended, return stop with already_over.
+  // Until linked, return ContractError unavailable. Never use activeTurn instead.
   | { status: "stop"; stop: Stop; result: StopResult };
 
 export type State = {

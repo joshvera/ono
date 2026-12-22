@@ -238,6 +238,9 @@ pub enum HostReport {
         gate_open: bool,
     },
     // A delivered submission can be cancelled only by its own working ID.
+    // Send once both confirm and Working have arrived, in either order.
+    // Retain the link independently of the delivery receipt and replay it
+    // on reconnect for the life of the session. Merge by attempt.
     TurnLinked {
         key: Unresolved,
         turn: String,
