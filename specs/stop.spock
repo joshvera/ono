@@ -1,0 +1,203 @@
+// RFD 0001, "Stopping a turn": Esc must stop the turn that was meant, or do nothing.
+//
+// `turn` and `agent` are what really happens in the tab. `reports` are Rex's events on their way, so
+// `seen_turn` and `view` can lag behind. A gap between reading the tab and pressing the key is not
+// modeled, and neither is whether Esc works.
+
+const TURNS: Int;
+const QUEUE: Int;
+const STOP_NAMES_TURN: Bool;
+const CATCH_UP_FIRST: Bool;
+const ONLY_WHILE_WORKING: Bool;
+const PRESS_ONCE: Bool;
+
+type Turn = 0..=TURNS;
+
+type Agent =
+    | Resting
+    | Working
+    | Asking
+
+struct Report {
+    turn: Turn,
+    agent: Agent,
+}
+
+struct Stop {
+    turn: Turn,
+    agent: Agent,
+    reports: Seq<Report>,
+    seen_turn: Turn,
+    view: Agent,
+    // Requests can arrive late and more than once, so they stay here.
+    asked: Set<Turn>,
+    // On disk, written before the key is pressed.
+    handled: Set<Turn>,
+    // History.
+    presses: Map<Turn, 0..=2>,
+    wrong_turn: Bool,
+    answered_dialog: Bool,
+}
+
+impl Stop {
+    action init() -> Stop {
+        Stop {
+            turn: 0,
+            agent: Resting,
+            reports: [],
+            seen_turn: 0,
+            view: Resting,
+            asked: {},
+            handled: {},
+            presses: {t -> 0 for t: Turn},
+            wrong_turn: false,
+            answered_dialog: false,
+        }
+    }
+
+    action becomes(self, turn: Turn, agent: Agent) -> Stop {
+        require self.reports.len() < QUEUE;
+        Self {
+            ..self,
+            turn,
+            agent,
+            reports: self.reports.push(Report { turn, agent }),
+        }
+    }
+
+    action turn_starts(self) -> Stop {
+        require self.agent == Resting && self.turn < TURNS;
+        self.becomes(self.turn + 1, Working)
+    }
+
+    action question_opens(self) -> Stop {
+        require self.agent == Working;
+        self.becomes(self.turn, Asking)
+    }
+
+    action person_answers(self) -> Stop {
+        require self.agent == Asking;
+        self.becomes(self.turn, Working)
+    }
+
+    action turn_ends(self) -> Stop {
+        require self.agent == Working;
+        self.becomes(self.turn, Resting)
+    }
+
+    action hear_report(self) -> Stop {
+        require self.reports.len() > 0;
+        let r = self.reports.head();
+        Self {
+            ..self,
+            reports: self.reports.tail(),
+            seen_turn: r.turn,
+            view: r.agent,
+        }
+    }
+
+    action ask_to_stop(self, t: Turn) -> Stop {
+        require t > 0 && t == self.seen_turn && !(t in self.asked);
+        Self {
+            ..self,
+            asked: self.asked | {t},
+        }
+    }
+
+    // `onod` reads the tab from Rex and handles every report up to that read before it decides.
+    action press_escape(self, t: Turn) -> Stop {
+        require t in self.asked;
+        require !CATCH_UP_FIRST || self.reports.len() == 0;
+        require t == self.seen_turn || !STOP_NAMES_TURN;
+        require self.view == Working || (!ONLY_WHILE_WORKING && self.view == Asking);
+        require !(t in self.handled) || !PRESS_ONCE;
+        require self.presses[t] < 2;
+        Self {
+            ..self,
+            handled: self.handled | {t},
+            presses: self.presses.update(t, self.presses[t] + 1),
+            wrong_turn: self.wrong_turn || (self.agent != Resting && self.turn != t),
+            answered_dialog: self.answered_dialog || self.agent == Asking,
+        }
+    }
+
+    action next(self) -> Stop {
+        any {
+            self.turn_starts(),
+            self.question_opens(),
+            self.person_answers(),
+            self.turn_ends(),
+            self.hear_report(),
+            any t: Turn { self.ask_to_stop(t), self.press_escape(t) },
+        }
+    }
+
+    fn only_the_named_turn_is_stopped(self) -> Bool {
+        !self.wrong_turn
+    }
+
+    fn escape_never_answers_a_dialog(self) -> Bool {
+        !self.answered_dialog
+    }
+
+    fn escape_is_pressed_once(self) -> Bool {
+        all t: Turn {
+            self.presses[t] <= 1
+        }
+    }
+
+    // Witness.
+    fn no_turn_is_stopped(self) -> Bool {
+        all t: Turn {
+            self.presses[t] == 0
+        }
+    }
+}
+
+model stop {
+    const TURNS = 3;
+    const QUEUE = 3;
+    const STOP_NAMES_TURN = true;
+    const CATCH_UP_FIRST = true;
+    const ONLY_WHILE_WORKING = true;
+    const PRESS_ONCE = true;
+    init = Stop::init;
+    next = Stop::next;
+    invariants = [
+        Stop::only_the_named_turn_is_stopped,
+        Stop::escape_never_answers_a_dialog,
+        Stop::escape_is_pressed_once,
+    ];
+    deadlock = false;
+}
+
+model late_stop_hits_the_next_turn {
+    ..stop;
+    const STOP_NAMES_TURN = false;
+    expect = invariant(Stop::only_the_named_turn_is_stopped);
+}
+
+model stop_trusts_old_reports {
+    ..stop;
+    const CATCH_UP_FIRST = false;
+    invariants = [Stop::only_the_named_turn_is_stopped];
+    expect = invariant(Stop::only_the_named_turn_is_stopped);
+}
+
+model escape_during_a_question {
+    ..stop;
+    const ONLY_WHILE_WORKING = false;
+    expect = invariant(Stop::escape_never_answers_a_dialog);
+}
+
+model repeated_request_presses_again {
+    ..stop;
+    const PRESS_ONCE = false;
+    expect = invariant(Stop::escape_is_pressed_once);
+}
+
+model a_turn_is_stopped {
+    ..stop;
+    invariants = [Stop::no_turn_is_stopped];
+    expect = invariant(Stop::no_turn_is_stopped);
+}

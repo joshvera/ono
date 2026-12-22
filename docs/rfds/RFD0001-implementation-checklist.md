@@ -52,7 +52,8 @@ One short lane, before anything runs in parallel. Everyone else builds against i
 - [ ] `ono-harnesses::event`: the lifecycle events; `Delivery { message, session, attempt, text }`, with
   the same `attempt` on a retry without a final answer, and a new one after `resend` or `release`; `DeliveryResult`;
   `Unresolved { message, session, attempt }`; `Settle { message, session, attempt, read | resend | release }`;
-  `Clear { session, attempt }`; and `Assignment { role, projectId, projectName, instructions, revision }`.
+  `Clear { session, attempt }`; `Stop { session, turn }` and
+  `StopResult`; and `Assignment { role, projectId, projectName, instructions, revision }`.
   `ts-rs` output committed.
 - [ ] `packages/ono-otp/src/contract.ts`: `State`, `Input`, `Effect` and the typed errors, plus the
   query and command interface `ono-mcp` calls. P1-otp implements it and P1-mcp builds against it.
@@ -75,8 +76,10 @@ One short lane, before anything runs in parallel. Everyone else builds against i
   API error.
 - [x] Find out which process runs Codex's hooks. With its shared daemon they do not descend from the tab;
   with `--no-daemon` they do. Status events are right in both.
-- [ ] Record whether each harness waits for its prompt hook before it can end the turn. The delivery model
-  allows for one that does not, but such a tab would need a person's `clear`.
+- [ ] Record whether each harness waits for its prompt hook before it can end the turn, and for how long. The
+  delivery model allows for one that does not, but such a tab would need a person's `clear`.
+- [ ] For each harness, record what one Esc does while replying, while a tool runs, with a background subagent,
+  just after the turn ended, and with text in the composer.
 - [ ] Check that no harness repeats an old `done` or `error` between taking a prompt and reporting `working`. If one
   does, only `working` or a person may free the tab.
 - [ ] Confirm that each harness passes hook text to the model, at the start and with a prompt, and that
@@ -99,7 +102,7 @@ The lanes share only the Phase 0 contracts. A lane that needs one changed stops 
 |---|---|---|---|
 | **P1-rex** | `crates/ono-rex` | The Rex driver: open, split, close, focus, paste, Enter, event stream, program status records, exit reasons, reconcile snapshot | Against a real second Rex server: every row of the reason table, every status and record id in order with the exit, the current status after a reconnect, and a paste that arrives intact |
 | **P1-harness** | `crates/ono-harnesses` | Four adapters: launch, resume, approval hooks, project context in each harness's own format, conversation id, transcript path; the hook installer; the status table from RFD section 2 as a pure function | Recorded hook payloads parse for all four; each real CLI runs a launch prompt, started by hand in a tab; status sequences recorded from all four give the expected events, including repeats, a startup question answered before any turn, a blocked record that is cleared, and another record's `done` during a turn |
-| **P1-log** | `crates/onod/src/log`, `crates/onod/src/delivery` | The durable event log with `onod` as its only writer, acknowledgement, the last state per session (RFD section 2) and its comparison with Rex's on start, receipts per message, session and attempt, boot id; the per-tab delivery states as a state machine whose tab and clock are passed in | Killing `onod` at any point loses no completed append and yields no torn event; every row of the start table in RFD section 2 has a test; a drive model for the delivery code (below) |
+| **P1-log** | `crates/onod/src/log`, `crates/onod/src/delivery` | The durable event log with `onod` as its only writer, acknowledgement, the last state per session (RFD section 2) and its comparison with Rex's on start, receipts per message, session and attempt, boot id; the per-tab delivery states as a state machine whose tab and clock are passed in | Killing `onod` at any point loses no completed append and yields no torn event; every row of the start table in RFD section 2 has a test; drive models for the delivery and stop code (below) |
 | **P1-otp** | `packages/ono-otp` | The state machine as a pure function | Drive models (below) for the rules of `specs/ono-otp.spock` and `specs/placement.spock` and the worker's steps of `specs/delivery.spock`. The models coalesce blocks by worker, so replacing them by record is tested apart from that |
 | **P1-mcp** | `packages/ono-mcp` | Tool schemas, argument checks, result and error mapping, over an in-memory `ono-otp` interface | Results match recorded Axo results for the tools in scope, apart from the additions in RFD section 5 |
 
@@ -185,6 +188,15 @@ it runs long, ship Claude Code and Codex and let the other two follow.
   - [ ] Let a subagent finish, and let an agent run `claude -p`, during a turn. Their hooks confirm nothing,
     end nothing and add no context.
   - [ ] Open a tab whose root process is `login`. Its hooks are accepted. A refused hook is in the log.
+  - [ ] Hold back the return of Rex's Enter call until the hook has confirmed and the whole turn has ended. The
+    tab ends up `free`, not working. Let the call fail although the key arrived: the prompt is sent once.
+  - [ ] Send a prompt whose turn ends at once. The tab is `free` afterwards, for every harness that waits for
+    its hook. With Rex not answering, the hook is still answered within a second.
+  - [ ] Stop a turn while it replies and while a tool runs. Each answers `requested`, and `turn_ended` follows.
+    Repeat the request, also after restarting `onod`: no second Esc.
+  - [ ] Delay a stop until the next turn runs, with that turn's events held back. It answers `already_over`
+    and the new turn goes on. Stop at a permission dialog: `blocked`, and the dialog is still open.
+  - [ ] Let the agent ignore Esc. The turn shows as not stopped, and an `interrupt` prompt is not typed.
   - [ ] Settle an unconfirmed attempt, then clear it: the next delivery starts at once. Clear before
     settling: nothing changes, and `ono-web` can clear again once `onod` has acknowledged `dirty`.
   - [ ] Repeat an old `done` or `error` with a new time after the prompt was taken and before `working`,
@@ -247,6 +259,9 @@ it runs long, ship Claude Code and Codex and let the other two follow.
     for the old attempt changes nothing. A message already taken is not sent again.
   - [ ] Deliver one more message than the mailbox can hold, one at a time, to an idle coordinator. All are
     accepted.
+  - [ ] `interrupt` with other mail waiting: the turn ends, then the interrupting prompt comes first. Cancel a
+    waiting submission, a delivered one whose turn is over, and an unconfirmed one: only the first is
+    removed, and no other turn is stopped.
   - [ ] Take the host offline, prompt it, bring it back.
 
 ## Phase 4: viewers

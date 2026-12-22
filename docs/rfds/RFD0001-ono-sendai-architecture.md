@@ -249,7 +249,9 @@ from the paste until its turn has been seen:
   different prompt into the same tab within those seconds can fool it.
 - **The turn has been seen** once the main record reports `working` after the prompt was taken. Hooks and
   Rex's events travel separately, so a report that arrives after the hook can still be about an earlier
-  turn. So when the hook confirms the attempt, `onod` reads the tab's record from Rex:
+  turn. So when the hook confirms the attempt, `onod` reads the tab's record from Rex, **before it answers
+  the hook**. An agent that waits for the answer cannot finish its turn first, so even a very short turn
+  is seen. The read has half a second; then the hook gets its answer anyway.
   - If it says `working`, the turn has started and the tab is `free`.
   - Otherwise the tab is `submitted` until a `working` with a newer `updated_at` than that read. Older
     reports still on their way go to the event log as usual, but do not count here.
@@ -267,6 +269,9 @@ from the paste until its turn has been seen:
   stream is down, it does not type. Otherwise the text or the Enter could answer a dialog. One that opens
   between the read and the key can still be hit; that gap is kept as short as possible.
 - **Two Enters at most.** The first comes 200 ms after the paste, because Codex ignores Enter for 120 ms after pasted text; the second, five seconds later.
+- **That Rex's paste or key call returned proves nothing.** The call can return after the hook, or after the
+  whole turn, and it can fail although the key arrived. So its result never changes the delivery state. Only
+  hooks, reads, status reports, deadlines and a person do.
 - **Entering `unconfirmed` cancels the Enter work** of that attempt. A confirmation that arrives later
   is logged and changes nothing.
 - When the tab ends, its delivery state goes with it.
@@ -310,6 +315,29 @@ person as above.
 The session is part of the key because the role can change hands while a reply is lost. The new
 coordinator has not seen the message, so it gets its own delivery. Both coordinators may then have
 read it, which is better than neither acting on it.
+
+### Stopping a turn
+
+`agents_cancel`, and `agents_prompt` with `interrupt`, send `stop { session, turn }`. `turn` is the id of
+the `working` event that opened it, so a request that arrives late cannot stop the next turn.
+
+1. `onod` reads the tab from Rex and first handles every status event up to that read. Otherwise it could take a
+   new turn for the old one.
+2. It presses Esc once, only if that turn is still open, the main record says `working` and no record is
+   `blocked`. It writes the request down first and never presses twice for one turn, also after a restart.
+3. It answers with what it did, not with what it hopes:
+
+| Answer | Means |
+|---|---|
+| `requested` | Esc was sent, now or by an earlier request for this turn. This does not say that the turn stopped. |
+| `already_over` | That turn has ended |
+| `blocked` | The agent is asking something. Esc would answer it, so a person has to. |
+| `unavailable` | Rex did not answer, so nothing was pressed |
+
+**Only the turn's own ending shows that it stopped.** `turn_ended` may just as well say `completed`, if the turn was
+faster. If it is still open ten seconds later, `ono-web` shows that the stop did not work, and nothing is
+pressed again. A question can still open between the read and the key; Esc then declines it, which is
+the safe direction.
 
 ### Readiness
 
@@ -543,6 +571,22 @@ The viewers read transcripts and answer approvals. An approval is a blocking hoo
 the person answers, and the hook returns the decision. If anything fails, the hook prints nothing and
 the agent asks in its own tab. Nothing is ever approved by default, and no screen is scraped.
 
+### Ways to deliver a prompt
+
+`agents_prompt` keeps Axo's four values for `delivery`. `onod` sees no difference between them: it gets a
+delivery, and for `interrupt` a stop before it.
+
+| `delivery` | What happens |
+|---|---|
+| `followUp`, the default | It waits in the mailbox until the gate opens |
+| `turn` | Delivered now, or refused as `Busy`. It never waits. |
+| `steer` | The same as `followUp`. Agents have their own ways to take text during a turn, but `onod` could not confirm which turn took it. |
+| `interrupt` | The current turn is asked to stop. The prompt waits like any other, but ahead of the session's other mail, so it is never typed into a turn that did not stop. |
+
+`agents_cancel` with a submission removes it if it is still in the mailbox. If it was delivered, it stops the
+turn that took it, and no other. If it is unconfirmed, it says so and leaves the decision to a person.
+Without a submission it stops the turn that is open when `ono-worker` handles the call.
+
 ### Adding a tool
 
 `ono-mcp` coordinates agents. It is not a general toolbox. A tool belongs in it only if both hold:
@@ -657,7 +701,7 @@ RFD0102 and are not listed. `AxoDaemonManager` (1,802 lines, a separate package)
 
 ## 7. What the models check
 
-`node tools/spock/check.mjs` runs 45 models with Spock v0.18.0. Six are searched in full and hold:
+`node tools/spock/check.mjs` runs 51 models with Spock v0.18.0. Seven are searched in full and hold:
 
 | Model | States | Shows |
 |---|--:|---|
@@ -666,9 +710,10 @@ RFD0102 and are not listed. `AxoDaemonManager` (1,802 lines, a separate package)
 | `turns_while_onod_is_down` | 10,911,797 | One session with up to two supervised turns, and a coordinator's own turns, with `onod` stopping and starting: whenever `onod` runs, a live session with a supervised turn that is resting has a logged end for its current turn, completed or unknown, and one that is blocked has a logged block. Logged includes already ingested. |
 | `signals_arrive` | 156 | Without faults or blocks, if turns end and starting, promotion, ingestion and delivery keep getting their chance, every owed signal is eventually settled. A signal about the coordinator's own turn is dropped instead and is no longer owed. |
 | `delivery` | 12,365,840 | One tab with a person at it, two messages and up to three attempts, with `onod` restarts, swallowed Enters, late hooks, status events that lag behind them, lost replies, repeated clears, settling, and a role that leaves and returns: the composer never holds two of our texts, no prompt is pasted while the agent is about to start on the last one, nothing is typed into a dialog that was already open, `Delivered` is true, and a message is taken twice only if every earlier attempt was given up on. It takes for granted that a person clears a tab only when nothing is about to start in it |
+| `stop` | 573 | Up to three turns, with late events and repeated requests: Esc reaches only the turn that was named, never a question that was already open, and at most once |
 | `placement` | 35 | Ownership and placement change independently; an explicit placement is honored, then the project's default, then its name |
 
-Thirty-five more each remove one rule, or one assumption about the agents or the person, and must fail in the stated way:
+Thirty-nine more each remove one rule, or one assumption about the agents or the person, and must fail in the stated way:
 
 | Rule removed | What breaks |
 |---|---|
@@ -703,17 +748,21 @@ Thirty-five more each remove one rule, or one assumption about the agents or the
 | Every delivery after a final answer is a new attempt | one attempt is taken twice |
 | `onod` remembers a taken attempt | the same |
 | `onod` reads the tab before it types | text or Enter goes into a dialog |
+| A stop names its turn | Esc stops the next turn |
+| Events up to the read are handled before Esc | the same |
+| Esc only while the agent works | it answers a question |
+| Esc once for each turn | it is pressed twice |
 | Refiling leaves the tab alone | the tab moves |
 | Moving a tab leaves the project alone | the project changes |
 | Explicit placement wins | the request is ignored |
 | The project's default comes before its name | the default is ignored |
 
-The last four are witnesses. Three show that the hard case is reached at all: a coordinator does end
+The last five are witnesses. Four show that the case is reached at all: a turn is stopped, a coordinator does end
 with mail waiting, a session spawned, readied and then promoted does receive it, and a message that
-was given up on and released is delivered after the role comes back. The fourth shows
+was given up on and released is delivered after the role comes back. The fifth shows
 the limit stated in section 2: a turn can pass unseen while `onod` is down.
 
-**Not modeled:** explicit supervisors, mailbox limits and ordering, launch prompts, more than one
+**Not modeled:** whether Esc works, a stop together with a delivery, when a hook is answered, explicit supervisors, mailbox limits and ordering, launch prompts, more than one
 project or host, `agy`'s unmarked confirmation, a dialog that opens between the read and the key, a question in the middle of a managed turn and
 `blocked` as proof after a gap, a queue of more than two late status events, whether a stuck tab
 is ever freed, delivery and the mailbox in one model, which tab a hook belongs to, several status records in one tab, a question before the first turn, project context, repeated or faked reports and the extra
