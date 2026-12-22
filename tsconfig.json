@@ -9,5 +9,5 @@
     "verbatimModuleSyntax": true,
     "noEmit": true
   },
-  "include": ["packages/**/*.ts"]
+  "include": ["packages/**/*.ts", "tools/spock/drive/*.mts"]
 }

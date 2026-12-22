@@ -8,9 +8,14 @@ import { ensureSpock } from "./ensure-spock.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const paths = process.argv.slice(2);
+const spock = ensureSpock();
+if (!paths.length) {
+  execFileSync(spock, ["test", "tools/spock/drive/trial.spock"], { cwd: root, stdio: "inherit" });
+}
+
 let output;
 try {
-  output = execFileSync(ensureSpock(), [
+  output = execFileSync(spock, [
     "check", "--no-cache", "--json", ...(paths.length ? paths : [join(root, "specs")]),
   ], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
 } catch (error) {
