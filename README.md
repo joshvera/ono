@@ -22,7 +22,7 @@ A tab is a session: close the tab and the session ends. A project's mail belongs
 - [Implementation checklist](docs/rfds/RFD0001-implementation-checklist.md): what moves from Axo, in what order
 - [`specs/ono-otp.spock`](specs/ono-otp.spock), [`specs/delivery.spock`](specs/delivery.spock),
   [`specs/stop.spock`](specs/stop.spock), [`specs/composer.spock`](specs/composer.spock),
-  [`specs/subagents.spock`](specs/subagents.spock) and
+  [`specs/subagents.spock`](specs/subagents.spock), [`specs/closing.spock`](specs/closing.spock) and
   [`specs/placement.spock`](specs/placement.spock)
 
 ## Check the models
