@@ -22,8 +22,8 @@ person.
    coordinator is told the worker finished when it is waiting for an answer. How to tell the coordinator is
    an open supervision decision.
 5. **Claude Code can go `idle` with the prompt back in its composer.** This happens on Esc before any
-   output, in 3 of 3 tries. The gate opens, and the next paste is appended to the old text and sent with it
-   (2 of 2).
+   output, in 5 of 5 tries. The gate opens, and the next paste is appended to the old text and sent with it
+   (4 of 4). `agy`, Codex and Pi leave the composer empty.
 6. **Claude Code's prompt hook also fires for its own messages**, for example when a background subagent
    finishes (`<task-notification>…`). "A hook with no marker means a person typed something else" is wrong
    for these.
@@ -104,6 +104,23 @@ request left before it returned, so no turn could finish before it.
   lost.
 - In Pi a slow hook leaves the old state showing. While it runs, the tab looks as if nothing was
   submitted, and a second Enter would come too early.
+
+**Does Esc before any output put the prompt back in the composer?** Only in Claude Code. The model request was
+held open with nothing shown, Esc was pressed, and then a second prompt was pasted and sent. The prompt hook
+shows what the harness received:
+
+| | Prompt back in the composer | Second prompt as received | Tries |
+|---|---|---|---|
+| Claude Code | **yes** | **both prompts joined** | 2 of 2 |
+| Codex | no | the second one only | 2 of 2 |
+| `agy` | no | the second one only | 8 of 8 |
+| Pi | no | the second one only | 2 of 2 |
+
+All four reported `idle` after Esc. `agy` was tried at 0.3, 1 and 3 seconds, on first and later turns. It prints the
+interrupted prompt in the conversation above, with "Interrupted", which is not the composer.
+
+In `agy`, Codex and Pi the interrupted prompt stays in the conversation, so the model still reads it on the next
+turn. Sending the same message again after an interrupt would show it twice.
 
 **Does any harness repeat an old `done` or `error` before `working`?** Not seen, after either state.
 
