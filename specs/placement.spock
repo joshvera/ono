@@ -1,0 +1,137 @@
+// RFD 0001: ownership and placement are separate.
+//
+// A project says who a session works for. A placement says where its tab is. They meet once, when
+// a spawn without an explicit placement takes the project's default.
+
+type Project;
+
+type Group;
+
+const PROJECT_DEFAULT: Map<Project, Option<Group>>;
+const NAMED_AFTER: Map<Project, Group>;
+const REFILE_MOVES_TAB: Bool;
+const MOVING_TAB_REFILES: Bool;
+const EXPLICIT_PLACEMENT_WINS: Bool;
+
+struct Placed {
+    owner: Option<Project>,
+    asked: Option<Group>,
+    group: Option<Group>,
+    // The tab has been moved by hand since it was spawned.
+    moved: Bool,
+}
+
+impl Placed {
+    action init() -> Placed {
+        Placed { owner: None, asked: None, group: None, moved: false, }
+    }
+
+    fn default_group(p: Project) -> Group {
+        match PROJECT_DEFAULT[p] {
+            Some(g) => g,
+            None => NAMED_AFTER[p],
+        }
+    }
+
+    action spawn(self, p: Project, asked: Option<Group>) -> Placed {
+        require self.group == None;
+        let chosen = match asked {
+            Some(g) => if EXPLICIT_PLACEMENT_WINS { g } else { Placed::default_group(p) },
+            None => Placed::default_group(p),
+        };
+        Self {
+            ..self,
+            owner: Some(p),
+            asked,
+            group: Some(chosen),
+        }
+    }
+
+    // `projects_move`.
+    action refile(self, p: Project) -> Placed {
+        require self.group != None && self.owner != Some(p);
+        Self {
+            ..self,
+            owner: Some(p),
+            group: if REFILE_MOVES_TAB { Some(Placed::default_group(p)) } else { self.group },
+        }
+    }
+
+    // The person drags the tab to another Rex session.
+    action move_tab(self, g: Group) -> Placed {
+        require self.group != None && self.group != Some(g);
+        let refiled = {p for p: Project if NAMED_AFTER[p] == g};
+        Self {
+            ..self,
+            group: Some(g),
+            moved: true,
+            owner:
+                if MOVING_TAB_REFILES && refiled != {} {
+                    Some(
+                        choose p in refiled {
+                            true
+                        }
+                    )
+                } else {
+                    self.owner
+                },
+        }
+    }
+
+    action next(self) -> Placed {
+        any {
+            any p: Project {
+                self.spawn(p, None),
+                any g: Group {
+                    self.spawn(p, Some(g))
+                },
+                self.refile(p),
+            },
+            any g: Group {
+                self.move_tab(g)
+            },
+        }
+    }
+
+    fn explicit_placement_is_honored(self) -> Bool {
+        self.asked != None && !self.moved ==> self.group == self.asked
+    }
+
+    // After the spawn, no step changes both.
+    fn ownership_and_placement_change_apart(self, next: Placed) -> Bool {
+        self.group == None || self.owner == next.owner || self.group == next.group
+    }
+}
+
+model placement {
+    type Project = {p1, p2};
+    type Group = {g1, g2, g3};
+    const PROJECT_DEFAULT = {p1 -> None, p2 -> Some(g3)};
+    const NAMED_AFTER = {p1 -> g1, p2 -> g2};
+    const REFILE_MOVES_TAB = false;
+    const MOVING_TAB_REFILES = false;
+    const EXPLICIT_PLACEMENT_WINS = true;
+    init = Placed::init;
+    next = Placed::next;
+    invariants = [Placed::explicit_placement_is_honored];
+    step_properties = [Placed::ownership_and_placement_change_apart];
+    deadlock = false;
+}
+
+model refiling_moves_the_tab {
+    ..placement;
+    const REFILE_MOVES_TAB = true;
+    expect = step_property(Placed::ownership_and_placement_change_apart);
+}
+
+model moving_a_tab_refiles_it {
+    ..placement;
+    const MOVING_TAB_REFILES = true;
+    expect = step_property(Placed::ownership_and_placement_change_apart);
+}
+
+model project_default_overrides_request {
+    ..placement;
+    const EXPLICIT_PLACEMENT_WINS = false;
+    expect = invariant(Placed::explicit_placement_is_honored);
+}

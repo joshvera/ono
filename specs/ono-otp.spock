@@ -1,0 +1,797 @@
+// RFD 0001: the `ono-otp` state machine.
+//
+// Two planes meet here and the model keeps them apart:
+//   - The host: Rex tabs (`tab`, the truth), `onod` (up or down) and its durable event log
+//     (`outbox`), which `ono hook` can append to even while `onod` is down.
+//     An offline network needs no variable: it is `ingest_*` and `deliver` not happening yet.
+//   - `ono-otp`: the coordinator slot, the durable project mailbox, the dedup ledger (`seen`),
+//     and the sessions it knows have ended.
+//
+// Every invariant reads that state. Each negative control flips one rule (a `const`) and names
+// the invariant it must break. The witnesses at the end show that the interesting states are
+// reachable, so the invariants do not hold merely because nothing happens.
+//
+// Two history fields exist only to state properties: `owed` (signals a supervisor is entitled to,
+// computed from what happened on the host, never from what was emitted) and `received` (prompts a
+// harness really took, as opposed to those a writer believes it delivered).
+
+type Session;
+
+const MAX_TURNS: Int;
+// Host rules.
+const HOOK_SPOOLS_WHILE_ONOD_DOWN: Bool;
+const COMPARE_BOOT_ID: Bool;
+const STARTING_IS_BUSY: Bool;
+const WORKING_IS_BUSY: Bool;
+const KEEP_DELIVERY_RECEIPT: Bool;
+const CLOSING_MID_TURN_SIGNALS: Bool;
+const ENDED_IS_FINAL: Bool;
+// `ono-otp` rules.
+const SIGNALS_BEFORE_ENDED: Bool;
+const DEDUP_SIGNALS: Bool;
+const COALESCE_ONLY_BLOCKED: Bool;
+const BUFFER_WHILE_VACANT: Bool;
+const SETTLE_ONLY_WHEN_DELIVERED: Bool;
+const VACATE_WHEN_COORDINATOR_ENDS: Bool;
+const DELETE_REFUSES_COORDINATOR: Bool;
+
+type Reason =
+    | Normal
+    | Crashed
+    | HostRebooted
+
+// `Coordinating` is a turn run as coordinator: nobody supervises it, so it owes no signal.
+// `Ended` carries why, and whether it stranded a supervised turn.
+type Tab =
+    | Absent
+    | Starting
+    | Ready
+    | Working
+    | Blocked
+    | Coordinating
+    | Ended(Reason, Bool)
+
+type Kind =
+    | NeedsPerson
+    | Completed
+    | Failed
+
+type Turn = 0..=MAX_TURNS;
+
+struct Signal {
+    worker: Session,
+    turn: Turn,
+    kind: Kind,
+}
+
+struct State {
+    tab: Map<Session, Tab>,
+    turn: Map<Session, Turn>,
+    onod_up: Bool,
+    boot_changed: Bool,
+    // Why `onod` recorded that a tab ended; `None` until it has.
+    recorded: Map<Session, Option<Reason>>,
+    outbox: Set<Signal>,
+    coordinator: Option<Session>,
+    mailbox: Set<Signal>,
+    seen: Set<Signal>,
+    settled: Set<Signal>,
+    known_ended: Set<Session>,
+    deleted: Set<Session>,
+    owed: Set<Signal>,
+    received: Map<Signal, 0..=2>,
+}
+
+impl State {
+    fn empty() -> State {
+        State {
+            tab: {s -> Absent for s: Session},
+            turn: {s -> 0 for s: Session},
+            onod_up: true,
+            boot_changed: false,
+            recorded: {s -> None for s: Session},
+            outbox: {},
+            coordinator: None,
+            mailbox: {},
+            seen: {},
+            settled: {},
+            known_ended: {},
+            deleted: {},
+            owed: {},
+            received: {},
+        }
+    }
+
+    action init() -> State {
+        State::empty()
+    }
+
+    // A project whose worker crashed after its coordinator's tab was closed. `vacant_with_mail`
+    // below shows the ordinary model reaches such a state; starting here makes the recovery
+    // witness take the whole path: spawn, become ready, be promoted, take the signal.
+    action init_vacant_with_mail() -> State {
+        let w = one_of({s for s: Session});
+        let lost = Signal { worker: w, turn: 1, kind: Failed };
+        let s = State::empty();
+        State {
+            ..s,
+            tab: s.tab.update(w, Ended(Crashed, true)),
+            turn: s.turn.update(w, 1),
+            recorded: s.recorded.update(w, Some(Crashed)),
+            mailbox: {lost},
+            seen: {lost},
+            known_ended: {w},
+            owed: {lost},
+        }
+    }
+
+    fn live(t: Tab) -> Bool {
+        match t {
+            Absent => false,
+            Ended(_, _) => false,
+            _ => true,
+        }
+    }
+
+    fn ended(t: Tab) -> Bool {
+        match t {
+            Ended(_, _) => true,
+            _ => false,
+        }
+    }
+
+    fn times_received(self, m: Signal) -> Int {
+        if m in self.received.keys() { self.received[m] } else { 0 }
+    }
+
+    // ─── Host: tabs and harness hooks ────────────────────────────────────────
+
+    // Reopening history is a spawn too: a fresh session over the old conversation.
+    action spawn(self, s: Session) -> State {
+        require self.onod_up;
+        require self.tab[s] == Absent || (!ENDED_IS_FINAL && State::ended(self.tab[s]));
+        Self {
+            ..self,
+            tab: self.tab.update(s, Starting),
+        }
+    }
+
+    action become_ready(self, s: Session) -> State {
+        require self.tab[s] == Starting;
+        Self {
+            ..self,
+            tab: self.tab.update(s, Ready),
+        }
+    }
+
+    action start_turn(self, s: Session) -> State {
+        require self.tab[s] == Ready && self.coordinator != Some(s);
+        require self.turn[s] < MAX_TURNS;
+        Self {
+            ..self,
+            tab: self.tab.update(s, Working),
+            turn: self.turn.update(s, self.turn[s] + 1),
+        }
+    }
+
+    // The person talks to the coordinator directly, so a delivery can find it busy.
+    action person_prompts_coordinator(self, s: Session) -> State {
+        require self.tab[s] == Ready && self.coordinator == Some(s);
+        Self {
+            ..self,
+            tab: self.tab.update(s, Coordinating),
+        }
+    }
+
+    action finish_coordinating(self, s: Session) -> State {
+        require self.tab[s] == Coordinating;
+        Self {
+            ..self,
+            tab: self.tab.update(s, Ready),
+        }
+    }
+
+    // `ono hook` hands the event to `onod`, or appends it to the same durable log if `onod` is down.
+    fn hook(self, m: Signal) -> Set<Signal> {
+        if self.onod_up || HOOK_SPOOLS_WHILE_ONOD_DOWN { self.outbox | {m} } else { self.outbox }
+    }
+
+    action block_on_person(self, s: Session) -> State {
+        require self.tab[s] == Working;
+        let m = Signal { worker: s, turn: self.turn[s], kind: NeedsPerson };
+        Self {
+            ..self,
+            tab: self.tab.update(s, Blocked),
+            outbox: self.hook(m),
+        }
+    }
+
+    action person_answers(self, s: Session) -> State {
+        require self.tab[s] == Blocked;
+        Self {
+            ..self,
+            tab: self.tab.update(s, Working),
+        }
+    }
+
+    action finish_turn(self, s: Session) -> State {
+        require self.tab[s] == Working;
+        let m = Signal { worker: s, turn: self.turn[s], kind: Completed };
+        Self {
+            ..self,
+            tab: self.tab.update(s, Ready),
+            outbox: self.hook(m),
+            owed: self.owed | {m},
+        }
+    }
+
+    // One tab ends. A stranded turn always owes `Failed`; so does any crash `onod` observes.
+    // Rex's event is only seen by a running `onod`; otherwise `boot_onod` finds the tab missing.
+    fn end_tab(self, s: Session, reason: Reason) -> State {
+        let stranded = self.tab[s] == Working || self.tab[s] == Blocked;
+        let failed = Signal { worker: s, turn: self.turn[s], kind: Failed };
+        let supervised = self.coordinator != Some(s);
+        let owes = stranded || (self.onod_up && supervised && reason == Crashed);
+        let emits = owes && (reason != Normal || CLOSING_MID_TURN_SIGNALS);
+        State {
+            ..self,
+            tab: self.tab.update(s, Ended(reason, stranded)),
+            recorded:
+                if self.onod_up { self.recorded.update(s, Some(reason)) } else { self.recorded },
+            outbox: if emits && self.onod_up { self.outbox | {failed} } else { self.outbox },
+            owed: if owes { self.owed | {failed} } else { self.owed },
+        }
+    }
+
+    // The person closes the tab (⌘W), or the harness exits 0.
+    action close_tab(self, s: Session) -> State {
+        require State::live(self.tab[s]);
+        self.end_tab(s, Normal)
+    }
+
+    action crash(self, s: Session) -> State {
+        require State::live(self.tab[s]);
+        self.end_tab(s, Crashed)
+    }
+
+    // ─── Host: `onod`, the machine and the network ───────────────────────────
+
+    // Restarting `onod` never touches a tab.
+    action stop_onod(self) -> State {
+        require self.onod_up;
+        Self {
+            ..self,
+            onod_up: false,
+        }
+    }
+
+    action reboot_host(self) -> State {
+        require exists s: Session {
+            State::live(self.tab[s])
+        };
+        let stranded = {
+            Signal { worker: s, turn: self.turn[s], kind: Failed } for s: Session if self.tab[
+                s
+            ] == Working
+            || self.tab[s] == Blocked
+        };
+        Self {
+            ..self,
+            tab:
+                {
+                    s -> if State::live(self.tab[s]) {
+                        Ended(HostRebooted, self.tab[s] == Working || self.tab[s] == Blocked)
+                    } else {
+                        self.tab[s]
+                    } for s: Session
+                },
+            onod_up: false,
+            boot_changed: true,
+            owed: self.owed | stranded,
+        }
+    }
+
+    // `onod` starts and reconciles its records with Rex. A missing tab on a new boot was ended by
+    // the reboot. On the same boot nobody saw it end, so it is treated as a crash.
+    action boot_onod(self) -> State {
+        require !self.onod_up;
+        let reason = if self.boot_changed && COMPARE_BOOT_ID { HostRebooted } else { Crashed };
+        let missing = {s for s: Session if State::ended(self.tab[s]) && self.recorded[s] == None};
+        let failures = {
+            Signal {
+                worker: s,
+                turn: self.turn[s],
+                kind: Failed,
+            } for s in missing if reason == Crashed
+            || self.tab[s] == Ended(Normal, true)
+            || self.tab[s] == Ended(Crashed, true)
+            || self.tab[s] == Ended(HostRebooted, true)
+        };
+        Self {
+            ..self,
+            onod_up: true,
+            boot_changed: false,
+            recorded:
+                {s -> if s in missing { Some(reason) } else { self.recorded[s] } for s: Session},
+            outbox: self.outbox | failures,
+        }
+    }
+
+    // ─── `ono-otp`: ingest lifecycle events ──────────────────────────────────
+
+    fn enqueue(self, m: Signal) -> Set<Signal> {
+        let superseded = if COALESCE_ONLY_BLOCKED {
+            {q for q in self.mailbox if q.worker == m.worker && q.kind == NeedsPerson}
+        } else {
+            {q for q in self.mailbox if q.worker == m.worker}
+        };
+        if self.coordinator == None && !BUFFER_WHILE_VACANT {
+            self.mailbox
+        } else {
+            (self.mailbox - superseded) | {m}
+        }
+    }
+
+    // `acked` is false when the reply is lost: the host keeps the event and sends it again.
+    action ingest_signal(self, m: Signal, acked: Bool) -> State {
+        require self.onod_up && m in self.outbox;
+        Self {
+            ..self,
+            outbox: if acked { self.outbox - {m} } else { self.outbox },
+            seen: self.seen | {m},
+            mailbox: if m in self.seen && DEDUP_SIGNALS { self.mailbox } else { self.enqueue(m) },
+        }
+    }
+
+    action ingest_ended(self, s: Session) -> State {
+        require self.onod_up;
+        require self.recorded[s] != None && !(s in self.known_ended);
+        require !SIGNALS_BEFORE_ENDED
+        || all m in self.outbox {
+            m.worker != s
+        };
+        Self {
+            ..self,
+            known_ended: self.known_ended | {s},
+            coordinator:
+                if self.coordinator == Some(s) && VACATE_WHEN_COORDINATOR_ENDS {
+                    None
+                } else {
+                    self.coordinator
+                },
+        }
+    }
+
+    // ─── `ono-otp`: the coordinator role ─────────────────────────────────────
+
+    // `projects_coordinate`: fill the vacant role or hand it over.
+    action promote(self, s: Session) -> State {
+        require self.coordinator != Some(s);
+        require self.tab[s] != Absent && !(s in self.known_ended);
+        Self {
+            ..self,
+            coordinator: Some(s),
+        }
+    }
+
+    // `agents_delete`: a normal end, refused for the session holding the role.
+    action delete_agent(self, s: Session) -> State {
+        require self.onod_up && State::live(self.tab[s]);
+        require !DELETE_REFUSES_COORDINATOR || self.coordinator != Some(s);
+        let next = self.end_tab(s, Normal);
+        Self {
+            ..next,
+            deleted: next.deleted | {s},
+        }
+    }
+
+    // ─── Delivery: one mailbox, stateless writes ─────────────────────────────
+
+    // Pasting works only at a ready prompt. A starting harness discards it, and a working or
+    // blocked one takes it for something else, whatever the writer then reports.
+    fn harness_takes(self, c: Session, m: Signal) -> State {
+        if self.tab[c] == Ready {
+            State {
+                ..self,
+                tab: self.tab.update(c, Coordinating),
+                received: self.received.update(m, self.times_received(m) + 1),
+            }
+        } else {
+            self
+        }
+    }
+
+    // What `onod` answers: true for `Delivered`, false for `Busy`.
+    fn accepts(t: Tab) -> Bool {
+        match t {
+            Ready => true,
+            Starting => !STARTING_IS_BUSY,
+            Working => !WORKING_IS_BUSY,
+            Blocked => !WORKING_IS_BUSY,
+            Coordinating => !WORKING_IS_BUSY,
+            _ => false,
+        }
+    }
+
+    action deliver(self, m: Signal, acked: Bool) -> State {
+        require self.onod_up && m in self.mailbox;
+        require let Some(c) = self.coordinator;
+        require State::live(self.tab[c]);
+        // `onod` keeps the ids it delivered until `ono-otp` settles them, so a retry after a lost
+        // reply is answered `Delivered` without pasting again.
+        let retry = self.times_received(m) > 0 && !(m in self.settled);
+        let known = retry && KEEP_DELIVERY_RECEIPT;
+        let delivered = known || State::accepts(self.tab[c]);
+        require delivered || !SETTLE_ONLY_WHEN_DELIVERED;
+        require self.times_received(m) < 2;
+        let written = if delivered && !known { self.harness_takes(c, m) } else { self };
+        Self {
+            ..written,
+            mailbox: if acked { self.mailbox - {m} } else { self.mailbox },
+            settled: if acked { self.settled | {m} } else { self.settled },
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any s: Session {
+                self.spawn(s),
+                self.become_ready(s),
+                self.start_turn(s),
+                self.person_prompts_coordinator(s),
+                self.finish_coordinating(s),
+                self.block_on_person(s),
+                self.person_answers(s),
+                self.finish_turn(s),
+                self.close_tab(s),
+                self.crash(s),
+                self.ingest_ended(s),
+                self.promote(s),
+                self.delete_agent(s),
+            },
+            self.stop_onod(),
+            self.boot_onod(),
+            self.reboot_host(),
+            any m in self.outbox { self.ingest_signal(m, true), self.ingest_signal(m, false) },
+            any m in self.mailbox { self.deliver(m, true), self.deliver(m, false) },
+        }
+    }
+
+    // Role succession with a working host: `onod` never stops and the machine never reboots.
+    action next_without_host_faults(self) -> State {
+        any {
+            any s: Session {
+                self.spawn(s),
+                self.become_ready(s),
+                self.start_turn(s),
+                self.finish_coordinating(s),
+                self.block_on_person(s),
+                self.person_answers(s),
+                self.finish_turn(s),
+                self.close_tab(s),
+                self.crash(s),
+                self.ingest_ended(s),
+                self.promote(s),
+                self.delete_agent(s),
+            },
+            any m in self.outbox {
+                self.ingest_signal(m, true)
+            },
+            any m in self.mailbox {
+                self.deliver(m, true)
+            },
+        }
+    }
+
+    fn one_supervised_turn(self) -> Bool {
+        {s for s: Session if self.turn[s] > 0}.len() <= 1
+    }
+
+    // ─── Invariants ──────────────────────────────────────────────────────────
+
+    // Every signal a supervisor is owed is in the host's log, in the mailbox or settled. The one
+    // gap is an ending no `onod` has been up to record, which the next `boot_onod` closes.
+    fn no_owed_signal_lost(self) -> Bool {
+        all m in self.owed {
+            m in self.outbox
+            || m in self.mailbox
+            || m in self.settled
+            || (!self.onod_up && self.recorded[m.worker] == None)
+        }
+    }
+
+    // `Delivered` is true: the harness took the prompt.
+    fn settled_means_received(self) -> Bool {
+        all m in self.settled {
+            self.times_received(m) >= 1
+        }
+    }
+
+    fn never_received_twice(self) -> Bool {
+        all m in self.received.keys() {
+            self.received[m] <= 1
+        }
+    }
+
+    // Once `ono-otp` shows a session as ended, its supervisor's signals are already durable.
+    fn signals_precede_ended(self) -> Bool {
+        all m in self.owed {
+            m.worker in self.known_ended ==> m in self.seen
+        }
+    }
+
+    // A running `onod` has recorded every ended tab, and records no live one: no `Detached`.
+    fn no_zombie_sessions(self) -> Bool {
+        self.onod_up
+        ==> all s: Session {
+            State::ended(self.tab[s]) == (self.recorded[s] != None)
+        }
+    }
+
+    fn reboot_is_not_a_crash(self) -> Bool {
+        all s: Session {
+            self.recorded[s] == Some(Crashed)
+            ==> match self.tab[s] {
+                Ended(r, _) => r != HostRebooted,
+                _ => true,
+            }
+        }
+    }
+
+    // The slot never names a session `ono-otp` knows has ended: the project is vacant instead.
+    fn ended_coordinator_leaves_vacancy(self) -> Bool {
+        match self.coordinator {
+            Some(c) => !(c in self.known_ended),
+            None => true,
+        }
+    }
+
+    // ─── Step properties ─────────────────────────────────────────────────────
+
+    fn ended_is_final(self, next: State) -> Bool {
+        all s: Session {
+            State::ended(self.tab[s]) ==> next.tab[s] == self.tab[s]
+        }
+    }
+
+    fn delete_never_vacates(self, next: State) -> Bool {
+        match self.coordinator {
+            Some(c) => c in next.deleted ==> c in self.deleted,
+            None => true,
+        }
+    }
+
+    // ─── Witnesses: each is false somewhere, and the counterexample is the point ─
+
+    fn never_vacant_with_mail(self) -> Bool {
+        !(self.coordinator == None && self.mailbox != {} && self.known_ended != {})
+    }
+
+    fn never_settles(self) -> Bool {
+        self.settled == {}
+    }
+
+    // ─── Liveness, without faults ────────────────────────────────────────────
+
+    action next_without_faults(self) -> State {
+        any {
+            any s: Session {
+                self.spawn(s),
+                self.become_ready(s),
+                self.start_turn(s),
+                self.person_prompts_coordinator(s),
+                self.finish_coordinating(s),
+                self.finish_turn(s),
+            },
+            self.fill_vacancy(),
+            any m in self.outbox {
+                self.ingest_signal(m, true)
+            },
+            any m in self.mailbox {
+                self.deliver(m, true)
+            },
+        }
+    }
+
+    action fill_vacancy(self) -> State {
+        require self.coordinator == None;
+        let s = one_of({s for s: Session if State::live(self.tab[s])});
+        self.promote(s)
+    }
+
+    action ingest_any(self) -> State {
+        let m = one_of(self.outbox);
+        self.ingest_signal(m, true)
+    }
+
+    action deliver_any(self) -> State {
+        let m = one_of(self.mailbox);
+        self.deliver(m, true)
+    }
+
+    fn owed_is_eventually_settled() -> Temporal {
+        leads_to(fn(s: State) { s.owed != {} }, fn(s: State) { s.owed <= s.settled })
+    }
+}
+
+// ─── The protocol ────────────────────────────────────────────────────────────
+
+model ono_otp {
+    type Session = {s1, s2};
+    const MAX_TURNS = 1;
+    const HOOK_SPOOLS_WHILE_ONOD_DOWN = true;
+    const COMPARE_BOOT_ID = true;
+    const STARTING_IS_BUSY = true;
+    const WORKING_IS_BUSY = true;
+    const KEEP_DELIVERY_RECEIPT = true;
+    const CLOSING_MID_TURN_SIGNALS = true;
+    const ENDED_IS_FINAL = true;
+    const SIGNALS_BEFORE_ENDED = true;
+    const DEDUP_SIGNALS = true;
+    const COALESCE_ONLY_BLOCKED = true;
+    const BUFFER_WHILE_VACANT = true;
+    const SETTLE_ONLY_WHEN_DELIVERED = true;
+    const VACATE_WHEN_COORDINATOR_ENDS = true;
+    const DELETE_REFUSES_COORDINATOR = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_owed_signal_lost,
+        State::settled_means_received,
+        State::never_received_twice,
+        State::signals_precede_ended,
+        State::no_zombie_sessions,
+        State::reboot_is_not_a_crash,
+        State::ended_coordinator_leaves_vacancy,
+    ];
+    step_properties = [
+        State::ended_is_final,
+        State::delete_never_vacates,
+    ];
+    symmetry = [Session];
+    deadlock = false;
+}
+
+// Three sessions, so a coordinator can end and a successor inherit its worker's signals.
+model coordinator_succession {
+    ..ono_otp;
+    type Session = {s1, s2, s3};
+    next = State::next_without_host_faults;
+    constraints = [State::one_supervised_turn];
+}
+
+// Without faults, every owed signal reaches some coordinator. This assumes turns end: a session
+// promoted in the middle of one gets its mail when that turn is over.
+model signals_arrive {
+    ..ono_otp;
+    next = State::next_without_faults;
+    properties = [State::owed_is_eventually_settled];
+    fairness = [
+        all s: Session {
+            weakly_fair(fn(x: State) { x.spawn(s) })
+        },
+        all s: Session {
+            weakly_fair(fn(x: State) { x.become_ready(s) })
+        },
+        all s: Session {
+            weakly_fair(fn(x: State) { x.finish_coordinating(s) })
+        },
+        all s: Session {
+            weakly_fair(fn(x: State) { x.finish_turn(s) })
+        },
+        weakly_fair(fn(x: State) { x.fill_vacancy() }),
+        weakly_fair(fn(x: State) { x.ingest_any() }),
+        strongly_fair(fn(x: State) { x.deliver_any() }),
+    ];
+    symmetry = [];
+}
+
+// ─── Negative controls: drop one rule, break the invariant it protects ───────
+
+// `ono hook` exits silently when `onod` is down, as `axod hook` does today.
+model hook_drops_while_onod_down {
+    ..ono_otp;
+    const HOOK_SPOOLS_WHILE_ONOD_DOWN = false;
+    expect = invariant(State::no_owed_signal_lost);
+}
+
+// The startup paste race: a starting harness is told the prompt was delivered.
+model paste_during_startup {
+    ..ono_otp;
+    const STARTING_IS_BUSY = false;
+    expect = invariant(State::settled_means_received);
+}
+
+model paste_while_working {
+    ..ono_otp;
+    const WORKING_IS_BUSY = false;
+    expect = invariant(State::settled_means_received);
+}
+
+// The signal is consumed before the write is known to have landed.
+model settled_when_busy {
+    ..ono_otp;
+    const SETTLE_ONLY_WHEN_DELIVERED = false;
+    expect = invariant(State::settled_means_received);
+}
+
+model retry_pastes_again {
+    ..ono_otp;
+    const KEEP_DELIVERY_RECEIPT = false;
+    expect = invariant(State::never_received_twice);
+}
+
+model resent_event_enqueued_twice {
+    ..ono_otp;
+    const DEDUP_SIGNALS = false;
+    expect = invariant(State::never_received_twice);
+}
+
+// The person closes a worker's tab in the middle of its turn, and its supervisor waits forever.
+model closing_mid_turn_is_silent {
+    ..ono_otp;
+    const CLOSING_MID_TURN_SIGNALS = false;
+    expect = invariant(State::no_owed_signal_lost);
+}
+
+model ended_overtakes_failed {
+    ..ono_otp;
+    const SIGNALS_BEFORE_ENDED = false;
+    expect = invariant(State::signals_precede_ended);
+}
+
+model coalescing_drops_an_outcome {
+    ..ono_otp;
+    const COALESCE_ONLY_BLOCKED = false;
+    expect = invariant(State::no_owed_signal_lost);
+}
+
+model vacant_project_drops_signals {
+    ..ono_otp;
+    const BUFFER_WHILE_VACANT = false;
+    expect = invariant(State::no_owed_signal_lost);
+}
+
+model ended_coordinator_keeps_role {
+    ..ono_otp;
+    const VACATE_WHEN_COORDINATOR_ENDS = false;
+    expect = invariant(State::ended_coordinator_leaves_vacancy);
+}
+
+model reboot_reported_as_crash {
+    ..ono_otp;
+    const COMPARE_BOOT_ID = false;
+    expect = invariant(State::reboot_is_not_a_crash);
+}
+
+model delete_vacates_the_role {
+    ..ono_otp;
+    const DELETE_REFUSES_COORDINATOR = false;
+    expect = step_property(State::delete_never_vacates);
+}
+
+model reopening_revives_an_ended_session {
+    ..ono_otp;
+    const ENDED_IS_FINAL = false;
+    invariants = [];
+    expect = step_property(State::ended_is_final);
+}
+
+// ─── Witnesses: the interesting states are reachable ─────────────────────────
+
+model vacant_with_mail {
+    ..ono_otp;
+    invariants = [State::never_vacant_with_mail];
+    step_properties = [];
+    expect = invariant(State::never_vacant_with_mail);
+}
+
+// From there the only way to settle is to spawn a session, wait until it is ready, promote it and
+// deliver: the trace is the recovery path.
+model successor_receives_buffered_signal {
+    ..ono_otp;
+    init = State::init_vacant_with_mail;
+    invariants = [State::never_settles];
+    step_properties = [];
+    expect = invariant(State::never_settles);
+}
