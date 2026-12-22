@@ -56,10 +56,12 @@ One short lane, before anything runs in parallel. Everyone else builds against i
 - [ ] The spooled hook payload format, in `ono-harnesses`. `ono` writes it and `onod` reads it.
 - [ ] The driver trait in `ono-rex` and the adapter trait in `ono-harnesses`, signatures only where a
   Phase 1 lane implements them.
-- [ ] Show that a second Rex server can run beside the default one, and that `axod` ignores it.
-- [ ] For each harness, record which hook fires when a turn finishes, is interrupted with Esc, fails
+- [x] Show that a second Rex server can run beside the default one, and that `axod` ignores it.
+- [x] For each harness, record which hook fires when a turn finishes, is interrupted with Esc, fails
   on an API error, and has a permission denied or cancelled. Any ending with no event would leave the
-  session busy forever. **This can change the design, so do it first.**
+  session busy forever. [Done](../research/2026-12-22-turn-endings.md): Codex and `agy` have gaps.
+- [ ] Decide whether agent state comes from the terminal (RFD, "Decisions"). It changes P1-rex,
+  P1-harness and P1-log, so settle it before they start.
 - [ ] Record what Rex reports for ⌘W in the app, and for each real harness quitting normally, being
   interrupted twice, and being hung up on. Update the reason table if any of them surprises us.
 

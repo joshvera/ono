@@ -9,6 +9,9 @@
 References of the form `axo:path:line` are to the Axo repository at `8644886f` plus the uncommitted
 changes in its working tree on this date.
 
+> **Open change (2026-12-22):** [measurements](../research/2026-12-22-turn-endings.md) show that hooks
+> miss some turn endings in Codex and `agy`. The proposal under "Decisions" would change section 2.
+
 ## Summary
 
 Split the part of Axo that runs and supervises coding agents into three pieces that deploy apart:
@@ -536,6 +539,25 @@ Herdr [agents](https://herdr.dev/docs/agents/) and
   and anything in flight goes to the old id.
 
 ## Decisions
+
+**Open: take agent state from the terminal instead of from hooks.** Hooks report nothing when a Codex
+turn fails or an `agy` turn is interrupted, so those sessions would look busy forever. All four agents
+report `idle`, `working`, `blocked`, `done` and `error` to the terminal themselves, and Rex exposes it.
+Recommended:
+
+- **State comes from Rex's `program_status_changed`.** `done` is completed, `error` is errored, and
+  `idle` after `working` is interrupted. Exit reasons still come from `child_exited`.
+- **Hooks only answer approvals** and tell `onod` the harness's conversation id.
+- **The hook spool goes away.** After a restart, `onod` asks Rex for each tab's current state. It may
+  not see every turn that passed while it was down, but no session gets stuck.
+- **`Delivered` means the agent reported `working`** after the prompt was submitted, which is stronger
+  than "we typed it".
+- **Codex no longer needs a first prompt**, since it reports `idle` at startup.
+
+This departs from the original brief, which says events come directly from hooks and exit codes. It
+keeps the brief's intent: the agent declares its state, and nothing is guessed from a transcript or
+the screen. The costs are that the driver must supply this signal, so tmux on Linux needs its own
+answer, and that the models need a restart that skips turns.
 
 Decided on 2026-12-22:
 
