@@ -249,7 +249,9 @@ from the paste until its turn has been seen:
   seconds can fool it.
 - **The turn has been seen** once the main record reports `working` at any time after the paste. `onod`
   saves that with the attempt while still in `typing`, so it does not matter whether the hook or
-  `working` comes first, and one `working` can do both jobs for `agy`. If the report was missed because
+  `working` comes first, and one `working` can do both jobs for `agy`. It forgets this again if the agent
+  rests before the attempt is confirmed: that turn was another prompt's, for example one the person sent
+  just before the paste. If the report was missed because
   `onod` or the event stream was down, a newer `working`, `blocked`, `done` or `error` in the snapshot
   proves the turn too. A newer `idle` does not, since typing alone can cause it. `done` and `error`
   count only if they are also newer than the hook's confirmation. This assumes that no agent repeats an
@@ -310,7 +312,7 @@ Launching with the prompt is still better, because nothing has to be pasted at s
 | Harness (installed) | Launch with a prompt | Resume |
 |---|---|---|
 | Claude Code 2.1.356 | `claude --session-id <id> <prompt>` | `--resume <id>` |
-| Codex 0.179.0 | `codex <prompt>` | `codex resume <id> [prompt]` |
+| Codex 0.179.0 | `codex --no-daemon <prompt>` | `codex --no-daemon resume <id> [prompt]` |
 | `agy` 1.6.2 | `agy --prompt-interactive <prompt>` | `--conversation <id>` |
 | Pi 1.10.0 | `pi <prompt>` | `--session <file>` |
 
@@ -320,6 +322,25 @@ is `Busy`.
 
 Launch arguments are visible to other processes of the same user and Rex saves them with the tab, so
 prompts must not carry secrets. That is already true of transcripts.
+
+### Which tab a hook belongs to
+
+A hook belongs to the tab whose root process it descends from. Two kinds of hook need more care:
+
+- **Codex runs turns in a daemon that all tabs share**, unless told not to. Its hooks then descend from
+  the daemon and have none of the tab's environment. Rex's status events stay correct for each tab
+  ([measurements](../research/2026-12-22-turn-endings.md#codexs-shared-daemon)). So `onod` starts Codex
+  with `--no-daemon`, where hooks descend from the tab.
+- **A Codex tab a person opened** may use the daemon. There, only a prompt hook with the marker of an
+  attempt in progress says which tab it is, and ties that Codex conversation to the tab until the tab
+  reports another. The words of a prompt or the folder never do, since two tabs can share both. Until
+  it is tied, `onod` leaves approvals to the keyboard and adds no context beyond what a typed prompt
+  carries.
+
+A hook also counts only if it comes from the tab's own agent. One from a subagent, or from another
+agent that the tab's agent started, such as `claude -p`, is ignored. A tab's root process can be
+`login`, which belongs to root, so its parent and start time are read in a way that works for another user's
+process. `onod` logs every hook it refuses, with the reason. Axo hit each of these on 2026-12-22.
 
 ### Multiplexers
 
@@ -480,7 +501,10 @@ when the target is `Busy`, its host is offline or the role is vacant.
   has ended, is dropped.
 - **Retry** on the target's next `ready`, not on a timer, or at once when a settle reports the gate
   open. An unconfirmed message waits for `read`, `resend` or `release` (section 2).
-- **When full**, refuse new `agents_prompt` messages with an error. Signals are always stored.
+- **When full**, refuse new `agents_prompt` messages with an error. Signals are always stored. Only
+  messages still in the mailbox count. A delivered or settled one frees its place in the same
+  transaction, so there is no second list that can disagree. Axo kept one, and on 2026-12-22 it refused
+  every message to an idle coordinator whose real queue was empty.
 
 ## 4. Ownership and placement
 
@@ -620,7 +644,7 @@ RFD0102 and are not listed. `AxoDaemonManager` (1,802 lines, a separate package)
 
 ## 7. What the models check
 
-`node tools/spock/check.mjs` runs 31 models with Spock v0.18.0. Five are searched in full and hold:
+`node tools/spock/check.mjs` runs 43 models with Spock v0.18.0. Six are searched in full and hold:
 
 | Model | States | Shows |
 |---|--:|---|
@@ -628,9 +652,10 @@ RFD0102 and are not listed. `AxoDaemonManager` (1,802 lines, a separate package)
 | `coordinator_succession` | 1,997,637 | The same with three sessions and at most one supervised turn among them, so a coordinator can end or hand over, with replies lost, and a successor inherit its mail; the host stays up |
 | `turns_while_onod_is_down` | 10,911,797 | One session with up to two supervised turns, and a coordinator's own turns, with `onod` stopping and starting: whenever `onod` runs, a live session with a supervised turn that is resting has a logged end for its current turn, completed or unknown, and one that is blocked has a logged block. Logged includes already ingested. |
 | `signals_arrive` | 156 | Without faults or blocks, if turns end and starting, promotion, ingestion and delivery keep getting their chance, every owed signal is eventually settled. A signal about the coordinator's own turn is dropped instead and is no longer owed. |
+| `delivery` | 4,188,676 | One tab with a person at it, two messages and up to three attempts, with `onod` restarts, swallowed Enters, late hooks, lost replies, repeated clears, settling, and a role that leaves and returns: the composer never holds two of our texts, no prompt is pasted while the agent is about to start on the last one, Enter never answers a dialog that was already open, `Delivered` is true, and a message is taken twice only if every earlier attempt was given up on |
 | `placement` | 35 | Ownership and placement change independently; an explicit placement is honored, then the project's default, then its name |
 
-Twenty-three more each remove one rule and must fail in the stated way:
+Thirty-three more each remove one rule, or one assumption about the agents, and must fail in the stated way:
 
 | Rule removed | What breaks |
 |---|---|
@@ -653,23 +678,36 @@ Twenty-three more each remove one rule and must fail in the stated way:
 | Compare boot ids | a reboot is reported as a crash |
 | `agents_delete` refuses the coordinator | a delete vacates the role |
 | `ended` is final | an ended session comes back |
+| A taken prompt keeps the tab until its turn is seen | the next prompt is pasted before the agent starts on it |
+| A turn that ends before the confirmation is not ours | the same |
+| No agent repeats an old `done` before `working` (assumed) | the same |
+| A clear names its attempt | the same |
+| `onod` gives up on a half-typed prompt when it restarts | the same |
+| Settling does not free the tab | two texts end up in one composer |
+| A hook confirms only its own attempt | a message is reported delivered that the agent never took |
+| Every delivery after a final answer is a new attempt | one attempt is taken twice |
+| `onod` remembers a taken attempt | the same |
+| `onod` reads the tab before each Enter | Enter answers a dialog |
 | Refiling leaves the tab alone | the tab moves |
 | Moving a tab leaves the project alone | the project changes |
 | Explicit placement wins | the request is ignored |
 | The project's default comes before its name | the default is ignored |
 
-The last three are witnesses. Two show that the hard case is reached at all: a coordinator does end
-with mail waiting, and a session spawned, readied and then promoted does receive it. The third shows
+The last four are witnesses. Three show that the hard case is reached at all: a coordinator does end
+with mail waiting, a session spawned, readied and then promoted does receive it, and a message that
+was given up on is delivered by a later attempt. The fourth shows
 the limit stated in section 2: a turn can pass unseen while `onod` is down.
 
 **Not modeled:** explicit supervisors, mailbox limits and ordering, launch prompts, more than one
-project or host, unconfirmed prompts, the gate and the per-tab delivery states, several status records
-in one tab, a question before the first turn, project context, repeated or faked reports and the extra
+project or host, `agy`'s unmarked confirmation, a dialog that opens between the read and the Enter, whether a stuck tab
+is ever freed, delivery and the mailbox in one model, which tab a hook belongs to, several status records in one tab, a question before the first turn, project context, repeated or faked reports and the extra
 signals they cause, failed and interrupted turns as separate outcomes, and time. The models replace a
 waiting `blocked` by worker, not by record, and have no `unblocked`.
 A turn that blocks twice counts as one event.
 Delivery to a session that has ended is never tried, so its error reply is not exercised. The models check these rules, not
-the code; the checklist adds trace tests that connect the two.
+the code, and there is no code yet. In Phase 1 the same models drive it: Spock picks steps, runs them
+against the real `onod` delivery code and the real `ono-otp`, and compares the state after each
+(`mode = drive`, see the checklist).
 
 ## 8. How others draw these lines
 

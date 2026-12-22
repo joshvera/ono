@@ -56,9 +56,10 @@ One short lane, before anything runs in parallel. Everyone else builds against i
   `ts-rs` output committed.
 - [ ] `packages/ono-otp/src/contract.ts`: `State`, `Input`, `Effect` and the typed errors, plus the
   query and command interface `ono-mcp` calls. P1-otp implements it and P1-mcp builds against it.
-- [ ] Model the per-tab delivery states (RFD section 2, "Writing a prompt") in Spock: retries,
+- [x] Model the per-tab delivery states (RFD section 2, "Writing a prompt") in Spock: retries,
   `onod` crashes, reconnects, late confirmations, settle, clear, handover and ended sessions. Two review rounds found
   ordering gaps there that prose missed, so do this before P1-log and P1-harness build it.
+  Done in `specs/delivery.spock`, which found one more.
 - [ ] The driver trait in `ono-rex` and the adapter trait in `ono-harnesses`, signatures only where a
   Phase 1 lane implements them.
 - [x] Show that a second Rex server can run beside the default one, and that `axod` ignores it.
@@ -69,10 +70,15 @@ One short lane, before anything runs in parallel. Everyone else builds against i
 - [ ] Record what each harness reports for cases not measured yet: a resumed session, a background
   subagent still running after `done`, compaction, a question that is not a permission, and `agy` on an
   API error.
+- [x] Find out which process runs Codex's hooks. With its shared daemon they do not descend from the tab;
+  with `--no-daemon` they do. Status events are right in both.
+- [ ] Record whether each harness waits for its prompt hook before it can end the turn. The delivery model
+  allows for one that does not, but such a tab would need a person's `clear`.
 - [ ] Check that no harness repeats an old `done` or `error` between taking a prompt and reporting `working`. If one
   does, only `working` or a person may free the tab.
 - [ ] Confirm that each harness passes hook text to the model, at the start and with a prompt, and that
-  the text stays in the conversation on later turns. Find out what `agy` fires after compaction, and whether
+  the text stays in the conversation on later turns. (Codex: text from `UserPromptSubmit` reached the
+  model, with and without its daemon; the rest is open.) Find out what `agy` fires after compaction, and whether
   a smaller `initialNumSteps` reliably marks it.
 - [ ] Check whether Rex's `program_resume_records` gives the conversation id for all four harnesses. If
   so, hooks are still needed for approvals, project context and prompt confirmation.
@@ -90,9 +96,26 @@ The lanes share only the Phase 0 contracts. A lane that needs one changed stops 
 |---|---|---|---|
 | **P1-rex** | `crates/ono-rex` | The Rex driver: open, split, close, focus, paste, Enter, event stream, program status records, exit reasons, reconcile snapshot | Against a real second Rex server: every row of the reason table, every status and record id in order with the exit, the current status after a reconnect, and a paste that arrives intact |
 | **P1-harness** | `crates/ono-harnesses` | Four adapters: launch, resume, approval hooks, project context in each harness's own format, conversation id, transcript path; the hook installer; the status table from RFD section 2 as a pure function | Recorded hook payloads parse for all four; each real CLI runs a launch prompt, started by hand in a tab; status sequences recorded from all four give the expected events, including repeats, a startup question answered before any turn, a blocked record that is cleared, and another record's `done` during a turn |
-| **P1-log** | `crates/onod/src/log` | The durable event log with `onod` as its only writer, acknowledgement, the last state per session (RFD section 2) and its comparison with Rex's on start, receipts per message, session and attempt, boot id | Killing `onod` at any point loses no completed append and yields no torn event; every row of the start table in RFD section 2 has a test |
-| **P1-otp** | `packages/ono-otp` | The state machine as a pure function, with traces checked against `specs/ono-otp.spock` and `specs/placement.spock` | Random runs conform to the specs with every `ono-otp` action covered, and each `ono-otp` rule has a test that fails without it. The models coalesce blocks by worker, so replacing them by record is tested apart from the traces |
+| **P1-log** | `crates/onod/src/log`, `crates/onod/src/delivery` | The durable event log with `onod` as its only writer, acknowledgement, the last state per session (RFD section 2) and its comparison with Rex's on start, receipts per message, session and attempt, boot id; the per-tab delivery states as a state machine whose tab and clock are passed in | Killing `onod` at any point loses no completed append and yields no torn event; every row of the start table in RFD section 2 has a test; the model drives the delivery code (below) |
+| **P1-otp** | `packages/ono-otp` | The state machine as a pure function | The model drives the code (below) for `specs/ono-otp.spock`, `specs/placement.spock` and the worker's steps of `specs/delivery.spock`. The models coalesce blocks by worker, so replacing them by record is tested apart from that |
 | **P1-mcp** | `packages/ono-mcp` | Tool schemas, argument checks, result and error mapping, over an in-memory `ono-otp` interface | Results match recorded Axo results for the tools in scope, apart from the additions in RFD section 5 |
+
+**The model drives the code.** P1-log and P1-otp each add `test` blocks to their specs with Spock's
+`mode = drive`. Spock picks the steps, a small driver runs each one against the real code, and Spock
+compares the state after every step and shrinks a failure to a short run.
+
+- [ ] First, drive a stub of one action in Rust and one in TypeScript, to see that the setup works. If it
+  does not, fall back to checking recorded runs with `spock trace`.
+- [ ] The code under test is the shipped code with its real storage. Only the tab, the agent, the other
+  side of the connection and the clock are simulated. The driver reads the state back from the code. It never keeps a
+  copy of its own.
+- [ ] `coverage = strict`, so every action must have run, and `disabled_every`, so the code must also refuse
+  what the model refuses.
+- [ ] For each rule the models check, a `test` that breaks that rule in the code and expects `diverges`.
+- [ ] The tests run in the same check as the models. A change to a rule changes the spec first.
+
+This shows that the code follows the model. That real agents behave as the model assumes is what the
+live tests in Phase 2 are for.
 
 Suggested staffing: `lane-executor` on Sonnet for all but one. **P1-otp on Opus because** it is the
 shared core: persistence and concurrency rules every other piece relies on. An independent review of
@@ -136,6 +159,14 @@ it runs long, ship Claude Code and Codex and let the other two follow.
   - [ ] Confirm by hook, then stop `onod` until the turn is done. After restart the tab is free, and a
     retry answers `Delivered`. With the turn interrupted instead, the tab shows as stuck, and `clear`
     frees it without typing the message again.
+  - [ ] Submit a prompt by hand just before the paste. When its turn ends, let ours be taken. The tab stays
+    taken until our own turn has started.
+  - [ ] Open two Codex tabs in one folder, by hand and with the shared daemon, and send both the same words.
+    Each delivery confirms its own tab. Approve something in a tab never prompted by `onod`: the
+    question stays at the keyboard. Repeat with tabs `onod` opened, where approvals arrive.
+  - [ ] Let a subagent finish, and let an agent run `claude -p`, during a turn. Their hooks confirm nothing,
+    end nothing and add no context.
+  - [ ] Open a tab whose root process is `login`. Its hooks are accepted. A refused hook is in the log.
   - [ ] Settle an unconfirmed attempt, then clear it: the next delivery starts at once. Clear before
     settling: nothing changes, and `ono-web` can clear again once `onod` has acknowledged `dirty`.
   - [ ] Repeat an old `done` or `error` with a new time after the prompt was taken and before `working`,
@@ -196,6 +227,8 @@ it runs long, ship Claude Code and Codex and let the other two follow.
   - [ ] Release an unconfirmed message, clear the tab, and hand the role back before the other coordinator
     has taken it. The message is still pending and arrives as a new attempt. A late hook, settle or clear
     for the old attempt changes nothing. A message already taken is not sent again.
+  - [ ] Deliver one more message than the mailbox can hold, one at a time, to an idle coordinator. All are
+    accepted.
   - [ ] Take the host offline, prompt it, bring it back.
 
 ## Phase 4: viewers
