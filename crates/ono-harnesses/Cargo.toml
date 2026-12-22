@@ -1,0 +1,13 @@
+[package]
+name = "ono-harnesses"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+ono-rex = { path = "../ono-rex" }
+serde = { version = "1", features = ["derive"] }
+ts-rs = "12"
+
+[dev-dependencies]
+serde_json = "1"

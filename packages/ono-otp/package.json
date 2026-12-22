@@ -1,0 +1,7 @@
+{
+  "name": "ono-otp",
+  "private": true,
+  "type": "module",
+  "exports": { "./contract": "./src/contract.ts" },
+  "scripts": { "test": "node --test" }
+}

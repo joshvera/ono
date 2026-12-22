@@ -1,0 +1,192 @@
+// Account-local domain interface. MCP owns external schemas and result formatting.
+import type {
+  Assignment, Clear, Delivery, DeliveryResult, EndReason, Event, Harness,
+  Lifecycle, Settle, Unresolved,
+} from "./generated/event";
+
+export type * from "./generated/event";
+
+export type Placement =
+  | { group: string; splitWith?: never }
+  | { splitWith: string; group?: never };
+
+export type Host = { id: string; online: boolean };
+export type Project = {
+  id: string;
+  name: string;
+  instructions: string;
+  placement: Placement | null;
+  harness: Harness | null;
+  archived: boolean;
+  pinned: boolean;
+  icon: string;
+  coordinator: "vacant" | { session: string };
+  vacancyReason: EndReason | "moved" | null;
+};
+
+export type Session = {
+  id: string;
+  host: string;
+  name: string;
+  emoji: string;
+  harness: Harness;
+  workspace: string;
+  resumedFrom: string | null;
+  assignment: Assignment;
+  placement: Placement | null;
+  sequence: number;
+  ready: boolean;
+  working: boolean;
+  // null is the main record. Retain the event ID to reject superseded releases.
+  blocks: ReadonlyMap<string | null, { on: string; eventId: string }>;
+  ended: Extract<Lifecycle, { type: "ended" }> | null;
+  archived: boolean;
+};
+
+type Target = { session: string } | { coordinatorOf: string };
+type Signal = "completed" | "failed" | "blocked";
+type MonitorOptions = { on?: readonly Signal[]; once?: boolean; delivery?: "followUp" | "steer" };
+export type Supervision = MonitorOptions & { id: string; worker: string; target: Target };
+
+export type Mail = {
+  message: string;
+  target: Target;
+  text: string;
+  createdAt: number;
+  source:
+    | { type: "prompt"; requestId: string }
+    | { type: "signal"; worker: string; eventId: string; kind: Exclude<Signal, "blocked"> }
+    | { type: "signal"; worker: string; eventId: string; kind: "blocked"; record: string | null };
+};
+
+type Pending = { mail: Mail; key: Unresolved; startedAt: number };
+export type Submission = { id: string; status: "queued" | "delivered" | "unconfirmed" | "cancelled" };
+
+export type State = {
+  readonly revision: number;
+  readonly hosts: ReadonlyMap<string, Host>;
+  readonly projects: ReadonlyMap<string, Project>;
+  readonly sessions: ReadonlyMap<string, Session>;
+  readonly supervisions: ReadonlyMap<string, Supervision>;
+  readonly seenEvents: ReadonlySet<string>;
+  readonly submissions: ReadonlyMap<string, Submission>;
+  readonly creations: ReadonlyMap<string, string>;
+  // Oldest first. In-flight mail still counts against capacity until a final answer.
+  readonly mailbox: readonly Mail[];
+  readonly inFlight: readonly Pending[];
+  readonly unresolved: readonly Pending[];
+  readonly pendingSettles: readonly Settle[];
+  readonly pendingClears: readonly Clear[];
+  readonly pendingConfirmations: readonly Unresolved[];
+  readonly retained: readonly { mail: Mail; expiresAt: number }[];
+};
+
+export type ContractError =
+  | { code: "not_found"; resource: "host" | "project" | "session" | "submission" | "supervision"; id: string }
+  | { code: "coordinator_protected" | "session_ended" | "host_offline"; session: string }
+  | { code: "mailbox_full"; target: Target }
+  | { code: "revision_conflict"; current: number }
+  | { code: "sequence_gap"; session: string; expected: number }
+  | { code: "stale_attempt"; key: Clear }
+  | { code: "invalid_argument"; field: string; reason: string }
+  | { code: "unsupported" | "unavailable"; reason: string };
+
+export type Result<T> = { ok: true; value: T } | { ok: false; error: ContractError };
+
+type Agent = { agentId: string };
+type ProjectId = { projectId: string };
+type Page = { cursor?: string; limit?: number };
+type List<T> = { items: readonly T[]; cursor: string | null };
+type MonitorFilter = { supervisor?: string; worker?: string };
+type Revision = { revision?: number };
+type ProjectFields = Partial<Pick<Project, "name" | "instructions" | "placement" | "harness" | "icon" | "pinned">>;
+type AgentFields = Partial<Pick<Session, "name" | "emoji">>;
+type Operation<Args, Value> = { args: Args; value: Value };
+
+export type Queries = {
+  hosts_list: Operation<void, readonly Host[]>;
+  projects_list: Operation<{ includeArchived?: boolean }, readonly Project[]>;
+  projects_get: Operation<ProjectId | { name: string }, Project>;
+  projects_usage: Operation<ProjectId & { sessions?: readonly string[] }, readonly { session: string; tokens: number }[]>;
+  agents_list: Operation<Page & { projectId?: string; status?: readonly string[] }, List<Session>>;
+  agents_get: Operation<Agent, Session>;
+  agents_history: Operation<Agent & Page & { from?: "start" | "end"; format?: string }, List<unknown>>;
+  agents_models: Operation<{ agentId?: string; harness?: Harness; host?: string }, readonly { id: string; provider: string }[]>;
+  agents_submission: Operation<Agent & { submissionId: string; waitMs?: number }, Submission>;
+  agents_supervisions: Operation<MonitorFilter, readonly Supervision[]>;
+};
+
+export type Commands = {
+  projects_create: Operation<Revision & ProjectFields & { name: string; sessions?: readonly string[] }, Project>;
+  projects_update: Operation<Revision & ProjectId & ProjectFields & { archived?: boolean }, Project>;
+  projects_move: Operation<Revision & { sessions: readonly string[]; projectId: string | null }, readonly Session[]>;
+  projects_coordinate: Operation<Revision & ProjectId & { session: string; mode?: "coordinate" | "promote" }, Project>;
+  agents_create: Operation<AgentFields & {
+    idempotencyKey: string;
+    harness?: Harness;
+    workspace?: string;
+    projectId?: string;
+    sessionId?: string;
+    model?: string;
+    instructions?: string;
+    placement?: Placement;
+    prompt?: string;
+    supervisor?: string | null;
+    superviseOn?: readonly Signal[];
+    superviseOnce?: boolean;
+    superviseDelivery?: "followUp" | "steer";
+  }, Session>;
+  agents_update: Operation<Agent & AgentFields, Session>;
+  agents_configure: Operation<Agent & { modelId?: string; provider?: string; thinkingLevel?: string }, Session>;
+  agents_prompt: Operation<Agent & {
+    requestId: string; text: string; delivery?: "turn" | "followUp" | "steer" | "interrupt";
+  }, Submission>;
+  agents_cancel: Operation<Agent & { submissionId?: string }, void>;
+  agents_delete: Operation<Agent & { mode: "archive" | "erase"; projectId?: string }, void>;
+  agents_wake: Operation<Agent, Session>;
+  agents_supervise: Operation<MonitorOptions & { supervisor: string; worker: string }, Supervision>;
+  agents_unsupervise: Operation<MonitorFilter & { supervisionId?: string }, void>;
+  elicitation_create: Operation<{
+    message: string; host?: string; sessionId?: string; title?: string; timeoutMs?: number;
+  } & ({ mode: "url"; url: string } | { mode?: "form"; requestedSchema?: Record<string, unknown> }),
+    { action: "accept" | "decline" | "cancel"; content?: Record<string, unknown> }>;
+};
+
+export interface Otp {
+  query<K extends keyof Queries>(name: K, args: Queries[K]["args"]): Promise<Result<Queries[K]["value"]>>;
+  command<K extends keyof Commands>(name: K, args: Commands[K]["args"]): Promise<Result<Commands[K]["value"]>>;
+}
+
+export type Command = {
+  [K in keyof Commands]: { name: K; args: Commands[K]["args"] }
+}[keyof Commands];
+
+export type Input =
+  | { type: "command"; command: Command }
+  | { type: "connection"; host: Host }
+  | { type: "event"; event: Event }
+  | { type: "reply"; key: Unresolved; result: DeliveryResult }
+  | { type: "unresolved"; key: Unresolved }
+  | { type: "settle"; settle: Settle }
+  | { type: "clear"; clear: Clear }
+  | { type: "settled"; key: Unresolved; gateOpen: boolean }
+  | { type: "cleared"; key: Clear; gateOpen: boolean }
+  | { type: "confirmed"; key: Unresolved; gateOpen: boolean }
+  | { type: "alarm" };
+
+// Persist the next state before dispatching these in order. Assign before delivering.
+export type Effect =
+  | { type: "assign"; session: string; assignment: Assignment }
+  | { type: "deliver"; delivery: Delivery }
+  | { type: "ack_event"; session: string; id: string }
+  | { type: "ack_unresolved"; key: Unresolved }
+  | { type: "confirm"; key: Unresolved }
+  | { type: "settle"; settle: Settle }
+  | { type: "clear"; clear: Clear }
+  | { type: "host_command"; host: string; command: Command }
+  | { type: "alarm"; at: number };
+
+// Time in Unix milliseconds. Allocate IDs deterministically from the supplied input ID.
+export type Transition = (
+  state: State, input: Input, context: { now: number; inputId: string; mailboxLimit: number },
+) => Result<{ state: State; effects: readonly Effect[] }>;

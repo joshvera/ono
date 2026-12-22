@@ -1,0 +1,83 @@
+//! Harness-specific launch and hooks, with lifecycle derived only from Rex reports.
+pub mod event;
+
+use crate::event::{Assignment, Harness, Lifecycle};
+use ono_rex::{Change, Launch, Records};
+use std::path::{Path, PathBuf};
+
+pub struct LaunchRequest<'a> {
+    pub cwd: &'a Path,
+    pub prompt: Option<&'a str>,
+    pub config_dir: &'a Path,
+}
+
+pub struct Conversation {
+    pub id: String,
+    pub transcript: Option<PathBuf>,
+}
+
+pub struct Approval {
+    pub tool: String,
+    pub description: String,
+}
+
+pub enum Decision {
+    Allow,
+    Deny,
+}
+
+pub enum Turn {
+    Closed,
+    Open,
+    PossiblyOpen,
+}
+
+pub struct StatusState {
+    pub records: Records,
+    pub turn: Turn,
+    pub gate_open: bool,
+}
+
+/// Gate inputs are recomputed even if no program report changed.
+pub struct GateInputs {
+    pub approval_pending: bool,
+    pub delivery_free: bool,
+}
+
+pub enum Observation {
+    Live(Change),
+    Reconnected(Records),
+    GateChanged,
+}
+
+pub trait HarnessAdapter {
+    type Error: std::error::Error + Send + Sync + 'static;
+    type Hook;
+
+    fn harness(&self) -> Harness;
+    fn launch(&self, request: LaunchRequest<'_>) -> Result<Launch, Self::Error>;
+    fn resume(
+        &self,
+        request: LaunchRequest<'_>,
+        conversation: &Conversation,
+    ) -> Result<Launch, Self::Error>;
+    fn parse_hook(&self, name: &str, payload: &[u8]) -> Result<Self::Hook, Self::Error>;
+    fn approval(&self, hook: &Self::Hook) -> Option<Approval>;
+    fn approval_reply(&self, hook: &Self::Hook, decision: Decision)
+    -> Result<Vec<u8>, Self::Error>;
+    fn project_context(
+        &self,
+        hook: &Self::Hook,
+        assignment: &Assignment,
+    ) -> Result<Vec<u8>, Self::Error>;
+    fn conversation_id<'a>(&self, hook: &'a Self::Hook) -> &'a str;
+    fn transcript_path(&self, hook: &Self::Hook) -> Option<PathBuf>;
+    fn submitted_prompt<'a>(&self, hook: &'a Self::Hook) -> Option<&'a str>;
+
+    /// Pure status table. onod supplies the previous state and numbers the output in order.
+    fn transition(
+        previous: StatusState,
+        observation: Observation,
+        gate: GateInputs,
+    ) -> (StatusState, Vec<Lifecycle>);
+}
