@@ -52,8 +52,9 @@ One short lane, before anything runs in parallel. Everyone else builds against i
 - [ ] `ono-harnesses::event`: the lifecycle events; `Delivery { message, session, attempt, text }`, with
   the same `attempt` on a retry without a final answer, and a new one after `resend` or `release`; `DeliveryResult`;
   `Unresolved { message, session, attempt }`; `Settle { message, session, attempt, read | resend | release }`;
-  `Clear { session, attempt | turn }`; `Busy { held }`; `subagents` and `asked` on `turn_ended`, and
-  `subagents_ended`; `Stop { session, turn }` and `StopResult`; and `Assignment { role, projectId, projectName, instructions, revision }`.
+  `Clear { session, attempt | turn }`; `Busy { held }`; `turn`, `subagents` (a number or
+  `unknown`) and `asked` on `turn_ended`; `subagents_ended { turn, finished | unknown }`; `evidence` on `ended`;
+  `Stop { session, turn }` and `StopResult`: `sent`, `uncertain`, `already_over`, `blocked` or `unavailable`; and `Assignment { role, projectId, projectName, instructions, revision }`.
   `ts-rs` output committed.
 - [ ] `packages/ono-otp/src/contract.ts`: `State`, `Input`, `Effect` and the typed errors, plus the
   query and command interface `ono-mcp` calls. P1-otp implements it and P1-mcp builds against it.
@@ -73,16 +74,16 @@ One short lane, before anything runs in parallel. Everyone else builds against i
 - [x] Decide where agent state comes from: Rex's program status events (RFD, "Decisions").
 - [x] Record what each harness reports for cases not measured yet: a resumed session, a background
   subagent still running after `done`, compaction, a question that is not a permission, and `agy` on an
-  API error. [Done](../research/2026-12-22-phase0-harness-probes.md).
+  API error. [Done](https://github.com/joshvera/ono/blob/bfb6de623a2a339f0cbe006e2c5891194c0870dc/docs/research/2026-12-22-phase0-harness-probes.md).
 - [x] Find out which process runs Codex's hooks. With its shared daemon they do not descend from the tab;
   with `--no-daemon` they do. Status events are right in both.
 - [x] Record whether each harness waits for its prompt hook before it can end the turn. All four do.
 - [x] Find a key that empties Claude Code's composer. One Ctrl+C does, also with several lines, and an empty composer
   ignores it. Up brings the text back. Ctrl+U removes one line; Esc twice opens a menu.
-- [ ] For each harness, record what one Esc does with a background subagent and just after the turn ended, and for `agy`,
-  whether an interrupted prompt comes back in the composer.
+- [ ] For each harness, record what one Esc does with a background subagent and just after the turn ended.
+- [x] Find out which harness puts an interrupted prompt back in its composer. Only Claude Code.
 - [x] Check that no harness repeats an old `done` or `error` between taking a prompt and reporting `working`. If one
-  does, only `working` or a person may free the tab. None did in 56 tries.
+  does, only `working` or a person may free the tab. None did in 132 tries.
 - [x] Confirm that each harness passes hook text to the model, at the start and with a prompt, and that
   the text stays in the conversation on later turns. All four do. `agy` fires nothing after
   compaction, but its transcript gets a `CHECKPOINT`; `initialNumSteps` never falls.
@@ -194,19 +195,26 @@ it runs long, ship Claude Code and Codex and let the other two follow.
     tab ends up `free`, not working. Let the call fail although the key arrived: the prompt is sent once.
   - [ ] Send a prompt whose turn ends at once. The tab is `free` afterwards, for every harness that waits for
     its hook. With Rex not answering, the hook is still answered within a second.
-  - [ ] Stop a turn while it replies and while a tool runs. Each answers `requested`, and `turn_ended` follows.
-    Repeat the request, also after restarting `onod`: no second Esc.
+  - [ ] Stop a turn while it replies and while a tool runs. Each answers `sent`, and `turn_ended` follows.
+    Repeat the request, also after restarting `onod`: no second Esc. Kill `onod` after the stop is written down, before and
+    after the key, and lose the key's reply: each answers `uncertain`. With Rex not answering the read, it
+    answers `unavailable`, and a later request may press Esc.
   - [ ] Delay a stop until the next turn runs, with that turn's events held back. It answers `already_over`
     and the new turn goes on. Stop at a permission dialog: `blocked`, and the dialog is still open.
   - [ ] Stop a silent Claude Code turn with a prompt of several lines, then deliver another. The model receives only
-    the second. Kill `onod` between the Esc and the Ctrl+C: the tab stays `held` and nothing more is pressed.
+    the second. Kill `onod` between the Esc and the Ctrl+C, once with the turn already over
+    and once still running afterwards: the tab ends up `held` and nothing more is pressed. The same after an `uncertain` stop.
   - [ ] Press Esc by hand in a silent Claude Code turn, with a delivery waiting. It answers `Busy { held }`, the text
     stays, and a background subagent that finishes changes neither. The person's next prompt frees the tab. Repeat with
     `clear`, and with `onod` down during the Esc. `/clear` holds nothing.
+  - [ ] Hold back Rex's events while a person sends a prompt and presses Esc before any output, then deliver. Nothing is
+    pasted, and the tab is `held` once the events arrive. With the events never arriving, it answers `Busy`.
+  - [ ] Press Esc while the prompt hook of a person's prompt still runs in a `held` tab. The tab stays `held`.
   - [ ] Let a background subagent finish in Claude Code between a paste and its confirmation. Its own prompt does
     not count as a person's.
-  - [ ] End a Codex turn with a subagent running, and one with a question. `turn_ended` says so, `subagents_ended`
-    follows, and a prompt answers the question.
+  - [ ] End a Codex turn with a subagent running, and one with a question. `turn_ended` says so, and
+    `subagents_ended { finished }` follows and names that turn, also with a later turn running. Restart `onod`, or close the
+    tab, while the subagent runs: `unknown`, once, and before `ended`.
   - [ ] Quit Codex with Ctrl+C twice, and hang up on each harness. None is `crashed`, and one with a turn open signals
     `failed`.
   - [ ] Let the agent ignore Esc. The turn shows as not stopped, and an `interrupt` prompt is not typed.

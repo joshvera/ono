@@ -1,15 +1,18 @@
 // RFD 0001, "Stopping a turn": Esc must stop the turn that was meant, or do nothing.
 //
 // `turn` and `agent` are what really happens in the tab. `reports` are Rex's events on their way, so
-// `seen_turn` and `view` can lag behind. A gap between reading the tab and pressing the key is not
-// modeled, and neither is whether Esc works.
+// `seen_turn` and `view` can lag behind. `log` is on disk and `answer` is the last one sent.
+//
+// Reading the tab and pressing the key are one step here. In reality the turn can end and another
+// start in between, a limit the RFD states. Whether Esc works is not modeled either.
 
 const TURNS: Int;
 const QUEUE: Int;
 const STOP_NAMES_TURN: Bool;
 const CATCH_UP_FIRST: Bool;
 const ONLY_WHILE_WORKING: Bool;
-const PRESS_ONCE: Bool;
+const WRITE_BEFORE_KEY: Bool;
+const LOST_REPLY_IS_UNCERTAIN: Bool;
 
 type Turn = 0..=TURNS;
 
@@ -23,16 +26,23 @@ struct Report {
     agent: Agent,
 }
 
+// `Reserved` is written before the key, `Sent` and `Uncertain` after it.
+type Entry =
+    | Nothing
+    | Reserved
+    | Sent
+    | Uncertain
+
 struct Stop {
     turn: Turn,
     agent: Agent,
     reports: Seq<Report>,
+    onod_up: Bool,
     seen_turn: Turn,
     view: Agent,
     // Requests can arrive late and more than once, so they stay here.
     asked: Set<Turn>,
-    // On disk, written before the key is pressed.
-    handled: Set<Turn>,
+    log: Map<Turn, Entry>,
     // History.
     presses: Map<Turn, 0..=2>,
     wrong_turn: Bool,
@@ -45,10 +55,11 @@ impl Stop {
             turn: 0,
             agent: Resting,
             reports: [],
+            onod_up: true,
             seen_turn: 0,
             view: Resting,
             asked: {},
-            handled: {},
+            log: {t -> Nothing for t: Turn},
             presses: {t -> 0 for t: Turn},
             wrong_turn: false,
             answered_dialog: false,
@@ -57,11 +68,18 @@ impl Stop {
 
     action becomes(self, turn: Turn, agent: Agent) -> Stop {
         require self.reports.len() < QUEUE;
-        Self {
+        let now = Stop {
             ..self,
             turn,
             agent,
-            reports: self.reports.push(Report { turn, agent }),
+        };
+        if self.onod_up {
+            Stop {
+                ..now,
+                reports: self.reports.push(Report { turn, agent }),
+            }
+        } else {
+            now
         }
     }
 
@@ -86,7 +104,7 @@ impl Stop {
     }
 
     action hear_report(self) -> Stop {
-        require self.reports.len() > 0;
+        require self.onod_up && self.reports.len() > 0;
         let r = self.reports.head();
         Self {
             ..self,
@@ -97,27 +115,93 @@ impl Stop {
     }
 
     action ask_to_stop(self, t: Turn) -> Stop {
-        require t > 0 && t == self.seen_turn && !(t in self.asked);
+        require self.onod_up && t > 0 && t == self.seen_turn && !(t in self.asked);
         Self {
             ..self,
             asked: self.asked | {t},
         }
     }
 
-    // `onod` reads the tab from Rex and handles every report up to that read before it decides.
-    action press_escape(self, t: Turn) -> Stop {
-        require t in self.asked;
+    action reserve(self, t: Turn) -> Stop {
+        require self.onod_up && t in self.asked && self.log[t] == Nothing;
+        Self {
+            ..self,
+            log: self.log.update(t, Reserved),
+        }
+    }
+
+    // `onod` reads the tab from Rex, handles every report up to that read, and presses the key.
+    // The reply to the key can be lost, whether or not the key arrived.
+    action press_escape(self, t: Turn, arrives: Bool, replied: Bool) -> Stop {
+        require self.onod_up && t in self.asked;
+        require arrives || !replied;
+        require if WRITE_BEFORE_KEY { self.log[t] == Reserved } else { self.log[t] == Nothing };
         require !CATCH_UP_FIRST || self.reports.len() == 0;
         require t == self.seen_turn || !STOP_NAMES_TURN;
         require self.view == Working || (!ONLY_WHILE_WORKING && self.view == Asking);
-        require !(t in self.handled) || !PRESS_ONCE;
         require self.presses[t] < 2;
+        let now = Stop {
+            ..self,
+            log:
+                self.log.update(
+                    t,
+                    if replied {
+                        Sent
+                    } else {
+                        if LOST_REPLY_IS_UNCERTAIN { Uncertain } else { Nothing }
+                    }
+                ),
+        };
+        if arrives {
+            Stop {
+                ..now,
+                presses: self.presses.update(t, self.presses[t] + 1),
+                wrong_turn: self.wrong_turn || (self.agent != Resting && self.turn != t),
+                answered_dialog: self.answered_dialog || self.agent == Asking,
+            }
+        } else {
+            now
+        }
+    }
+
+    // The key went out and `onod` died before it could write that down.
+    action press_escape_and_die(self, t: Turn) -> Stop {
+        let pressed = self.press_escape(t, true, true);
+        Stop {
+            ..pressed,
+            log: self.log,
+            onod_up: false,
+            reports: [],
+        }
+    }
+
+    // The read or the check failed, so no key went out and a later request may try again.
+    action withdraw(self, t: Turn) -> Stop {
+        require self.onod_up && self.log[t] == Reserved;
         Self {
             ..self,
-            handled: self.handled | {t},
-            presses: self.presses.update(t, self.presses[t] + 1),
-            wrong_turn: self.wrong_turn || (self.agent != Resting && self.turn != t),
-            answered_dialog: self.answered_dialog || self.agent == Asking,
+            log: self.log.update(t, Nothing),
+        }
+    }
+
+    action stop_onod(self) -> Stop {
+        require self.onod_up;
+        Self {
+            ..self,
+            onod_up: false,
+            reports: [],
+        }
+    }
+
+    // The restart reads the tab. How it recognizes the turn is in `ono-otp.spock`.
+    action boot_onod(self) -> Stop {
+        require !self.onod_up;
+        Self {
+            ..self,
+            onod_up: true,
+            seen_turn: self.turn,
+            view: self.agent,
+            log: {t -> if self.log[t] == Reserved { Uncertain } else { self.log[t] } for t: Turn},
         }
     }
 
@@ -128,7 +212,17 @@ impl Stop {
             self.person_answers(),
             self.turn_ends(),
             self.hear_report(),
-            any t: Turn { self.ask_to_stop(t), self.press_escape(t) },
+            self.stop_onod(),
+            self.boot_onod(),
+            any t: Turn {
+                self.ask_to_stop(t),
+                self.reserve(t),
+                self.withdraw(t),
+                self.press_escape(t, true, true),
+                self.press_escape(t, true, false),
+                self.press_escape(t, false, false),
+                self.press_escape_and_die(t),
+            },
         }
     }
 
@@ -146,8 +240,16 @@ impl Stop {
         }
     }
 
+    // `Sent` is only said of a key that arrived, and `Nothing` only if none went out.
+    fn the_log_is_truthful(self) -> Bool {
+        all t: Turn {
+            (self.log[t] == Sent ==> self.presses[t] > 0)
+            && (self.onod_up && self.log[t] == Nothing ==> self.presses[t] == 0)
+        }
+    }
+
     // Witness.
-    fn no_turn_is_stopped(self) -> Bool {
+    fn no_escape_is_sent(self) -> Bool {
         all t: Turn {
             self.presses[t] == 0
         }
@@ -160,13 +262,15 @@ model stop {
     const STOP_NAMES_TURN = true;
     const CATCH_UP_FIRST = true;
     const ONLY_WHILE_WORKING = true;
-    const PRESS_ONCE = true;
+    const WRITE_BEFORE_KEY = true;
+    const LOST_REPLY_IS_UNCERTAIN = true;
     init = Stop::init;
     next = Stop::next;
     invariants = [
         Stop::only_the_named_turn_is_stopped,
         Stop::escape_never_answers_a_dialog,
         Stop::escape_is_pressed_once,
+        Stop::the_log_is_truthful,
     ];
     deadlock = false;
 }
@@ -190,14 +294,21 @@ model escape_during_a_question {
     expect = invariant(Stop::escape_never_answers_a_dialog);
 }
 
-model repeated_request_presses_again {
+model key_before_writing_it_down {
     ..stop;
-    const PRESS_ONCE = false;
+    const WRITE_BEFORE_KEY = false;
+    invariants = [Stop::escape_is_pressed_once];
     expect = invariant(Stop::escape_is_pressed_once);
 }
 
-model a_turn_is_stopped {
+model lost_reply_counts_as_not_sent {
     ..stop;
-    invariants = [Stop::no_turn_is_stopped];
-    expect = invariant(Stop::no_turn_is_stopped);
+    const LOST_REPLY_IS_UNCERTAIN = false;
+    expect = invariant(Stop::the_log_is_truthful);
+}
+
+model an_escape_is_sent {
+    ..stop;
+    invariants = [Stop::no_escape_is_sent];
+    expect = invariant(Stop::no_escape_is_sent);
 }

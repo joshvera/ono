@@ -113,6 +113,6 @@ and a second prompt. The `UserPromptSubmit` hook recorded what was really sent.
 - **Up brings the emptied text back**, both a restored prompt and a draft.
 - If a draft was typed during the turn, Esc leaves the draft and the old prompt does not come back.
 - After some output, or while a tool ran, Esc left the composer empty.
-- Codex 0.179.0 and Pi 1.10.0 left it empty in the same test, one run each. `agy` was not tried.
+- Codex 0.179.0 and Pi 1.10.0 left it empty in the same test, one run each. A later probe with more runs agrees, and found the same for `agy`.
 
 Each case ran once unless noted.
