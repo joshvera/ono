@@ -482,12 +482,11 @@ leave the composer empty.
 - **A person's prompt lifts a hold only if it really started a turn:** when its hook arrives, a fresh read says `working`, newer
   than the interruption, and the hook is still waiting for its answer when the hold is lifted. Esc during the hook kills it, and the text may be back.
 - **A turn that Claude Code starts by itself lifts nothing**, since it leaves the composer as it was.
-- **`/clear` also ends in `idle`.** Its `SessionStart` hook, with the source `clear`, says so. That turn counts as `completed` and holds nothing.
-  The hook and the `idle` travel separately, so either can come first:
-  - A hook that comes while the turn is open counts for that turn's `idle`, and for no later one.
-  - After an `idle` without one, `onod` waits half a second for it before it logs the ending. The gate stays closed.
-  - After that the turn is `interrupted` and sets a hold. If the hook still comes, and no turn has started since, it lifts the hold, because `/clear`
-    leaves the composer empty. The outcome is not changed any more.
+- **`/clear` is not a turn, and its hook excuses nothing.** At rest it turns `done` into `idle` with no `working` between them, so no turn ends and no
+  hold is set. During a turn it only waits in Claude Code's queue. Its `SessionStart` hook can still be running when the next turn has started and been
+  interrupted, with that turn's text back in the composer ([measurements](../research/2026-12-22-turn-endings.md#clear-in-claude-code)). So an
+  `idle` that ends an open turn always sets a hold, whatever that hook says. The hook only brings back the project context.
+  A `/clear` while `onod` was down looks like an interruption and sets a hold that is not needed; the person's next prompt lifts it.
 
 Three limits. The person can start or stop a turn between the read and a key, as above. If `onod`
 stops before it hears of an interruption, and Claude Code then starts a turn by itself, the newer report hides it and the next prompt can join the old text. The prompt hook then shows text in front of
@@ -867,7 +866,7 @@ RFD0102 and are not listed. `AxoDaemonManager` (1,802 lines, a separate package)
 
 ## 7. What the models check
 
-`node tools/spock/check.mjs` runs 102 models with Spock v0.18.0. Twelve are searched in full and hold:
+`node tools/spock/check.mjs` runs 103 models with Spock v0.18.0. Twelve are searched in full and hold:
 
 | Model | States | Shows |
 |---|--:|---|
@@ -884,7 +883,7 @@ RFD0102 and are not listed. `AxoDaemonManager` (1,802 lines, a separate package)
 | `closing` | 18,332 | One tab with up to four turns that a person closes and brings back, with late events, `onod` restarts and broken streams: an ended session has no open tab; once `onod` has caught up, it knows the current turn of every open tab, and a resting one can take a prompt and has said `ready`; a turn that began in view and was cut off is stranded, and a tab at rest that was watched throughout is not; and a tab that is gone is always noticed. It takes for granted that `onod` waits longer than Rex keeps a tab, that it can tell when it has caught up, which is what `seq` is for, and that Rex's status events arrive in order with its others |
 | `placement` | 35 | Ownership and placement change independently; an explicit placement is honored, then the project's default, then its name |
 
-Seventy-nine more each remove one rule, or one assumption about the agents or the person, and must fail in the stated way:
+Eighty more each remove one rule, or one assumption about the agents or the person, and must fail in the stated way:
 
 | Rule removed | What breaks |
 |---|---|
@@ -931,6 +930,7 @@ Seventy-nine more each remove one rule, or one assumption about the agents or th
 | A clear names its hold | the same |
 | Each hold gets a new id, also after a turn `onod` did not see | the same |
 | A hold cancels a delivery that is not pasted yet | the same |
+| The hook of a `/clear` excuses no `idle` | the same, if the hook is late and the next turn is interrupted |
 | No interruption is hidden by a later turn (assumed) | the same |
 | `onod` empties the composer only after its own stop | a person's text is emptied |
 | It leaves a tab alone that already had a hold | the same |

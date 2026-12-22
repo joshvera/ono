@@ -158,7 +158,7 @@ it runs long, ship Claude Code and Codex and let the other two follow.
   - [ ] Cancel a delivered message after its turn has ended and a person has started another. That turn goes on.
   - [ ] Interrupt a Claude Code turn with no mail waiting. `ono-web` shows the hold and can clear it. Lift one while the host is offline;
     after the reconnect it is gone from `ono-web`.
-  - [ ] Measure which comes first after `/clear`, the `idle` or the `SessionStart` hook, and by how much. The half second in the RFD is a guess.
+  - [ ] `/clear` in Claude Code, then a prompt and Esc before any output, with the `SessionStart` hook slowed down. The tab is held.
   - [ ] Finish a turn and exit at once. `turn_ended { completed }` comes before `ended`.
   - [ ] Restart `onod` in the middle of a turn. The agent keeps running and its `turn_ended` arrives.
   - [ ] Stop `onod`, let a turn finish, start it. `turn_ended { completed }` arrives; for a failed
@@ -216,7 +216,7 @@ it runs long, ship Claude Code and Codex and let the other two follow.
     and once still running afterwards: the tab ends up with a hold and nothing more is pressed. The same after an `uncertain` stop.
   - [ ] Press Esc by hand in a silent Claude Code turn, with a delivery waiting. It answers `Busy { held }`, the text
     stays, and a background subagent that finishes changes neither. The person's next prompt frees the tab. Repeat with
-    `clear`, and with `onod` down during the Esc. `/clear` holds nothing.
+    `clear`, and with `onod` down during the Esc. `/clear` at rest holds nothing.
   - [ ] Hold back Rex's events while a person sends a prompt and presses Esc before any output, then deliver. Nothing is
     pasted, and the tab has a hold once the events arrive. The same if they arrive after `typing` was written and before the
     catch-up limit. With the events never arriving, it answers `Busy`.
