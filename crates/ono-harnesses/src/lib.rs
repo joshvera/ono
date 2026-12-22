@@ -23,8 +23,11 @@ pub struct Conversation {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Moment {
     /// Includes resume, clear and compaction. Reinject even at the same revision.
+    /// Pi's first before_agent_start after session_start or session_compact
+    /// returns Start and also carries the submitted prompt.
     Start,
-    /// Includes textless prompt hooks such as agy's first PreInvocation.
+    /// Includes subsequent Pi before_agent_start hooks and agy's PreInvocation
+    /// at invocationNum 0, which carries the prompt in lastUserInput.
     Prompt,
     Approval,
     /// Log and ignore before handling approvals, confirmation or context.
@@ -91,6 +94,8 @@ pub trait HarnessAdapter {
     ) -> Result<Vec<u8>, Self::Error>;
     fn conversation_id<'a>(&self, hook: &'a Self::Hook) -> &'a str;
     fn transcript_path(&self, hook: &Self::Hook) -> Option<PathBuf>;
+    /// Check every accepted hook regardless of Moment, including Start.
+    /// Ignore foreign hooks and agent-generated task notifications.
     fn submitted_prompt<'a>(&self, hook: &'a Self::Hook) -> Option<&'a str>;
 
     /// Pure status table. onod supplies the previous state and numbers the output in order.

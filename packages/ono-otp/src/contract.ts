@@ -88,7 +88,10 @@ export type State = {
   readonly inFlight: readonly Pending[];
   readonly unresolved: readonly Pending[];
   // A session can have both a dirty/submitted attempt and a composer hold.
-  // Match each cleared/freed ID independently. Only ended drops both unconditionally.
+  // tab_hold is authoritative. A settled reply can arrive after clear or exit.
+  // Infer dirty only for a live session with gateOpen false and a still-pending
+  // matching settle. Never restore a cleared key. Match each freed ID independently.
+  // An ended session drops all outstanding holds.
   readonly uncleared: readonly Exclude<TabHold, { state: "freed" }>[];
   // Sent and uncertain prohibit another Esc for this ID. Lost retires the ID
   // without redirecting the request to the new active turn.
@@ -182,8 +185,10 @@ export type Command = {
   [K in keyof Commands]: { name: K; args: Commands[K]["args"] }
 }[keyof Commands];
 
-// request correlates the result. session is the newly allocated ID on open,
-// including wake. An existing log or conversation belongs in the command args.
+// Retry with the same request ID. onod deduplicates by request and replays
+// the stored host_result so a lost reply cannot open a second tab.
+// session is the newly allocated ID on open, including wake. An existing log
+// or conversation belongs in the command args.
 export type HostCommand = {
   type: "host_command";
   request: string;
