@@ -2,7 +2,8 @@
 //
 // Two planes meet here and the model keeps them apart:
 //   - The host: Rex tabs (`tab`, the truth), `onod` (up or down) and its durable event log
-//     (`outbox`), which `ono hook` can append to even while `onod` is down.
+//     (`outbox`). `ono hook` spools to disk while `onod` is down; the model counts a spooled event
+//     as already in the log, since nothing leaves the log until `onod` is up.
 //     An offline network needs no variable: it is `ingest_*` and `deliver` not happening yet.
 //   - `ono-otp`: the coordinator slot, the durable project mailbox, the dedup ledger (`seen`),
 //     and the sessions it knows have ended.
@@ -211,7 +212,7 @@ impl State {
         }
     }
 
-    // `ono hook` hands the event to `onod`, or appends it to the same durable log if `onod` is down.
+    // `ono hook` hands the event to `onod`, or spools it for `onod` to import when it starts.
     fn hook(self, m: Signal) -> Set<Signal> {
         if self.onod_up || HOOK_SPOOLS_WHILE_ONOD_DOWN { self.outbox | {m} } else { self.outbox }
     }

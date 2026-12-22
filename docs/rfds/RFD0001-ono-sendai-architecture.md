@@ -61,7 +61,7 @@ terminals over MCP, OpenCode, Windows. They stay in Axo. `tmux` and headless Lin
 │ Rex tab ── claude │ codex │ agy │ pi│         │ ono-worker                   │
 │    ▲            │ hooks            │         │   ono-mcp   wire only        │
 │    │ paste      ▼                  │ events  │      │                       │
-│    │        ono hook ──► event log ├────────►│   ono-otp   projects, role,  │
+│    │   ono hook ► onod ► event log ├────────►│   ono-otp   projects, role,  │
 │    │                        ▲      │         │      │      supervision,     │
 │   onod ─────────────────────┘      │◄────────┤      ▼      mailbox          │
 │    │  Delivered | Busy             │ prompts │   Durable Object storage     │
@@ -224,6 +224,8 @@ A project has a coordinator or is `vacant`.
   acknowledged and dropped, and promoting a worker drops waiting mail about its own turns. Otherwise
   each turn a promoted worker finished would prompt it to start another. `ono-otp` applies this
   rule, since `onod` does not know who holds the role.
+- Mail dropped this way does not come back if the role changes hands again. The person who moved the
+  role can read the session.
 - A coordinator that is replaced while its tab is open becomes an ordinary supervised session.
 
 ### Supervision
@@ -382,7 +384,7 @@ Twenty-two more each remove one rule and must fail in the stated way:
 
 | Rule removed | What breaks |
 |---|---|
-| `ono hook` writes to the log when `onod` is down | an owed signal is lost |
+| `ono hook` spools when `onod` is down | an owed signal is lost |
 | Starting is `Busy` | a prompt is reported delivered that the agent never took |
 | Working and blocked are `Busy` | the same |
 | Settle only on `Delivered` | the same |
@@ -411,7 +413,8 @@ a session spawned, readied and then promoted does receive it.
 
 **Not modeled:** explicit supervisors, mailbox limits and ordering, launch prompts, more than one
 project or host, the crash window and hook draining described in section 2, forged hooks, and time.
-A turn that blocks twice counts as one event. The models check these rules, not
+A turn that blocks twice counts as one event.
+Delivery to a session that has ended is never tried, so its error reply is not exercised. The models check these rules, not
 the code; the checklist adds trace tests that connect the two.
 
 ## Drawbacks
