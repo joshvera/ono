@@ -47,7 +47,7 @@ Paths of the form `axo:path` are in the Axo repository at `8644886f` plus its un
 
 One short lane, before anything runs in parallel. Everyone else builds against its result.
 
-- [ ] Answer the three questions under "Decisions needed" in the RFD.
+- [x] Decide mid-turn closes, linking and MCP scope (RFD, "Decisions").
 - [ ] Cargo and pnpm workspaces, CI that runs `node tools/spock/check.mjs`, formatting and tests.
 - [ ] `ono-harnesses::event`: lifecycle events, `Delivery { id, session, text }` and
   `DeliveryResult`, with `ts-rs` output committed.
@@ -57,10 +57,13 @@ One short lane, before anything runs in parallel. Everyone else builds against i
 - [ ] The driver trait in `ono-rex` and the adapter trait in `ono-harnesses`, signatures only where a
   Phase 1 lane implements them.
 - [ ] Show that a second Rex server can run beside the default one, and that `axod` ignores it.
+- [ ] For each harness, record which hook fires when a turn finishes, is interrupted with Esc, fails
+  on an API error, and has a permission denied or cancelled. Any ending with no event would leave the
+  session busy forever. **This can change the design, so do it first.**
 - [ ] Record what Rex reports for ⌘W in the app, and for each real harness quitting normally, being
   interrupted twice, and being hung up on. Update the reason table if any of them surprises us.
 
-**Done when** the bindings compile on both sides and the two Rex questions have recorded answers.
+**Done when** the bindings compile on both sides and the Rex and hook questions have recorded answers.
 
 ## Phase 1: five parallel lanes
 

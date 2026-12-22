@@ -190,6 +190,12 @@ prompt, and `agents_create` refuses `codex` without one. A Codex tab opened by h
 first turn. After that, `Stop` marks it ready like the others. The same holds for `codex resume`:
 reopening through MCP needs a prompt, and a person can reopen without one in the tab.
 
+**Every way a turn can end must produce an event.** If one is missed, the session looks busy forever
+and its mail never moves. Finishing is `Stop`; for Claude Code, Esc is `Interrupt` and an API error is
+`StopFailure`. The adapters must handle all of them, and a denied permission too. Herdr, a multiplexer
+for agents, stopped using hooks for Claude and Codex state and reads the screen instead (section 8),
+so Phase 0 tests this on the installed versions before anything is built on it.
+
 A folder-trust question at startup is not readiness. Until the ready event arrives, the session is
 starting and every delivery is `Busy`. Whether Claude's `SessionStart` can fire before its composer
 accepts a paste is not established; the adapter's live test must measure it.
@@ -245,7 +251,7 @@ session ends, its mail moves to the role, or if it has no project, is kept reada
 
 The fifth row goes beyond the original brief, which signals only on a crash. Without it, a person
 closing a worker's tab mid-turn leaves the coordinator waiting for a result that will never come.
-**This needs a decision** (see the end).
+This extends the original brief and was confirmed on 2026-12-22.
 
 A signal is stored before the session is shown as ended, so nobody sees a dead worker with no
 explanation.
@@ -288,6 +294,22 @@ The viewers read transcripts and answer approvals. An approval is a blocking hoo
 the person answers, and the hook returns the decision. If anything fails, the hook prints nothing and
 the agent asks in its own tab. Nothing is ever approved by default, and no screen is scraped.
 
+### Adding a tool
+
+`ono-mcp` coordinates agents. It is not a general toolbox. A tool belongs in it only if both hold:
+
+1. **Coordination needs it:** it acts on sessions, projects, the role or the mailbox.
+2. **The agent cannot do it well itself**, with its own tools, the shell or Rex.
+
+| Axo tool | Verdict | Why |
+|---|---|---|
+| Timers | First candidate, in a narrower form | Supervision reports what happened, never that a worker has been silent for an hour. An agent's own timer belongs to its session; this one must outlive a change of coordinator. So: a message to the role with a due time, in the same mailbox. |
+| Files | Not yet | Git moves code. The possible gap is screenshots and logs between machines. |
+| Terminals | No | `rex -S HOST` reaches other machines. A remote shell over MCP adds much more risk than use. |
+| Computer use | No | It acts on an application, not on agents. Claude Code and Codex bring their own. |
+
+Before a "no" becomes permanent, check how often the Vrai and Spock projects call the tool in Axo.
+
 ## 6. Dropping `Axo.app`
 
 ### The app holds an authority that must go somewhere
@@ -302,7 +324,7 @@ over, because an agent can run a CLI.
 - **Linking:** an agent running `ono link` could attach the machine to someone else's account. So
   linking needs administrator authorization: `ono link` runs one step under `sudo -k`, which ignores
   a cached password, and writes the worker's address and the account id to a root-owned file. `onod`
-  connects to no other worker or account. **This needs a decision.**
+  connects to no other worker or account.
 
 **What this does not stop.** `onod`, its plist and its files belong to the user, and so does every
 agent. An agent that sets out to replace the binary, edit the plist or forge a spooled hook can. So
@@ -313,6 +335,21 @@ which is the real price of dropping it.
 
 Caller checks for everything else stay as they are: `onod` trusts process ancestry from the tab's
 root process, never `REX_BLOCK` or another environment variable.
+
+### A Mac app later, as a client
+
+Axo's trouble was not having an app. It was that the app contained the daemon, installed it and
+updated it. A small app can return after cutover under three rules:
+
+- `onod` works fully without it, and it never contains, installs or updates `onod`.
+- `onod` has one check for "a person asked for this". `sudo` is the first way to pass it. The app's
+  signature is a second, on macOS only.
+- It earns its place by answering approvals, which happen many times a day and for which `sudo` is
+  wrong. Linking happens about once per machine and does not justify an app. Quick Open,
+  notifications and a vacancy alert would live there too.
+
+A signature proves which program asked, not that a person clicked. An agent with computer use might
+click it, so the app must refuse synthetic input or ask for Touch ID.
 
 ### The LaunchAgent
 
@@ -417,6 +454,67 @@ A turn that blocks twice counts as one event.
 Delivery to a session that has ended is never tried, so its error reply is not exercised. The models check these rules, not
 the code; the checklist adds trace tests that connect the two.
 
+## 8. How others draw these lines
+
+Read on 2026-12-22 from each project's documentation, and for Codex from its source.
+
+| | Daemon | Mac app | Who gets a worker's result | How it knows an agent's state |
+|---|---|---|---|---|
+| **OpenClaw** | One Gateway owns sessions, queues, schedules and channels | A client that can also host the Gateway | The session that asked | It runs most agents itself |
+| **Codex** | `app-server`, one process per user; the daemon wrapper is experimental | A client of the same protocol | The client | It is the agent |
+| **Claude Code agent teams** | None; experimental | None needed | The lead session | It is the agent |
+| **Happy** | A per-user daemon that starts sessions and talks to a relay | Phone and web clients | A person | It wraps the agent |
+| **Herdr** | A server that owns the terminals | None needed | Whoever is waiting | Reads the screen; hooks for some agents |
+| **Tailscale** | A system extension in the Mac app; `tailscaled` in the CLI-only build | Recommended; the CLI-only build is for unattended machines | | |
+| **ono** | `onod` reports and types; `ono-worker` decides | Optional client, later | The project's coordinator role | Hooks and exit codes |
+
+**What they agree on.** The daemon is the product and every interface is a client of it. Installing
+as a user LaunchAgent and running without the app are normal.
+
+**OpenClaw has moved the app and daemon boundary more than once.** Its 2026.2.25 documentation says the app "no
+longer bundles" the Gateway and expects a separate CLI install. By 2026.7.1 the app installed that
+CLI itself. The current app bundles the Gateway again, and still attaches to one the user manages.
+We did not find a stated reason. The direction suggests that a separate install was hard on people
+who are not developers. Our users already run Rex and coding agents, so a separate `onod` is right
+for now. If that changes, the app may offer to install `onod`, which would revisit the first rule in
+section 6.
+
+**OpenClaw is one trusted process; we have two.** Its Gateway both runs agents and decides what
+happens next, on one machine. Its documentation says approvals reduce accidents and are not a
+security boundary, which matches section 6, and it refuses by default when nobody can answer. We split
+because the coordinator and its workers can be on different machines and a project must outlive any
+of them. The price is a network between the two halves, which is why receipts, dedup and ordering
+exist here at all.
+
+**Nobody else here addresses results to a role.** In OpenClaw a result goes back to the session that
+asked, survives a restart and is retried. In Claude Code's agent teams the lead is fixed for its
+lifetime and cannot be handed over. The role is what we add, and it has the least prior art, so it is
+the part we modeled.
+
+**Two warnings to act on:**
+
+- **Hooks may have gaps.** Herdr used hooks for Claude and Codex state, then went back to reading the
+  screen in 0.6.7, and for Codex again in 0.9.5. It cites missing events for cancelled permissions and interrupts in other agents.
+  Claude Code has since documented an `Interrupt` hook. Herdr's way has its own cost: its
+  documentation warns that a mistaken idle state can lead automation to type into an approval dialog. If Phase 0 finds a
+  gap that a hook cannot close, bring it back here rather than scraping quietly.
+- **Silence needs an answer.** OpenClaw stops counting a run as active after two hours without an end.
+  We have nothing like it yet. That is the case for the role timer in section 5.
+
+Sources: OpenClaw [Gateway on macOS](https://docs.openclaw.ai/platforms/mac/bundled-gateway)
+([2026.2.25](https://cdn.jsdelivr.net/npm/openclaw@2026.2.25/docs/platforms/mac/bundled-gateway.md),
+[2026.7.1](https://cdn.jsdelivr.net/npm/openclaw@2026.7.1-2/docs/platforms/mac/bundled-gateway.md)),
+[approvals](https://docs.openclaw.ai/tools/exec-approvals),
+[announce](https://docs.openclaw.ai/tools/subagents/announce) and
+[recovery](https://docs.openclaw.ai/tools/subagents/operations);
+[Codex app-server](https://developers.openai.com/codex/app-server) and `codex-rs/app-server-daemon/README.md`
+at `4dff574449`; Claude Code [agent teams](https://code.claude.com/docs/en/agent-teams) and
+[hooks](https://code.claude.com/docs/en/hooks);
+[Happy](https://github.com/slopus/happy/blob/main/docs/cli-architecture.md);
+Herdr [agents](https://herdr.dev/docs/agents/) and
+[changelog](https://github.com/herdrdev/herdr/blob/master/CHANGELOG.md);
+[Tailscale on macOS](https://tailscale.com/kb/1065/macos-variants).
+
 ## Drawbacks
 
 - **Two systems for a while.** Axo and `ono` will both be installed, and `axod` adopts every agent it
@@ -437,11 +535,12 @@ the code; the checklist adds trace tests that connect the two.
 - **Supervise sessions, not the role.** Simpler links, but each succession has to rewrite all of them
   and anything in flight goes to the old id.
 
-## Decisions needed
+## Decisions
 
-1. **Does a normal close in mid-turn signal `failed`?** Recommended: yes, with the reason
-   `tab closed`.
-2. **Is `sudo` acceptable for `ono link`?** Recommended: yes. The alternative is a small signed
-   helper app, which brings back code signing.
-3. **Is the MCP scope right?** Agents that use Axo's timers, computer use, files or terminals keep
-   Axo's MCP server connected as well.
+Decided on 2026-12-22:
+
+1. **A normal close in mid-turn signals `failed`**, with the reason `tab closed`.
+2. **`ono link` uses `sudo` at first**, on macOS and Linux. An optional signed Mac app may become a
+   second way to prove a person asked (section 6).
+3. **Timers, computer use, files and terminals stay out of `ono-mcp` for now.** Section 5 has the
+   rule for adding one. Agents that need them keep Axo's MCP server connected.
