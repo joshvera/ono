@@ -5,8 +5,10 @@ Rex 1.0.1 on macOS. Continues [How each agent reports the end of a turn](2026-12
 answers the open questions in Phase 0 of the
 [checklist](../rfds/RFD0001-implementation-checklist.md).
 
-**Result:** the delivery model's assumptions about ordering held in every run. Seven other findings need a
-change or a decision in RFD 0001; they come first.
+**Result:** the delivery model's assumptions about ordering held in every run, after successful and after failed
+turns. That is evidence, not proof: section 2 says what a counterexample would cost. Seven other findings
+need a change or a decision in RFD 0001; they come first. **Still outstanding: ⌘W in the app**, which needs a
+person.
 
 ## What the RFD should change
 
@@ -17,7 +19,8 @@ change or a decision in RFD 0001; they come first.
 3. **Codex reports `done` while its subagents still run.** Claude Code and `agy` stay `working`. A
    coordinator would hear `completed` for a Codex worker whose subagents are still busy.
 4. **Codex's question never blocks.** The tool returns at once and the turn ends `done`, so a
-   coordinator is told the worker finished when it is waiting for an answer.
+   coordinator is told the worker finished when it is waiting for an answer. How to tell the coordinator is
+   an open supervision decision.
 5. **Claude Code can go `idle` with the prompt back in its composer.** This happens on Esc before any
    output, in 3 of 3 tries. The gate opens, and the next paste is appended to the old text and sent with it
    (2 of 2).
@@ -42,7 +45,7 @@ Hooks recorded their input and returned a unique text each time. Looking for tho
 requests shows what the model really received. Status comes from Rex's events and hook times from the
 hooks, on the same clock.
 
-There were about 130 tabs and 300 prompts. Counts are given where a case was repeated. Other cases ran once or
+There were about 140 tabs and 400 prompts. Counts are given where a case was repeated. Other cases ran once or
 twice, so they show what happens, not how reliably.
 
 ## 1. Status in the remaining cases
@@ -102,17 +105,34 @@ request left before it returned, so no turn could finish before it.
 - In Pi a slow hook leaves the old state showing. While it runs, the tab looks as if nothing was
   submitted, and a second Enter would come too early.
 
-**Does any harness repeat an old `done` or `error` before `working`?** Not seen.
+**Does any harness repeat an old `done` or `error` before `working`?** Not seen, after either state.
 
-- 14 prompts per harness, each sent as soon as the last turn ended: no `done` or `error` between Enter and
-  `working` in any of the 56.
+Each prompt was pasted as soon as the last turn had ended, with Enter 200 ms later:
+
+| State before the prompt | Prompts per harness | `done` or `error` between Enter and `working` |
+|---|---|---|
+| `done` | 19 | 0 in all four |
+| `error` (HTTP 400) | 14 | 0 in all four |
+
 - **`agy` does repeat `done`**, with a new `updated_at`, usually 0.25 to 0.7 seconds after the first. It is
   publishing the title it generated for the conversation. In 42 tries at making the title arrive around the
-  next Enter, none fell between Enter and `working`.
-- Pasting turns `agy` and Codex to `idle` (27 of 28), so a repeat after a paste would most likely say `idle`, not
+  next Enter, none fell between Enter and `working`. All 42 followed a `done`; a title arriving after an `error`
+  was not tried.
+- Pasting turns `agy` and Codex to `idle` (67 of 68), so a repeat after a paste would most likely say `idle`, not
   `done`. This is an inference; no such repeat was caught.
-- The gap from Enter to `working` in `agy` was 30 to 60 ms. A repeat there is not impossible, so
-  the RFD's rule that such a report never proves the turn *live* is still worth keeping.
+- `working` came 30 to 143 ms after Enter in `agy`. A repeat in that time is not ruled out.
+
+**What a repeat would do.** It matters only after a gap:
+
+- **Live**, nothing. Only a `working` newer than `onod`'s read frees a `submitted` tab, so a repeated `done` or `error`
+  is ignored there.
+- **After a gap** in which `onod` or the event stream was down, the RFD also accepts a newer `done` or `error` as proof
+  that the turn was seen. A repeat would then free the tab before its turn had started, and `onod` could paste a
+  second prompt into it.
+
+These runs support that assumption but cannot prove it. The stricter rule is to accept only `working` or
+`blocked` after a gap as well. Its price is that a turn which started and finished during the gap leaves the
+tab `submitted` until a person sends `clear`. The RFD should pick one knowingly.
 
 ## 3. Project context through hooks
 
@@ -138,8 +158,9 @@ the request on later turns and after a resume.
 | `/compact` between turns | 8, then 11 |
 | Automatic, inside a turn | 17, then 20 |
 
-The count never fell in any of the 71 `agy` conversations recorded, subagents included, so `initialNumSteps` cannot mark a compaction. An automatic one runs *after*
-that call's `PreInvocation`, and the model call that follows had none of our text.
+The count never fell in any of the 71 `agy` conversations recorded, subagents included, so `initialNumSteps`
+cannot mark a compaction. An automatic one runs *after* that call's `PreInvocation`, and the model call that
+follows had none of our text.
 
 The transcript at `transcriptPath` gets a step of type `CHECKPOINT` in both cases. A `PreInvocation` hook can
 look for a `CHECKPOINT` newer than the last one it saw and add the assignment again. That should limit the loss to
@@ -179,7 +200,7 @@ Hooks give the id for all four, so they remain the source. For Claude Code, `ono
 
 Numbers are the code in `child_exited`. `block_closed` followed in every case where the program ended, and
 `rex block close` gave only `block_closed`, idle or in a turn. Bold cells are the ones the RFD's
-reason table would call `crashed` although nothing crashed.
+reason table would call `crashed`, although the harness was told to stop and did not fail by itself.
 
 - **Codex quits on the first Ctrl+C when idle**, with 0 (3 of 3). A second one within a quarter of
   a second hits it while it shuts down and changes the result to `signal: interrupt` (5 of 5, one of them
@@ -193,19 +214,33 @@ reason table would call `crashed` although nothing crashed.
 
 The SIGHUP rows sent the signal to the program's process group with the tab still open.
 
-**⌘W in the app: not measured.** It needs a person, because these servers had no app attached. Add a test server to the
+**⌘W in the app: outstanding, not measured.** The checklist item stays open until it is. It needs a person, because these servers had no app attached. Add a test server to the
 app, open an agent in it, press ⌘W during a turn, and read `rex -S SERVER events -s SESSION --json`. If only
 `block_closed` arrives, it matches `rex block close`.
 
 ## Suggested decisions
+
+None of these has been built or modeled.
 
 | Finding | Suggestion |
 |---|---|
 | Prompt left in Claude Code's composer | After an `idle` that follows a delivery with no output, treat the tab as `dirty`. Or clear the composer before every paste, if a key that does so safely is found. |
 | Claude Code's own prompts | Ignore prompt hooks whose text starts with `<task-notification>`, instead of making an attempt `unconfirmed` |
 | Codex subagents | Count `SubagentStart` and `SubagentStop` and tell the coordinator that work is still running |
-| Codex questions | Use the `PreToolUse` hook for `request_user_input_async` to send `blocked { on: question }` |
-| Exits a person caused | Map `signal: interrupt`, `signal: hangup` and exit 129 to `normal`, and let `stranded` say whether a turn was cut off |
+| Codex questions | **Unresolved supervision decision**, see below |
+| Exits by signal | **Unresolved**, see below |
+
+**Codex questions should not become `blocked`.** The tool returns at once and the turn goes on to `done`. On the main
+record, the end of the turn would replace the block, and `completed` would go out anyway. On a record of our
+own, nothing would ever send `unblocked`, so the gate could stay closed for good. If the coordinator
+should know, a separate advisory notice ("asked a question", from the `PreToolUse` hook) that touches neither
+Rex's records nor the gate fits better. Whether to add one is for the RFD to decide.
+
+**A signal shows how a program ended, not why.** `signal: interrupt`, `signal: hangup` and exit 129 can come from a person,
+a closed terminal or another program. Mapping them all to `normal` could hide a failure: in Claude Code a hangup
+during a turn first removes the main record, which ends the turn as `unknown`, so `stranded` may already be
+false when `ended` arrives. Keeping `crashed` errs on the loud side. A better choice would record the signal
+as its own detail and count a turn that ended `unknown` just before the exit as cut off.
 
 ## Not covered
 
