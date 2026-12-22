@@ -1,0 +1,168 @@
+// RFD 0001, "Telling `ono-worker` about holds": a person can lift a hold in `ono-web` only if it is shown, with its id.
+//
+// `hold` is `onod`'s, on disk; 0 means none. `shown` is what `ono-worker` knows. Messages arrive in order, and are lost
+// when the connection breaks. A restart of `onod` breaks it too.
+
+const HOLDS: Int;
+// Without this, only `Busy { held }` tells of it, when there is mail, and that has no id.
+const TELL_WHEN_SET: Bool;
+const TELL_WHEN_LIFTED: Bool;
+const TELL_ON_RECONNECT: Bool;
+const RECONNECT_REPLACES: Bool;
+
+type Id = 0..=HOLDS;
+
+struct Message {
+    id: Id,
+    held: Bool,
+}
+
+struct Tab {
+    last_id: Id,
+    hold: Id,
+    connected: Bool,
+    messages: Seq<Message>,
+    shown: Id,
+}
+
+impl Tab {
+    action init() -> Tab {
+        Tab { last_id: 0, hold: 0, connected: true, messages: [], shown: 0 }
+    }
+
+    fn tell(self, id: Id, held: Bool) -> Tab {
+        if self.connected {
+            Tab {
+                ..self,
+                messages: self.messages.push(Message { id, held }),
+            }
+        } else {
+            self
+        }
+    }
+
+    action turn_is_interrupted(self) -> Tab {
+        require self.last_id < HOLDS && self.messages.len() < 3;
+        let id = self.last_id + 1;
+        let now = Tab {
+            ..self,
+            last_id: id,
+            hold: id,
+        };
+        if TELL_WHEN_SET { now.tell(id, true) } else { now }
+    }
+
+    // By the person's next prompt, by `onod`'s own Ctrl+C, or by a `clear`.
+    action hold_is_lifted(self) -> Tab {
+        require self.hold != 0 && self.messages.len() < 3;
+        let now = Tab {
+            ..self,
+            hold: 0,
+        };
+        if TELL_WHEN_LIFTED { now.tell(self.hold, false) } else { now }
+    }
+
+    action hear(self) -> Tab {
+        require self.connected && self.messages.len() > 0;
+        let m = self.messages.head();
+        let now = Tab {
+            ..self,
+            messages: self.messages.tail(),
+        };
+        if m.held {
+            Tab {
+                ..now,
+                shown: m.id,
+            }
+        } else {
+            if self.shown == m.id {
+                Tab {
+                    ..now,
+                    shown: 0,
+                }
+            } else {
+                now
+            }
+        }
+    }
+
+    action disconnect(self) -> Tab {
+        require self.connected;
+        Self {
+            ..self,
+            connected: false,
+            messages: [],
+        }
+    }
+
+    action reconnect(self) -> Tab {
+        require !self.connected;
+        let now = Tab {
+            ..self,
+            connected: true,
+            shown: if RECONNECT_REPLACES { 0 } else { self.shown },
+        };
+        if TELL_ON_RECONNECT && self.hold != 0 { now.tell(self.hold, true) } else { now }
+    }
+
+    action next(self) -> Tab {
+        any {
+            self.turn_is_interrupted(),
+            self.hold_is_lifted(),
+            self.hear(),
+            self.disconnect(),
+            self.reconnect(),
+        }
+    }
+
+    fn the_hold_is_shown(self) -> Bool {
+        self.connected && self.messages.len() == 0 ==> self.shown == self.hold
+    }
+
+    // Witness.
+    fn no_hold_is_shown_after_another(self) -> Bool {
+        !(self.shown > 1 && self.shown == self.hold)
+    }
+}
+
+model holds {
+    const HOLDS = 4;
+    const TELL_WHEN_SET = true;
+    const TELL_WHEN_LIFTED = true;
+    const TELL_ON_RECONNECT = true;
+    const RECONNECT_REPLACES = true;
+    init = Tab::init;
+    next = Tab::next;
+    invariants = [Tab::the_hold_is_shown];
+    deadlock = false;
+}
+
+model hold_is_told_only_to_mail {
+    ..holds;
+    const TELL_WHEN_SET = false;
+    expect = invariant(Tab::the_hold_is_shown);
+}
+
+model lifting_is_not_told {
+    ..holds;
+    const TELL_WHEN_LIFTED = false;
+    expect = invariant(Tab::the_hold_is_shown);
+}
+
+model reconnect_tells_nothing {
+    ..holds;
+    const TELL_ON_RECONNECT = false;
+    expect = invariant(Tab::the_hold_is_shown);
+}
+
+model reconnect_keeps_old_holds {
+    ..holds;
+    const RECONNECT_REPLACES = false;
+    expect = invariant(Tab::the_hold_is_shown);
+}
+
+model a_second_hold_is_shown {
+    ..holds;
+    invariants = [Tab::no_hold_is_shown_after_another];
+    expect = invariant(Tab::no_hold_is_shown_after_another);
+}
