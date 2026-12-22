@@ -1,7 +1,7 @@
 // Account-local domain interface. MCP owns external schemas and result formatting.
 import type {
-  Assignment, AttemptKey, BusyState, Clear, Delivery, DeliveryResult, EndReason, Event, Harness,
-  HostReport, Lifecycle, Settle, Stop, StopResult, TabHold, Unresolved,
+  Assignment, AttemptKey, BusyState, Clear, ClearState, Delivery, DeliveryResult, EndReason, Event, Harness,
+  HostReport, Lifecycle, Settle, Stop, StopResult, Unresolved,
 } from "./generated/event";
 
 export type * from "./generated/event";
@@ -51,7 +51,11 @@ type Signal = "completed" | "failed" | "blocked";
 type MonitorOptions = { on?: readonly Signal[]; once?: boolean; delivery?: "followUp" | "steer" };
 export type Supervision = MonitorOptions & { id: string; worker: string; target: Target };
 
+export type DeliveryMode = "turn" | "followUp" | "steer" | "interrupt";
+
 export type Mail = {
+  // Resolve omitted mode to followUp before dispatch. Steer queues like followUp.
+  delivery: DeliveryMode;
   message: string;
   target: Target;
   text: string;
@@ -65,6 +69,7 @@ export type Mail = {
 type Pending = { mail: Mail; key: Unresolved; startedAt: number };
 export type Submission = { id: string } & (
   | { status: "queued" | "cancelled" }
+  | { status: "busy"; state: Exclude<BusyState, "unconfirmed"> }
   | { status: "unconfirmed"; key: Unresolved }
   // Until linked, cancellation must never guess from the session's current turn.
   | { status: "delivered"; key: Unresolved; turn: string | null }
@@ -83,8 +88,11 @@ export type State = {
   readonly seenEvents: ReadonlySet<string>;
   readonly submissions: ReadonlyMap<string, Submission>;
   readonly creations: ReadonlyMap<string, string>;
-  // Oldest first. In-flight mail still counts against capacity until a final answer.
-  readonly mailbox: readonly Mail[];
+  // Oldest first except interrupt, which goes ahead of that session's mail.
+  // Queued mail stays counted while in flight until the final answer.
+  // Immediate turns never queue. Busy refuses one without typing. A pasted
+  // but unconfirmed attempt still requires a person's decision.
+  readonly mailbox: readonly (Mail & { delivery: Exclude<DeliveryMode, "turn"> })[];
   readonly inFlight: readonly Pending[];
   readonly unresolved: readonly Pending[];
   // A session can have both a dirty/submitted attempt and a composer hold.
@@ -92,7 +100,7 @@ export type State = {
   // Infer dirty only for a live session with gateOpen false and a still-pending
   // matching settle. Never restore a cleared key. Match each freed ID independently.
   // An ended session drops all outstanding holds.
-  readonly uncleared: readonly Exclude<TabHold, { state: "freed" }>[];
+  readonly uncleared: readonly Exclude<ClearState, { state: "freed" }>[];
   // Sent and uncertain prohibit another Esc for this ID. Lost retires the ID
   // without redirecting the request to the new active turn.
   readonly stops: readonly { stop: Stop; requestedAt: number; result: StopResult | null }[];
@@ -111,7 +119,7 @@ export type ContractError =
   | { code: "sequence_gap"; session: string; expected: number }
   | { code: "stale_attempt"; key: AttemptKey }
   | { code: "stale_clear"; key: Clear }
-  | { code: "busy"; state: BusyState }
+  | { code: "busy"; state: Exclude<BusyState, "unconfirmed"> }
   | { code: "invalid_argument"; field: string; reason: string }
   | { code: "unsupported" | "unavailable"; reason: string };
 
@@ -163,7 +171,7 @@ export type Commands = {
   agents_update: Operation<Agent & AgentFields, Session>;
   agents_configure: Operation<Agent & { modelId?: string; provider?: string; thinkingLevel?: string }, Session>;
   agents_prompt: Operation<Agent & {
-    requestId: string; text: string; delivery?: "turn" | "followUp" | "steer" | "interrupt";
+    requestId: string; text: string; delivery?: DeliveryMode;
   }, Submission>;
   agents_cancel: Operation<Agent & { submissionId?: string }, CancelResult>;
   agents_delete: Operation<Agent & { mode: "archive" | "erase"; projectId?: string }, void>;

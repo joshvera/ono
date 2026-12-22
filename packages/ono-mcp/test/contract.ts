@@ -1,5 +1,5 @@
 // Compile against the public workspace export, including command-specific results.
-import type { Effect, Input, Otp, Placement, Session, State } from "ono-otp/contract";
+import type { ContractError, Effect, Input, Otp, Placement, Session, State, Submission } from "ono-otp/contract";
 
 export async function create(otp: Otp, placement: Placement): Promise<Session | null> {
   const project = await otp.query("projects_get", { name: "Ono" });
@@ -56,3 +56,19 @@ export const clearWorking: Effect = { type: "clear", clear: stop.stop };
 export const stopHold: Effect = { type: "stop", stop: held.key };
 // @ts-expect-error The old reply did not distinguish an unconfirmed key.
 export const requested: Input = { type: "stop_result", stop: stop.stop, result: "requested" };
+
+const immediate = {
+  message: "m", target: { session: "s" }, text: "now", createdAt: 1,
+  source: { type: "prompt", requestId: "r" }, delivery: "turn",
+} satisfies State["inFlight"][number]["mail"];
+// @ts-expect-error A turn may be in flight but cannot wait for ready.
+export const queuedTurn: State["mailbox"][number] = immediate;
+export const priority: State["mailbox"][number] = { ...immediate, delivery: "interrupt" };
+
+export const busy: ContractError = { code: "busy", state: "held" };
+export const refusedTurn: Submission = { id: "r", status: "busy", state: busy.state };
+export const linked: Input = {
+  type: "turn_linked", key: { ...stuck.key, message: "m" }, turn: "working-1",
+};
+// @ts-expect-error An unconfirmed paste requires an attempt key and a decision.
+export const refusedPaste: Submission = { id: "r", status: "busy", state: "unconfirmed" };

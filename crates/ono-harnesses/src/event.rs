@@ -246,10 +246,11 @@ pub enum HostReport {
         stop: Stop,
         result: StopResult,
     },
-    // Report current holds on reconnect. Freed names the key released naturally.
+    // Report changes even without waiting mail. Replay on reconnect, including
+    // Freed for a key lifted while disconnected.
     TabHold {
         #[serde(flatten)]
-        hold: TabHold,
+        change: ClearState,
     },
     HostResult {
         request: String,
@@ -260,7 +261,7 @@ pub enum HostReport {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "state", rename_all = "snake_case")]
-pub enum TabHold {
+pub enum ClearState {
     Dirty { key: AttemptKey },
     Submitted { key: AttemptKey },
     Held { key: HoldKey },

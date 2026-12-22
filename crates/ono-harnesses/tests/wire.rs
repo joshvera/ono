@@ -115,14 +115,14 @@ fn host_acknowledgements_keep_attempt_and_gate_after_mail_leaves() {
     ] {
         assert!(round_trip(report).contains(r#""gateOpen":"#));
     }
-    for hold in [
-        TabHold::Submitted { key: tab.clone() },
-        TabHold::Dirty { key: tab.clone() },
-        TabHold::Freed {
+    for change in [
+        ClearState::Submitted { key: tab.clone() },
+        ClearState::Dirty { key: tab.clone() },
+        ClearState::Freed {
             key: Clear::Attempt(tab),
         },
     ] {
-        round_trip(HostReport::TabHold { hold });
+        round_trip(HostReport::TabHold { change });
     }
     assert!(
         serde_json::from_str::<HostReport>(
@@ -164,7 +164,7 @@ fn held_composer_uses_the_ending_independently_of_delivery() {
         hold: "ended-1".into(),
     };
     round_trip(HostReport::TabHold {
-        hold: TabHold::Held { key: key.clone() },
+        change: ClearState::Held { key: key.clone() },
     });
     round_trip(HostReport::Cleared {
         key: Clear::Hold(key.clone()),
@@ -259,4 +259,24 @@ fn stop_results_distinguish_key_evidence_from_turn_outcome() {
             result,
         });
     }
+}
+
+#[test]
+fn linked_turn_requires_the_delivery_attempt() {
+    let key = Unresolved {
+        message: "m".into(),
+        session: "s".into(),
+        attempt: "a".into(),
+    };
+    let wire = round_trip(HostReport::TurnLinked {
+        key,
+        turn: "working-1".into(),
+    });
+    assert!(wire.contains(r#""type":"turn_linked""#));
+    assert!(
+        serde_json::from_str::<HostReport>(
+            r#"{"type":"turn_linked","key":{"message":"m","session":"s"},"turn":"working-1"}"#
+        )
+        .is_err()
+    );
 }

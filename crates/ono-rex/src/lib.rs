@@ -86,11 +86,21 @@ pub trait MuxDriver {
     fn focus(&self, tab: &TabId) -> Result<(), Self::Error>;
     fn paste(&self, tab: &TabId, text: &str) -> Result<(), Self::Error>;
     fn enter(&self, tab: &TabId) -> Result<(), Self::Error>;
+    /// Ok confirms the Esc key only. On error it may have been sent.
+    /// Never repeat the key for this turn ID, even after a lost reply.
+    fn escape(&self, tab: &TabId) -> Result<(), Self::Error>;
+    /// Ok confirms Ctrl+C. On error it may have been sent. Retain the hold
+    /// and never retry since a second Ctrl+C can quit the harness.
+    fn ctrl_c(&self, tab: &TabId) -> Result<(), Self::Error>;
+
     /// Subscribe before reconciling. Preserve report and exit order across the stream.
     fn events(&self) -> Result<Self::Events, Self::Error>;
 
-    /// Read all current records directly from Rex before paste, each Enter and on
-    /// hook confirmation. A missing reply is an error, never cached or empty data.
+    /// Read all current records directly from Rex before paste, each Enter,
+    /// Esc, Ctrl+C and on hook confirmation. A missing reply is an error,
+    /// never cached or empty data.
+    /// Before typing, process reports through each read timestamp or newer.
+    /// If a stored record is missing from the read, resolve its removal first.
     /// On error, withhold input. For confirmation, keep the tab submitted and retry.
     fn program_status_records(&self, tab: &TabId) -> Result<Records, Self::Error>;
     fn reconcile(&self) -> Result<Snapshot, Self::Error>;

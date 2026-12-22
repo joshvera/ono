@@ -21,5 +21,5 @@ export type Assignment = { role: Role, projectId: string | null, projectName: st
 export type Role = "coordinator" | "worker";
 export type Harness = "claude" | "codex" | "agy" | "pi";
 export type HostReport = { "type": "settled", key: Unresolved, gateOpen: boolean, } | { "type": "cleared", key: Clear, gateOpen: boolean, } | { "type": "confirmed", key: Unresolved, gateOpen: boolean, } | { "type": "turn_linked", key: Unresolved, turn: string, } | { "type": "stop_result", stop: Stop, result: StopResult, } | { "type": "tab_hold", } & ({ "state": "dirty", key: AttemptKey, } | { "state": "submitted", key: AttemptKey, } | { "state": "held", key: HoldKey, } | { "state": "freed", key: Clear, }) | { "type": "host_result", request: string, session: string, result: HostResult, };
-export type TabHold = { "state": "dirty", key: AttemptKey, } | { "state": "submitted", key: AttemptKey, } | { "state": "held", key: HoldKey, } | { "state": "freed", key: Clear, };
+export type ClearState = { "state": "dirty", key: AttemptKey, } | { "state": "submitted", key: AttemptKey, } | { "state": "held", key: HoldKey, } | { "state": "freed", key: Clear, };
 export type HostResult = { "type": "ok" } | { "type": "failed", reason: string, };

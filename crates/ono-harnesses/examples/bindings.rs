@@ -27,7 +27,7 @@ fn main() {
         Role::decl(&cfg),
         Harness::decl(&cfg),
         HostReport::decl(&cfg),
-        TabHold::decl(&cfg),
+        ClearState::decl(&cfg),
         HostResult::decl(&cfg),
     ] {
         println!("export {declaration}");
