@@ -4,8 +4,8 @@
 // `onod` has on disk. `mail` is what `ono-worker` has. Each negative control flips one rule (a
 // `const`) and names the invariant it must break.
 //
-// Hooks here carry the marker, as in Claude Code, Codex and Pi. `agy`, whose hooks do not, is not
-// modeled, and neither is time: a deadline may pass at any moment, which allows more than the
+// Hooks here carry the marker, as in all four agents. An interrupted prompt that comes back is in
+// `composer.spock`. Time is not modeled: a deadline may pass at any moment, which allows more than the
 // real one does. A gap in Rex's event stream behaves like a stopped `onod`. A question that comes up
 // during a turn is not modeled either, only one that comes up while the agent rests.
 //

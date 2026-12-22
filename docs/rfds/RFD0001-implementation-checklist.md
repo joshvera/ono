@@ -52,7 +52,9 @@ One short lane, before anything runs in parallel. Everyone else builds against i
 - [ ] `ono-harnesses::event`: the lifecycle events; `Delivery { message, session, attempt, text }`, with
   the same `attempt` on a retry without a final answer, and a new one after `resend` or `release`; `DeliveryResult`;
   `Unresolved { message, session, attempt }`; `Settle { message, session, attempt, read | resend | release }`;
-  `Clear { session, attempt }`; and `Assignment { role, projectId, projectName, instructions, revision }`.
+  `Clear { session, attempt?, hold? }`, at least one of them; `Busy { held }`; `turn`, `subagents` (a number or
+  `unknown`) and `asked` on `turn_ended`; `subagents_ended { turn, finished | unknown }`; `evidence` on `ended`;
+  `Stop { session, turn }` and `StopResult`: `sent`, `uncertain`, `already_over`, `lost`, `blocked` or `unavailable`; and `Assignment { role, projectId, projectName, instructions, revision }`.
   `ts-rs` output committed.
 - [ ] `packages/ono-otp/src/contract.ts`: `State`, `Input`, `Effect` and the typed errors, plus the
   query and command interface `ono-mcp` calls. P1-otp implements it and P1-mcp builds against it.
@@ -70,23 +72,27 @@ One short lane, before anything runs in parallel. Everyone else builds against i
   on an API error, and has a permission denied or cancelled. Any ending with no event would leave the
   session busy forever. [Done](../research/2026-12-22-turn-endings.md): Codex and `agy` have gaps.
 - [x] Decide where agent state comes from: Rex's program status events (RFD, "Decisions").
-- [ ] Record what each harness reports for cases not measured yet: a resumed session, a background
+- [x] Record what each harness reports for cases not measured yet: a resumed session, a background
   subagent still running after `done`, compaction, a question that is not a permission, and `agy` on an
-  API error.
+  API error. [Done](https://github.com/joshvera/ono/blob/bfb6de623a2a339f0cbe006e2c5891194c0870dc/docs/research/2026-12-22-phase0-harness-probes.md).
 - [x] Find out which process runs Codex's hooks. With its shared daemon they do not descend from the tab;
   with `--no-daemon` they do. Status events are right in both.
-- [ ] Record whether each harness waits for its prompt hook before it can end the turn. The delivery model
-  allows for one that does not, but such a tab would need a person's `clear`.
-- [ ] Check that no harness repeats an old `done` or `error` between taking a prompt and reporting `working`. If one
-  does, only `working` or a person may free the tab.
-- [ ] Confirm that each harness passes hook text to the model, at the start and with a prompt, and that
-  the text stays in the conversation on later turns. (Codex: text from `UserPromptSubmit` reached the
-  model, with and without its daemon; the rest is open.) Find out what `agy` fires after compaction, and whether
-  a smaller `initialNumSteps` reliably marks it.
-- [ ] Check whether Rex's `program_resume_records` gives the conversation id for all four harnesses. If
-  so, hooks are still needed for approvals, project context and prompt confirmation.
-- [ ] Record what Rex reports for ⌘W in the app, and for each real harness quitting normally, being
-  interrupted twice, and being hung up on. Update the reason table if any of them surprises us.
+- [x] Record whether each harness waits for its prompt hook before it can end the turn. All four do.
+- [x] Find a key that empties Claude Code's composer. One Ctrl+C does, also with several lines, and an empty composer
+  ignores it. Up brings the text back. Ctrl+U removes one line; Esc twice opens a menu.
+- [ ] For each harness, record what one Esc does with a background subagent and just after the turn ended.
+- [x] Find out which harness puts an interrupted prompt back in its composer. Only Claude Code.
+- [x] Check that no harness repeats an old `done` or `error` between taking a prompt and reporting `working`. If one
+  does, only `working` or a person may free the tab. None did in 132 tries.
+- [x] Confirm that each harness passes hook text to the model, at the start and with a prompt, and that
+  the text stays in the conversation on later turns. All four do. `agy` fires nothing after
+  compaction, but its transcript gets a `CHECKPOINT`; `initialNumSteps` never falls.
+- [x] Check whether Rex's `program_resume_records` gives the conversation id for all four harnesses. If
+  so, hooks are still needed for approvals, project context and prompt confirmation. Only for Codex and Pi, so
+  the id comes from hooks.
+- [x] Record what Rex reports for each real harness quitting normally, being
+  interrupted twice, and being hung up on. The reason table has three new cases.
+- [ ] Record what Rex reports for ⌘W in the app. This needs a person.
 
 **Done when** the bindings compile on both sides, the Rex and hook questions have recorded answers, and
 the delivery model holds, with a control that fails for each rule it checks.
@@ -99,7 +105,7 @@ The lanes share only the Phase 0 contracts. A lane that needs one changed stops 
 |---|---|---|---|
 | **P1-rex** | `crates/ono-rex` | The Rex driver: open, split, close, focus, paste, Enter, event stream, program status records, exit reasons, reconcile snapshot | Against a real second Rex server: every row of the reason table, every status and record id in order with the exit, the current status after a reconnect, and a paste that arrives intact |
 | **P1-harness** | `crates/ono-harnesses` | Four adapters: launch, resume, approval hooks, project context in each harness's own format, conversation id, transcript path; the hook installer; the status table from RFD section 2 as a pure function | Recorded hook payloads parse for all four; each real CLI runs a launch prompt, started by hand in a tab; status sequences recorded from all four give the expected events, including repeats, a startup question answered before any turn, a blocked record that is cleared, and another record's `done` during a turn |
-| **P1-log** | `crates/onod/src/log`, `crates/onod/src/delivery` | The durable event log with `onod` as its only writer, acknowledgement, the last state per session (RFD section 2) and its comparison with Rex's on start, receipts per message, session and attempt, boot id; the per-tab delivery states as a state machine whose tab and clock are passed in | Killing `onod` at any point loses no completed append and yields no torn event; every row of the start table in RFD section 2 has a test; a drive model for the delivery code (below) |
+| **P1-log** | `crates/onod/src/log`, `crates/onod/src/delivery` | The durable event log with `onod` as its only writer, acknowledgement, the last state per session (RFD section 2) and its comparison with Rex's on start, receipts per message, session and attempt, boot id; the per-tab delivery states as a state machine whose tab and clock are passed in | Killing `onod` at any point loses no completed append and yields no torn event; every row of the start table in RFD section 2 has a test; drive models for the delivery and stop code (below) |
 | **P1-otp** | `packages/ono-otp` | The state machine as a pure function | Drive models (below) for the rules of `specs/ono-otp.spock` and `specs/placement.spock` and the worker's steps of `specs/delivery.spock`. The models coalesce blocks by worker, so replacing them by record is tested apart from that |
 | **P1-mcp** | `packages/ono-mcp` | Tool schemas, argument checks, result and error mapping, over an in-memory `ono-otp` interface | Results match recorded Axo results for the tools in scope, apart from the additions in RFD section 5 |
 
@@ -163,7 +169,7 @@ it runs long, ship Claude Code and Codex and let the other two follow.
   - [ ] Drop the event stream after the first Enter and let the agent reach a permission dialog. No
     second Enter is pressed.
   - [ ] Swallow the first Enter, then clear the text and submit something else by hand. The delivery
-    becomes unconfirmed, not `Delivered` (not for `agy`, where this is a known limit).
+    becomes unconfirmed, not `Delivered`.
   - [ ] Send two deliveries to one tab at once. One answers `Busy`.
   - [ ] Let the prompt hook arrive before `working`, with a second delivery queued. The second waits
     until that turn has started and ended. The same with `working` before the hook.
@@ -185,6 +191,38 @@ it runs long, ship Claude Code and Codex and let the other two follow.
   - [ ] Let a subagent finish, and let an agent run `claude -p`, during a turn. Their hooks confirm nothing,
     end nothing and add no context.
   - [ ] Open a tab whose root process is `login`. Its hooks are accepted. A refused hook is in the log.
+  - [ ] Hold back the return of Rex's Enter call until the hook has confirmed and the whole turn has ended. The
+    tab ends up `free`, not working. Let the call fail although the key arrived: the prompt is sent once.
+  - [ ] Send a prompt whose turn ends at once. The tab is `free` afterwards, for every harness that waits for
+    its hook. With Rex not answering, the hook is still answered within a second.
+  - [ ] Stop a turn while it replies and while a tool runs. Each answers `sent`, and `turn_ended` follows.
+    Repeat the request, also after restarting `onod`: no second Esc. Kill `onod` after the stop is written down, before and
+    after the key, and lose the key's reply: each answers `uncertain`. With Rex not answering the read, it
+    answers `unavailable`, and a later request may press Esc.
+  - [ ] Delay a stop until the next turn runs, with that turn's events held back. It answers `already_over`
+    and the new turn goes on. Stop at a permission dialog: `blocked`, and the dialog is still open.
+  - [ ] Stop a silent Claude Code turn with a prompt of several lines, then deliver another. The model receives only
+    the second. Kill `onod` between the Esc and the Ctrl+C, once with the turn already over
+    and once still running afterwards: the tab ends up with a hold and nothing more is pressed. The same after an `uncertain` stop.
+  - [ ] Press Esc by hand in a silent Claude Code turn, with a delivery waiting. It answers `Busy { held }`, the text
+    stays, and a background subagent that finishes changes neither. The person's next prompt frees the tab. Repeat with
+    `clear`, and with `onod` down during the Esc. `/clear` holds nothing.
+  - [ ] Hold back Rex's events while a person sends a prompt and presses Esc before any output, then deliver. Nothing is
+    pasted, and the tab has a hold once the events arrive. The same if they arrive after `typing` was written and before the
+    catch-up limit. With the events never arriving, it answers `Busy`.
+  - [ ] Hold a tab and clear it, but delay the clear. Stop `onod` for a whole turn the person interrupts, start it, then let the
+    old clear arrive. The new hold stays. The same with the tab `dirty` from an earlier attempt.
+  - [ ] Stop `onod` during a turn, let that turn go on and report `working` again, and in a second run let another turn start.
+    A stop for the old id answers `lost` and presses nothing. One for the new id presses Esc.
+  - [ ] Press Esc while the prompt hook of a person's prompt still runs in a tab with a hold. The hold stays.
+  - [ ] Let a background subagent finish in Claude Code between a paste and its confirmation. Its own prompt does
+    not count as a person's.
+  - [ ] End a Codex turn with a subagent running, and one with a question. `turn_ended` says so, and
+    `subagents_ended { finished }` follows and names that turn, also with a later turn running. Restart `onod`, or close the
+    tab, while the subagent runs: `unknown`, once, and before `ended`.
+  - [ ] Quit Codex with Ctrl+C twice, and hang up on each harness. None is `crashed`, and one with a turn open signals
+    `failed`.
+  - [ ] Let the agent ignore Esc. The turn shows as not stopped, and an `interrupt` prompt is not typed.
   - [ ] Settle an unconfirmed attempt, then clear it: the next delivery starts at once. Clear before
     settling: nothing changes, and `ono-web` can clear again once `onod` has acknowledged `dirty`.
   - [ ] Repeat an old `done` or `error` with a new time after the prompt was taken and before `working`,
@@ -216,8 +254,8 @@ it runs long, ship Claude Code and Codex and let the other two follow.
     added again after a new revision, after compaction and after clearing; caught up after `onod` was
     down for a prompt; added after `onod` was down during a clear or compaction, with the revision
     unchanged; on resume, and after demotion, the new role; carried in every delivered prompt, also
-    when a clear or compaction hook was missed with `onod` up. For `agy`, nothing is expected after a
-    compaction inside a turn.
+    when a clear or compaction hook was missed with `onod` up. For `agy`, a compaction inside a turn may cost
+    one model call, and the next one has the assignment again. Esc during the prompt hook: the next prompt has it.
   - [ ] Close, crash and `kill -9` a tab. Each reports its reason.
   - [ ] Reboot the machine once, by hand, with a turn open.
 
@@ -247,6 +285,9 @@ it runs long, ship Claude Code and Codex and let the other two follow.
     for the old attempt changes nothing. A message already taken is not sent again.
   - [ ] Deliver one more message than the mailbox can hold, one at a time, to an idle coordinator. All are
     accepted.
+  - [ ] `interrupt` with other mail waiting: the turn ends, then the interrupting prompt comes first. Cancel a
+    waiting submission, a delivered one whose turn is over, and an unconfirmed one: only the first is
+    removed, and no other turn is stopped.
   - [ ] Take the host offline, prompt it, bring it back.
 
 ## Phase 4: viewers
