@@ -96,6 +96,8 @@ export type State = {
   // Queued mail stays counted while in flight until the final answer.
   // Immediate turns never queue. Busy refuses one without typing. A pasted
   // but unconfirmed attempt still requires a person's decision.
+  // Resend of an unconfirmed turn queues a fresh followUp for the same
+  // session so it waits for the tab to clear.
   readonly mailbox: readonly (Mail & { delivery: Exclude<DeliveryMode, "turn"> })[];
   readonly inFlight: readonly Pending[];
   readonly unresolved: readonly Pending[];

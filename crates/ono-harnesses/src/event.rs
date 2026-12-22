@@ -240,8 +240,9 @@ pub enum HostReport {
         gate_open: bool,
     },
     // A delivered submission can be cancelled only by its own working ID.
-    // Report as soon as the link is known and replay on reconnect even
-    // after receipt deletion. Never infer a link across a gap.
+    // Report as soon as the link is known and replay on every reconnect,
+    // even after receipt deletion. The worker stores it by attempt and
+    // accepts duplicate reports. Never infer a link across a gap.
     TurnLinked {
         key: Unresolved,
         turn: String,
@@ -279,6 +280,8 @@ pub enum ActiveHold {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ClearState {
+    // Live stream only. Discard on disconnect because the next TabHolds
+    // snapshot replaces all entries for this host, including lifted ones.
     Freed {
         key: Clear,
     },
