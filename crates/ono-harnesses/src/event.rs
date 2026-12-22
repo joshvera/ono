@@ -16,10 +16,50 @@ pub enum Lifecycle {
     Ready,
     Working,
     // None identifies the main record. Other IDs and kinds come from the program.
-    Blocked { on: String, record: Option<String> },
-    Unblocked { record: Option<String> },
-    TurnEnded { outcome: Outcome },
-    Ended { reason: EndReason, stranded: bool },
+    Blocked {
+        on: String,
+        record: Option<String>,
+    },
+    Unblocked {
+        record: Option<String>,
+    },
+    TurnEnded {
+        turn: String,
+        outcome: Outcome,
+        subagents: Subagents,
+        asked: bool,
+    },
+    SubagentsEnded {
+        turn: String,
+        outcome: SubagentOutcome,
+    },
+    Ended {
+        reason: EndReason,
+        stranded: bool,
+        evidence: Option<ExitEvidence>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum Subagents {
+    Unknown,
+    #[serde(untagged)]
+    Count(u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentOutcome {
+    Finished,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ExitEvidence {
+    ExitCode(i32),
+    Signal(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -68,6 +108,7 @@ pub enum BusyState {
     Typing,
     Submitted,
     Dirty,
+    Held,
     // Final for this attempt only. A different attempt waiting on this tab is blocked.
     Unconfirmed,
 }
@@ -97,9 +138,35 @@ pub enum SettleAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct Clear {
+#[serde(deny_unknown_fields)]
+pub struct AttemptKey {
     pub session: String,
     pub attempt: String,
+}
+
+/// The turn is the event ID of the Working that opened it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct Stop {
+    pub session: String,
+    pub turn: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum StopResult {
+    Requested,
+    AlreadyOver,
+    Blocked,
+    Unavailable,
+}
+
+/// Dirty and submitted use an attempt. Held uses the interrupted turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(untagged)]
+pub enum Clear {
+    Attempt(#[ts(type = "AttemptKey & { turn?: never }")] AttemptKey),
+    Turn(#[ts(type = "Stop & { attempt?: never }")] Stop),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -147,11 +214,19 @@ pub enum HostReport {
         #[serde(rename = "gateOpen")]
         gate_open: bool,
     },
-    // Report a dirty tab or a submission stuck for a minute, including on
-    // reconnect. Report Freed for the same key if a turn frees it naturally.
+    // A delivered submission can be cancelled only by its own working ID.
+    TurnLinked {
+        key: Unresolved,
+        turn: String,
+    },
+    StopResult {
+        stop: Stop,
+        result: StopResult,
+    },
+    // Report current holds on reconnect. Freed names the key released naturally.
     TabHold {
-        key: Clear,
-        state: HoldState,
+        #[serde(flatten)]
+        hold: TabHold,
     },
     HostResult {
         request: String,
@@ -160,12 +235,13 @@ pub enum HostReport {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum HoldState {
-    Dirty,
-    Submitted,
-    Freed,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum TabHold {
+    Dirty { key: AttemptKey },
+    Submitted { key: AttemptKey },
+    Held { key: Stop },
+    Freed { key: Clear },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

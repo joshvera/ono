@@ -19,11 +19,15 @@ fn lifecycle_preserves_record_and_exit_evidence() {
         },
         Lifecycle::Unblocked { record: None },
         Lifecycle::TurnEnded {
+            turn: "t".into(),
             outcome: Outcome::Unknown,
+            subagents: Subagents::Unknown,
+            asked: false,
         },
         Lifecycle::Ended {
             reason: EndReason::HostRebooted,
             stranded: true,
+            evidence: None,
         },
     ] {
         let reboot = matches!(event, Lifecycle::Ended { .. });
@@ -72,10 +76,10 @@ fn delayed_controls_must_identify_the_attempt() {
         attempt: "a".into(),
         action: SettleAction::Release,
     };
-    round_trip(Clear {
+    round_trip(Clear::Attempt(AttemptKey {
         session: settle.session.clone(),
         attempt: settle.attempt.clone(),
-    });
+    }));
     round_trip(settle);
     assert!(serde_json::from_str::<Clear>(r#"{"session":"s"}"#).is_err());
     assert!(
@@ -91,7 +95,7 @@ fn host_acknowledgements_keep_attempt_and_gate_after_mail_leaves() {
         session: "s".into(),
         attempt: "a".into(),
     };
-    let tab = Clear {
+    let tab = AttemptKey {
         session: key.session.clone(),
         attempt: key.attempt.clone(),
     };
@@ -105,17 +109,20 @@ fn host_acknowledgements_keep_attempt_and_gate_after_mail_leaves() {
             gate_open: false,
         },
         HostReport::Cleared {
-            key: tab.clone(),
+            key: Clear::Attempt(tab.clone()),
             gate_open: true,
         },
     ] {
         assert!(round_trip(report).contains(r#""gateOpen":"#));
     }
-    for state in [HoldState::Submitted, HoldState::Dirty, HoldState::Freed] {
-        round_trip(HostReport::TabHold {
-            key: tab.clone(),
-            state,
-        });
+    for hold in [
+        TabHold::Submitted { key: tab.clone() },
+        TabHold::Dirty { key: tab.clone() },
+        TabHold::Freed {
+            key: Clear::Attempt(tab),
+        },
+    ] {
+        round_trip(HostReport::TabHold { hold });
     }
     assert!(
         serde_json::from_str::<HostReport>(
@@ -140,4 +147,79 @@ fn failed_open_names_the_new_session_and_request() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn clear_rejects_ambiguous_attempt_and_turn() {
+    assert!(
+        serde_json::from_str::<Clear>(r#"{"session":"s","attempt":"a","turn":"t"}"#).is_err(),
+        "a clear must never name both an attempt and a turn"
+    );
+}
+
+#[test]
+fn held_composer_and_stop_name_the_turn() {
+    let stop = Stop {
+        session: "s".into(),
+        turn: "working-1".into(),
+    };
+    assert_eq!(
+        round_trip(Clear::Turn(stop.clone())),
+        round_trip(stop.clone())
+    );
+    round_trip(HostReport::TabHold {
+        hold: TabHold::Held { key: stop.clone() },
+    });
+    round_trip(HostReport::Cleared {
+        key: Clear::Turn(stop.clone()),
+        gate_open: true,
+    });
+    assert_eq!(round_trip(BusyState::Held), r#""held""#);
+    for result in [
+        StopResult::Requested,
+        StopResult::AlreadyOver,
+        StopResult::Blocked,
+        StopResult::Unavailable,
+    ] {
+        round_trip(HostReport::StopResult {
+            stop: stop.clone(),
+            result,
+        });
+    }
+    assert!(
+        serde_json::from_str::<HostReport>(
+            r#"{"type":"tab_hold","state":"held","key":{"session":"s","attempt":"a"}}"#
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn unknown_subagents_are_distinct_from_zero_and_finished() {
+    assert_eq!(round_trip(Subagents::Count(0)), "0");
+    assert_eq!(round_trip(Subagents::Unknown), r#""unknown""#);
+    let turn = "working-1".to_owned();
+    round_trip(Lifecycle::TurnEnded {
+        turn: turn.clone(),
+        outcome: Outcome::Completed,
+        subagents: Subagents::Count(2),
+        asked: true,
+    });
+    for outcome in [SubagentOutcome::Finished, SubagentOutcome::Unknown] {
+        let wire = round_trip(Lifecycle::SubagentsEnded {
+            turn: turn.clone(),
+            outcome,
+        });
+        assert!(wire.contains(r#""type":"subagents_ended""#));
+    }
+    for evidence in [
+        ExitEvidence::ExitCode(129),
+        ExitEvidence::Signal("hangup".into()),
+    ] {
+        round_trip(Lifecycle::Ended {
+            reason: EndReason::Normal,
+            stranded: true,
+            evidence: Some(evidence),
+        });
+    }
 }

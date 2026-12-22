@@ -12,7 +12,7 @@ export async function create(otp: Otp, placement: Placement): Promise<Session | 
 
 // @ts-expect-error A split and a group are mutually exclusive.
 export const ambiguous: Placement = { group: "one", splitWith: "s" };
-// @ts-expect-error A delayed clear must identify its attempt.
+// @ts-expect-error A delayed clear must identify its target.
 export const stale: Input = { type: "clear", clear: { session: "s" } };
 
 export const wake: Effect = {
@@ -26,8 +26,7 @@ export const refused: Input = {
 };
 
 export function offerClear(hold: State["uncleared"][number]): Input {
-  const { session, attempt } = hold;
-  return { type: "clear", clear: { session, attempt } };
+  return { type: "clear", clear: hold.key };
 }
 
 export const stuck: Input = {
@@ -38,3 +37,12 @@ export const stuck: Input = {
 export const missingSession: Effect = { ...wake, session: undefined };
 // @ts-expect-error An acknowledgement without the gate cannot resume delivery.
 export const missingGate: Input = { type: "cleared", key: stuck.key };
+
+export const stop: Effect = { type: "stop", stop: { session: "s", turn: "working-1" } };
+export const blocked: Input = { type: "stop_result", stop: stop.stop, result: "blocked" };
+export const held: Input = { type: "tab_hold", key: stop.stop, state: "held" };
+export const clearTurn: Effect = { type: "clear", clear: held.key };
+// @ts-expect-error An attempt cannot identify a turn to stop.
+export const stopAttempt: Effect = { type: "stop", stop: stuck.key };
+// @ts-expect-error An attempt and a turn cannot be mixed in one clear.
+export const mixed: Input = { type: "clear", clear: { session: "s", attempt: "a", turn: "t" } };

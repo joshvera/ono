@@ -1,7 +1,7 @@
 // Account-local domain interface. MCP owns external schemas and result formatting.
 import type {
-  Assignment, Clear, Delivery, DeliveryResult, EndReason, Event, Harness,
-  HoldState, HostReport, Lifecycle, Settle, Unresolved,
+  Assignment, AttemptKey, BusyState, Clear, Delivery, DeliveryResult, EndReason, Event, Harness,
+  HostReport, Lifecycle, Settle, Stop, StopResult, TabHold, Unresolved,
 } from "./generated/event";
 
 export type * from "./generated/event";
@@ -36,7 +36,10 @@ export type Session = {
   placement: Placement | null;
   sequence: number;
   ready: boolean;
-  working: boolean;
+  // ID of the opening working event. A stop reply never closes a turn.
+  activeTurn: string | null;
+  // A later turn may start before the earlier turn's subagents end.
+  awaitingSubagents: ReadonlyMap<string, number>;
   // null is the main record. Retain the event ID to reject superseded releases.
   blocks: ReadonlyMap<string | null, { on: string; eventId: string }>;
   ended: Extract<Lifecycle, { type: "ended" }> | null;
@@ -60,7 +63,16 @@ export type Mail = {
 };
 
 type Pending = { mail: Mail; key: Unresolved; startedAt: number };
-export type Submission = { id: string; status: "queued" | "delivered" | "unconfirmed" | "cancelled" };
+export type Submission = { id: string } & (
+  | { status: "queued" | "cancelled" }
+  | { status: "unconfirmed"; key: Unresolved }
+  // Until linked, cancellation must never guess from the session's current turn.
+  | { status: "delivered"; key: Unresolved; turn: string | null }
+);
+
+export type CancelResult =
+  | { status: "cancelled" | "unconfirmed" }
+  | { status: "stop"; stop: Stop; result: StopResult };
 
 export type State = {
   readonly revision: number;
@@ -76,9 +88,10 @@ export type State = {
   readonly inFlight: readonly Pending[];
   readonly unresolved: readonly Pending[];
   // Independent of mail and acknowledgement lifetimes. Settled records dirty,
-  // tab_hold reports dirty/stuck on reconnect. Clear only the matching attempt
-  // on cleared/freed, or drop the session's hold on ended.
-  readonly uncleared: readonly (Clear & { state: Exclude<HoldState, "freed"> })[];
+  // tab_hold reports dirty/stuck/held on reconnect. Remove only matching keys
+  // on cleared/freed, or drop all of the session's holds on ended.
+  readonly uncleared: readonly Exclude<TabHold, { state: "freed" }>[];
+  readonly stops: readonly { stop: Stop; requestedAt: number; result: StopResult | null }[];
   readonly pendingHostCommands: ReadonlyMap<string, HostCommand>;
   readonly pendingSettles: readonly Settle[];
   readonly pendingClears: readonly Clear[];
@@ -92,7 +105,9 @@ export type ContractError =
   | { code: "mailbox_full"; target: Target }
   | { code: "revision_conflict"; current: number }
   | { code: "sequence_gap"; session: string; expected: number }
-  | { code: "stale_attempt"; key: Clear }
+  | { code: "stale_attempt"; key: AttemptKey }
+  | { code: "stale_clear"; key: Clear }
+  | { code: "busy"; state: BusyState }
   | { code: "invalid_argument"; field: string; reason: string }
   | { code: "unsupported" | "unavailable"; reason: string };
 
@@ -146,7 +161,7 @@ export type Commands = {
   agents_prompt: Operation<Agent & {
     requestId: string; text: string; delivery?: "turn" | "followUp" | "steer" | "interrupt";
   }, Submission>;
-  agents_cancel: Operation<Agent & { submissionId?: string }, void>;
+  agents_cancel: Operation<Agent & { submissionId?: string }, CancelResult>;
   agents_delete: Operation<Agent & { mode: "archive" | "erase"; projectId?: string }, void>;
   agents_wake: Operation<Agent, Session>;
   agents_supervise: Operation<MonitorOptions & { supervisor: string; worker: string }, Supervision>;
@@ -181,7 +196,7 @@ export type HostCommand = {
       placement: Placement | null;
       resumedFrom: string | null;
     }
-  | { command: Extract<Command, { name: "agents_delete" | "agents_cancel" | "agents_configure" }> }
+  | { command: Extract<Command, { name: "agents_delete" | "agents_configure" }> }
 );
 
 // A failed open completes the matching request with an error. Never wait for ready.
@@ -199,6 +214,8 @@ export type Input =
 // Persist the next state before dispatching these in order. Assign before delivering.
 export type Effect =
   | { type: "assign"; session: string; assignment: Assignment }
+  // Interrupt requests stop first. Its mail waits at the front until ready.
+  | { type: "stop"; stop: Stop }
   | { type: "deliver"; delivery: Delivery }
   | { type: "ack_event"; session: string; id: string }
   | { type: "ack_unresolved"; key: Unresolved }
