@@ -52,7 +52,8 @@ One short lane, before anything runs in parallel. Everyone else builds against i
 - [ ] `ono-harnesses::event`: the lifecycle events; `Delivery { message, session, attempt, text }`, with
   the same `attempt` on a retry without a final answer, and a new one after `resend` or `release`; `DeliveryResult`;
   `Unresolved { message, session, attempt }`; `Settle { message, session, attempt, read | resend | release }`;
-  `Clear { session, attempt?, hold? }`, at least one of them; `Busy { held }`; `turn`, `subagents` (a number or
+  `Clear { session, attempt?, hold? }`, at least one of them; `Busy { held }`; `Busy { closing }`; in `ono-rex`, tabs that are
+  hidden and that return, and a read that tells `not found` from no answer; `turn`, `subagents` (a number or
   `unknown`) and `asked` on `turn_ended`; `subagents_ended { turn, finished | unknown }`; `evidence` on `ended`;
   `Stop { session, turn }` and `StopResult`: `sent`, `uncertain`, `already_over`, `lost`, `blocked` or `unavailable`; and `Assignment { role, projectId, projectName, instructions, revision }`.
   `ts-rs` output committed.
@@ -92,7 +93,9 @@ One short lane, before anything runs in parallel. Everyone else builds against i
   the id comes from hooks.
 - [x] Record what Rex reports for each real harness quitting normally, being
   interrupted twice, and being hung up on. The reason table has three new cases.
-- [ ] Record what Rex reports for ⌘W in the app. This needs a person.
+- [x] Record what Rex reports for ⌘W in the app. [Done](../research/2026-12-22-closing-a-tab-in-rex.md): a closed tab stays hidden for about a minute.
+- [ ] The same for a split pane, a whole session, and quitting the app, and with each real harness in a turn. Measure
+  how long Rex keeps a tab, and find out whether hooks from a hidden tab still arrive.
 
 **Done when** the bindings compile on both sides, the Rex and hook questions have recorded answers, and
 the delivery model holds, with a control that fails for each rule it checks.
@@ -257,6 +260,10 @@ it runs long, ship Claude Code and Codex and let the other two follow.
     when a clear or compaction hook was missed with `onod` up. For `agy`, a compaction inside a turn may cost
     one model call, and the next one has the assignment again. Esc during the prompt hook: the next prompt has it.
   - [ ] Close, crash and `kill -9` a tab. Each reports its reason.
+  - [ ] Close a tab in the app during a turn, with a delivery waiting. It answers `Busy { closing }`, and `ended`, stranded, comes when
+    Rex lets go. Repeat with Undo after the turn has finished unseen: its outcome arrives, the session goes on and the delivery is typed.
+  - [ ] Restart `onod` while a tab is hidden, then undo. The session was never `ended`. Without the undo, it ends after two minutes.
+    With Rex not answering at all, nothing ends.
   - [ ] Reboot the machine once, by hand, with a turn open.
 
 ## Phase 3: the worker

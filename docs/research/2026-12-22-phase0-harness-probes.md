@@ -7,8 +7,8 @@ answers the open questions in Phase 0 of the
 
 **Result:** the delivery model's assumptions about ordering held in every run, after successful and after failed
 turns. That is evidence, not proof: section 2 says what a counterexample would cost. Seven other findings
-need a change or a decision in RFD 0001; they come first. **Still outstanding: ⌘W in the app**, which needs a
-person.
+need a change or a decision in RFD 0001; they come first. ⌘W in the app was
+[measured later](2026-12-22-closing-a-tab-in-rex.md).
 
 ## What the RFD should change
 
@@ -231,9 +231,8 @@ reason table would call `crashed`, although the harness was told to stop and did
 
 The SIGHUP rows sent the signal to the program's process group with the tab still open.
 
-**⌘W in the app: outstanding, not measured.** The checklist item stays open until it is. It needs a person, because these servers had no app attached. Add a test server to the
-app, open an agent in it, press ⌘W during a turn, and read `rex -S SERVER events -s SESSION --json`. If only
-`block_closed` arrives, it matches `rex block close`.
+**⌘W in the app** was not part of these probes, because these servers had no app attached. It was
+[measured later](2026-12-22-closing-a-tab-in-rex.md), with a test program instead of an agent.
 
 ## Suggested decisions
 

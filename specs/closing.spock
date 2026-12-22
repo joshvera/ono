@@ -1,0 +1,263 @@
+// RFD 0001, "A closed tab can come back": Rex keeps a tab a person closed running for about a minute, hidden,
+// and Undo brings it back.
+//
+// `place`, `turn`, `working` and `finished` are what really happens. While the tab is hidden, Rex sends nothing
+// about it. `state`, `started`, `ended` and `stranded` are on disk. When `onod` is up and the tab is shown,
+// a change and its event are one step. That `onod` waits longer than Rex keeps a tab is an assumption about time.
+
+const TURNS: Int;
+const HIDDEN_IS_NOT_ENDED: Bool;
+const START_WAITS_FOR_UNDO: Bool;
+const RETURN_READS_THE_TAB: Bool;
+const OPEN_TURN_IS_STRANDED: Bool;
+
+type Turn = 0..=TURNS;
+
+type Place =
+    | Shown
+    | Hidden
+    | Gone
+
+type State =
+    | Open
+    | Closing
+    | Ended
+
+struct Tab {
+    place: Place,
+    turn: Turn,
+    working: Bool,
+    onod_up: Bool,
+    state: State,
+    // The latest turn `onod` logged as started, and the latest it logged as ended.
+    started: Turn,
+    ended: Turn,
+    stranded: Bool,
+    // History.
+    came_back: Bool,
+}
+
+impl Tab {
+    action init() -> Tab {
+        Tab {
+            place: Shown,
+            turn: 0,
+            working: false,
+            onod_up: true,
+            state: Open,
+            started: 0,
+            ended: 0,
+            stranded: false,
+            came_back: false,
+        }
+    }
+
+    fn heard(self) -> Bool {
+        self.onod_up && self.place == Shown && self.state == Open
+    }
+
+    action turn_starts(self) -> Tab {
+        require self.place != Gone && !self.working && self.turn < TURNS;
+        let t = self.turn + 1;
+        Self {
+            ..self,
+            turn: t,
+            working: true,
+            started: if self.heard() { t } else { self.started },
+        }
+    }
+
+    action turn_ends(self) -> Tab {
+        require self.place != Gone && self.working;
+        Self {
+            ..self,
+            working: false,
+            ended: if self.heard() { self.turn } else { self.ended },
+        }
+    }
+
+    fn end_session(self) -> Tab {
+        Tab {
+            ..self,
+            state: Ended,
+            stranded: OPEN_TURN_IS_STRANDED && self.started > self.ended,
+        }
+    }
+
+    action person_closes(self) -> Tab {
+        require self.place == Shown;
+        let now = Tab {
+            ..self,
+            place: Hidden,
+        };
+        if self.onod_up && self.state == Open {
+            if HIDDEN_IS_NOT_ENDED {
+                Tab {
+                    ..now,
+                    state: Closing,
+                }
+            } else {
+                now.end_session()
+            }
+        } else {
+            now
+        }
+    }
+
+    // What `onod` does with a tab that is there: read it, and log what the record proves.
+    fn read_tab(self) -> Tab {
+        Tab {
+            ..self,
+            state: Open,
+            started: self.turn,
+            ended: if self.working { self.turn - 1 } else { self.turn },
+        }
+    }
+
+    action person_undoes(self) -> Tab {
+        require self.place == Hidden;
+        let now = Tab {
+            ..self,
+            place: Shown,
+            came_back: true,
+        };
+        if self.onod_up && self.state == Closing {
+            if RETURN_READS_THE_TAB {
+                now.read_tab()
+            } else {
+                Tab {
+                    ..now,
+                    state: Open,
+                }
+            }
+        } else {
+            now
+        }
+    }
+
+    // `block_closed`, once Rex stops keeping it.
+    action rex_lets_go(self) -> Tab {
+        require self.place == Hidden;
+        let now = Tab {
+            ..self,
+            place: Gone,
+            working: false,
+        };
+        if self.onod_up && self.state != Ended { now.end_session() } else { now }
+    }
+
+    action stop_onod(self) -> Tab {
+        require self.onod_up;
+        Self {
+            ..self,
+            onod_up: false,
+        }
+    }
+
+    action boot_onod(self) -> Tab {
+        require !self.onod_up;
+        let up = Tab {
+            ..self,
+            onod_up: true,
+        };
+        if self.state == Ended {
+            up
+        } else {
+            if self.place == Shown {
+                up.read_tab()
+            } else {
+                if START_WAITS_FOR_UNDO {
+                    Tab {
+                        ..up,
+                        state: Closing,
+                    }
+                } else {
+                    up.end_session()
+                }
+            }
+        }
+    }
+
+    // The wait after a start is over. By then Rex has let go of the tab.
+    action wait_runs_out(self) -> Tab {
+        require self.onod_up && self.state == Closing && self.place == Gone;
+        self.end_session()
+    }
+
+    action next(self) -> Tab {
+        any {
+            self.turn_starts(),
+            self.turn_ends(),
+            self.person_closes(),
+            self.person_undoes(),
+            self.rex_lets_go(),
+            self.stop_onod(),
+            self.boot_onod(),
+            self.wait_runs_out(),
+        }
+    }
+
+    fn an_ended_session_has_no_tab(self) -> Bool {
+        self.state == Ended ==> self.place != Shown
+    }
+
+    fn an_open_tab_is_known(self) -> Bool {
+        self.heard() ==> self.started == self.turn && (self.working || self.ended == self.turn)
+    }
+
+    // A turn that was logged as started is logged as ended, or the session ends stranded.
+    fn no_started_turn_is_forgotten(self) -> Bool {
+        self.state == Ended && self.started > self.ended ==> self.stranded
+    }
+
+    // Witness.
+    fn no_tab_comes_back(self) -> Bool {
+        !(self.came_back && self.heard() && self.started > 1)
+    }
+}
+
+model closing {
+    const TURNS = 4;
+    const HIDDEN_IS_NOT_ENDED = true;
+    const START_WAITS_FOR_UNDO = true;
+    const RETURN_READS_THE_TAB = true;
+    const OPEN_TURN_IS_STRANDED = true;
+    init = Tab::init;
+    next = Tab::next;
+    invariants = [
+        Tab::an_ended_session_has_no_tab,
+        Tab::an_open_tab_is_known,
+        Tab::no_started_turn_is_forgotten,
+    ];
+    deadlock = false;
+}
+
+model hidden_counts_as_ended {
+    ..closing;
+    const HIDDEN_IS_NOT_ENDED = false;
+    expect = invariant(Tab::an_ended_session_has_no_tab);
+}
+
+model start_does_not_wait {
+    ..closing;
+    const START_WAITS_FOR_UNDO = false;
+    expect = invariant(Tab::an_ended_session_has_no_tab);
+}
+
+model returned_tab_is_not_read {
+    ..closing;
+    const RETURN_READS_THE_TAB = false;
+    expect = invariant(Tab::an_open_tab_is_known);
+}
+
+model closed_turn_is_not_stranded {
+    ..closing;
+    const OPEN_TURN_IS_STRANDED = false;
+    expect = invariant(Tab::no_started_turn_is_forgotten);
+}
+
+model a_closed_tab_comes_back {
+    ..closing;
+    invariants = [Tab::no_tab_comes_back];
+    expect = invariant(Tab::no_tab_comes_back);
+}
