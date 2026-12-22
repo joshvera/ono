@@ -1,0 +1,265 @@
+// RFD 0001, "Codex says `done` too early": what the coordinator hears about subagents that outlive
+// their turn.
+//
+// `turn`, `open`, `parent` and `finished` are what really happens. The rest is on disk. A turn and its
+// `turn_ended` are one step when `onod` is up. Hooks that find `onod` stopped are lost. A subagent that
+// starts after its turn has ended is not modeled; the RFD does not count it.
+
+const TURNS: Int;
+const RESTART_SAYS_UNKNOWN: Bool;
+const EXIT_SETTLES: Bool;
+const GAP_SPOILS_THE_COUNT: Bool;
+
+type Child;
+
+type Turn = 0..=TURNS;
+
+type Notice =
+    | Finished
+    | Unknown
+
+struct Tab {
+    turn: Turn,
+    open: Bool,
+    alive: Bool,
+    // The turn a subagent was started in, or 0.
+    parent: Map<Child, Turn>,
+    finished: Set<Child>,
+    onod_up: Bool,
+    counted: Set<Child>,
+    // Turns whose count may have missed a hook.
+    spoiled: Set<Turn>,
+    // Turns that ended with subagents running, until `subagents_ended` is logged for them.
+    owed: Set<Turn>,
+    notices: Map<Turn, Seq<Notice>>,
+    // History.
+    promised: Set<Turn>,
+    said_none_wrongly: Bool,
+    told_during_later_turn: Bool,
+}
+
+impl Tab {
+    action init() -> Tab {
+        Tab {
+            turn: 0,
+            open: false,
+            alive: true,
+            parent: {c -> 0 for c: Child},
+            finished: {},
+            onod_up: true,
+            counted: {},
+            spoiled: {},
+            owed: {},
+            notices: {t -> [] for t: Turn},
+            promised: {},
+            said_none_wrongly: false,
+            told_during_later_turn: false,
+        }
+    }
+
+    fn running(self, t: Turn) -> Set<Child> {
+        {c for c: Child if self.parent[c] == t && !(c in self.finished)}
+    }
+
+    fn settle_all(self, n: Notice) -> Tab {
+        Tab {
+            ..self,
+            owed: {},
+            notices:
+                {
+                    t -> if t in self.owed {
+                        self.notices[t].push(n)
+                    } else {
+                        self.notices[t]
+                    } for t: Turn
+                },
+        }
+    }
+
+    action turn_starts(self) -> Tab {
+        require self.alive && !self.open && self.turn < TURNS;
+        Self {
+            ..self,
+            turn: self.turn + 1,
+            open: true,
+            spoiled: if self.onod_up { self.spoiled } else { self.spoiled | {self.turn + 1} },
+        }
+    }
+
+    action child_starts(self, c: Child) -> Tab {
+        require self.open && self.parent[c] == 0;
+        Self {
+            ..self,
+            parent: self.parent.update(c, self.turn),
+            counted: if self.onod_up { self.counted | {c} } else { self.counted },
+        }
+    }
+
+    // `turn_ended` with a number, or without one if a hook may have been missed.
+    action turn_ends(self) -> Tab {
+        require self.open;
+        let now = Tab {
+            ..self,
+            open: false,
+        };
+        let seen = {c for c: Child if c in self.counted && self.parent[c] == self.turn};
+        if !self.onod_up || self.turn in self.spoiled {
+            now
+        } else {
+            if seen == {} {
+                Tab {
+                    ..now,
+                    said_none_wrongly: self.said_none_wrongly || self.running(self.turn) != {},
+                }
+            } else {
+                Tab {
+                    ..now,
+                    owed: self.owed | {self.turn},
+                    promised: self.promised | {self.turn},
+                }
+            }
+        }
+    }
+
+    action child_finishes(self, c: Child) -> Tab {
+        require self.alive && self.parent[c] != 0 && !(c in self.finished);
+        let t = self.parent[c];
+        let now = Tab {
+            ..self,
+            finished: self.finished | {c},
+        };
+        if !self.onod_up {
+            now
+        } else {
+            let left = {d for d: Child if d in self.counted && d != c && self.parent[d] == t};
+            let counted = Tab {
+                ..now,
+                counted: self.counted - {c},
+            };
+            if t in self.owed && left == {} {
+                Tab {
+                    ..counted,
+                    owed: self.owed - {t},
+                    notices: self.notices.update(t, self.notices[t].push(Finished)),
+                    told_during_later_turn:
+                        self.told_during_later_turn || (self.open && self.turn > t),
+                }
+            } else {
+                counted
+            }
+        }
+    }
+
+    action tab_ends(self) -> Tab {
+        require self.alive && !self.open;
+        let now = Tab {
+            ..self,
+            alive: false,
+        };
+        if self.onod_up && EXIT_SETTLES { now.settle_all(Unknown) } else { now }
+    }
+
+    // Also a gap in the event stream.
+    action stop_onod(self) -> Tab {
+        require self.onod_up;
+        Self {
+            ..self,
+            onod_up: false,
+        }
+    }
+
+    action boot_onod(self) -> Tab {
+        require !self.onod_up;
+        let up = Tab {
+            ..self,
+            onod_up: true,
+            counted: {},
+            spoiled:
+                if self.open && GAP_SPOILS_THE_COUNT {
+                    self.spoiled | {self.turn}
+                } else {
+                    self.spoiled
+                },
+        };
+        up.settle_all(if RESTART_SAYS_UNKNOWN { Unknown } else { Finished })
+    }
+
+    action next(self) -> Tab {
+        any {
+            self.turn_starts(),
+            self.turn_ends(),
+            self.tab_ends(),
+            self.stop_onod(),
+            self.boot_onod(),
+            any c: Child { self.child_starts(c), self.child_finishes(c) },
+        }
+    }
+
+    // `finished` is only said of a turn whose subagents have all finished.
+    fn finished_is_true(self) -> Bool {
+        all t: Turn {
+            self.notices[t] == [Finished] ==> self.running(t) == {}
+        }
+    }
+
+    // One notice for each turn that promised one, and none for any other.
+    fn each_promise_is_kept_once(self) -> Bool {
+        all t: Turn {
+            self.notices[t].len() == if t in self.promised && !(t in self.owed) { 1 } else { 0 }
+        }
+    }
+
+    fn nothing_is_owed_by_an_ended_tab(self) -> Bool {
+        self.alive || !self.onod_up || self.owed == {}
+    }
+
+    fn none_running_is_true(self) -> Bool {
+        !self.said_none_wrongly
+    }
+
+    // Witness: a notice names an earlier turn while a later one runs.
+    fn no_notice_during_a_later_turn(self) -> Bool {
+        !self.told_during_later_turn
+    }
+}
+
+model subagents {
+    type Child = {c1, c2, c3};
+    const TURNS = 3;
+    const RESTART_SAYS_UNKNOWN = true;
+    const EXIT_SETTLES = true;
+    const GAP_SPOILS_THE_COUNT = true;
+    init = Tab::init;
+    next = Tab::next;
+    invariants = [
+        Tab::finished_is_true,
+        Tab::each_promise_is_kept_once,
+        Tab::nothing_is_owed_by_an_ended_tab,
+        Tab::none_running_is_true,
+    ];
+    deadlock = false;
+}
+
+model restart_says_finished {
+    ..subagents;
+    const RESTART_SAYS_UNKNOWN = false;
+    expect = invariant(Tab::finished_is_true);
+}
+
+model exit_forgets_the_notice {
+    ..subagents;
+    const EXIT_SETTLES = false;
+    expect = invariant(Tab::nothing_is_owed_by_an_ended_tab);
+}
+
+model count_survives_a_gap {
+    ..subagents;
+    const GAP_SPOILS_THE_COUNT = false;
+    expect = invariant(Tab::none_running_is_true);
+}
+
+model a_notice_names_an_earlier_turn {
+    ..subagents;
+    invariants = [Tab::no_notice_during_a_later_turn];
+    expect = invariant(Tab::no_notice_during_a_later_turn);
+}
