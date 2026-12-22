@@ -26,7 +26,7 @@ pub enum Moment {
     /// Pi's first before_agent_start after session_start or session_compact
     /// returns Start and also carries the submitted prompt.
     Start,
-    /// Claude /clear reinjects like Start and marks the turn completed.
+    /// Claude /clear only restores project context, even if the hook is late.
     Clear,
     /// Includes subsequent Pi before_agent_start hooks and agy's PreInvocation
     /// at invocationNum 0, which carries the prompt in lastUserInput.
@@ -92,7 +92,6 @@ pub struct TurnInputs {
     pub fresh_id: String,
     pub subagents: Subagents,
     pub asked: bool,
-    pub cleared: bool,
 }
 
 pub enum Observation {
@@ -131,10 +130,10 @@ pub trait HarnessAdapter {
     /// Pure status table. onod supplies the previous state and numbers the output in order.
     /// Retire the previous ID on a newer working/blocked snapshot. Use the
     /// published working ID on TurnEnded, or fresh_id for an unseen opening.
-    /// Only Claude Code can restore interrupted text. Its idle ending (also a
-    /// newer idle after a gap) suppresses Ready until the hold is resolved.
-    /// A /clear ending is completed and sets no hold. Codex, agy and Pi do
-    /// not restore text.
+    /// In Claude Code, idle ending an open turn always sets a hold and
+    /// suppresses Ready until resolved. So does a newer idle after a gap,
+    /// even without an observed opening. A live /clear at rest ends no turn.
+    /// Its hook never overrides an idle. Codex, agy and Pi do not restore text.
     /// After Ended, onod stops feeding this session (including a trailing BlockClosed).
     fn transition(
         previous: StatusState,

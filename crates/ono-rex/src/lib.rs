@@ -90,6 +90,10 @@ pub struct TabSnapshot {
 /// them blindly. Keep child_exited removals paired with the ordered exit.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
+    /// Sequence included in the session list read on the events connection.
+    /// Process events through this seq before relying on a tab's absence.
+    /// Individual status reads still use per-record updated_at for replay.
+    pub seq: u64,
     pub tabs: BTreeMap<TabId, TabSnapshot>,
 }
 

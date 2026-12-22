@@ -239,10 +239,12 @@ pub enum HostReport {
         #[serde(rename = "gateOpen")]
         gate_open: bool,
     },
-    // A delivered submission can be cancelled only by its own working ID.
-    // Report as soon as the link is known and replay on every reconnect,
-    // even after receipt deletion. The worker stores it by attempt and
-    // accepts duplicate reports. Never infer a link across a gap.
+    // Only the read during the confirming prompt hook can establish a link.
+    // Working selects the open turn after catching up to that read. Resting
+    // selects the next Working. Never guess if the read missed the hook's
+    // deadline, or a restart, stream break or another prompt intervened
+    // before Working. Report once known and replay on every reconnect even
+    // after receipt deletion. The worker deduplicates by attempt.
     TurnLinked {
         key: Unresolved,
         turn: String,
