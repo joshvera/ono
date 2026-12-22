@@ -1,7 +1,7 @@
 // Account-local domain interface. MCP owns external schemas and result formatting.
 import type {
   Assignment, Clear, Delivery, DeliveryResult, EndReason, Event, Harness,
-  Lifecycle, Settle, Unresolved,
+  HoldState, HostReport, Lifecycle, Settle, Unresolved,
 } from "./generated/event";
 
 export type * from "./generated/event";
@@ -75,6 +75,11 @@ export type State = {
   readonly mailbox: readonly Mail[];
   readonly inFlight: readonly Pending[];
   readonly unresolved: readonly Pending[];
+  // Independent of mail and acknowledgement lifetimes. Settled records dirty,
+  // tab_hold reports dirty/stuck on reconnect. Clear only the matching attempt
+  // on cleared/freed, or drop the session's hold on ended.
+  readonly uncleared: readonly (Clear & { state: Exclude<HoldState, "freed"> })[];
+  readonly pendingHostCommands: ReadonlyMap<string, HostCommand>;
   readonly pendingSettles: readonly Settle[];
   readonly pendingClears: readonly Clear[];
   readonly pendingConfirmations: readonly Unresolved[];
@@ -161,7 +166,27 @@ export type Command = {
   [K in keyof Commands]: { name: K; args: Commands[K]["args"] }
 }[keyof Commands];
 
+// request correlates the result. session is the newly allocated ID on open,
+// including wake. An existing log or conversation belongs in the command args.
+export type HostCommand = {
+  type: "host_command";
+  request: string;
+  host: string;
+  session: string;
+} & (
+  | {
+      command: Extract<Command, { name: "agents_create" | "agents_wake" }>;
+      harness: Harness;
+      workspace: string;
+      placement: Placement | null;
+      resumedFrom: string | null;
+    }
+  | { command: Extract<Command, { name: "agents_delete" | "agents_cancel" | "agents_configure" }> }
+);
+
+// A failed open completes the matching request with an error. Never wait for ready.
 export type Input =
+  | HostReport
   | { type: "command"; command: Command }
   | { type: "connection"; host: Host }
   | { type: "event"; event: Event }
@@ -169,9 +194,6 @@ export type Input =
   | { type: "unresolved"; key: Unresolved }
   | { type: "settle"; settle: Settle }
   | { type: "clear"; clear: Clear }
-  | { type: "settled"; key: Unresolved; gateOpen: boolean }
-  | { type: "cleared"; key: Clear; gateOpen: boolean }
-  | { type: "confirmed"; key: Unresolved; gateOpen: boolean }
   | { type: "alarm" };
 
 // Persist the next state before dispatching these in order. Assign before delivering.
@@ -183,7 +205,8 @@ export type Effect =
   | { type: "confirm"; key: Unresolved }
   | { type: "settle"; settle: Settle }
   | { type: "clear"; clear: Clear }
-  | { type: "host_command"; host: string; command: Command }
+  | HostCommand
+  | { type: "elicit"; host: string; command: Extract<Command, { name: "elicitation_create" }> }
   | { type: "alarm"; at: number };
 
 // Time in Unix milliseconds. Allocate IDs deterministically from the supplied input ID.

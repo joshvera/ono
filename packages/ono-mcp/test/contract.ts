@@ -1,5 +1,5 @@
 // Compile against the public workspace export, including command-specific results.
-import type { Otp, Input, Placement, Session } from "ono-otp/contract";
+import type { Effect, Input, Otp, Placement, Session, State } from "ono-otp/contract";
 
 export async function create(otp: Otp, placement: Placement): Promise<Session | null> {
   const project = await otp.query("projects_get", { name: "Ono" });
@@ -14,3 +14,27 @@ export async function create(otp: Otp, placement: Placement): Promise<Session | 
 export const ambiguous: Placement = { group: "one", splitWith: "s" };
 // @ts-expect-error A delayed clear must identify its attempt.
 export const stale: Input = { type: "clear", clear: { session: "s" } };
+
+export const wake: Effect = {
+  type: "host_command", request: "r", host: "h", session: "new",
+  command: { name: "agents_wake", args: { agentId: "old" } },
+  harness: "codex", workspace: "file://h/work", placement: { group: "work" }, resumedFrom: "old",
+};
+export const refused: Input = {
+  type: "host_result", request: wake.request, session: wake.session,
+  result: { type: "failed", reason: "Rex refused the open" },
+};
+
+export function offerClear(hold: State["uncleared"][number]): Input {
+  const { session, attempt } = hold;
+  return { type: "clear", clear: { session, attempt } };
+}
+
+export const stuck: Input = {
+  type: "tab_hold", key: { session: "new", attempt: "a" }, state: "submitted",
+};
+
+// @ts-expect-error The prior session cannot substitute for the allocated session.
+export const missingSession: Effect = { ...wake, session: undefined };
+// @ts-expect-error An acknowledgement without the gate cannot resume delivery.
+export const missingGate: Input = { type: "cleared", key: stuck.key };

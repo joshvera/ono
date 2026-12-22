@@ -56,7 +56,6 @@ pub enum Change {
 #[derive(Debug, Clone)]
 pub struct MuxEvent {
     pub tab: TabId,
-    pub cursor: u64,
     pub change: Change,
 }
 
@@ -67,10 +66,13 @@ pub struct TabSnapshot {
     pub records: Records,
 }
 
-/// Events through this cursor are already reflected in the snapshot.
+/// Each tab is read independently while subscribed. For a held Reported,
+/// apply only updated_at newer than the same record in that tab's snapshot
+/// (and any already applied report). A missing record has no time to compare.
+/// Re-read the tab for that case and for untimed removals instead of replaying
+/// them blindly. Keep child_exited removals paired with the ordered exit.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
-    pub through: u64,
     pub tabs: BTreeMap<TabId, TabSnapshot>,
 }
 

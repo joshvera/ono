@@ -19,6 +19,9 @@ fn main() {
         Assignment::decl(&cfg),
         Role::decl(&cfg),
         Harness::decl(&cfg),
+        HostReport::decl(&cfg),
+        HoldState::decl(&cfg),
+        HostResult::decl(&cfg),
     ] {
         println!("export {declaration}");
     }

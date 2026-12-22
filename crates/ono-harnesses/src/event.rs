@@ -59,6 +59,9 @@ pub enum DeliveryResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum BusyState {
+    // Before paste only. Close the gate and reread until Rex answers.
+    // Emit Ready when it reopens so the worker retries the same attempt.
+    RexUnavailable,
     Starting,
     Working,
     Blocked,
@@ -123,4 +126,51 @@ pub enum Harness {
     Codex,
     Agy,
     Pi,
+}
+
+/// The worker correlates host replies independently of mailbox membership.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HostReport {
+    Settled {
+        key: Unresolved,
+        #[serde(rename = "gateOpen")]
+        gate_open: bool,
+    },
+    Cleared {
+        key: Clear,
+        #[serde(rename = "gateOpen")]
+        gate_open: bool,
+    },
+    Confirmed {
+        key: Unresolved,
+        #[serde(rename = "gateOpen")]
+        gate_open: bool,
+    },
+    // Report a dirty tab or a submission stuck for a minute, including on
+    // reconnect. Report Freed for the same key if a turn frees it naturally.
+    TabHold {
+        key: Clear,
+        state: HoldState,
+    },
+    HostResult {
+        request: String,
+        session: String,
+        result: HostResult,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldState {
+    Dirty,
+    Submitted,
+    Freed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HostResult {
+    Ok,
+    Failed { reason: String },
 }

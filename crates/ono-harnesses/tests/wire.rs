@@ -83,3 +83,61 @@ fn delayed_controls_must_identify_the_attempt() {
             .is_err()
     );
 }
+
+#[test]
+fn host_acknowledgements_keep_attempt_and_gate_after_mail_leaves() {
+    let key = Unresolved {
+        message: "m".into(),
+        session: "s".into(),
+        attempt: "a".into(),
+    };
+    let tab = Clear {
+        session: key.session.clone(),
+        attempt: key.attempt.clone(),
+    };
+    for report in [
+        HostReport::Settled {
+            key: key.clone(),
+            gate_open: false,
+        },
+        HostReport::Confirmed {
+            key,
+            gate_open: false,
+        },
+        HostReport::Cleared {
+            key: tab.clone(),
+            gate_open: true,
+        },
+    ] {
+        assert!(round_trip(report).contains(r#""gateOpen":"#));
+    }
+    for state in [HoldState::Submitted, HoldState::Dirty, HoldState::Freed] {
+        round_trip(HostReport::TabHold {
+            key: tab.clone(),
+            state,
+        });
+    }
+    assert!(
+        serde_json::from_str::<HostReport>(
+            r#"{"type":"tab_hold","key":{"session":"s"},"state":"submitted"}"#
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn failed_open_names_the_new_session_and_request() {
+    round_trip(HostReport::HostResult {
+        request: "wake-1".into(),
+        session: "new".into(),
+        result: HostResult::Failed {
+            reason: "Rex refused the open".into(),
+        },
+    });
+    assert!(
+        serde_json::from_str::<HostReport>(
+            r#"{"type":"host_result","request":"wake-1","result":{"type":"ok"}}"#
+        )
+        .is_err()
+    );
+}

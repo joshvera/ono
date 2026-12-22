@@ -8,12 +8,30 @@ use std::path::{Path, PathBuf};
 pub struct LaunchRequest<'a> {
     pub cwd: &'a Path,
     pub prompt: Option<&'a str>,
+    pub model: Option<&'a str>,
+    /// Preallocated for a fresh launch (e.g. Claude --session-id).
+    /// On resume the existing Conversation supplies the ID instead.
+    pub conversation_id: Option<&'a str>,
     pub config_dir: &'a Path,
 }
 
 pub struct Conversation {
     pub id: String,
     pub transcript: Option<PathBuf>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Moment {
+    /// Includes resume, clear and compaction. Reinject even at the same revision.
+    Start,
+    /// Includes textless prompt hooks such as agy's first PreInvocation.
+    Prompt,
+    Approval,
+    /// Log and ignore before handling approvals, confirmation or context.
+    Foreign {
+        reason: String,
+    },
+    Other,
 }
 
 pub struct Approval {
@@ -62,6 +80,7 @@ pub trait HarnessAdapter {
         conversation: &Conversation,
     ) -> Result<Launch, Self::Error>;
     fn parse_hook(&self, name: &str, payload: &[u8]) -> Result<Self::Hook, Self::Error>;
+    fn moment(&self, hook: &Self::Hook) -> Moment;
     fn approval(&self, hook: &Self::Hook) -> Option<Approval>;
     fn approval_reply(&self, hook: &Self::Hook, decision: Decision)
     -> Result<Vec<u8>, Self::Error>;
@@ -75,6 +94,7 @@ pub trait HarnessAdapter {
     fn submitted_prompt<'a>(&self, hook: &'a Self::Hook) -> Option<&'a str>;
 
     /// Pure status table. onod supplies the previous state and numbers the output in order.
+    /// After Ended, onod stops feeding this session (including a trailing BlockClosed).
     fn transition(
         previous: StatusState,
         observation: Observation,
