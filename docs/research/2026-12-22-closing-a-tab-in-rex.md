@@ -42,6 +42,10 @@ Also with that call, in throwaway sessions:
 
 `session_view_changed` carries a revision, the same that `session.view` returns. It also comes with a change of focus.
 
+Rex documents a stronger way to tell that a stream has caught up, for `session.attach` and `session.attach_all`: events arrive in order, their
+`seq` has no gaps, and the answer has the `seq` that its snapshot includes. A connection that falls more than 8 MiB behind is
+closed, so no event is skipped. This was read, not measured: the `rex` CLI does not show `seq`.
+
 `rex api describe session.close_window` and `client.undo_close` have the details.
 
 ## Not covered

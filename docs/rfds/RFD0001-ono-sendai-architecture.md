@@ -266,12 +266,15 @@ So a tab that has left Rex's lists without a `block_closed` is **`closing`**, no
   - The wait covers one unbroken absence, seen over an unbroken event stream. If the tab returns, `onod` restarts or the
     stream breaks, it starts again from zero. An old deadline is never stored, because the tab may have come back and been closed again unseen.
   - It counts on a clock that stops while the machine sleeps.
-  - At its end, a fresh read must say that the tab is missing, and `onod` must have handled every event up to that read: the view has a
-    `revision`, and `session_view_changed` carries it too. If the whole session is gone there is no revision; then a second without
-    an event about it has to do.
+  - At its end, a fresh read must say that the tab is missing, and `onod` must have handled every event up to that read. Rex numbers the
+    events of a connection with a `seq` that has no gaps, and the answers to `session.attach` (one session's view) and `session.attach_all` (the list
+    of sessions, for when the whole session is gone) carry the `seq` they include. So `onod` makes the read on the connection its events come on, and
+    decides once it has handled every event up to that `seq`.
+  - **Silence proves nothing.** A stalled stream can hide an Undo and a second close while reads still answer. If `onod` cannot catch up, the tab stays
+    `closing`.
 
 The price is time. A coordinator hears of a closed worker about a minute late, and a closed coordinator keeps its role as long. Its
-mail waits in the mailbox meanwhile. If `onod` never keeps its connection to Rex for two minutes, a tab that closed during a gap stays
+mail waits in the mailbox meanwhile. If `onod` never keeps its connection to Rex for two minutes, or never catches up with it, a tab that closed during a gap stays
 `closing`, and `ono-web` shows it. A person can still promote another coordinator.
 
 Two minutes is a margin over Rex's "about a minute", not a measured limit. If it is too short, a tab can come back after
@@ -844,7 +847,7 @@ RFD0102 and are not listed. `AxoDaemonManager` (1,802 lines, a separate package)
 | `stop` | 644,290 | Up to three turns, with late events, repeated requests, lost replies and `onod` restarts: Esc reaches only the turn that was named, never a question that was already open, and at most once for each turn id, and the stored result is true. After a gap `onod` does not know which turn it sees. Reading the tab and pressing the key are one step |
 | `composer` | 627,924 | Up to four turns in Claude Code, started by a person, `onod` or the agent itself, with late events, uncertain keys and restarts: no prompt joins an interrupted one, a person's text is not emptied unless `onod` stopped the same turn, Ctrl+C never hits a turn, and it follows only a confirmed Esc with no gap since. Here too, a read and its key are one step. It leaves out drafts, and takes for granted that no interruption is hidden as described in section 2 |
 | `subagents` | 142,212 | Up to three Codex turns and three subagents, with restarts and a closing tab: each turn that ended with subagents running gets at most one notice, `finished` and "none running" are true, and an ended tab owes nothing. If `onod` misses a stop hook without a gap, the notice waits until the tab ends or `onod` restarts |
-| `closing` | 18,332 | One tab with up to four turns that a person closes and brings back, with late events, `onod` restarts and broken streams: an ended session has no open tab; once `onod` has caught up, it knows the current turn of every open tab, and a resting one can take a prompt and has said `ready`; a turn that began in view and was cut off is stranded, and a tab at rest that was watched throughout is not; and a tab that is gone is always noticed. It takes for granted that `onod` waits longer than Rex keeps a tab, and that Rex's status events arrive in order with its others |
+| `closing` | 18,332 | One tab with up to four turns that a person closes and brings back, with late events, `onod` restarts and broken streams: an ended session has no open tab; once `onod` has caught up, it knows the current turn of every open tab, and a resting one can take a prompt and has said `ready`; a turn that began in view and was cut off is stranded, and a tab at rest that was watched throughout is not; and a tab that is gone is always noticed. It takes for granted that `onod` waits longer than Rex keeps a tab, that it can tell when it has caught up, which is what `seq` is for, and that Rex's status events arrive in order with its others |
 | `placement` | 35 | Ownership and placement change independently; an explicit placement is honored, then the project's default, then its name |
 
 Seventy more each remove one rule, or one assumption about the agents or the person, and must fail in the stated way:
