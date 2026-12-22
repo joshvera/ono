@@ -234,7 +234,7 @@ from the paste until its turn has been seen:
 | State | Means | Leaves for |
 |---|---|---|
 | `free` | No delivery in progress; the composer holds nothing of ours | `typing(a)` when a delivery passes the gate |
-| `typing(a)` | Paste, pause, Enter, and up to one more Enter | `submitted(a)` when the agent takes it; `unconfirmed(a)` five seconds after the second Enter, if a check before an Enter fails, or if `onod` restarts here |
+| `typing(a)` | Paste, pause, Enter, and up to one more Enter | `submitted(a)` when the agent takes it; `unconfirmed(a)` five seconds after the second Enter, if a check before an Enter fails or Rex does not answer it, or if `onod` restarts here |
 | `submitted(a)` | Taken; its turn has not been seen yet | `free` when its turn has been seen, or on a person's `clear` |
 | `unconfirmed(a)` | Abandoned. The text may be in the composer, sent or lost, or never pasted. | `dirty(a)` on any `settle` for `a` |
 | `dirty(a)` | The composer may still hold our text | `free` on a person's `clear` |
@@ -244,24 +244,29 @@ from the paste until its turn has been seen:
   `UserPromptSubmit` in Claude Code and Codex, and `before_agent_start` in Pi. It also cancels any
   Enter still to come. A hook with the marker of another attempt is late news and is ignored. A hook
   with no marker means a person typed something else, and makes the attempt `unconfirmed`.
-- **`agy` is a guess.** Its hooks do not carry the prompt, so there a main record reporting `working`
-  after the Enter counts as taken. A person typing a different prompt into the same tab within those
-  seconds can fool it.
-- **The turn has been seen** once the main record reports `working` at any time after the paste. `onod`
-  saves that with the attempt while still in `typing`, so it does not matter whether the hook or
-  `working` comes first, and one `working` can do both jobs for `agy`. It forgets this again if the agent
-  rests before the attempt is confirmed: that turn was another prompt's, for example one the person sent
-  just before the paste. If the report was missed because
-  `onod` or the event stream was down, a newer `working`, `blocked`, `done` or `error` in the snapshot
-  proves the turn too. A newer `idle` does not, since typing alone can cause it. `done` and `error`
-  count only if they are also newer than the hook's confirmation. This assumes that no agent repeats an
-  old `done` between taking a prompt and starting on it; Phase 0 checks that.
+- **`agy` is a guess.** Its hooks do not carry the prompt, so there a main record reporting `working`,
+  newer than the read before the Enter, counts as taken and as the turn being seen. A person typing a
+  different prompt into the same tab within those seconds can fool it.
+- **The turn has been seen** once the main record reports `working` after the prompt was taken. Hooks and
+  Rex's events travel separately, so a report that arrives after the hook can still be about an earlier
+  turn. So when the hook confirms the attempt, `onod` reads the tab's record from Rex:
+  - If it says `working`, the turn has started and the tab is `free`.
+  - Otherwise the tab is `submitted` until a `working` with a newer `updated_at` than that read. Older
+    reports still on their way go to the event log as usual, but do not count here.
+  - If Rex does not answer, the tab stays `submitted` and `onod` asks again. The first answer takes the
+    place of that read. Until then no report counts, and an earlier time such as the paste is never used
+    instead, because an old `working` could be newer than it. A person's `clear` still works.
+- **After a gap** in which `onod` or the event stream was down, a `working`, `blocked`, `done` or `error`
+  newer than that read proves the turn too. A newer `idle` does not, since typing alone or an interrupted
+  turn can cause it. This assumes that no agent repeats an old `done` or `error` between taking a
+  prompt and starting on it; Phase 0 checks that.
 - **A `submitted` tab that shows no turn for a minute** is shown in `ono-web` as stuck. A person looks
   at it and sends `clear`. The message was taken, so it stays delivered and is not typed again.
-- **Before each Enter, `onod` reads the tab's records from Rex**, not its own last state, and presses
-  only if the gate is open apart from this attempt. If Rex does not answer or the event stream is down,
-  it does not press. Otherwise the Enter could answer a dialog. The first comes 200 ms after the paste,
-  because Codex ignores Enter for 120 ms after pasted text; the second, five seconds later.
+- **Before the paste and before each Enter, `onod` reads the tab's records from Rex**, not its own last
+  state, and types only if the gate is open apart from this attempt. If Rex does not answer or the event
+  stream is down, it does not type. Otherwise the text or the Enter could answer a dialog. One that opens
+  between the read and the key can still be hit; that gap is kept as short as possible.
+- **Two Enters at most.** The first comes 200 ms after the paste, because Codex ignores Enter for 120 ms after pasted text; the second, five seconds later.
 - **Entering `unconfirmed` cancels the Enter work** of that attempt. A confirmation that arrives later
   is logged and changes nothing.
 - When the tab ends, its delivery state goes with it.
@@ -284,6 +289,10 @@ agent took it.
   - `resend` delivers it again to the same session, as a new attempt, once the tab is clear.
   - `release` returns it to the mailbox for whoever is its target now. `ono-worker` sends it by itself
     when the session ends or stops being that target, for example after a handover.
+- **A clear is a person's decision that `onod` cannot check.** An agent that has taken a prompt but not
+  started on it still reports that it rests, with an empty composer. So `ono-web` asks the person to
+  confirm two things: that nothing of ours is in the composer, and that no turn is about to start. If they
+  are wrong, the next prompt can be pasted into a turn that is just starting.
 - **A settle moves the message, and never frees the tab.** `unconfirmed` is final, so `ono-worker`
   moves the message at once, even if the host is offline or the session has ended. It then sends the
   settle to `onod` until that is acknowledged. `onod` moves the tab from `unconfirmed` to `dirty` if the
@@ -332,10 +341,14 @@ A hook belongs to the tab whose root process it descends from. Two kinds of hook
   ([measurements](../research/2026-12-22-turn-endings.md#codexs-shared-daemon)). So `onod` starts Codex
   with `--no-daemon`, where hooks descend from the tab.
 - **A Codex tab a person opened** may use the daemon. There, only a prompt hook with the marker of an
-  attempt in progress says which tab it is, and ties that Codex conversation to the tab until the tab
-  reports another. The words of a prompt or the folder never do, since two tabs can share both. Until
-  it is tied, `onod` leaves approvals to the keyboard and adds no context beyond what a typed prompt
+  attempt in progress says which tab it is, and ties that Codex conversation to the tab. The words of
+  a prompt or the folder never do, since two tabs can share both. Until it is tied, `onod` leaves approvals to the keyboard and adds no context beyond what a typed prompt
   carries.
+  - A hook without a marker from an untied conversation names no tab, so it changes no delivery. An
+    attempt in progress then ends by its deadline.
+  - The tie ends when the tab ends or another conversation is tied to the tab. If two tabs could own a
+    conversation, for example after it was resumed in a second one, it belongs to neither until a
+    marker decides again.
 
 A hook also counts only if it comes from the tab's own agent. One from a subagent, or from another
 agent that the tab's agent started, such as `claude -p`, is ignored. A tab's root process can be
@@ -644,7 +657,7 @@ RFD0102 and are not listed. `AxoDaemonManager` (1,802 lines, a separate package)
 
 ## 7. What the models check
 
-`node tools/spock/check.mjs` runs 43 models with Spock v0.18.0. Six are searched in full and hold:
+`node tools/spock/check.mjs` runs 45 models with Spock v0.18.0. Six are searched in full and hold:
 
 | Model | States | Shows |
 |---|--:|---|
@@ -652,10 +665,10 @@ RFD0102 and are not listed. `AxoDaemonManager` (1,802 lines, a separate package)
 | `coordinator_succession` | 1,997,637 | The same with three sessions and at most one supervised turn among them, so a coordinator can end or hand over, with replies lost, and a successor inherit its mail; the host stays up |
 | `turns_while_onod_is_down` | 10,911,797 | One session with up to two supervised turns, and a coordinator's own turns, with `onod` stopping and starting: whenever `onod` runs, a live session with a supervised turn that is resting has a logged end for its current turn, completed or unknown, and one that is blocked has a logged block. Logged includes already ingested. |
 | `signals_arrive` | 156 | Without faults or blocks, if turns end and starting, promotion, ingestion and delivery keep getting their chance, every owed signal is eventually settled. A signal about the coordinator's own turn is dropped instead and is no longer owed. |
-| `delivery` | 4,188,676 | One tab with a person at it, two messages and up to three attempts, with `onod` restarts, swallowed Enters, late hooks, lost replies, repeated clears, settling, and a role that leaves and returns: the composer never holds two of our texts, no prompt is pasted while the agent is about to start on the last one, Enter never answers a dialog that was already open, `Delivered` is true, and a message is taken twice only if every earlier attempt was given up on |
+| `delivery` | 12,365,840 | One tab with a person at it, two messages and up to three attempts, with `onod` restarts, swallowed Enters, late hooks, status events that lag behind them, lost replies, repeated clears, settling, and a role that leaves and returns: the composer never holds two of our texts, no prompt is pasted while the agent is about to start on the last one, nothing is typed into a dialog that was already open, `Delivered` is true, and a message is taken twice only if every earlier attempt was given up on. It takes for granted that a person clears a tab only when nothing is about to start in it |
 | `placement` | 35 | Ownership and placement change independently; an explicit placement is honored, then the project's default, then its name |
 
-Thirty-three more each remove one rule, or one assumption about the agents, and must fail in the stated way:
+Thirty-five more each remove one rule, or one assumption about the agents or the person, and must fail in the stated way:
 
 | Rule removed | What breaks |
 |---|---|
@@ -679,7 +692,9 @@ Thirty-three more each remove one rule, or one assumption about the agents, and 
 | `agents_delete` refuses the coordinator | a delete vacates the role |
 | `ended` is final | an ended session comes back |
 | A taken prompt keeps the tab until its turn is seen | the next prompt is pasted before the agent starts on it |
-| A turn that ends before the confirmation is not ours | the same |
+| Confirming reads the tab from Rex instead of trusting the last report | the same |
+| A newer `idle` proves no turn | the same |
+| A person clears only when nothing is about to start (assumed) | the same |
 | No agent repeats an old `done` before `working` (assumed) | the same |
 | A clear names its attempt | the same |
 | `onod` gives up on a half-typed prompt when it restarts | the same |
@@ -687,7 +702,7 @@ Thirty-three more each remove one rule, or one assumption about the agents, and 
 | A hook confirms only its own attempt | a message is reported delivered that the agent never took |
 | Every delivery after a final answer is a new attempt | one attempt is taken twice |
 | `onod` remembers a taken attempt | the same |
-| `onod` reads the tab before each Enter | Enter answers a dialog |
+| `onod` reads the tab before it types | text or Enter goes into a dialog |
 | Refiling leaves the tab alone | the tab moves |
 | Moving a tab leaves the project alone | the project changes |
 | Explicit placement wins | the request is ignored |
@@ -695,19 +710,20 @@ Thirty-three more each remove one rule, or one assumption about the agents, and 
 
 The last four are witnesses. Three show that the hard case is reached at all: a coordinator does end
 with mail waiting, a session spawned, readied and then promoted does receive it, and a message that
-was given up on is delivered by a later attempt. The fourth shows
+was given up on and released is delivered after the role comes back. The fourth shows
 the limit stated in section 2: a turn can pass unseen while `onod` is down.
 
 **Not modeled:** explicit supervisors, mailbox limits and ordering, launch prompts, more than one
-project or host, `agy`'s unmarked confirmation, a dialog that opens between the read and the Enter, whether a stuck tab
+project or host, `agy`'s unmarked confirmation, a dialog that opens between the read and the key, a question in the middle of a managed turn and
+`blocked` as proof after a gap, a queue of more than two late status events, whether a stuck tab
 is ever freed, delivery and the mailbox in one model, which tab a hook belongs to, several status records in one tab, a question before the first turn, project context, repeated or faked reports and the extra
 signals they cause, failed and interrupted turns as separate outcomes, and time. The models replace a
 waiting `blocked` by worker, not by record, and have no `unblocked`.
 A turn that blocks twice counts as one event.
 Delivery to a session that has ended is never tried, so its error reply is not exercised. The models check these rules, not
-the code, and there is no code yet. In Phase 1 the same models drive it: Spock picks steps, runs them
-against the real `onod` delivery code and the real `ono-otp`, and compares the state after each
-(`mode = drive`, see the checklist).
+the code, and there is no code yet. In Phase 1 models drive it: Spock picks steps, runs them
+against the real `onod` delivery code and the real `ono-otp`, and compares what they show after each
+(`mode = drive`, see the checklist). That covers the runs it tried, not every run.
 
 ## 8. How others draw these lines
 
