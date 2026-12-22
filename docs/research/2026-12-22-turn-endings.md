@@ -93,3 +93,26 @@ Background subagents, compaction, questions other than permissions,
 resumed sessions, `agy`'s status after an API error, and Linux. No multiplexer but Rex was tested as a carrier for
 this sequence; what others document is in RFD 0001, section 2. Agents ask the terminal whether it supports the sequence and stay silent if it does
 not answer.
+
+## Emptying Claude Code's composer
+
+Claude Code 2.1.356 in a tab of an isolated Rex server, with its own `CLAUDE_CONFIG_DIR` and a local fake model
+that never answers. A prompt of three lines was sent, interrupted with Esc after two seconds, and followed by a key
+and a second prompt. The `UserPromptSubmit` hook recorded what was really sent.
+
+| Key after Esc | Composer | Second prompt sent |
+|---|---|---|
+| none | all three lines | joined to the old text |
+| Ctrl+U | the last line gone | joined to the rest |
+| Ctrl+U four times | the first line left | joined to it |
+| Ctrl+C once (2 runs) | empty | alone |
+| Esc twice | empty | alone |
+
+- **On an empty composer**, one Ctrl+C or Ctrl+U changes nothing that shows. Esc twice opens the Rewind menu, so it is not safe.
+- A prompt pasted 50 ms after the Ctrl+C was sent alone.
+- **Up brings the emptied text back**, both a restored prompt and a draft.
+- If a draft was typed during the turn, Esc leaves the draft and the old prompt does not come back.
+- After some output, or while a tool ran, Esc left the composer empty.
+- Codex 0.179.0 and Pi 1.10.0 left it empty in the same test, one run each. `agy` was not tried.
+
+Each case ran once unless noted.

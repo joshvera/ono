@@ -52,8 +52,8 @@ One short lane, before anything runs in parallel. Everyone else builds against i
 - [ ] `ono-harnesses::event`: the lifecycle events; `Delivery { message, session, attempt, text }`, with
   the same `attempt` on a retry without a final answer, and a new one after `resend` or `release`; `DeliveryResult`;
   `Unresolved { message, session, attempt }`; `Settle { message, session, attempt, read | resend | release }`;
-  `Clear { session, attempt }`; `Stop { session, turn }` and
-  `StopResult`; and `Assignment { role, projectId, projectName, instructions, revision }`.
+  `Clear { session, attempt | turn }`; `Busy { held }`; `subagents` and `asked` on `turn_ended`, and
+  `subagents_ended`; `Stop { session, turn }` and `StopResult`; and `Assignment { role, projectId, projectName, instructions, revision }`.
   `ts-rs` output committed.
 - [ ] `packages/ono-otp/src/contract.ts`: `State`, `Input`, `Effect` and the typed errors, plus the
   query and command interface `ono-mcp` calls. P1-otp implements it and P1-mcp builds against it.
@@ -71,25 +71,27 @@ One short lane, before anything runs in parallel. Everyone else builds against i
   on an API error, and has a permission denied or cancelled. Any ending with no event would leave the
   session busy forever. [Done](../research/2026-12-22-turn-endings.md): Codex and `agy` have gaps.
 - [x] Decide where agent state comes from: Rex's program status events (RFD, "Decisions").
-- [ ] Record what each harness reports for cases not measured yet: a resumed session, a background
+- [x] Record what each harness reports for cases not measured yet: a resumed session, a background
   subagent still running after `done`, compaction, a question that is not a permission, and `agy` on an
-  API error.
+  API error. [Done](../research/2026-12-22-phase0-harness-probes.md).
 - [x] Find out which process runs Codex's hooks. With its shared daemon they do not descend from the tab;
   with `--no-daemon` they do. Status events are right in both.
-- [ ] Record whether each harness waits for its prompt hook before it can end the turn, and for how long. The
-  delivery model allows for one that does not, but such a tab would need a person's `clear`.
-- [ ] For each harness, record what one Esc does while replying, while a tool runs, with a background subagent,
-  just after the turn ended, and with text in the composer.
-- [ ] Check that no harness repeats an old `done` or `error` between taking a prompt and reporting `working`. If one
-  does, only `working` or a person may free the tab.
-- [ ] Confirm that each harness passes hook text to the model, at the start and with a prompt, and that
-  the text stays in the conversation on later turns. (Codex: text from `UserPromptSubmit` reached the
-  model, with and without its daemon; the rest is open.) Find out what `agy` fires after compaction, and whether
-  a smaller `initialNumSteps` reliably marks it.
-- [ ] Check whether Rex's `program_resume_records` gives the conversation id for all four harnesses. If
-  so, hooks are still needed for approvals, project context and prompt confirmation.
-- [ ] Record what Rex reports for ⌘W in the app, and for each real harness quitting normally, being
-  interrupted twice, and being hung up on. Update the reason table if any of them surprises us.
+- [x] Record whether each harness waits for its prompt hook before it can end the turn. All four do.
+- [x] Find a key that empties Claude Code's composer. One Ctrl+C does, also with several lines, and an empty composer
+  ignores it. Up brings the text back. Ctrl+U removes one line; Esc twice opens a menu.
+- [ ] For each harness, record what one Esc does with a background subagent and just after the turn ended, and for `agy`,
+  whether an interrupted prompt comes back in the composer.
+- [x] Check that no harness repeats an old `done` or `error` between taking a prompt and reporting `working`. If one
+  does, only `working` or a person may free the tab. None did in 56 tries.
+- [x] Confirm that each harness passes hook text to the model, at the start and with a prompt, and that
+  the text stays in the conversation on later turns. All four do. `agy` fires nothing after
+  compaction, but its transcript gets a `CHECKPOINT`; `initialNumSteps` never falls.
+- [x] Check whether Rex's `program_resume_records` gives the conversation id for all four harnesses. If
+  so, hooks are still needed for approvals, project context and prompt confirmation. Only for Codex and Pi, so
+  the id comes from hooks.
+- [x] Record what Rex reports for each real harness quitting normally, being
+  interrupted twice, and being hung up on. The reason table has three new cases.
+- [ ] Record what Rex reports for ⌘W in the app. This needs a person.
 
 **Done when** the bindings compile on both sides, the Rex and hook questions have recorded answers, and
 the delivery model holds, with a control that fails for each rule it checks.
@@ -166,7 +168,7 @@ it runs long, ship Claude Code and Codex and let the other two follow.
   - [ ] Drop the event stream after the first Enter and let the agent reach a permission dialog. No
     second Enter is pressed.
   - [ ] Swallow the first Enter, then clear the text and submit something else by hand. The delivery
-    becomes unconfirmed, not `Delivered` (not for `agy`, where this is a known limit).
+    becomes unconfirmed, not `Delivered`.
   - [ ] Send two deliveries to one tab at once. One answers `Busy`.
   - [ ] Let the prompt hook arrive before `working`, with a second delivery queued. The second waits
     until that turn has started and ended. The same with `working` before the hook.
@@ -196,6 +198,17 @@ it runs long, ship Claude Code and Codex and let the other two follow.
     Repeat the request, also after restarting `onod`: no second Esc.
   - [ ] Delay a stop until the next turn runs, with that turn's events held back. It answers `already_over`
     and the new turn goes on. Stop at a permission dialog: `blocked`, and the dialog is still open.
+  - [ ] Stop a silent Claude Code turn with a prompt of several lines, then deliver another. The model receives only
+    the second. Kill `onod` between the Esc and the Ctrl+C: the tab stays `held` and nothing more is pressed.
+  - [ ] Press Esc by hand in a silent Claude Code turn, with a delivery waiting. It answers `Busy { held }`, the text
+    stays, and a background subagent that finishes changes neither. The person's next prompt frees the tab. Repeat with
+    `clear`, and with `onod` down during the Esc. `/clear` holds nothing.
+  - [ ] Let a background subagent finish in Claude Code between a paste and its confirmation. Its own prompt does
+    not count as a person's.
+  - [ ] End a Codex turn with a subagent running, and one with a question. `turn_ended` says so, `subagents_ended`
+    follows, and a prompt answers the question.
+  - [ ] Quit Codex with Ctrl+C twice, and hang up on each harness. None is `crashed`, and one with a turn open signals
+    `failed`.
   - [ ] Let the agent ignore Esc. The turn shows as not stopped, and an `interrupt` prompt is not typed.
   - [ ] Settle an unconfirmed attempt, then clear it: the next delivery starts at once. Clear before
     settling: nothing changes, and `ono-web` can clear again once `onod` has acknowledged `dirty`.
@@ -228,8 +241,8 @@ it runs long, ship Claude Code and Codex and let the other two follow.
     added again after a new revision, after compaction and after clearing; caught up after `onod` was
     down for a prompt; added after `onod` was down during a clear or compaction, with the revision
     unchanged; on resume, and after demotion, the new role; carried in every delivered prompt, also
-    when a clear or compaction hook was missed with `onod` up. For `agy`, nothing is expected after a
-    compaction inside a turn.
+    when a clear or compaction hook was missed with `onod` up. For `agy`, a compaction inside a turn may cost
+    one model call, and the next one has the assignment again. Esc during the prompt hook: the next prompt has it.
   - [ ] Close, crash and `kill -9` a tab. Each reports its reason.
   - [ ] Reboot the machine once, by hand, with a turn open.
 

@@ -1,0 +1,403 @@
+// RFD 0001, "Text that comes back": Claude Code can put an interrupted prompt back in its composer,
+// and the next paste would be sent together with it.
+//
+// `agent`, `text` and `theirs` are what really happens in the tab. `reports` are Rex's events on their
+// way, together with whose prompt a turn began with, which the prompt hook tells. `slot` is on disk.
+// A turn the agent starts by itself leaves the composer alone. It can also hide the interruption before
+// it, if `onod` stops before hearing of that. `NOTHING_HIDES_AN_INTERRUPTION` assumes this away, and
+// `hidden_interruption` shows what happens otherwise, a limit the RFD states.
+// A gap between reading the tab and pressing a key is not modeled.
+
+const TURNS: Int;
+const QUEUE: Int;
+const INTERRUPTION_HOLDS: Bool;
+const RESTART_HOLDS: Bool;
+const WIPE_ONLY_OWN_STOPS: Bool;
+const HELD_TEXT_IS_KEPT: Bool;
+const ONLY_A_PERSONS_PROMPT_LIFTS: Bool;
+const CLEAR_NAMES_TURN: Bool;
+const CATCH_UP_FIRST: Bool;
+const NOTHING_HIDES_AN_INTERRUPTION: Bool;
+
+type Turn = 0..=TURNS;
+
+type Source =
+    | Person
+    | Itself
+    | Onod
+
+type Report =
+    | Starts(Source)
+    | Finishes
+    | Stops(Turn)
+
+type Slot =
+    | Free
+    | Held(Turn)
+    | Wiping(Turn)
+
+struct Box {
+    turn: Turn,
+    working: Bool,
+    // An interrupted prompt is back in the composer, and whether a person pressed that Esc.
+    text: Bool,
+    theirs: Bool,
+    // The turn whose interruption Rex's record shows now, or 0.
+    idle_after: Turn,
+    onod_up: Bool,
+    reports: Seq<Report>,
+    slot: Slot,
+    heard: Turn,
+    stopped: Set<Turn>,
+    clears: Set<Turn>,
+    // History.
+    glued: Bool,
+    lost_theirs: Bool,
+    hit_a_turn: Bool,
+    wiped: Bool,
+    prompted_after_wipe: Bool,
+}
+
+impl Box {
+    action init() -> Box {
+        Box {
+            turn: 0,
+            working: false,
+            text: false,
+            theirs: false,
+            idle_after: 0,
+            onod_up: true,
+            reports: [],
+            slot: Free,
+            heard: 0,
+            stopped: {},
+            clears: {},
+            glued: false,
+            lost_theirs: false,
+            hit_a_turn: false,
+            wiped: false,
+            prompted_after_wipe: false,
+        }
+    }
+
+    fn send(self, r: Report) -> Box {
+        if self.onod_up {
+            Box {
+                ..self,
+                reports: self.reports.push(r),
+            }
+        } else {
+            self
+        }
+    }
+
+    fn starts(self, by: Source) -> Box {
+        let now = Box {
+            ..self,
+            turn: self.turn + 1,
+            working: true,
+            idle_after: 0,
+        };
+        now.send(Starts(by))
+    }
+
+    // The person sends or replaces whatever is in the composer.
+    action person_prompts(self) -> Box {
+        require !self.working && self.turn < TURNS && self.reports.len() < QUEUE;
+        let now = Box {
+            ..self,
+            text: false,
+            theirs: false,
+        };
+        now.starts(Person)
+    }
+
+    // For example when a background subagent finishes.
+    action agent_prompts_itself(self) -> Box {
+        require !self.working && self.turn < TURNS && self.reports.len() < QUEUE;
+        require self.onod_up || !self.text || !NOTHING_HIDES_AN_INTERRUPTION;
+        self.starts(Itself)
+    }
+
+    action turn_finishes(self) -> Box {
+        require self.working && self.reports.len() < QUEUE;
+        let now = Box {
+            ..self,
+            working: false,
+        };
+        now.send(Finishes)
+    }
+
+    // By the person, or by the Esc `onod` sent. The text comes back only if there was no output yet.
+    // If both pressed it, `onod` cannot tell, and wipes. The agent's Up key brings the text back.
+    action turn_is_interrupted(self, by_person: Bool, comes_back: Bool) -> Box {
+        require self.working && self.reports.len() < QUEUE;
+        require by_person || self.turn in self.stopped;
+        let now = Box {
+            ..self,
+            working: false,
+            idle_after: self.turn,
+            text: self.text || comes_back,
+            theirs:
+                if comes_back && !self.text {
+                    by_person && !(self.turn in self.stopped)
+                } else {
+                    self.theirs
+                },
+        };
+        now.send(Stops(self.turn))
+    }
+
+    // ─── `onod` ──────────────────────────────────────────────────────────────
+
+    action hear_report(self) -> Box {
+        require self.onod_up && self.reports.len() > 0;
+        let now = Box {
+            ..self,
+            reports: self.reports.tail(),
+        };
+        // Text that already keeps the tab closed is not `onod`'s to wipe.
+        let was_held = match self.slot {
+            Held(_) => true,
+            _ => false,
+        };
+        match self.reports.head() {
+            Starts(by) => if by == Person || (by == Itself && !ONLY_A_PERSONS_PROMPT_LIFTS) {
+                Box {
+                    ..now,
+                    slot: Free,
+                }
+            } else {
+                now
+            },
+            Finishes => now,
+            Stops(t) => Box {
+                ..now,
+                heard: t,
+                slot:
+                    if !INTERRUPTION_HOLDS {
+                        Free
+                    } else {
+                        if (t in self.stopped && !(was_held && HELD_TEXT_IS_KEPT))
+                        || !WIPE_ONLY_OWN_STOPS {
+                            Wiping(t)
+                        } else {
+                            Held(t)
+                        }
+                    },
+            },
+        }
+    }
+
+    // `onod` reads the tab from Rex and handles every report up to that read before it acts.
+    fn caught_up(self) -> Bool {
+        self.reports.len() == 0 || !CATCH_UP_FIRST
+    }
+
+    action onod_prompts(self) -> Box {
+        require self.onod_up && self.slot == Free && self.reports.len() == 0;
+        require !self.working && self.turn < TURNS;
+        let now = Box {
+            ..self,
+            glued: self.glued || self.text,
+            text: false,
+            theirs: false,
+            prompted_after_wipe: self.prompted_after_wipe || self.wiped,
+        };
+        now.starts(Onod)
+    }
+
+    action onod_presses_escape(self) -> Box {
+        require self.onod_up && self.working && self.reports.len() == 0;
+        require !(self.turn in self.stopped);
+        Self {
+            ..self,
+            stopped: self.stopped | {self.turn},
+        }
+    }
+
+    // One Ctrl+C.
+    action onod_wipes(self) -> Box {
+        require self.onod_up && self.caught_up() && (!self.working || !CATCH_UP_FIRST);
+        require match self.slot {
+            Wiping(_) => true,
+            _ => false,
+        };
+        Self {
+            ..self,
+            slot: Free,
+            text: false,
+            theirs: false,
+            wiped: true,
+            hit_a_turn: self.hit_a_turn || self.working,
+            lost_theirs: self.lost_theirs || (self.text && self.theirs),
+        }
+    }
+
+    action stop_onod(self) -> Box {
+        require self.onod_up;
+        let hidden = self.text && self.idle_after == 0 && self.reports.len() > 0;
+        require !hidden || !NOTHING_HIDES_AN_INTERRUPTION;
+        Self {
+            ..self,
+            onod_up: false,
+            reports: [],
+        }
+    }
+
+    // `onod` cannot tell whether an unfinished Ctrl+C was pressed, and a second one could quit the agent.
+    action boot_onod(self) -> Box {
+        require !self.onod_up;
+        let missed = self.idle_after != 0 && self.idle_after != self.heard;
+        Self {
+            ..self,
+            onod_up: true,
+            heard: if missed { self.idle_after } else { self.heard },
+            slot:
+                if missed && RESTART_HOLDS {
+                    Held(self.idle_after)
+                } else {
+                    match self.slot {
+                        Wiping(t) => Held(t),
+                        _ => self.slot,
+                    }
+                },
+        }
+    }
+
+    // ─── The person in `ono-web` ─────────────────────────────────────────────
+
+    action person_clears(self, t: Turn) -> Box {
+        require self.slot == Held(t) && !(t in self.clears) && !self.working;
+        Self {
+            ..self,
+            text: false,
+            theirs: false,
+            clears: self.clears | {t},
+        }
+    }
+
+    // Clears stay, so an old copy can arrive again.
+    action clear_arrives(self, t: Turn) -> Box {
+        require self.onod_up && t in self.clears;
+        require match self.slot {
+            Held(u) => t == u || !CLEAR_NAMES_TURN,
+            _ => false,
+        };
+        Self {
+            ..self,
+            slot: Free,
+        }
+    }
+
+    action next(self) -> Box {
+        any {
+            self.person_prompts(),
+            self.agent_prompts_itself(),
+            self.turn_finishes(),
+            self.turn_is_interrupted(true, true),
+            self.turn_is_interrupted(true, false),
+            self.turn_is_interrupted(false, true),
+            self.turn_is_interrupted(false, false),
+            self.hear_report(),
+            self.onod_prompts(),
+            self.onod_presses_escape(),
+            self.onod_wipes(),
+            self.stop_onod(),
+            self.boot_onod(),
+            any t: Turn { self.person_clears(t), self.clear_arrives(t) },
+        }
+    }
+
+    fn no_prompt_joins_an_old_one(self) -> Bool {
+        !self.glued
+    }
+
+    fn a_persons_text_is_never_wiped(self) -> Bool {
+        !self.lost_theirs
+    }
+
+    fn wiping_never_hits_a_turn(self) -> Bool {
+        !self.hit_a_turn
+    }
+
+    // Witness: after its own stop, `onod` prompts the tab again.
+    fn no_prompt_follows_a_wipe(self) -> Bool {
+        !self.prompted_after_wipe
+    }
+}
+
+model composer {
+    const TURNS = 4;
+    const QUEUE = 3;
+    const INTERRUPTION_HOLDS = true;
+    const RESTART_HOLDS = true;
+    const WIPE_ONLY_OWN_STOPS = true;
+    const HELD_TEXT_IS_KEPT = true;
+    const ONLY_A_PERSONS_PROMPT_LIFTS = true;
+    const CLEAR_NAMES_TURN = true;
+    const CATCH_UP_FIRST = true;
+    const NOTHING_HIDES_AN_INTERRUPTION = true;
+    init = Box::init;
+    next = Box::next;
+    invariants = [
+        Box::no_prompt_joins_an_old_one,
+        Box::a_persons_text_is_never_wiped,
+        Box::wiping_never_hits_a_turn,
+    ];
+    deadlock = false;
+}
+
+model interrupted_tab_stays_free {
+    ..composer;
+    const INTERRUPTION_HOLDS = false;
+    expect = invariant(Box::no_prompt_joins_an_old_one);
+}
+
+model restart_forgets_the_text {
+    ..composer;
+    const RESTART_HOLDS = false;
+    expect = invariant(Box::no_prompt_joins_an_old_one);
+}
+
+model every_interruption_is_wiped {
+    ..composer;
+    const WIPE_ONLY_OWN_STOPS = false;
+    expect = invariant(Box::a_persons_text_is_never_wiped);
+}
+
+model a_later_stop_wipes_held_text {
+    ..composer;
+    const HELD_TEXT_IS_KEPT = false;
+    expect = invariant(Box::a_persons_text_is_never_wiped);
+}
+
+model any_turn_lifts_the_hold {
+    ..composer;
+    const ONLY_A_PERSONS_PROMPT_LIFTS = false;
+    expect = invariant(Box::no_prompt_joins_an_old_one);
+}
+
+model any_clear_lifts_the_hold {
+    ..composer;
+    const CLEAR_NAMES_TURN = false;
+    expect = invariant(Box::no_prompt_joins_an_old_one);
+}
+
+model wiping_on_old_reports {
+    ..composer;
+    const CATCH_UP_FIRST = false;
+    expect = invariant(Box::wiping_never_hits_a_turn);
+}
+
+model hidden_interruption {
+    ..composer;
+    const NOTHING_HIDES_AN_INTERRUPTION = false;
+    expect = invariant(Box::no_prompt_joins_an_old_one);
+}
+
+model a_wiped_tab_is_prompted {
+    ..composer;
+    invariants = [Box::no_prompt_follows_a_wipe];
+    expect = invariant(Box::no_prompt_follows_a_wipe);
+}
