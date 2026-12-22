@@ -18,7 +18,9 @@ Paths of the form `axo:path` are in the Axo repository at `8644886f` plus its un
   reached with `rex -S`. Phase 0 proves that this works.
 - [ ] **Separate hook configuration.** If both daemons hook the same Claude, both try to answer its
   permission requests. Until cutover, `ono` installs hooks only into a directory given by
-  `CLAUDE_CONFIG_DIR` or `CODEX_HOME`, never the default one.
+  `CLAUDE_CONFIG_DIR` or `CODEX_HOME`, never the default one. `agy` reads
+  `~/.gemini/config/hooks.json` with no override in Axo's installer
+  (`axo:crates/axo-agent/src/hooks_install.rs:74`), so `agy` and Pi run under a separate `HOME`.
 - [ ] **Copy, then adapt.** Copied code gets its first commit unmodified, naming the source commit,
   so later changes are reviewable.
 
@@ -29,7 +31,7 @@ Paths of the form `axo:path` are in the Axo repository at `8644886f` plus its un
 | `axo:crates/axo-rex/src/lib.rs` | 911 | `crates/ono-rex` | Copy. Add `child_exited`, a server address and a driver trait. |
 | `axo:crates/axo-server/src/rex.rs` | 2,474 | split | Launch arguments and hook parsing to `ono-harnesses`; reconcile to `onod`. The follow-up queue is not copied. |
 | `axo:crates/axo-agent/src/hooks_install.rs` | 320 | `crates/ono-harnesses` | Copy. Codex moves from `notify` to its hooks file, because `notify` holds only one command and the installer fails if it is taken. |
-| `axo:crates/axod/src/hook.rs` | 102 | `crates/ono` | Rewrite around the event log. |
+| `axo:crates/axod/src/hook.rs` | 102 | `crates/ono` | Rewrite: the socket when `onod` is up, the spool when it is down. |
 | `axo:crates/axo-agent/src/agy/transcript.rs` | 894 | `crates/ono-harnesses` | Copy. |
 | `axo:crates/axo-server/src/callers.rs` | 477 | `crates/onod` | Copy the Rex ancestry check; drop panes and the app signature. |
 | `axo:crates/axo-ipc/src` | 1,724 | `crates/onod` | Copy the socket server and peer credentials only. |
@@ -49,6 +51,9 @@ One short lane, before anything runs in parallel. Everyone else builds against i
 - [ ] Cargo and pnpm workspaces, CI that runs `node tools/spock/check.mjs`, formatting and tests.
 - [ ] `ono-harnesses::event`: lifecycle events, `Delivery { id, session, text }` and
   `DeliveryResult`, with `ts-rs` output committed.
+- [ ] `packages/ono-otp/src/contract.ts`: `State`, `Input`, `Effect` and the typed errors, plus the
+  query and command interface `ono-mcp` calls. P1-otp implements it and P1-mcp builds against it.
+- [ ] The spooled hook payload format, in `ono-harnesses`. `ono` writes it and `onod` reads it.
 - [ ] The driver trait in `ono-rex` and the adapter trait in `ono-harnesses`, signatures only where a
   Phase 1 lane implements them.
 - [ ] Show that a second Rex server can run beside the default one, and that `axod` ignores it.
@@ -59,13 +64,13 @@ One short lane, before anything runs in parallel. Everyone else builds against i
 
 ## Phase 1: five parallel lanes
 
-The lanes share only the Phase 0 types. None edits another's directory.
+The lanes share only the Phase 0 contracts. A lane that needs one changed stops and asks. None edits another's directory.
 
 | Lane | Owns | Builds | Done when |
 |---|---|---|---|
 | **P1-rex** | `crates/ono-rex` | The Rex driver: open, split, close, focus, paste, event stream, exit reasons, reconcile snapshot | Against a real second Rex server: every row of the reason table, and a paste that arrives intact |
-| **P1-harness** | `crates/ono-harnesses` | Four adapters: launch, resume, hook parsing, readiness, transcript path; the hook installer | Recorded hook payloads parse for all four; for each real CLI, a launch prompt runs and a paste sent on the first ready event is received |
-| **P1-log** | `crates/onod/src/log` | The durable event log with append from another process, acknowledgement, delivery receipts, boot id | Killing the writer at any point loses no completed append and yields no torn event |
+| **P1-harness** | `crates/ono-harnesses` | Four adapters: launch, resume, hook parsing, readiness, transcript path; the hook installer; the spool writer | Recorded hook payloads parse for all four; each real CLI runs a launch prompt, started by hand in a tab; killing the spool writer at any point leaves no torn payload |
+| **P1-log** | `crates/onod/src/log` | The durable event log with `onod` as its only writer, acknowledgement, spool import, receipts per message and session, boot id | Killing `onod` at any point loses no completed append, yields no torn event and imports no payload twice |
 | **P1-otp** | `packages/ono-otp` | The state machine as a pure function, with traces checked against `specs/ono-otp.spock` and `specs/placement.spock` | Random runs conform to the specs with every `ono-otp` action covered, and each `ono-otp` rule has a test that fails without it |
 | **P1-mcp** | `packages/ono-mcp` | Tool schemas, argument checks, result and error mapping, over an in-memory `ono-otp` interface | Results match recorded Axo results for the tools in scope, apart from the additions in RFD section 5 |
 
@@ -81,6 +86,9 @@ it runs long, ship Claude Code and Codex and let the other two follow.
 - [ ] `onod`: event log, delivery, reconcile on start, caller checks.
 - [ ] `ono`: `daemon`, `hooks`, `open`, `ls`, `watch`, `doctor`, `hook`.
 - [ ] End to end on the second Rex server, with real harnesses:
+  - [ ] For each harness, a paste sent on the first ready event is received. This needs both P1-rex
+    and P1-harness, so it is the first thing to test here.
+  - [ ] Finish a turn and exit at once. `ready { completed }` comes before `ended`.
   - [ ] Restart `onod` in the middle of a turn. The agent keeps running and its `ready` arrives.
   - [ ] Stop `onod`, let a turn finish, start it. The `ready` arrives.
   - [ ] Deliver while starting, working and at a permission dialog. Each answers `Busy`, and the
@@ -96,7 +104,9 @@ it runs long, ship Claude Code and Codex and let the other two follow.
   - [ ] Worker completes, blocks and crashes; the coordinator gets each signal once.
   - [ ] Close the coordinator's tab with a worker running. The project shows `vacant`; promote
     another session; it receives the signal.
-  - [ ] Drop the connection between delivery and reply. The prompt is pasted once.
+  - [ ] Drop the connection between delivery and reply. The prompt is pasted once. Promote another
+    session before the retry: the new coordinator gets it too.
+  - [ ] Promote a worker, let it finish a turn. It is not prompted about itself.
   - [ ] Take the host offline, prompt it, bring it back.
 
 ## Phase 4: viewers

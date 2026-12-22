@@ -25,10 +25,14 @@ const STARTING_IS_BUSY: Bool;
 const WORKING_IS_BUSY: Bool;
 const KEEP_DELIVERY_RECEIPT: Bool;
 const CLOSING_MID_TURN_SIGNALS: Bool;
+const REPORT_BLOCKED: Bool;
+const RECEIPT_NAMES_SESSION: Bool;
 const ENDED_IS_FINAL: Bool;
 // `ono-otp` rules.
 const SIGNALS_BEFORE_ENDED: Bool;
 const DEDUP_SIGNALS: Bool;
+const INGEST_IN_ORDER: Bool;
+const ROLE_SKIPS_ITSELF: Bool;
 const COALESCE_ONLY_BLOCKED: Bool;
 const BUFFER_WHILE_VACANT: Bool;
 const SETTLE_ONLY_WHEN_DELIVERED: Bool;
@@ -64,6 +68,12 @@ struct Signal {
     kind: Kind,
 }
 
+// One prompt taken by one session.
+struct Receipt {
+    signal: Signal,
+    to: Session,
+}
+
 struct State {
     tab: Map<Session, Tab>,
     turn: Map<Session, Turn>,
@@ -79,7 +89,7 @@ struct State {
     known_ended: Set<Session>,
     deleted: Set<Session>,
     owed: Set<Signal>,
-    received: Map<Signal, 0..=2>,
+    received: Map<Receipt, 0..=2>,
 }
 
 impl State {
@@ -140,8 +150,18 @@ impl State {
         }
     }
 
-    fn times_received(self, m: Signal) -> Int {
-        if m in self.received.keys() { self.received[m] } else { 0 }
+    fn times_received(self, m: Signal, c: Session) -> Int {
+        let r = Receipt { signal: m, to: c };
+        if r in self.received.keys() { self.received[r] } else { 0 }
+    }
+
+    // The order a session's events happen in: by turn, then blocked, completed, and last its end.
+    fn position(m: Signal) -> Int {
+        m.turn * 3 + match m.kind {
+            NeedsPerson => 0,
+            Completed => 1,
+            Failed => 2,
+        }
     }
 
     // ─── Host: tabs and harness hooks ────────────────────────────────────────
@@ -198,11 +218,15 @@ impl State {
 
     action block_on_person(self, s: Session) -> State {
         require self.tab[s] == Working;
+        // Real events have their own ids. Here a turn that blocks again repeats one the project
+        // already has, so only the first is reported.
         let m = Signal { worker: s, turn: self.turn[s], kind: NeedsPerson };
+        let first = !(m in self.seen);
         Self {
             ..self,
             tab: self.tab.update(s, Blocked),
-            outbox: self.hook(m),
+            outbox: if first && REPORT_BLOCKED { self.hook(m) } else { self.outbox },
+            owed: if first { self.owed | {m} } else { self.owed },
         }
     }
 
@@ -226,12 +250,12 @@ impl State {
     }
 
     // One tab ends. A stranded turn always owes `Failed`; so does any crash `onod` observes.
+    // The host does not know who holds the role; `ono-otp` drops a coordinator's own signals.
     // Rex's event is only seen by a running `onod`; otherwise `boot_onod` finds the tab missing.
     fn end_tab(self, s: Session, reason: Reason) -> State {
         let stranded = self.tab[s] == Working || self.tab[s] == Blocked;
         let failed = Signal { worker: s, turn: self.turn[s], kind: Failed };
-        let supervised = self.coordinator != Some(s);
-        let owes = stranded || (self.onod_up && supervised && reason == Crashed);
+        let owes = stranded || (self.onod_up && reason == Crashed);
         let emits = owes && (reason != Normal || CLOSING_MID_TURN_SIGNALS);
         State {
             ..self,
@@ -335,11 +359,22 @@ impl State {
     // `acked` is false when the reply is lost: the host keeps the event and sends it again.
     action ingest_signal(self, m: Signal, acked: Bool) -> State {
         require self.onod_up && m in self.outbox;
+        require !INGEST_IN_ORDER
+        || all q in self.outbox {
+            q.worker == m.worker ==> State::position(q) >= State::position(m)
+        };
+        let own = ROLE_SKIPS_ITSELF && self.coordinator == Some(m.worker);
         Self {
             ..self,
             outbox: if acked { self.outbox - {m} } else { self.outbox },
             seen: self.seen | {m},
-            mailbox: if m in self.seen && DEDUP_SIGNALS { self.mailbox } else { self.enqueue(m) },
+            mailbox:
+                if own || (m in self.seen && DEDUP_SIGNALS) {
+                    self.mailbox
+                } else {
+                    self.enqueue(m)
+                },
+            owed: if own { self.owed - {m} } else { self.owed },
         }
     }
 
@@ -364,13 +399,17 @@ impl State {
 
     // ─── `ono-otp`: the coordinator role ─────────────────────────────────────
 
-    // `projects_coordinate`: fill the vacant role or hand it over.
+    // `projects_coordinate`: fill the vacant role or hand it over. A session never supervises
+    // itself, so mail about the new coordinator's own work goes.
     action promote(self, s: Session) -> State {
         require self.coordinator != Some(s);
         require self.tab[s] != Absent && !(s in self.known_ended);
+        let own = {q for q in self.mailbox if ROLE_SKIPS_ITSELF && q.worker == s};
         Self {
             ..self,
             coordinator: Some(s),
+            mailbox: self.mailbox - own,
+            owed: self.owed - own,
         }
     }
 
@@ -391,10 +430,11 @@ impl State {
     // blocked one takes it for something else, whatever the writer then reports.
     fn harness_takes(self, c: Session, m: Signal) -> State {
         if self.tab[c] == Ready {
+            let r = Receipt { signal: m, to: c };
             State {
                 ..self,
                 tab: self.tab.update(c, Coordinating),
-                received: self.received.update(m, self.times_received(m) + 1),
+                received: self.received.update(r, self.times_received(m, c) + 1),
             }
         } else {
             self
@@ -418,12 +458,20 @@ impl State {
         require let Some(c) = self.coordinator;
         require State::live(self.tab[c]);
         // `onod` keeps the ids it delivered until `ono-otp` settles them, so a retry after a lost
-        // reply is answered `Delivered` without pasting again.
-        let retry = self.times_received(m) > 0 && !(m in self.settled);
+        // reply is answered `Delivered` without pasting again. A receipt names the session that took
+        // the prompt: after a handover the new coordinator has not seen it.
+        let taken = if RECEIPT_NAMES_SESSION {
+            self.times_received(m, c) > 0
+        } else {
+            exists s: Session {
+                self.times_received(m, s) > 0
+            }
+        };
+        let retry = taken && !(m in self.settled);
         let known = retry && KEEP_DELIVERY_RECEIPT;
         let delivered = known || State::accepts(self.tab[c]);
         require delivered || !SETTLE_ONLY_WHEN_DELIVERED;
-        require self.times_received(m) < 2;
+        require self.times_received(m, c) < 2;
         let written = if delivered && !known { self.harness_takes(c, m) } else { self };
         Self {
             ..written,
@@ -477,9 +525,7 @@ impl State {
             any m in self.outbox {
                 self.ingest_signal(m, true)
             },
-            any m in self.mailbox {
-                self.deliver(m, true)
-            },
+            any m in self.mailbox { self.deliver(m, true), self.deliver(m, false) },
         }
     }
 
@@ -490,26 +536,50 @@ impl State {
     // ─── Invariants ──────────────────────────────────────────────────────────
 
     // Every signal a supervisor is owed is in the host's log, in the mailbox or settled. The one
-    // gap is an ending no `onod` has been up to record, which the next `boot_onod` closes.
+    // gap is an ending no `onod` has been up to record, which the next `boot_onod` closes. A
+    // `blocked` signal may also have been replaced by a later one from the same worker.
     fn no_owed_signal_lost(self) -> Bool {
         all m in self.owed {
             m in self.outbox
             || m in self.mailbox
             || m in self.settled
-            || (!self.onod_up && self.recorded[m.worker] == None)
+            || (!self.onod_up && self.recorded[m.worker] == None && m.kind == Failed)
+            || (m.kind == NeedsPerson && self.overtaken(m))
+        }
+    }
+
+    fn overtaken(self, m: Signal) -> Bool {
+        exists q in self.seen {
+            q.worker == m.worker && State::position(q) > State::position(m)
+        }
+    }
+
+    // Nobody is told a worker is blocked after being told how its turn ended.
+    fn no_stale_blocked(self) -> Bool {
+        all m in self.mailbox {
+            m.kind == NeedsPerson ==> !self.overtaken(m)
+        }
+    }
+
+    fn no_self_supervision(self) -> Bool {
+        all r in self.received.keys() {
+            r.signal.worker != r.to
         }
     }
 
     // `Delivered` is true: the harness took the prompt.
     fn settled_means_received(self) -> Bool {
         all m in self.settled {
-            self.times_received(m) >= 1
+            exists s: Session {
+                self.times_received(m, s) >= 1
+            }
         }
     }
 
+    // Per session: after a handover with the reply lost, both coordinators see it once.
     fn never_received_twice(self) -> Bool {
-        all m in self.received.keys() {
-            self.received[m] <= 1
+        all r in self.received.keys() {
+            self.received[r] <= 1
         }
     }
 
@@ -561,10 +631,20 @@ impl State {
         }
     }
 
+    // A signal is settled only by the coordinator that took it.
+    fn settled_by_its_reader(self, next: State) -> Bool {
+        all m in next.settled - self.settled {
+            match next.coordinator {
+                Some(c) => next.times_received(m, c) >= 1,
+                None => false,
+            }
+        }
+    }
+
     // ─── Witnesses: each is false somewhere, and the counterexample is the point ─
 
-    fn never_vacant_with_mail(self) -> Bool {
-        !(self.coordinator == None && self.mailbox != {} && self.known_ended != {})
+    fn never_vacated_with_mail(self, next: State) -> Bool {
+        !(self.coordinator != None && next.coordinator == None && next.mailbox != {})
     }
 
     fn never_settles(self) -> Bool {
@@ -625,9 +705,13 @@ model ono_otp {
     const WORKING_IS_BUSY = true;
     const KEEP_DELIVERY_RECEIPT = true;
     const CLOSING_MID_TURN_SIGNALS = true;
+    const REPORT_BLOCKED = true;
+    const RECEIPT_NAMES_SESSION = true;
     const ENDED_IS_FINAL = true;
     const SIGNALS_BEFORE_ENDED = true;
     const DEDUP_SIGNALS = true;
+    const INGEST_IN_ORDER = true;
+    const ROLE_SKIPS_ITSELF = true;
     const COALESCE_ONLY_BLOCKED = true;
     const BUFFER_WHILE_VACANT = true;
     const SETTLE_ONLY_WHEN_DELIVERED = true;
@@ -643,10 +727,13 @@ model ono_otp {
         State::no_zombie_sessions,
         State::reboot_is_not_a_crash,
         State::ended_coordinator_leaves_vacancy,
+        State::no_stale_blocked,
+        State::no_self_supervision,
     ];
     step_properties = [
         State::ended_is_final,
         State::delete_never_vacates,
+        State::settled_by_its_reader,
     ];
     symmetry = [Session];
     deadlock = false;
@@ -721,6 +808,31 @@ model retry_pastes_again {
     expect = invariant(State::never_received_twice);
 }
 
+// The coordinator takes a signal, the reply is lost, and its successor is never shown it.
+model receipt_ignores_the_session {
+    ..coordinator_succession;
+    const RECEIPT_NAMES_SESSION = false;
+    expect = step_property(State::settled_by_its_reader);
+}
+
+model blocked_is_not_reported {
+    ..ono_otp;
+    const REPORT_BLOCKED = false;
+    expect = invariant(State::no_owed_signal_lost);
+}
+
+model blocked_arrives_after_the_outcome {
+    ..ono_otp;
+    const INGEST_IN_ORDER = false;
+    expect = invariant(State::no_stale_blocked);
+}
+
+model coordinator_supervises_itself {
+    ..ono_otp;
+    const ROLE_SKIPS_ITSELF = false;
+    expect = invariant(State::no_self_supervision);
+}
+
 model resent_event_enqueued_twice {
     ..ono_otp;
     const DEDUP_SIGNALS = false;
@@ -781,9 +893,9 @@ model reopening_revives_an_ended_session {
 
 model vacant_with_mail {
     ..ono_otp;
-    invariants = [State::never_vacant_with_mail];
-    step_properties = [];
-    expect = invariant(State::never_vacant_with_mail);
+    invariants = [];
+    step_properties = [State::never_vacated_with_mail];
+    expect = step_property(State::never_vacated_with_mail);
 }
 
 // From there the only way to settle is to spawn a session, wait until it is ready, promote it and

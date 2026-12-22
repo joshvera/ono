@@ -12,6 +12,7 @@ const NAMED_AFTER: Map<Project, Group>;
 const REFILE_MOVES_TAB: Bool;
 const MOVING_TAB_REFILES: Bool;
 const EXPLICIT_PLACEMENT_WINS: Bool;
+const PROJECT_DEFAULT_APPLIES: Bool;
 
 struct Placed {
     owner: Option<Project>,
@@ -28,7 +29,7 @@ impl Placed {
 
     fn default_group(p: Project) -> Group {
         match PROJECT_DEFAULT[p] {
-            Some(g) => g,
+            Some(g) => if PROJECT_DEFAULT_APPLIES { g } else { NAMED_AFTER[p] },
             None => NAMED_AFTER[p],
         }
     }
@@ -97,6 +98,19 @@ impl Placed {
         self.asked != None && !self.moved ==> self.group == self.asked
     }
 
+    // A spawn that asks for nothing lands in the project's default, or else its namesake.
+    fn default_placement_is_honored(self, next: Placed) -> Bool {
+        match next.owner {
+            Some(p) => self.group == None
+            && next.asked == None
+            ==> match PROJECT_DEFAULT[p] {
+                Some(g) => next.group == Some(g),
+                None => next.group == Some(NAMED_AFTER[p]),
+            },
+            None => true,
+        }
+    }
+
     // After the spawn, no step changes both.
     fn ownership_and_placement_change_apart(self, next: Placed) -> Bool {
         self.group == None || self.owner == next.owner || self.group == next.group
@@ -111,10 +125,14 @@ model placement {
     const REFILE_MOVES_TAB = false;
     const MOVING_TAB_REFILES = false;
     const EXPLICIT_PLACEMENT_WINS = true;
+    const PROJECT_DEFAULT_APPLIES = true;
     init = Placed::init;
     next = Placed::next;
     invariants = [Placed::explicit_placement_is_honored];
-    step_properties = [Placed::ownership_and_placement_change_apart];
+    step_properties = [
+        Placed::ownership_and_placement_change_apart,
+        Placed::default_placement_is_honored,
+    ];
     deadlock = false;
 }
 
@@ -128,6 +146,12 @@ model moving_a_tab_refiles_it {
     ..placement;
     const MOVING_TAB_REFILES = true;
     expect = step_property(Placed::ownership_and_placement_change_apart);
+}
+
+model project_default_is_ignored {
+    ..placement;
+    const PROJECT_DEFAULT_APPLIES = false;
+    expect = step_property(Placed::default_placement_is_honored);
 }
 
 model project_default_overrides_request {

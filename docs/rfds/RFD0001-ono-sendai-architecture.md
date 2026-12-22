@@ -102,9 +102,28 @@ ended { reason: normal | crashed | host_rebooted, stranded: bool }
 Each event carries an id, the session id and a per-session sequence number. `stranded` means a turn
 was open when the tab ended.
 
-Events come from harness hooks and from Rex. **`ono hook` appends to a durable log on disk before
-it exits**, whether or not `onod` is running; `onod` sends from that log and removes an entry when
-`ono-worker` acknowledges it. The log holds events only. Prompts never wait on the host.
+Events come from harness hooks and from Rex. `onod` is the only writer of the event log and assigns
+the ids and sequence numbers. It sends from the log and removes an entry when `ono-worker`
+acknowledges it. The log holds events only. Prompts never wait on the host.
+
+`ono hook` has two paths:
+
+- **`onod` is up:** the hook sends its payload over the socket. `onod` checks that the caller runs
+  under the tab's root process, writes the log, then replies. Approvals (section 5) use the same
+  connection and wait on it.
+- **`onod` is down:** the hook writes the raw payload to a spool directory, with the time and the
+  harness's own conversation id, and exits. It assigns no session id or sequence number. When `onod`
+  starts, it matches each payload to a session it already knows and drops the rest. Approvals are
+  never spooled; the agent asks in its tab.
+
+A spooled payload cannot be checked against a process that has exited, so a program running as the
+same user could forge one. The most it can do is misreport a turn: `ended` comes only from Rex, never
+from a hook. Section 6 states this boundary.
+
+**Hooks are drained before `ended`.** A worker can finish its turn and exit before `onod` has handled
+its last hook. When a tab ends, `onod` first handles that tab's open hook connections and spooled
+payloads, for up to two seconds, and only then writes `ended`. If the turn is still open after that,
+it was stranded.
 
 ### Why a tab ended
 
@@ -140,8 +159,13 @@ must also cover ⌘W in the app and a harness that exits non-zero when hung up o
 - `Busy { state }`: it was starting, working or blocked. Nothing was typed.
 - An error if the session has ended. The `ended` event is already on its way.
 
-Every delivery has an id. `onod` keeps the ids it has delivered until `ono-worker` confirms them, so
-a retry after a lost reply is answered `Delivered` without pasting again.
+A delivery is identified by its message and its **target session**. `onod` keeps a receipt for each
+one it pasted, so a retry after a lost reply is answered `Delivered` without pasting again.
+`ono-worker` confirms after storing the result, and `onod` then deletes the receipt.
+
+The session is part of the key because the role can change hands while a reply is lost. The new
+coordinator has not seen the message, so it gets its own delivery. Both coordinators may then have
+read it, which is better than neither acting on it.
 
 One window remains: if `onod` dies between the paste and writing that receipt, the retry pastes
 twice. We accept it. The signal carries its id, so a duplicate is recognizable, and the
@@ -163,7 +187,8 @@ argument, so a session created with a prompt never needs a paste at startup:
 (`codex-rs/core/src/session/turn.rs`, in a checkout from 2026-09-07), so waiting for it before
 sending the first prompt would wait forever. A Codex session is therefore created with its first
 prompt, and `agents_create` refuses `codex` without one. A Codex tab opened by hand is adopted at its
-first turn. After that, `Stop` marks it ready like the others.
+first turn. After that, `Stop` marks it ready like the others. The same holds for `codex resume`:
+reopening through MCP needs a prompt, and a person can reopen without one in the tab.
 
 A folder-trust question at startup is not readiness. Until the ready event arrives, the session is
 starting and every delivery is `Busy`. Whether Claude's `SessionStart` can fire before its composer
@@ -194,7 +219,12 @@ A project has a coordinator or is `vacant`.
   So does one whose coordinator is moved to another project.
 - `projects_coordinate` fills the role or hands it over. The new coordinator receives what is
   waiting, oldest first. If it is in the middle of a turn, that waits for the turn to end.
-- `ono-web` shows vacancy as something that needs a person.
+- `ono-web` shows vacancy as something that needs a person, with the reason the last one ended.
+- **A coordinator does not supervise itself.** Signals about the session holding the role are
+  acknowledged and dropped, and promoting a worker drops waiting mail about its own turns. Otherwise
+  each turn a promoted worker finished would prompt it to start another. `ono-otp` applies this
+  rule, since `onod` does not know who holds the role.
+- A coordinator that is replaced while its tab is open becomes an ordinary supervised session.
 
 ### Supervision
 
@@ -223,6 +253,8 @@ explanation.
 One per project, and the only place a prompt waits. It holds signals and `agents_prompt` messages
 when the target is `Busy`, its host is offline or the role is vacant.
 
+- **Order:** a session's events are taken in sequence, so `blocked` cannot arrive after the outcome
+  of its turn.
 - **Dedup** by event id when a signal arrives. A resent event is acknowledged and not stored again.
 - **Coalesce** only `blocked`, which a later signal from the same worker replaces. `completed` and
   `failed` are never dropped or merged away.
@@ -266,8 +298,16 @@ over, because an agent can run a CLI.
 - **Approvals:** answered in the agent's own tab, or by the signed-in account through `ono-web`.
   `ono` has no approve command.
 - **Linking:** an agent running `ono link` could attach the machine to someone else's account. So
-  linking needs administrator authorization: `ono link` runs one step under `sudo`, which writes the
-  account id to a root-owned file, and `onod` connects to no other account. **This needs a decision.**
+  linking needs administrator authorization: `ono link` runs one step under `sudo -k`, which ignores
+  a cached password, and writes the worker's address and the account id to a root-owned file. `onod`
+  connects to no other worker or account. **This needs a decision.**
+
+**What this does not stop.** `onod`, its plist and its files belong to the user, and so does every
+agent. An agent that sets out to replace the binary, edit the plist or forge a spooled hook can. So
+could any program the user runs. These rules stop an agent from approving its own request or
+re-linking the machine through the tools it is given. They are not a sandbox, and on a machine where
+`sudo` asks for no password, the link step protects nothing. Axo's signed app is stronger here,
+which is the real price of dropping it.
 
 Caller checks for everything else stay as they are: `onod` trusts process ancestry from the tab's
 root process, never `REX_BLOCK` or another environment variable.
@@ -329,16 +369,16 @@ RFD0102 and are not listed. `AxoDaemonManager` (1,802 lines, a separate package)
 
 ## 7. What the models check
 
-`node tools/spock/check.mjs` runs 23 models with Spock v0.18.0. Four are searched in full and hold:
+`node tools/spock/check.mjs` runs 28 models with Spock v0.18.0. Four are searched in full and hold:
 
 | Model | States | Shows |
 |---|--:|---|
-| `ono_otp` | 14,622,171 | Every invariant below, for two sessions and one supervised turn each, with crashes, reboots, `onod` restarts and lost replies |
-| `coordinator_succession` | 85,954 | The same with three sessions, so a coordinator can end and a successor inherit its mail; the host stays up |
-| `signals_arrive` | 172 | Without faults, and if turns end, every owed signal is eventually delivered |
-| `placement` | 35 | Ownership and placement change independently; an explicit placement is honored |
+| `ono_otp` | 8,458,744 | Every invariant below, for two sessions and one supervised turn each, with crashes, reboots, `onod` restarts and lost replies |
+| `coordinator_succession` | 1,700,292 | The same with three sessions, so a coordinator can end or hand over, with replies lost, and a successor inherit its mail; the host stays up |
+| `signals_arrive` | 144 | Without faults, and if turns end, every owed signal is eventually delivered |
+| `placement` | 35 | Ownership and placement change independently; an explicit placement is honored, then the project's default, then its name |
 
-Seventeen more each remove one rule and must fail in the stated way:
+Twenty-two more each remove one rule and must fail in the stated way:
 
 | Rule removed | What breaks |
 |---|---|
@@ -346,7 +386,11 @@ Seventeen more each remove one rule and must fail in the stated way:
 | Starting is `Busy` | a prompt is reported delivered that the agent never took |
 | Working and blocked are `Busy` | the same |
 | Settle only on `Delivered` | the same |
-| `onod` remembers delivered ids | a prompt is received twice |
+| `onod` remembers what it delivered | a prompt is received twice |
+| A receipt names the session | a signal is settled that the new coordinator never saw |
+| `blocked` is reported | an owed signal is lost |
+| A session's events are taken in order | `blocked` arrives after the outcome |
+| A coordinator does not supervise itself | it is prompted about its own turn |
 | Dedup by event id | a prompt is received twice |
 | A stranded turn signals, even on a normal close | an owed signal is lost |
 | Signals are stored before `ended` is shown | a worker is shown as ended with no explanation |
@@ -359,12 +403,15 @@ Seventeen more each remove one rule and must fail in the stated way:
 | Refiling leaves the tab alone | the tab moves |
 | Moving a tab leaves the project alone | the project changes |
 | Explicit placement wins | the request is ignored |
+| The project's default comes before its name | the default is ignored |
 
-The last two are witnesses that the hard case is reached at all: a vacant project does hold mail, and
+The last two are witnesses that the hard case is reached at all: a coordinator does end with mail
+waiting, and
 a session spawned, readied and then promoted does receive it.
 
 **Not modeled:** explicit supervisors, mailbox limits and ordering, launch prompts, more than one
-project or host, the crash window described in section 2, and time. The models check these rules, not
+project or host, the crash window and hook draining described in section 2, forged hooks, and time.
+A turn that blocks twice counts as one event. The models check these rules, not
 the code; the checklist adds trace tests that connect the two.
 
 ## Drawbacks
