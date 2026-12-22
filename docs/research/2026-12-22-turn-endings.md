@@ -65,6 +65,23 @@ which a program tells its terminal what it is doing. Rex turns each report into 
 - `working` after Enter proves the agent took the prompt. In the one failure where it was tried, a
   second Enter sent it.
 
+## Codex's shared daemon
+
+The measurements above ran Codex with `--no-daemon`. By default its tabs run their turns in one
+background process, so this was repeated in both modes, with two tabs sent the same words each time:
+
+| | `--no-daemon` | Shared daemon |
+|---|---|---|
+| Parent of the hook | the tab's own `codex` | the daemon, under `launchd` |
+| The tab's environment in the hook | yes | none, not even `REX_BLOCK` |
+| Status after a finished turn | `done`, on the right tab | `done`, on the right tab |
+| Text returned by `UserPromptSubmit` | reached the model | reached the model |
+
+- Only a finished turn was tried in daemon mode, not an error, an interrupt or a permission prompt.
+- Codex can leave the daemon out by itself. Started with `-s`, `-a` and
+  `--dangerously-bypass-hook-trust`, it ran the turn in the tab although the daemon was up. Which of the
+  three causes that was not checked, so `--no-daemon` should be passed explicitly.
+
 ## Isolation
 
 A second server started with `rex server run --listen unix://PATH --state-dir DIR` ran beside the
