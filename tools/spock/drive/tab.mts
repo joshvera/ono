@@ -3,11 +3,13 @@ import type { Delivery, DeliveryResult } from "../../../packages/ono-otp/src/gen
 const first: Delivery = { message: "m", session: "s", attempt: "a", text: "hello" };
 const second: Delivery = { ...first, attempt: "b" };
 
-export class Tab {
-  private readonly ignoreReceipt: boolean;
+type Fault = "--ignore-receipt" | "--paste-twice" | undefined;
 
-  constructor(ignoreReceipt: boolean) {
-    this.ignoreReceipt = ignoreReceipt;
+export class Tab {
+  private readonly fault: Fault;
+
+  constructor(fault: Fault) {
+    this.fault = fault;
   }
 
   private receipt: Delivery | undefined;
@@ -16,7 +18,10 @@ export class Tab {
 
   private deliver(input: Delivery): DeliveryResult {
     if (this.receipt) {
-      if (!this.ignoreReceipt && this.receipt.attempt === input.attempt) return { type: "delivered" };
+      if (this.fault !== "--ignore-receipt" && this.receipt.attempt === input.attempt) {
+        if (this.fault === "--paste-twice") this.pastes++;
+        return { type: "delivered" };
+      }
       return { type: "busy", state: "submitted" };
     }
     this.receipt = input;

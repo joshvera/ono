@@ -86,3 +86,29 @@ test rust_ignores_receipt {
     disabled_every = 4;
     expect = diverges;
 }
+
+test typescript_pastes_twice {
+    model = receipt;
+    mode = drive;
+    runtime = node;
+    entry = "tools/spock/drive/driver.mjs";
+    args = ["--paste-twice"];
+    seeds = 4;
+    steps = 12;
+    coverage = strict;
+    disabled_every = 4;
+    expect = diverges;
+}
+
+test rust_pastes_twice {
+    model = receipt;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "ono-harnesses", "--example", "drive_trial", "--", "--paste-twice"];
+    seeds = 4;
+    steps = 12;
+    coverage = strict;
+    disabled_every = 4;
+    expect = diverges;
+}

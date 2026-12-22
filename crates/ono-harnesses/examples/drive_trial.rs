@@ -21,6 +21,13 @@ enum Action {
     Second,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    None,
+    IgnoreReceipt,
+    PasteTwice,
+}
+
 #[derive(Default)]
 struct Tab {
     receipt: Option<Delivery>,
@@ -29,9 +36,12 @@ struct Tab {
 }
 
 impl Tab {
-    fn deliver(&mut self, input: Delivery, ignore_receipt: bool) -> DeliveryResult {
+    fn deliver(&mut self, input: Delivery, fault: Fault) -> DeliveryResult {
         if let Some(receipt) = &self.receipt {
-            if !ignore_receipt && receipt.attempt == input.attempt {
+            if fault != Fault::IgnoreReceipt && receipt.attempt == input.attempt {
+                if fault == Fault::PasteTwice {
+                    self.pastes += 1;
+                }
                 return DeliveryResult::Delivered;
             }
             return DeliveryResult::Busy {
@@ -43,7 +53,7 @@ impl Tab {
         DeliveryResult::Delivered
     }
 
-    fn step(&mut self, action: Action, ignore_receipt: bool) -> &'static str {
+    fn step(&mut self, action: Action, fault: Fault) -> &'static str {
         let attempt = match (action, self.receipt.is_some()) {
             (Action::Deliver, false) | (Action::Retry, true) => "a",
             (Action::Second, true) => "b",
@@ -55,7 +65,7 @@ impl Tab {
             attempt: attempt.into(),
             text: "hello".into(),
         };
-        self.answer = Some(self.deliver(delivery, ignore_receipt));
+        self.answer = Some(self.deliver(delivery, fault));
         "took"
     }
 }
@@ -75,7 +85,12 @@ struct Reply {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let ignore_receipt = std::env::args().any(|arg| arg == "--ignore-receipt");
+    let fault = match std::env::args().nth(1).as_deref() {
+        None => Fault::None,
+        Some("--ignore-receipt") => Fault::IgnoreReceipt,
+        Some("--paste-twice") => Fault::PasteTwice,
+        Some(arg) => return Err(format!("unknown fault: {arg}").into()),
+    };
     let mut tab = Tab::default();
     for line in io::stdin().lock().lines() {
         let outcome = match serde_json::from_str(&line?)? {
@@ -83,7 +98,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tab = Tab::default();
                 "took"
             }
-            Request::Step { action } => tab.step(action, ignore_receipt),
+            Request::Step { action } => tab.step(action, fault),
             Request::Quit => break,
         };
         let state = State {
