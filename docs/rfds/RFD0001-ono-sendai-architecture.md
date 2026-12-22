@@ -325,8 +325,8 @@ agent took it.
 - `ono-worker` keeps unresolved deliveries apart from the mailbox, and the message goes to no one else
   while one is open.
 - `ono-web` lists them and asks about the message. Separately it asks about the tab: the person clears
-  the composer and says so, which sends `clear { session, attempt }`. It frees the tab only if the tab
-  is `submitted` or `dirty` with that attempt, so a delayed copy cannot free a later one.
+  the composer and says so, which sends `clear { session, attempt }`. For an attempt it only sets the delivery state to `free`, and only if that is `submitted` or `dirty` with the same attempt, so a
+  delayed copy cannot free a later one. A hold stays unless the `clear` also names it ("Text that comes back").
 - The answer for the message is `settle { message, session, attempt, read | resend | release }`:
   - `read` settles the message.
   - `resend` delivers it again to the same session, as a new attempt, once the tab is clear.
