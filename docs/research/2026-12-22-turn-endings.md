@@ -3,8 +3,8 @@
 Measured on 2026-12-22 with Claude Code 2.1.356, Codex 0.179.0, `agy` 1.6.2, Pi 1.10.0 and Rex 1.0.1
 on macOS.
 
-**Result:** hooks miss turn endings in two of the four agents. All four report their state correctly
-to the terminal, and Rex passes that on as events.
+**Result:** hooks miss turn endings in two of the four agents. In every case tested, all four
+reported their state correctly to the terminal, and Rex passes that on as events.
 
 ## Method
 
@@ -39,13 +39,22 @@ which a program tells its terminal what it is doing. Rex turns each report into 
 | Started, no prompt yet | `idle` | `idle` | `idle` | `idle` |
 | Finished | `working`, `done` | `working`, `done` | `working`, `done` | `working`, `done` |
 | Esc while replying | `idle` | `idle` | `idle` | `idle` |
+| Question at startup | `blocked:permission` | `blocked:permission` on record `startup/hooks` | `blocked:auth`, then `blocked:permission` | `blocked:permission` |
 | Permission prompt | `blocked:permission` | `blocked:permission` | `blocked:permission` | no prompts |
 | Esc at that prompt | `idle` | `idle` | `idle` | no prompts |
 | API error | `error` | `error` | not tested | `error` |
 
-- Repeated reports of one state are common, so only changes count.
+- Repeated reports of one state are common, so only changes count. A repeat has a new `updated_at`, so
+  after a gap it cannot be told from a new turn with the same outcome.
+- `done` stayed `done` for 8 seconds in an untouched tab. Typing one letter turned it into `idle` in
+  Codex and `agy`, and changed nothing in Claude Code and Pi.
+- The startup questions were folder trust in Claude Code, `agy` and Pi, and hook review in Codex. Codex
+  uses a separate record there and leaves the main one empty.
+- Rex names the tab's foreground program as the owner of a report. A child process that printed a
+  report was recorded under its parent, so the owner does not prove who wrote it.
 - `rex block call -b BLOCK program_status '{}'` returns the current state at any time.
-- When the program exits, Rex sends `program_status_removed`, then `child_exited` with the code.
+- When the program exits, `child_exited` with the code follows its last report. A leftover `working`
+  report is first cleared with `program_status_removed`; `done` is not.
 
 ## Typing into an agent
 
@@ -63,7 +72,7 @@ default one, and none of its sessions appeared in Axo.
 
 ## Not covered
 
-Background subagents, compaction, questions other than permissions, a folder-trust prompt at startup,
-resumed sessions, `agy`'s status after an API error, and Linux. tmux was not tested as a carrier for
-this sequence. Agents ask the terminal whether it supports the sequence and stay silent if it does
+Background subagents, compaction, questions other than permissions,
+resumed sessions, `agy`'s status after an API error, and Linux. No multiplexer but Rex was tested as a carrier for
+this sequence; what others document is in RFD 0001, section 2. Agents ask the terminal whether it supports the sequence and stay silent if it does
 not answer.

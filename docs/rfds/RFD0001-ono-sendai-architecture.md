@@ -9,9 +9,6 @@
 References of the form `axo:path:line` are to the Axo repository at `8644886f` plus the uncommitted
 changes in its working tree on this date.
 
-> **Open change (2026-12-22):** [measurements](../research/2026-12-22-turn-endings.md) show that hooks
-> miss some turn endings in Codex and `agy`. The proposal under "Decisions" would change section 2.
-
 ## Summary
 
 Split the part of Axo that runs and supervises coding agents into three pieces that deploy apart:
@@ -53,8 +50,8 @@ In: Claude Code, Codex, `agy` and Pi in Rex on macOS; projects, supervision and 
 need; reading transcripts and answering approvals from web and phone.
 
 Out: computer use, timers, apps and connectors, file uploads, session forking and sharing, raw
-terminals over MCP, OpenCode, Windows. They stay in Axo. `tmux` and headless Linux get a seam in
-`ono-rex` and no implementation yet.
+terminals over MCP, OpenCode, Windows. They stay in Axo. Other multiplexers get a seam in `ono-rex`
+and no implementation yet (section 2, "Multiplexers").
 
 ## 1. Shape
 
@@ -62,13 +59,13 @@ terminals over MCP, OpenCode, Windows. They stay in Axo. `tmux` and headless Lin
  your machine                                   Cloudflare
 ┌────────────────────────────────────┐         ┌──────────────────────────────┐
 │ Rex tab ── claude │ codex │ agy │ pi│         │ ono-worker                   │
-│    ▲            │ hooks            │         │   ono-mcp   wire only        │
+│    ▲            │ status, exit     │         │   ono-mcp   wire only        │
 │    │ paste      ▼                  │ events  │      │                       │
-│    │   ono hook ► onod ► event log ├────────►│   ono-otp   projects, role,  │
-│    │                        ▲      │         │      │      supervision,     │
-│   onod ─────────────────────┘      │◄────────┤      ▼      mailbox          │
-│    │  Delivered | Busy             │ prompts │   Durable Object storage     │
-│    └── transcript tail ────────────┼────┐    └──────────────────────────────┘
+│    └───────── onod ─► event log ───┼────────►│   ono-otp   projects, role,  │
+│                 ▲                  │         │      │      supervision,     │
+│       approvals │                  │◄────────┤      ▼      mailbox          │
+│              ono hook              │ prompts │   Durable Object storage     │
+│ onod: transcript tail ─────────────┼────┐    └──────────────────────────────┘
 └────────────────────────────────────┘    │    ┌──────────────────────────────┐
                                           └───►│ ono-web / ono-ios            │
                                     transcripts│   reader, approval inbox     │
@@ -77,8 +74,8 @@ terminals over MCP, OpenCode, Windows. They stay in Axo. `tmux` and headless Lin
 
 | Package | Job | May depend on |
 |---|---|---|
-| `crates/ono-rex` | The multiplexer driver: open, close, focus, paste, exit reasons. Knows nothing about agents. | |
-| `crates/ono-harnesses` | One small adapter per agent: launch arguments, hook parsing, readiness, transcript location. Also defines the lifecycle event types. | |
+| `crates/ono-rex` | The multiplexer driver: open, close, focus, paste, program status, exit reasons. Knows nothing about agents. | |
+| `crates/ono-harnesses` | One small adapter per agent: launch arguments, approval hooks, conversation id, transcript location. Also defines the lifecycle event types. | |
 | `crates/onod` | The daemon: event log, delivery, reconcile, connection to `ono-worker`. | both above |
 | `crates/ono` | The CLI, including `ono hook`. | both above |
 | `packages/ono-otp` | The state machine. Pure: `step(state, input) -> { state, effects }`, no I/O and no clock. | |
@@ -95,38 +92,97 @@ for people to read. If transcript sync breaks, supervision must not notice.
 ### Lifecycle events
 
 ```text
-ready                              the agent will take a prompt now
+ready                              onod may type into the tab now
 working                            a turn started
-blocked { on }                     the turn is waiting for a person
-ready { turn: completed | errored | interrupted }
+blocked { on, record }             something in the tab waits for a person
+unblocked { record }               it no longer does
+turn_ended { outcome: completed | errored | interrupted | unknown }
 ended { reason: normal | crashed | host_rebooted, stranded: bool }
 ```
 
 Each event carries an id, the session id and a per-session sequence number. `stranded` means a turn
-was open when the tab ended.
+was open when the tab ended, or `onod` was not running and cannot rule it out.
 
-Events come from harness hooks and from Rex. `onod` is the only writer of the event log and assigns
-the ids and sequence numbers. It sends from the log and removes an entry when `ono-worker`
-acknowledges it. The log holds events only. Prompts never wait on the host.
+**Agents declare their own state.** Claude Code, Codex, `agy` and Pi all report it to the terminal with
+the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status) (OSC 7501),
+and Rex passes each report on. Hooks are not used for state: they report nothing when a Codex turn
+fails or an `agy` turn is interrupted ([measurements](../research/2026-12-22-turn-endings.md)).
 
-`ono hook` has two paths:
+A tab can hold several status records: a main one, and others with an id. Codex reports its "Hooks
+need review" question at startup under the id `startup/hooks`. Two things are derived from them, apart:
 
-- **`onod` is up:** the hook sends its payload over the socket. `onod` checks that the caller runs
-  under the tab's root process, writes the log, then replies. Approvals (section 5) use the same
-  connection and wait on it.
-- **`onod` is down:** the hook writes the raw payload to a spool directory, with the time and the
-  harness's own conversation id, and exits. It assigns no session id or sequence number. When `onod`
-  starts, it matches each payload to a session it already knows and drops the rest. Approvals are
-  never spooled; the agent asks in its tab.
+- **The turn follows only the main record.** Another record never starts or ends a turn.
+- **The gate decides whether `onod` may type.** It is open only when the main record is `idle`, `done`
+  or `error`, no record is `blocked`, no approval is waiting and the tab's delivery state is `free`
+  ("Writing a prompt", below).
+  `ready` is sent each time the gate opens. `blocked { on: kind, record }` is sent each time a record
+  becomes blocked, and `unblocked { record }` when it stops being blocked.
 
-A spooled payload cannot be checked against a process that has exited, so a program running as the
-same user could forge one. The most it can do is misreport a turn: `ended` comes only from Rex, never
-from a hook. Section 6 states this boundary.
+So a turn that finishes while another record is blocked sends `turn_ended { completed }` at once, and
+`ready` follows when the block clears. With no main record yet, the session is still starting.
 
-**Hooks are drained before `ended`.** A worker can finish its turn and exit before `onod` has handled
-its last hook. When a tab ends, `onod` first handles that tab's open hook connections and spooled
-payloads, for up to two seconds, and only then writes `ended`. If the turn is still open after that,
-it was stranded.
+A turn is open from `working` on the main record until it next reports `idle`, `done` or `error`:
+
+| Main record reports | A turn is open | No turn is open |
+|---|---|---|
+| `working` | nothing new | `working` |
+| `blocked` | nothing new for the turn | nothing new, for example a folder-trust question |
+| `done` | `turn_ended { completed }` | nothing |
+| `error` | `turn_ended { errored }` | nothing |
+| `idle` | `turn_ended { interrupted }` | nothing |
+| removed, not by an exit | `turn_ended { unknown }` | nothing |
+
+A removed main record closes the gate until the main record returns. A removal with the reason
+`child_exited` is ignored, since the exit follows. None of the four agents was seen to remove it while
+running.
+
+- `onod` is the only writer of the event log and assigns the ids and sequence numbers. It sends from
+  the log and removes an entry when `ono-worker` acknowledges it. The log holds events only. Prompts
+  never wait on the host.
+- Rex sends a tab's reports and its exit on one stream, in order, so a last `done` is logged before
+  `ended`.
+
+**When `onod` starts, it asks Rex.** Next to the log, `onod` keeps a **last state** for each session:
+its records with their times, whether a turn is open or possibly open, and the gate. It is written with
+every report and removal, in the same transaction as any event, and stays after the event is
+acknowledged.
+
+On start, and after a dropped event stream, `onod` subscribes and holds the events, reads every tab's
+current records, and applies them. Then it applies the held events that are newer than what it read and
+drops the rest, so a `working` and `done` queued before the read cannot replay after it. It recomputes
+the gate from all records, which clears a block removed while it was down, and compares each main
+record with the stored one:
+
+| Main record now | `onod` records |
+|---|---|
+| Same time as stored | nothing for the turn |
+| Newer, `working` or `blocked` | `working` if it is working; the turn is **possibly open** |
+| Newer, `done` or `error` | `turn_ended { completed }` or `turn_ended { errored }` |
+| Newer, `idle` | `turn_ended { unknown }` |
+| Missing from a live tab | `turn_ended { unknown }`; the gate stays closed until it returns |
+| Tab missing | `ended`, stranded |
+
+A possibly open turn that later ends in `idle` gives `unknown`, not `interrupted`, because it may have
+been only a startup question.
+
+Each `unknown` may stand for a turn that never happened: a repeated report also looks newer, and so
+does the first `idle` after a startup question answered while `onod` was down. An extra signal is
+better than a missing one. For the same reason a missing tab always counts as stranded, so an idle
+worker also signals `failed` when the machine reboots.
+
+So after a restart, every live session's latest turn is signaled, if only as `unknown`. No session
+looks ready when its records say otherwise, and none stays blocked or working once its records say it
+rests. The limits: a turn that ends while `onod` is down, followed by another that starts, is never
+reported, and a tab whose main record is missing stays closed until it returns.
+
+**Hooks have four jobs left:** answering approvals (section 5), adding the project context (below),
+confirming that a prompt was taken ("Writing a prompt"), and telling `onod` the harness's conversation id, which
+every hook carries. `ono hook` keeps nothing. If `onod` is down it exits, and the agent asks in its own
+tab.
+
+**Status can be faked.** Rex names the tab's foreground program as the source, not the program that
+wrote the report, so anything able to write to the tab's terminal can misreport a turn. `ended` comes
+only from Rex. Section 6 states this boundary.
 
 ### Why a tab ended
 
@@ -156,55 +212,200 @@ must also cover ⌘W in the app and a harness that exits non-zero when hung up o
 
 ### Writing a prompt
 
-`onod` answers a delivery with what it knows right now and remembers nothing for later:
+`onod` answers a delivery with what it knows right now and never holds a prompt for later:
 
-- `Delivered`: the agent was `Ready` and the prompt was pasted and submitted.
-- `Busy { state }`: it was starting, working or blocked. Nothing was typed.
+- `Delivered`: the agent took this attempt, now or earlier. A retry of a taken attempt gets this
+  whatever the tab is doing.
+- `Busy { state }`: the gate was closed, or this attempt is still in progress. Nothing new was typed.
+- `Busy { unconfirmed }`: this attempt was abandoned without confirmation. Nothing more is typed into
+  the tab until a person settles it.
 - An error if the session has ended. The `ended` event is already on its way.
 
-A delivery is identified by its message and its **target session**. `onod` keeps a receipt for each
-one it pasted, so a retry after a lost reply is answered `Delivered` without pasting again.
-`ono-worker` confirms after storing the result, and `onod` then deletes the receipt.
+A delivery is `{ message, session, attempt, text }`. `ono-worker` repeats the same `attempt` while it
+has no final answer for it, for example after a lost reply. `taken` and `unconfirmed` are final. Any
+later delivery of the message, after `resend` or `release`, gets a new attempt, even to the same
+session. Right before the paste, `onod` puts
+a marker with the message and attempt ids in front of the text, and the session's assignment as it
+knows it then (see "Project context"). The receipt records that assignment's revision.
+
+**Each tab has one delivery state**, kept in `onod`'s last state, so a single attempt owns the tab
+from the paste until its turn has been seen:
+
+| State | Means | Leaves for |
+|---|---|---|
+| `free` | No delivery in progress; the composer holds nothing of ours | `typing(a)` when a delivery passes the gate |
+| `typing(a)` | Paste, pause, Enter, and up to one more Enter | `submitted(a)` when the agent takes it; `unconfirmed(a)` five seconds after the second Enter, if a check before an Enter fails, or if `onod` restarts here |
+| `submitted(a)` | Taken; its turn has not been seen yet | `free` when its turn has been seen, or on a person's `clear` |
+| `unconfirmed(a)` | Abandoned. The text may be in the composer, sent or lost, or never pasted. | `dirty(a)` on any `settle` for `a` |
+| `dirty(a)` | The composer may still hold our text | `free` on a person's `clear` |
+
+- **Only `free` lets a delivery start**, so a retry can never race its own Enter.
+- **Taken** means the agent's prompt hook reported a prompt with this attempt's marker:
+  `UserPromptSubmit` in Claude Code and Codex, and `before_agent_start` in Pi. It also cancels any
+  Enter still to come. A hook with the marker of another attempt is late news and is ignored. A hook
+  with no marker means a person typed something else, and makes the attempt `unconfirmed`.
+- **`agy` is a guess.** Its hooks do not carry the prompt, so there a main record reporting `working`
+  after the Enter counts as taken. A person typing a different prompt into the same tab within those
+  seconds can fool it.
+- **The turn has been seen** once the main record reports `working` at any time after the paste. `onod`
+  saves that with the attempt while still in `typing`, so it does not matter whether the hook or
+  `working` comes first, and one `working` can do both jobs for `agy`. If the report was missed because
+  `onod` or the event stream was down, a newer `working`, `blocked`, `done` or `error` in the snapshot
+  proves the turn too. A newer `idle` does not, since typing alone can cause it. `done` and `error`
+  count only if they are also newer than the hook's confirmation. This assumes that no agent repeats an
+  old `done` between taking a prompt and starting on it; Phase 0 checks that.
+- **A `submitted` tab that shows no turn for a minute** is shown in `ono-web` as stuck. A person looks
+  at it and sends `clear`. The message was taken, so it stays delivered and is not typed again.
+- **Before each Enter, `onod` reads the tab's records from Rex**, not its own last state, and presses
+  only if the gate is open apart from this attempt. If Rex does not answer or the event stream is down,
+  it does not press. Otherwise the Enter could answer a dialog. The first comes 200 ms after the paste,
+  because Codex ignores Enter for 120 ms after pasted text; the second, five seconds later.
+- **Entering `unconfirmed` cancels the Enter work** of that attempt. A confirmation that arrives later
+  is logged and changes nothing.
+- When the tab ends, its delivery state goes with it.
+
+Receipts are on disk, keyed by message, session and attempt: `typed` before the paste, `taken` when the
+agent took it.
+
+**An unconfirmed delivery is never resolved by guessing.**
+
+- On every connection `onod` reports each `unconfirmed` attempt as `unresolved { message, session,
+  attempt }` until `ono-worker` acknowledges it. Attempts still in `typing` are not reported; a retry
+  of one gets `Busy`.
+- `ono-worker` keeps unresolved deliveries apart from the mailbox, and the message goes to no one else
+  while one is open.
+- `ono-web` lists them and asks about the message. Separately it asks about the tab: the person clears
+  the composer and says so, which sends `clear { session, attempt }`. It frees the tab only if the tab
+  is `submitted` or `dirty` with that attempt, so a delayed copy cannot free a later one.
+- The answer for the message is `settle { message, session, attempt, read | resend | release }`:
+  - `read` settles the message.
+  - `resend` delivers it again to the same session, as a new attempt, once the tab is clear.
+  - `release` returns it to the mailbox for whoever is its target now. `ono-worker` sends it by itself
+    when the session ends or stops being that target, for example after a handover.
+- **A settle moves the message, and never frees the tab.** `unconfirmed` is final, so `ono-worker`
+  moves the message at once, even if the host is offline or the session has ended. It then sends the
+  settle to `onod` until that is acknowledged. `onod` moves the tab from `unconfirmed` to `dirty` if the
+  attempt matches, and only acknowledges if it is already settled or the session is gone. So after a
+  handover the new coordinator gets the message at once, while the old tab, if it is still open, takes
+  nothing until a person has cleared it.
+- `onod` reports the gate with each acknowledgement and with `clear`, so `ono-worker` tries the next
+  delivery to that tab at once if it is open.
+
+`ono-worker` confirms after storing a `Delivered`, and `onod` then deletes that receipt. A deleted
+receipt leaves its attempt id behind for seven days, so a delayed copy of the same attempt is answered
+from it and is not typed again. `ono-worker` gives up on an attempt that is a day old, by asking a
+person as above.
 
 The session is part of the key because the role can change hands while a reply is lost. The new
 coordinator has not seen the message, so it gets its own delivery. Both coordinators may then have
 read it, which is better than neither acting on it.
 
-One window remains: if `onod` dies between the paste and writing that receipt, the retry pastes
-twice. We accept it. The signal carries its id, so a duplicate is recognizable, and the
-alternative is losing one.
-
 ### Readiness
 
-**Launching with the prompt beats waiting for readiness.** All four CLIs take a first prompt as an
-argument, so a session created with a prompt never needs a paste at startup:
+**The first `idle` is the ready signal, for all four agents.** Text typed before it is lost: 12 of 12
+attempts right after launch. With the pause before Enter, prompts typed after it arrived.
 
-| Harness (installed) | Launch with a prompt | Resume | First event that proves readiness |
-|---|---|---|---|
-| Claude Code 2.1.356 | `claude --session-id <id> <prompt>` | `--resume <id>` | `SessionStart` hook |
-| Codex 0.179.0 | `codex <prompt>` | `codex resume <id> [prompt]` | none before the first turn |
-| `agy` 1.6.2 | `agy --prompt-interactive <prompt>` | `--conversation <id>` | `SessionStart` hook |
-| Pi 1.10.0 | `pi <prompt>` | `--session <file>` | the extension connecting |
+Launching with the prompt is still better, because nothing has to be pasted at startup:
 
-**Codex cannot use `SessionStart` for readiness.** In its source the hook runs inside the first turn
-(`codex-rs/core/src/session/turn.rs`, in a checkout from 2026-09-07), so waiting for it before
-sending the first prompt would wait forever. A Codex session is therefore created with its first
-prompt, and `agents_create` refuses `codex` without one. A Codex tab opened by hand is adopted at its
-first turn. After that, `Stop` marks it ready like the others. The same holds for `codex resume`:
-reopening through MCP needs a prompt, and a person can reopen without one in the tab.
+| Harness (installed) | Launch with a prompt | Resume |
+|---|---|---|
+| Claude Code 2.1.356 | `claude --session-id <id> <prompt>` | `--resume <id>` |
+| Codex 0.179.0 | `codex <prompt>` | `codex resume <id> [prompt]` |
+| `agy` 1.6.2 | `agy --prompt-interactive <prompt>` | `--conversation <id>` |
+| Pi 1.10.0 | `pi <prompt>` | `--session <file>` |
 
-**Every way a turn can end must produce an event.** If one is missed, the session looks busy forever
-and its mail never moves. Finishing is `Stop`; for Claude Code, Esc is `Interrupt` and an API error is
-`StopFailure`. The adapters must handle all of them, and a denied permission too. Herdr, a multiplexer
-for agents, stopped using hooks for Claude and Codex state and reads the screen instead (section 8),
-so Phase 0 tests this on the installed versions before anything is built on it.
-
-A folder-trust question at startup is not readiness. Until the ready event arrives, the session is
-starting and every delivery is `Busy`. Whether Claude's `SessionStart` can fire before its composer
-accepts a paste is not established; the adapter's live test must measure it.
+**A question at startup is `blocked`, so a person hears about it.** Claude Code, `agy` and Pi report
+their folder-trust question that way, and Codex its hook review. Until the first `idle`, every delivery
+is `Busy`.
 
 Launch arguments are visible to other processes of the same user and Rex saves them with the tab, so
 prompts must not carry secrets. That is already true of transcripts.
+
+### Multiplexers
+
+`onod` supports a multiplexer only if it can:
+
+1. send each program status report as an event, including the kind and the record id;
+2. return the current reports of a tab on request;
+3. tell a program's exit code from a closed tab, in order with its reports;
+4. paste text and press Enter separately.
+
+It never falls back to reading the screen. `ono open` refuses a multiplexer without a driver.
+
+| | Program status on 2026-12-22 | Verdict |
+|---|---|---|
+| **Rex** 1.0.1 | Events, and a call for the current state | Supported, tested |
+| **Herdr**, `herdr-core` | Its documentation describes all of 1 to 3, with a snapshot on subscribing | Best second driver. Labeled a preview; not tested. |
+| **Herdr**, the terminal app | Not in 0.9.5, the latest release. On `master` it is read, beside Herdr's own screen detection. | Wait for a release, then check that a client can tell a report from a guess |
+| **tmux** | Not in 3.8a, the latest release. Announced for 3.9 as formats such as `pane_program_state`. | Possible later. Its change notifications come at most once a second, so short states can be missed. |
+
+`herdr-core` and Rex both offer servers for Linux, so headless Linux may not need tmux at all.
+
+### Project context
+
+An agent has to know its role, its project and the project's instructions. Axo tells it to read a file
+at the start of every turn (`axo:crates/axo-server/src/session_context.rs:157`), which costs a tool call
+each time and depends on the agent remembering. Here `onod` adds the text through a hook, and only when
+it has changed.
+
+`ono-otp` gives each session an **assignment**: `{ role, projectId, projectName, instructions, revision }`.
+The revision rises whenever any of it changes: `projects_update`, `projects_move`, `projects_coordinate`,
+or losing the role. `ono-worker` sends it to `onod`, always ahead of any prompt for that session, so a
+new coordinator learns its role with its first signal. `onod` stores the assignment and the session's
+`last_injected_revision`.
+
+`onod` forgets `last_injected_revision` whenever it cannot be sure the conversation still holds the
+text: when `onod` starts, when the harness's conversation id changes, and at every start hook. After a
+restart, `ono-worker` sends the assignments of the host's sessions before any delivery.
+
+| Moment | `onod` adds |
+|---|---|
+| The conversation starts, resumes, is cleared or is compacted | the assignment, always |
+| `onod` types a prompt | nothing; the text has it |
+| A person submits a prompt, `last_injected_revision` is current | nothing |
+| A person submits a prompt, otherwise | the assignment, saying it replaces any earlier one |
+
+- **It is never part of the system prompt.** It is added at the end of the conversation, so what the
+  provider has cached before it stays valid.
+- **Compaction and clearing count as a start**, because they can remove the text while the revision
+  stays the same.
+- **Every prompt that `onod` types carries the assignment itself**, even if no hook was missed. The
+  cutoff is the paste: the prompt has the newest revision `onod` knew at that moment. A handover or
+  update after it does not recall the prompt, which runs under the old assignment, and the next prompt
+  brings the new one. For that one turn, a replaced coordinator may still act like one. A prompt a
+  person types relies on the hooks.
+- **Hooks keep to the same cutoff.** From the paste until the turn it starts has ended, hooks use the
+  revision that was pasted, not a newer one. `onod` keeps that assignment until then, even if the
+  receipt is deleted sooner. The prompt hook adds nothing, since the text already has the assignment,
+  and `last_injected_revision` becomes the pasted one. A start hook in that time, for example after a
+  compaction, adds the pasted assignment again. If the prompt hook shows no marker, a
+  person typed the prompt and it gets the newest assignment. `agy` cannot show that, so there a person's
+  prompt in that window goes without a newer assignment until the next one.
+- `last_injected_revision` is saved after the hook has its answer. A crash in between adds the text
+  twice, which is harmless.
+- **Offline, nothing is added.** A turn a person starts while `onod` is down, including one right after
+  a resume, runs with whatever the conversation still holds. The next prompt with `onod` up catches up.
+- A session that leaves its project is told so. One that never had a project gets nothing.
+- A change made during a turn is seen at the next prompt.
+- The project's name and instructions are marked as text from the user, not system rules, as in Axo.
+- Only the session's own conversation gets it, not a subagent running in the same tab.
+- `onod` passes the role on as text and decides nothing from it.
+
+| Harness | At the start | With a prompt | Returned as |
+|---|---|---|---|
+| Claude Code | `SessionStart`, also after `clear` and `compact` | `UserPromptSubmit` | `additionalContext`, at most 10,000 characters |
+| Codex | the same; it runs with the first prompt | `UserPromptSubmit` | `additionalContext`; long text is moved to a file |
+| `agy` | `SessionStart` | `PreInvocation` when `invocationNum` is 0, see below | `injectSteps` with a `systemMessage` step. `additionalContext` would make the whole answer invalid. |
+| Pi | `before_agent_start`, after `session_start` or `session_compact` | `before_agent_start` | a `message`, not `systemPrompt` |
+
+**`agy` is weaker here.** It can compact in the middle of a turn, where `invocationNum` is above 0, and
+the later calls of that turn then run without the assignment. Injecting at every call would add a copy
+to the conversation each time, since its system messages persist. So `agy` gets the assignment at the
+start, on a new revision and in every prompt `onod` types, and the loss after a compaction inside a
+turn is a known limit until Phase 0 finds a signal for it.
+
+This comes from each harness's documentation, types or source and has not been run. `projects_update`
+refuses instructions that would not fit in Claude Code's limit.
 
 ### Ending and reopening
 
@@ -225,14 +426,15 @@ A project has a coordinator or is `vacant`.
 
 - `agents_delete` refuses the current coordinator. Promote another session first.
 - If the coordinator's tab closes, crashes or is lost to a reboot, the project becomes `vacant`.
-  So does one whose coordinator is moved to another project.
+  So does one whose coordinator is moved to another project. Its unresolved deliveries are released, as
+  for any session that ends or loses the role (section 2).
 - `projects_coordinate` fills the role or hands it over. The new coordinator receives what is
   waiting, oldest first. If it is in the middle of a turn, that waits for the turn to end.
 - `ono-web` shows vacancy as something that needs a person, with the reason the last one ended.
 - **A coordinator does not supervise itself.** Signals about the session holding the role are
   acknowledged and dropped, and promoting a worker drops waiting mail about its own turns. Otherwise
   each turn a promoted worker finished would prompt it to start another. `ono-otp` applies this
-  rule, since `onod` does not know who holds the role.
+  rule, since `onod` makes no decisions about roles.
 - Mail dropped this way does not come back if the role changes hands again. The person who moved the
   role can read the session.
 - A coordinator that is replaced while its tab is open becomes an ordinary supervised session.
@@ -245,14 +447,15 @@ session ends, its mail moves to the role, or if it has no project, is kept reada
 
 | Event | Signal |
 |---|---|
-| `ready { completed }` | `[Supervision: completed]` |
-| `ready { errored }` or `ready { interrupted }` | `[Supervision: failed]` |
+| `turn_ended { completed }` | `[Supervision: completed]` |
+| `turn_ended { errored }` or `turn_ended { interrupted }` | `[Supervision: failed]` |
+| `turn_ended { unknown }` | `[Supervision: failed]`, saying the outcome was not seen and to read the session |
 | `blocked` | `[Supervision: blocked]` |
 | `ended`, `crashed` | `[Supervision: failed]` |
 | `ended`, any reason, `stranded` | `[Supervision: failed]`, with the reason |
-| `ended`, `normal` or `host_rebooted`, between turns | none; the session shows as ended |
+| `ended`, `normal`, seen by `onod` between turns | none; the session shows as ended |
 
-The fifth row goes beyond the original brief, which signals only on a crash. Without it, a person
+The `stranded` row goes beyond the original brief, which signals only on a crash. Without it, a person
 closing a worker's tab mid-turn leaves the coordinator waiting for a result that will never come.
 This extends the original brief and was confirmed on 2026-12-22.
 
@@ -267,10 +470,16 @@ when the target is `Busy`, its host is offline or the role is vacant.
 - **Order:** a session's events are taken in sequence, so `blocked` cannot arrive after the outcome
   of its turn.
 - **Dedup** by event id when a signal arrives. A resent event is acknowledged and not stored again.
-- **Coalesce** only `blocked`, which a later signal from the same worker replaces. `completed` and
-  `failed` are never dropped or merged away.
+- **Coalesce** only `blocked`, which a later event about the same record replaces: its `unblocked`, a
+  new block on it, or, for the main record, the end of the turn. A block on another record stays until
+  the session ends, which replaces all its blocks. An unresolved delivery is not in the mailbox and is
+  never coalesced. `completed` and `failed` are never dropped or merged away.
 - **Settle** only on `Delivered`. `Busy` leaves the message where it is.
-- **Retry** on the target's next `ready`, not on a timer.
+- **Before a message returns** to the mailbox, by `release` or `resend`, `ono-otp` checks that nothing
+  has replaced it since. A released `blocked` whose record has since been unblocked, or whose session
+  has ended, is dropped.
+- **Retry** on the target's next `ready`, not on a timer, or at once when a settle reports the gate
+  open. An unconfirmed message waits for `read`, `resend` or `release` (section 2).
 - **When full**, refuse new `agents_prompt` messages with an error. Signals are always stored.
 
 ## 4. Ownership and placement
@@ -330,7 +539,7 @@ over, because an agent can run a CLI.
   connects to no other worker or account.
 
 **What this does not stop.** `onod`, its plist and its files belong to the user, and so does every
-agent. An agent that sets out to replace the binary, edit the plist or forge a spooled hook can. So
+agent. An agent that sets out to replace the binary, edit the plist or fake its status can. So
 could any program the user runs. These rules stop an agent from approving its own request or
 re-linking the machine through the tools it is given. They are not a sandbox, and on a machine where
 `sudo` asks for no password, the link step protects nothing. Axo's signed app is stronger here,
@@ -411,20 +620,22 @@ RFD0102 and are not listed. `AxoDaemonManager` (1,802 lines, a separate package)
 
 ## 7. What the models check
 
-`node tools/spock/check.mjs` runs 28 models with Spock v0.18.0. Four are searched in full and hold:
+`node tools/spock/check.mjs` runs 31 models with Spock v0.18.0. Five are searched in full and hold:
 
 | Model | States | Shows |
 |---|--:|---|
-| `ono_otp` | 8,458,744 | Every invariant below, for two sessions and one supervised turn each, with crashes, reboots, `onod` restarts and lost replies |
-| `coordinator_succession` | 1,700,292 | The same with three sessions, so a coordinator can end or hand over, with replies lost, and a successor inherit its mail; the host stays up |
-| `signals_arrive` | 144 | Without faults, and if turns end, every owed signal is eventually delivered |
+| `ono_otp` | 39,762,664 | Every invariant below, for two sessions and one supervised turn each, with crashes, reboots, `onod` restarts and lost replies |
+| `coordinator_succession` | 1,997,637 | The same with three sessions and at most one supervised turn among them, so a coordinator can end or hand over, with replies lost, and a successor inherit its mail; the host stays up |
+| `turns_while_onod_is_down` | 10,911,797 | One session with up to two supervised turns, and a coordinator's own turns, with `onod` stopping and starting: whenever `onod` runs, a live session with a supervised turn that is resting has a logged end for its current turn, completed or unknown, and one that is blocked has a logged block. Logged includes already ingested. |
+| `signals_arrive` | 156 | Without faults or blocks, if turns end and starting, promotion, ingestion and delivery keep getting their chance, every owed signal is eventually settled. A signal about the coordinator's own turn is dropped instead and is no longer owed. |
 | `placement` | 35 | Ownership and placement change independently; an explicit placement is honored, then the project's default, then its name |
 
-Twenty-two more each remove one rule and must fail in the stated way:
+Twenty-three more each remove one rule and must fail in the stated way:
 
 | Rule removed | What breaks |
 |---|---|
-| `ono hook` spools when `onod` is down | an owed signal is lost |
+| `onod` asks Rex when it starts | a block or outcome that happened while `onod` was down is never logged |
+| A newer `idle` counts as a turn that ended | an outcome is never logged |
 | Starting is `Busy` | a prompt is reported delivered that the agent never took |
 | Working and blocked are `Busy` | the same |
 | Settle only on `Delivered` | the same |
@@ -447,12 +658,15 @@ Twenty-two more each remove one rule and must fail in the stated way:
 | Explicit placement wins | the request is ignored |
 | The project's default comes before its name | the default is ignored |
 
-The last two are witnesses that the hard case is reached at all: a coordinator does end with mail
-waiting, and
-a session spawned, readied and then promoted does receive it.
+The last three are witnesses. Two show that the hard case is reached at all: a coordinator does end
+with mail waiting, and a session spawned, readied and then promoted does receive it. The third shows
+the limit stated in section 2: a turn can pass unseen while `onod` is down.
 
 **Not modeled:** explicit supervisors, mailbox limits and ordering, launch prompts, more than one
-project or host, the crash window and hook draining described in section 2, forged hooks, and time.
+project or host, unconfirmed prompts, the gate and the per-tab delivery states, several status records
+in one tab, a question before the first turn, project context, repeated or faked reports and the extra
+signals they cause, failed and interrupted turns as separate outcomes, and time. The models replace a
+waiting `blocked` by worker, not by record, and have no `unblocked`.
 A turn that blocks twice counts as one event.
 Delivery to a session that has ended is never tried, so its error reply is not exercised. The models check these rules, not
 the code; the checklist adds trace tests that connect the two.
@@ -469,7 +683,7 @@ Read on 2026-12-22 from each project's documentation, and for Codex from its sou
 | **Happy** | A per-user daemon that starts sessions and talks to a relay | Phone and web clients | A person | It wraps the agent |
 | **Herdr** | A server that owns the terminals | None needed | Whoever is waiting | Reads the screen; hooks for some agents |
 | **Tailscale** | A system extension in the Mac app; `tailscaled` in the CLI-only build | Recommended; the CLI-only build is for unattended machines | | |
-| **ono** | `onod` reports and types; `ono-worker` decides | Optional client, later | The project's coordinator role | Hooks and exit codes |
+| **ono** | `onod` reports and types; `ono-worker` decides | Optional client, later | The project's coordinator role | The agent's own status reports, and exit codes |
 
 **What they agree on.** The daemon is the product and every interface is a client of it. Installing
 as a user LaunchAgent and running without the app are normal.
@@ -496,11 +710,10 @@ the part we modeled.
 
 **Two warnings to act on:**
 
-- **Hooks may have gaps.** Herdr used hooks for Claude and Codex state, then went back to reading the
-  screen in 0.6.7, and for Codex again in 0.9.5. It cites missing events for cancelled permissions and interrupts in other agents.
-  Claude Code has since documented an `Interrupt` hook. Herdr's way has its own cost: its
-  documentation warns that a mistaken idle state can lead automation to type into an approval dialog. If Phase 0 finds a
-  gap that a hook cannot close, bring it back here rather than scraping quietly.
+- **Hooks have gaps.** Herdr used hooks for Claude and Codex state, then went back to reading the
+  screen in 0.6.7, and for Codex again in 0.9.5. We measured gaps too, and use program status instead.
+  Reading the screen has its own cost: Herdr's documentation warns that a mistaken idle state can lead
+  automation to type into an approval dialog.
 - **Silence needs an answer.** OpenClaw stops counting a run as active after two hours without an end.
   We have nothing like it yet. That is the case for the role timer in section 5.
 
@@ -522,9 +735,11 @@ Herdr [agents](https://herdr.dev/docs/agents/) and
 
 - **Two systems for a while.** Axo and `ono` will both be installed, and `axod` adopts every agent it
   finds in any Rex tab. The checklist keeps them on separate Rex servers until cutover.
-- **Rex is required** on macOS until a second driver exists.
+- **Rex is required** until a second driver exists, and few multiplexers can have one today.
+- **An agent that does not report program status cannot be supported.** All four in scope do.
+- **Typing into a tab can mix with a person's draft.** An agent with unsent text in its composer still
+  reports `idle`.
 - **No native approval panel or global shortcut** at cutover.
-- **Codex tabs need a prompt to start** from MCP.
 
 ## Alternatives
 
@@ -538,26 +753,11 @@ Herdr [agents](https://herdr.dev/docs/agents/) and
 - **Supervise sessions, not the role.** Simpler links, but each succession has to rewrite all of them
   and anything in flight goes to the old id.
 
+- **Hooks for state, with a spool for when `onod` is down.** The first version of this RFD. It would
+  report every turn that ends in a hook, even during a restart, but it misses the endings that have no
+  hook at all.
+
 ## Decisions
-
-**Open: take agent state from the terminal instead of from hooks.** Hooks report nothing when a Codex
-turn fails or an `agy` turn is interrupted, so those sessions would look busy forever. All four agents
-report `idle`, `working`, `blocked`, `done` and `error` to the terminal themselves, and Rex exposes it.
-Recommended:
-
-- **State comes from Rex's `program_status_changed`.** `done` is completed, `error` is errored, and
-  `idle` after `working` is interrupted. Exit reasons still come from `child_exited`.
-- **Hooks only answer approvals** and tell `onod` the harness's conversation id.
-- **The hook spool goes away.** After a restart, `onod` asks Rex for each tab's current state. It may
-  not see every turn that passed while it was down, but no session gets stuck.
-- **`Delivered` means the agent reported `working`** after the prompt was submitted, which is stronger
-  than "we typed it".
-- **Codex no longer needs a first prompt**, since it reports `idle` at startup.
-
-This departs from the original brief, which says events come directly from hooks and exit codes. It
-keeps the brief's intent: the agent declares its state, and nothing is guessed from a transcript or
-the screen. The costs are that the driver must supply this signal, so tmux on Linux needs its own
-answer, and that the models need a restart that skips turns.
 
 Decided on 2026-12-22:
 
@@ -566,3 +766,9 @@ Decided on 2026-12-22:
    second way to prove a person asked (section 6).
 3. **Timers, computer use, files and terminals stay out of `ono-mcp` for now.** Section 5 has the
    rule for adding one. Agents that need them keep Axo's MCP server connected.
+4. **Agent state comes from Rex's program status events, not from hooks.** This replaces the original
+   brief's "hooks and exit codes". The intent stays: the agent declares its state, and nothing is
+   guessed from a transcript or the screen.
+5. **Only multiplexers that pass on program status are supported.** Rex now; section 2 has the others.
+6. **Project context is added by a hook when its revision changes.** This replaces Axo's instruction to
+   read `$AXO_SESSION_CONTEXT` every turn (section 2, "Project context").
