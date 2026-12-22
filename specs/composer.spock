@@ -26,6 +26,7 @@ const A_GAP_ENDS_THE_WIPE: Bool;
 const HOLD_CANCELS_A_PASTE: Bool;
 const EACH_HOLD_HAS_A_FRESH_ID: Bool;
 const NOTHING_HIDES_AN_INTERRUPTION: Bool;
+const CLEAR_HOOK_EXCUSES_NOTHING: Bool;
 
 type Turn = 0..=TURNS;
 
@@ -68,6 +69,8 @@ struct Box {
     arrived: Set<Turn>,
     may_wipe: Turn,
     clears: Set<Ending>,
+    // The hook of a `/clear` is on its way, or came while a turn was open.
+    clear_hook: Bool,
     // History.
     glued: Bool,
     lost_theirs: Bool,
@@ -99,6 +102,7 @@ impl Box {
             unsure: {},
             wiped_unsure: false,
             clears: {},
+            clear_hook: false,
             glued: false,
             lost_theirs: false,
             hit_a_turn: false,
@@ -137,6 +141,20 @@ impl Box {
             theirs: false,
         };
         now.starts(Person)
+    }
+
+    // `/clear` starts no turn, and needs an empty composer. Its hook can take its time, while the next turn already runs.
+    // The rule is to ignore the hook, so this step only matters without it.
+    action person_clears_the_conversation(self) -> Box {
+        require !CLEAR_HOOK_EXCUSES_NOTHING
+        && self.onod_up
+        && !self.working
+        && !self.text
+        && !self.clear_hook;
+        Self {
+            ..self,
+            clear_hook: true,
+        }
     }
 
     // For example when a background subagent finishes.
@@ -214,9 +232,10 @@ impl Box {
                     ..now,
                     heard: t,
                     last_ending: e,
+                    clear_hook: false,
                     pasting: self.pasting && !HOLD_CANCELS_A_PASTE,
                     slot:
-                        if !INTERRUPTION_HOLDS {
+                        if !INTERRUPTION_HOLDS || self.clear_hook {
                             Free
                         } else {
                             if (t == self.may_wipe && !(was_held && HELD_TEXT_IS_KEPT))
@@ -379,6 +398,7 @@ impl Box {
     action next(self) -> Box {
         any {
             self.person_prompts(),
+            self.person_clears_the_conversation(),
             self.agent_prompts_itself(),
             self.turn_finishes(),
             self.turn_is_interrupted(true, true),
@@ -440,6 +460,7 @@ model composer {
     const HOLD_CANCELS_A_PASTE = true;
     const EACH_HOLD_HAS_A_FRESH_ID = true;
     const NOTHING_HIDES_AN_INTERRUPTION = true;
+    const CLEAR_HOOK_EXCUSES_NOTHING = true;
     init = Box::init;
     next = Box::next;
     invariants = [
@@ -541,4 +562,11 @@ model a_wiped_tab_is_prompted {
     ..composer;
     invariants = [Box::no_prompt_follows_a_wipe];
     expect = invariant(Box::no_prompt_follows_a_wipe);
+}
+
+model clear_hook_excuses_the_next_turn {
+    ..composer;
+    const CLEAR_HOOK_EXCUSES_NOTHING = false;
+    invariants = [Box::no_prompt_joins_an_old_one];
+    expect = invariant(Box::no_prompt_joins_an_old_one);
 }

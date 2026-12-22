@@ -1,0 +1,281 @@
+// RFD 0001, "Which turn took a message": cancelling a delivered message must stop the turn that took it, or nothing.
+//
+// `turn`, `agent` and `ours` are what really happens: `ours` is the turn our message started. `early` agents report
+// `working` before their prompt hook, the others after it. The agent waits for the hook's answer. `reports` are
+// Rex's events on their way. `link` is the turn `onod` has told `ono-worker` for this message.
+
+const TURNS: Int;
+const CANCEL_USES_THE_LINK: Bool;
+const OTHER_PROMPT_ENDS_IT: Bool;
+const GAP_ENDS_IT: Bool;
+const LATE_READ_ENDS_IT: Bool;
+
+type Turn = 0..=TURNS;
+
+type Agent =
+    | Resting
+    | Prompting
+    | Starting
+    | Working
+
+struct Report {
+    turn: Turn,
+    working: Bool,
+}
+
+struct Cancel {
+    early: Bool,
+    turn: Turn,
+    agent: Agent,
+    ours: Turn,
+    // The last status the agent reported.
+    says_working: Bool,
+    reports: Seq<Report>,
+    current: Turn,
+    // The next `working` belongs to our message.
+    expecting: Bool,
+    link: Turn,
+    // History.
+    smooth: Bool,
+    wrong_turn: Bool,
+    stopped: Bool,
+}
+
+impl Cancel {
+    action init() -> Cancel {
+        any early: Bool {
+            Cancel {
+                early,
+                turn: 0,
+                agent: Resting,
+                ours: 0,
+                says_working: false,
+                reports: [],
+                current: 0,
+                expecting: false,
+                link: 0,
+                smooth: true,
+                wrong_turn: false,
+                stopped: false,
+            }
+        }
+    }
+
+    fn reports_status(self, working: Bool) -> Cancel {
+        Cancel {
+            ..self,
+            says_working: working,
+            reports: self.reports.push(Report { turn: self.turn, working }),
+        }
+    }
+
+    action prompt(self, is_ours: Bool) -> Cancel {
+        require self.agent == Resting && self.turn < TURNS && self.reports.len() < 3;
+        require is_ours ==> self.ours == 0;
+        let t = self.turn + 1;
+        let now = Cancel {
+            ..self,
+            turn: t,
+            agent: Prompting,
+            ours: if is_ours { t } else { self.ours },
+        };
+        if self.early { now.reports_status(true) } else { now }
+    }
+
+    // While the hook waits, `onod` reads the tab and handles every event up to that read.
+    action our_hook(self, answered: Bool) -> Cancel {
+        require self.agent == Prompting && self.turn == self.ours;
+        let now = Cancel {
+            ..self,
+            agent: Starting,
+            smooth: self.smooth && answered,
+        };
+        if answered {
+            let seen = Cancel {
+                ..now,
+                reports: [],
+                current: if self.says_working { self.turn } else { 0 },
+            };
+            if self.says_working {
+                Cancel {
+                    ..seen,
+                    link: self.turn,
+                }
+            } else {
+                Cancel {
+                    ..seen,
+                    expecting: true,
+                }
+            }
+        } else {
+            Cancel {
+                ..now,
+                expecting: !LATE_READ_ENDS_IT,
+            }
+        }
+    }
+
+    // The hook of a person's prompt, or of one the agent sent itself.
+    action other_hook(self) -> Cancel {
+        require self.agent == Prompting && self.turn != self.ours;
+        Self {
+            ..self,
+            agent: Starting,
+            expecting: self.expecting && !OTHER_PROMPT_ENDS_IT,
+        }
+    }
+
+    // `onod` is down, so the hook exits.
+    action hook_during_a_gap(self) -> Cancel {
+        require self.agent == Prompting;
+        self.gap(Starting)
+    }
+
+    action turn_runs(self) -> Cancel {
+        require self.agent == Starting && self.reports.len() < 3;
+        let now = Cancel {
+            ..self,
+            agent: Working,
+        };
+        if self.early { now } else { now.reports_status(true) }
+    }
+
+    // It finishes, or a person presses Esc, perhaps before it ran.
+    action turn_ends(self) -> Cancel {
+        require self.agent != Resting && self.agent != Prompting && self.reports.len() < 3;
+        let now = Cancel {
+            ..self,
+            agent: Resting,
+        };
+        if self.says_working { now.reports_status(false) } else { now }
+    }
+
+    action hear_report(self) -> Cancel {
+        require self.reports.len() > 0;
+        let r = self.reports.head();
+        let now = Cancel {
+            ..self,
+            reports: self.reports.tail(),
+            current: if r.working { r.turn } else { 0 },
+        };
+        if r.working && self.expecting {
+            Cancel {
+                ..now,
+                expecting: false,
+                link: r.turn,
+            }
+        } else {
+            now
+        }
+    }
+
+    fn gap(self, agent: Agent) -> Cancel {
+        Cancel {
+            ..self,
+            agent,
+            reports: [],
+            current: if self.says_working { self.turn } else { 0 },
+            expecting: self.expecting && !GAP_ENDS_IT,
+            smooth: false,
+        }
+    }
+
+    action lose_and_regain_sight(self) -> Cancel {
+        self.gap(self.agent)
+    }
+
+    // "Stopping a turn": `onod` catches up and presses Esc only if that turn is the open one.
+    action cancel(self) -> Cancel {
+        require self.ours != 0 && self.reports.len() == 0 && self.current != 0;
+        require CANCEL_USES_THE_LINK ==> self.link == self.current;
+        Self {
+            ..self,
+            wrong_turn: self.wrong_turn || self.turn != self.ours,
+            stopped: true,
+        }
+    }
+
+    action next(self) -> Cancel {
+        any {
+            self.prompt(true),
+            self.prompt(false),
+            self.our_hook(true),
+            self.our_hook(false),
+            self.other_hook(),
+            self.hook_during_a_gap(),
+            self.turn_runs(),
+            self.turn_ends(),
+            self.hear_report(),
+            self.lose_and_regain_sight(),
+            self.cancel(),
+        }
+    }
+
+    fn a_link_is_true(self) -> Bool {
+        self.link != 0 ==> self.link == self.ours
+    }
+
+    fn cancel_stops_only_its_turn(self) -> Bool {
+        !self.wrong_turn
+    }
+
+    // Without a gap or a late read, `onod` always learns the turn.
+    fn a_running_message_is_linked(self) -> Bool {
+        self.smooth
+        && self.agent == Working
+        && self.turn == self.ours
+        && self.reports.len() == 0
+        ==> self.link == self.ours
+    }
+
+    // Witness.
+    fn no_message_is_cancelled(self) -> Bool {
+        !self.stopped
+    }
+}
+
+model cancel {
+    const TURNS = 4;
+    const CANCEL_USES_THE_LINK = true;
+    const OTHER_PROMPT_ENDS_IT = true;
+    const GAP_ENDS_IT = true;
+    const LATE_READ_ENDS_IT = true;
+    init = Cancel::init;
+    next = Cancel::next;
+    invariants = [
+        Cancel::a_link_is_true,
+        Cancel::cancel_stops_only_its_turn,
+        Cancel::a_running_message_is_linked,
+    ];
+    deadlock = false;
+}
+
+model cancel_stops_whatever_runs {
+    ..cancel;
+    const CANCEL_USES_THE_LINK = false;
+    expect = invariant(Cancel::cancel_stops_only_its_turn);
+}
+
+model link_survives_another_prompt {
+    ..cancel;
+    const OTHER_PROMPT_ENDS_IT = false;
+    expect = invariant(Cancel::a_link_is_true);
+}
+
+model link_survives_a_gap {
+    ..cancel;
+    const GAP_ENDS_IT = false;
+    expect = invariant(Cancel::a_link_is_true);
+}
+
+model link_from_a_late_read {
+    ..cancel;
+    const LATE_READ_ENDS_IT = false;
+    expect = invariant(Cancel::a_link_is_true);
+}
+
+model a_message_is_cancelled {
+    ..cancel;
+    invariants = [Cancel::no_message_is_cancelled];
+    expect = invariant(Cancel::no_message_is_cancelled);
+}

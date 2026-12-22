@@ -116,3 +116,20 @@ and a second prompt. The `UserPromptSubmit` hook recorded what was really sent.
 - Codex 0.179.0 and Pi 1.10.0 left it empty in the same test, one run each. A later probe with more runs agrees, and found the same for `agy`.
 
 Each case ran once unless noted.
+
+## `/clear` in Claude Code
+
+Claude Code 2.1.356 on macOS, with a mock model server and its own configuration, in a separate Rex server. The `SessionStart` hook slept for
+four seconds when its source was `clear`. One run each.
+
+| What | Status reports | Hooks |
+|---|---|---|
+| `/clear` after a finished turn | `done`, then `idle`. No `working`. | `SessionStart` (`clear`), new conversation id |
+| `/clear` in a new conversation | none | the same |
+| `/clear` during a turn, before output or during a tool call | none; it waits in the queue | none |
+| A prompt 0.4 s after `/clear` | `working` at once, while the `clear` hook still runs | `UserPromptSubmit` only after the `clear` hook has ended |
+| The same, then Esc 0.5 s later | `working`, `idle`. The prompt is back in the composer. | the `clear` hook still runs for over three seconds; no `UserPromptSubmit` |
+| Esc before output, then typing `/clear` | `working` | The returned text and `/clear` are sent together as one prompt. |
+
+So the hook does not say which `idle` belongs to it. Not measured: sending the queued `/clear` at once with Ctrl+Enter, and what the queue does when the
+turn is interrupted.

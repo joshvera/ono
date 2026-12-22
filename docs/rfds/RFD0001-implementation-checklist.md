@@ -55,7 +55,8 @@ One short lane, before anything runs in parallel. Everyone else builds against i
   `Clear { session, attempt?, hold? }`, at least one of them; `Busy { held }`; `Busy { closing }`; in `ono-rex`, tabs that are
   hidden and that return, and a read that tells `not found` from no answer; `turn`, `subagents` (a number or
   `unknown`) and `asked` on `turn_ended`; `subagents_ended { turn, finished | unknown }`; `evidence` on `ended`;
-  `Stop { session, turn }` and `StopResult`: `sent`, `uncertain`, `already_over`, `lost`, `blocked` or `unavailable`; and `Assignment { role, projectId, projectName, instructions, revision }`.
+  `Stop { session, turn }` and `StopResult`: `sent`, `uncertain`, `already_over`, `lost`, `blocked` or `unavailable`; the report that links `{ message, session, attempt }` to a turn, and
+  `not_linked` as an answer to a cancel; reports of a hold set or lifted, with its id, and after a reconnect the full list, which replaces the old one; and `Assignment { role, projectId, projectName, instructions, revision }`.
   `ts-rs` output committed.
 - [ ] `packages/ono-otp/src/contract.ts`: `State`, `Input`, `Effect` and the typed errors, plus the
   query and command interface `ono-mcp` calls. P1-otp implements it and P1-mcp builds against it.
@@ -75,7 +76,7 @@ One short lane, before anything runs in parallel. Everyone else builds against i
 - [x] Decide where agent state comes from: Rex's program status events (RFD, "Decisions").
 - [x] Record what each harness reports for cases not measured yet: a resumed session, a background
   subagent still running after `done`, compaction, a question that is not a permission, and `agy` on an
-  API error. [Done](https://github.com/joshvera/ono/blob/bfb6de623a2a339f0cbe006e2c5891194c0870dc/docs/research/2026-12-22-phase0-harness-probes.md).
+  API error. [Done](../research/2026-12-22-phase0-harness-probes.md).
 - [x] Find out which process runs Codex's hooks. With its shared daemon they do not descend from the tab;
   with `--no-daemon` they do. Status events are right in both.
 - [x] Record whether each harness waits for its prompt hook before it can end the turn. All four do.
@@ -107,7 +108,7 @@ The lanes share only the Phase 0 contracts. A lane that needs one changed stops 
 
 | Lane | Owns | Builds | Done when |
 |---|---|---|---|
-| **P1-rex** | `crates/ono-rex` | The Rex driver: open, split, close, focus, paste, Enter, event stream, program status records, exit reasons, reconcile snapshot | Against a real second Rex server: every row of the reason table, every status and record id in order with the exit, the current status after a reconnect, and a paste that arrives intact |
+| **P1-rex** | `crates/ono-rex` | The Rex driver: open, split, close, focus, paste, Enter, Esc and Ctrl+C, each saying whether Rex confirmed it, event stream, program status records, exit reasons, reconcile snapshot | Against a real second Rex server: every row of the reason table, every status and record id in order with the exit, the current status after a reconnect, and a paste that arrives intact |
 | **P1-harness** | `crates/ono-harnesses` | Four adapters: launch, resume, approval hooks, project context in each harness's own format, conversation id, transcript path; the hook installer; the status table from RFD section 2 as a pure function | Recorded hook payloads parse for all four; each real CLI runs a launch prompt, started by hand in a tab; status sequences recorded from all four give the expected events, including repeats, a startup question answered before any turn, a blocked record that is cleared, and another record's `done` during a turn |
 | **P1-log** | `crates/onod/src/log`, `crates/onod/src/delivery` | The durable event log with `onod` as its only writer, acknowledgement, the last state per session (RFD section 2) and its comparison with Rex's on start, receipts per message, session and attempt, boot id; the per-tab delivery states as a state machine whose tab and clock are passed in | Killing `onod` at any point loses no completed append and yields no torn event; every row of the start table in RFD section 2 has a test; drive models for the delivery and stop code (below) |
 | **P1-otp** | `packages/ono-otp` | The state machine as a pure function | Drive models (below) for the rules of `specs/ono-otp.spock` and `specs/placement.spock` and the worker's steps of `specs/delivery.spock`. The models coalesce blocks by worker, so replacing them by record is tested apart from that |
@@ -153,6 +154,11 @@ it runs long, ship Claude Code and Codex and let the other two follow.
   - [ ] For each harness, a paste sent on the first `idle` is received and answered `Delivered`.
     This needs both P1-rex
     and P1-harness, so it is the first thing to test here.
+  - [ ] Stop `onod` during a turn, let the agent ask something, start `onod`, answer. `working` arrives with an id, and a stop for it works.
+  - [ ] Cancel a delivered message after its turn has ended and a person has started another. That turn goes on.
+  - [ ] Interrupt a Claude Code turn with no mail waiting. `ono-web` shows the hold and can clear it. Lift one while the host is offline;
+    after the reconnect it is gone from `ono-web`.
+  - [ ] `/clear` in Claude Code, then a prompt and Esc before any output, with the `SessionStart` hook slowed down. The tab is held.
   - [ ] Finish a turn and exit at once. `turn_ended { completed }` comes before `ended`.
   - [ ] Restart `onod` in the middle of a turn. The agent keeps running and its `turn_ended` arrives.
   - [ ] Stop `onod`, let a turn finish, start it. `turn_ended { completed }` arrives; for a failed
@@ -210,7 +216,7 @@ it runs long, ship Claude Code and Codex and let the other two follow.
     and once still running afterwards: the tab ends up with a hold and nothing more is pressed. The same after an `uncertain` stop.
   - [ ] Press Esc by hand in a silent Claude Code turn, with a delivery waiting. It answers `Busy { held }`, the text
     stays, and a background subagent that finishes changes neither. The person's next prompt frees the tab. Repeat with
-    `clear`, and with `onod` down during the Esc. `/clear` holds nothing.
+    `clear`, and with `onod` down during the Esc. `/clear` at rest holds nothing.
   - [ ] Hold back Rex's events while a person sends a prompt and presses Esc before any output, then deliver. Nothing is
     pasted, and the tab has a hold once the events arrive. The same if they arrive after `typing` was written and before the
     catch-up limit. With the events never arriving, it answers `Busy`.

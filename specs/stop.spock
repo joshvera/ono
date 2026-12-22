@@ -3,7 +3,7 @@
 // `turn` and `agent` are what really happens in the tab. `reports` are Rex's events on their way, so
 // `current` and `view` can lag behind. `onod` gives a turn an id when it sees `working` begin. After a gap,
 // a newer `working` may be the old turn or another one, so it gets a new id. `is` maps ids to real
-// turns, which `onod` does not know. `log` is on disk.
+// turns, which `onod` does not know. `log` is on disk. `told` are the ids `ono-worker` has got in a `working` event.
 //
 // Reading the tab and pressing the key are one step here. In reality the turn can end and another
 // start in between, a limit the RFD states. Whether Esc works is not modeled either.
@@ -16,6 +16,7 @@ const ONLY_WHILE_WORKING: Bool;
 const WRITE_BEFORE_KEY: Bool;
 const LOST_REPLY_IS_UNCERTAIN: Bool;
 const GAP_RETIRES_IDS: Bool;
+const LATER_WORKING_IS_LOGGED: Bool;
 const IDS: Int;
 
 type Turn = 0..=TURNS;
@@ -51,6 +52,7 @@ struct Stop {
     current: Id,
     is: Map<Id, Turn>,
     view: Agent,
+    told: Set<Id>,
     // Requests can arrive late and more than once, so they stay here.
     asked: Set<Id>,
     log: Map<Id, Entry>,
@@ -73,6 +75,7 @@ impl Stop {
             current: 0,
             is: {t -> 0 for t: Id},
             view: Resting,
+            told: {},
             asked: {},
             log: {t -> Nothing for t: Id},
             presses: {t -> 0 for t: Id},
@@ -122,9 +125,10 @@ impl Stop {
         self.becomes(self.turn, Resting)
     }
 
-    fn sees_a_new_turn(self, turn: Turn) -> Stop {
+    fn sees_a_new_turn(self, turn: Turn, agent: Agent) -> Stop {
         Stop {
             ..self,
+            told: if agent == Working { self.told | {self.last_id + 1} } else { self.told },
             last_id: self.last_id + 1,
             current: self.last_id + 1,
             is: self.is.update(self.last_id + 1, turn),
@@ -147,15 +151,23 @@ impl Stop {
         } else {
             if self.current == 0 {
                 require self.last_id < IDS;
-                now.sees_a_new_turn(r.turn)
+                now.sees_a_new_turn(r.turn, r.agent)
             } else {
-                now
+                // After a gap that ended in a question, this is the first `working` of an id already given.
+                if LATER_WORKING_IS_LOGGED && r.agent == Working {
+                    Stop {
+                        ..now,
+                        told: self.told | {self.current},
+                    }
+                } else {
+                    now
+                }
             }
         }
     }
 
     action ask_to_stop(self, t: Id) -> Stop {
-        require self.onod_up && t > 0 && t == self.current && !(t in self.asked);
+        require self.onod_up && t in self.told && !(t in self.asked);
         Self {
             ..self,
             asked: self.asked | {t},
@@ -260,7 +272,7 @@ impl Stop {
                 }
             } else {
                 require self.last_id < IDS;
-                up.sees_a_new_turn(self.turn)
+                up.sees_a_new_turn(self.turn, self.agent)
             }
         }
     }
@@ -300,6 +312,13 @@ impl Stop {
         }
     }
 
+    fn a_working_turn_can_be_named(self) -> Bool {
+        self.onod_up
+        && self.reports.len() == 0
+        && self.agent == Working
+        ==> self.current in self.told
+    }
+
     // `Sent` is only said of a key that arrived, and `Nothing` only if none went out.
     fn the_log_is_truthful(self) -> Bool {
         all t: Id {
@@ -330,6 +349,7 @@ model stop {
     const WRITE_BEFORE_KEY = true;
     const LOST_REPLY_IS_UNCERTAIN = true;
     const GAP_RETIRES_IDS = true;
+    const LATER_WORKING_IS_LOGGED = true;
     const IDS = 4;
     init = Stop::init;
     next = Stop::next;
@@ -338,6 +358,7 @@ model stop {
         Stop::escape_never_answers_a_dialog,
         Stop::escape_is_pressed_once,
         Stop::the_log_is_truthful,
+        Stop::a_working_turn_can_be_named,
     ];
     deadlock = false;
 }
@@ -379,6 +400,12 @@ model id_survives_a_gap {
     const GAP_RETIRES_IDS = false;
     invariants = [Stop::only_the_named_turn_is_stopped];
     expect = invariant(Stop::only_the_named_turn_is_stopped);
+}
+
+model question_after_a_gap_hides_the_id {
+    ..stop;
+    const LATER_WORKING_IS_LOGGED = false;
+    expect = invariant(Stop::a_working_turn_can_be_named);
 }
 
 model one_turn_with_two_ids {
