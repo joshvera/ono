@@ -2,8 +2,9 @@
 //
 // Two planes meet here and the model keeps them apart:
 //   - The host: Rex tabs (`tab`, the truth), `onod` (up or down) and its durable event log
-//     (`outbox`). `ono hook` spools to disk while `onod` is down; the model counts a spooled event
-//     as already in the log, since nothing leaves the log until `onod` is up.
+//     (`outbox`). `onod` hears each state an agent reports through Rex while it is up. What an
+//     agent reports while it is down is gone, except the last report, which Rex keeps: `boot_onod`
+//     asks for it.
 //     An offline network needs no variable: it is `ingest_*` and `deliver` not happening yet.
 //   - `ono-otp`: the coordinator slot, the durable project mailbox, the dedup ledger (`seen`),
 //     and the sessions it knows have ended.
@@ -13,14 +14,16 @@
 // reachable, so the invariants do not hold merely because nothing happens.
 //
 // Two history fields exist only to state properties: `owed` (signals a supervisor is entitled to,
-// computed from what happened on the host, never from what was emitted) and `received` (prompts a
+// computed from what happened on the host, never from what was emitted; a report made while `onod`
+// is down is owed only if it still stands when `onod` starts) and `received` (prompts a
 // harness really took, as opposed to those a writer believes it delivered).
 
 type Session;
 
 const MAX_TURNS: Int;
 // Host rules.
-const HOOK_SPOOLS_WHILE_ONOD_DOWN: Bool;
+const ASK_REX_ON_START: Bool;
+const NEW_IDLE_IS_NEWS: Bool;
 const COMPARE_BOOT_ID: Bool;
 const STARTING_IS_BUSY: Bool;
 const WORKING_IS_BUSY: Bool;
@@ -45,12 +48,15 @@ type Reason =
     | Crashed
     | HostRebooted
 
+// The states an agent reports. `Done` turns into `Idle` when a person types in the tab, so `Idle`
+// alone says nothing about how the last turn went.
 // `Coordinating` is a turn run as coordinator: nobody supervises it, so it owes no signal.
 // `Ended` carries why, and whether it stranded a supervised turn.
 type Tab =
     | Absent
     | Starting
-    | Ready
+    | Idle
+    | Done
     | Working
     | Blocked
     | Coordinating
@@ -59,6 +65,7 @@ type Tab =
 type Kind =
     | NeedsPerson
     | Completed
+    | Unknown
     | Failed
 
 type Turn = 0..=MAX_TURNS;
@@ -161,11 +168,16 @@ impl State {
         m.turn * 3 + match m.kind {
             NeedsPerson => 0,
             Completed => 1,
+            Unknown => 1,
             Failed => 2,
         }
     }
 
-    // ─── Host: tabs and harness hooks ────────────────────────────────────────
+    fn resting(t: Tab) -> Bool {
+        t == Idle || t == Done
+    }
+
+    // ─── Host: tabs and the states agents report ─────────────────────────────
 
     // Reopening history is a spawn too: a fresh session over the old conversation.
     action spawn(self, s: Session) -> State {
@@ -181,12 +193,12 @@ impl State {
         require self.tab[s] == Starting;
         Self {
             ..self,
-            tab: self.tab.update(s, Ready),
+            tab: self.tab.update(s, Idle),
         }
     }
 
     action start_turn(self, s: Session) -> State {
-        require self.tab[s] == Ready && self.coordinator != Some(s);
+        require State::resting(self.tab[s]) && self.coordinator != Some(s);
         require self.turn[s] < MAX_TURNS;
         Self {
             ..self,
@@ -197,24 +209,68 @@ impl State {
 
     // The person talks to the coordinator directly, so a delivery can find it busy.
     action person_prompts_coordinator(self, s: Session) -> State {
-        require self.tab[s] == Ready && self.coordinator == Some(s);
+        require State::resting(self.tab[s]) && self.coordinator == Some(s);
         Self {
             ..self,
             tab: self.tab.update(s, Coordinating),
         }
     }
 
+    // If `onod` missed the end of this session's supervised turn, the end of this one is the first
+    // it hears of either, and it reports that.
     action finish_coordinating(self, s: Session) -> State {
         require self.tab[s] == Coordinating;
+        let m = Signal { worker: s, turn: self.turn[s], kind: Completed };
+        let late = self.onod_up && m.turn > 0 && !self.end_logged(s);
         Self {
             ..self,
-            tab: self.tab.update(s, Ready),
+            tab: self.tab.update(s, Done),
+            outbox: if late { self.outbox | {m} } else { self.outbox },
+            owed: if late { self.owed | {m} } else { self.owed },
         }
     }
 
-    // `ono hook` hands the event to `onod`, or spools it for `onod` to import when it starts.
-    fn hook(self, m: Signal) -> Set<Signal> {
-        if self.onod_up || HOOK_SPOOLS_WHILE_ONOD_DOWN { self.outbox | {m} } else { self.outbox }
+    // `onod` has written this event to its log, whether or not it has left since.
+    fn logged(self, m: Signal) -> Bool {
+        m in self.outbox || m in self.seen
+    }
+
+    fn end_logged(self, s: Session) -> Bool {
+        self.logged(Signal { worker: s, turn: self.turn[s], kind: Completed })
+        || self.logged(Signal { worker: s, turn: self.turn[s], kind: Unknown })
+    }
+
+    // A person types in the tab. The turn is not over again, but the report changes.
+    action type_a_draft(self, s: Session) -> State {
+        require self.tab[s] == Done;
+        Self {
+            ..self,
+            tab: self.tab.update(s, Idle),
+        }
+    }
+
+    // What `onod` concludes on start from each session's last report, if that is newer than the last
+    // one it heard. While `onod` is up it logs every report, so "newer" is "not in the log" here.
+    // `Idle` does not say how the turn went, and `Working` says nothing yet. In the real system a
+    // person typing also makes a newer `Idle`; the extra signal that causes is not modeled.
+    // `turn` only gives the signal an identity. `onod` cannot know how many turns it missed.
+    fn news(self) -> Set<Signal> {
+        {
+            Signal {
+                worker: s,
+                turn: self.turn[s],
+                kind:
+                    match self.tab[s] {
+                        Blocked => NeedsPerson,
+                        Done => Completed,
+                        _ => Unknown,
+                    },
+            } for s: Session if self.turn[s] > 0
+            && (
+                self.tab[s] == Blocked || (self.tab[s] == Done && !self.end_logged(s))
+                || (self.tab[s] == Idle && !self.end_logged(s) && NEW_IDLE_IS_NEWS)
+            )
+        }
     }
 
     action block_on_person(self, s: Session) -> State {
@@ -226,8 +282,13 @@ impl State {
         Self {
             ..self,
             tab: self.tab.update(s, Blocked),
-            outbox: if first && REPORT_BLOCKED { self.hook(m) } else { self.outbox },
-            owed: if first { self.owed | {m} } else { self.owed },
+            outbox:
+                if first && REPORT_BLOCKED && self.onod_up {
+                    self.outbox | {m}
+                } else {
+                    self.outbox
+                },
+            owed: if first && self.onod_up { self.owed | {m} } else { self.owed },
         }
     }
 
@@ -244,9 +305,9 @@ impl State {
         let m = Signal { worker: s, turn: self.turn[s], kind: Completed };
         Self {
             ..self,
-            tab: self.tab.update(s, Ready),
-            outbox: self.hook(m),
-            owed: self.owed | {m},
+            tab: self.tab.update(s, Done),
+            outbox: if self.onod_up { self.outbox | {m} } else { self.outbox },
+            owed: if self.onod_up { self.owed | {m} } else { self.owed },
         }
     }
 
@@ -317,28 +378,23 @@ impl State {
     }
 
     // `onod` starts and reconciles its records with Rex. A missing tab on a new boot was ended by
-    // the reboot. On the same boot nobody saw it end, so it is treated as a crash.
+    // the reboot. On the same boot nobody saw it end, so it is treated as a crash. Either way a turn
+    // may have come and gone unseen, so a missing tab always signals `Failed`. For a tab that is
+    // still there, Rex has the last state its agent reported.
     action boot_onod(self) -> State {
         require !self.onod_up;
         let reason = if self.boot_changed && COMPARE_BOOT_ID { HostRebooted } else { Crashed };
         let missing = {s for s: Session if State::ended(self.tab[s]) && self.recorded[s] == None};
-        let failures = {
-            Signal {
-                worker: s,
-                turn: self.turn[s],
-                kind: Failed,
-            } for s in missing if reason == Crashed
-            || self.tab[s] == Ended(Normal, true)
-            || self.tab[s] == Ended(Crashed, true)
-            || self.tab[s] == Ended(HostRebooted, true)
-        };
+        let failures = {Signal { worker: s, turn: self.turn[s], kind: Failed } for s in missing};
+        let due = {m for m in self.news() if !self.logged(m)};
         Self {
             ..self,
             onod_up: true,
             boot_changed: false,
             recorded:
                 {s -> if s in missing { Some(reason) } else { self.recorded[s] } for s: Session},
-            outbox: self.outbox | failures,
+            outbox: self.outbox | failures | if ASK_REX_ON_START { due } else { {} },
+            owed: self.owed | due,
         }
     }
 
@@ -430,7 +486,7 @@ impl State {
     // Pasting works only at a ready prompt. A starting harness discards it, and a working or
     // blocked one takes it for something else, whatever the writer then reports.
     fn harness_takes(self, c: Session, m: Signal) -> State {
-        if self.tab[c] == Ready {
+        if State::resting(self.tab[c]) {
             let r = Receipt { signal: m, to: c };
             State {
                 ..self,
@@ -445,7 +501,8 @@ impl State {
     // What `onod` answers: true for `Delivered`, false for `Busy`.
     fn accepts(t: Tab) -> Bool {
         match t {
-            Ready => true,
+            Idle => true,
+            Done => true,
             Starting => !STARTING_IS_BUSY,
             Working => !WORKING_IS_BUSY,
             Blocked => !WORKING_IS_BUSY,
@@ -492,6 +549,7 @@ impl State {
                 self.block_on_person(s),
                 self.person_answers(s),
                 self.finish_turn(s),
+                self.type_a_draft(s),
                 self.close_tab(s),
                 self.crash(s),
                 self.ingest_ended(s),
@@ -517,6 +575,7 @@ impl State {
                 self.block_on_person(s),
                 self.person_answers(s),
                 self.finish_turn(s),
+                self.type_a_draft(s),
                 self.close_tab(s),
                 self.crash(s),
                 self.ingest_ended(s),
@@ -527,6 +586,33 @@ impl State {
                 self.ingest_signal(m, true)
             },
             any m in self.mailbox { self.deliver(m, true), self.deliver(m, false) },
+        }
+    }
+
+    // Host faults and turns, without losing replies or deleting; those are checked above.
+    action next_one_worker(self) -> State {
+        any {
+            any s: Session {
+                self.spawn(s),
+                self.become_ready(s),
+                self.start_turn(s),
+                self.finish_coordinating(s),
+                self.block_on_person(s),
+                self.person_answers(s),
+                self.finish_turn(s),
+                self.type_a_draft(s),
+                self.close_tab(s),
+                self.crash(s),
+                self.ingest_ended(s),
+                self.promote(s),
+            },
+            self.stop_onod(),
+            self.boot_onod(),
+            self.reboot_host(),
+            any m in self.outbox { self.ingest_signal(m, true), self.ingest_signal(m, false) },
+            any m in self.mailbox {
+                self.deliver(m, true)
+            },
         }
     }
 
@@ -546,6 +632,25 @@ impl State {
             || m in self.settled
             || (!self.onod_up && self.recorded[m.worker] == None && m.kind == Failed)
             || (m.kind == NeedsPerson && self.overtaken(m))
+        }
+    }
+
+    // While `onod` runs, a live session with a supervised turn that is resting has a logged end for
+    // its current turn number, and one that is blocked has a logged block. Logged includes already
+    // ingested. It reads what really happened, which `boot_onod` does not see. It is about the current
+    // state only: an earlier turn may have gone unseen, and an offline block that was answered before
+    // the turn ended leaves only the end. It says nothing about the gate, retries or which outcome was
+    // logged; `Unknown` counts.
+    fn no_session_stuck(self) -> Bool {
+        self.onod_up
+        ==> all s: Session {
+            self.turn[s] > 0
+            ==> match self.tab[s] {
+                Idle => self.end_logged(s),
+                Done => self.end_logged(s),
+                Blocked => self.logged(Signal { worker: s, turn: self.turn[s], kind: NeedsPerson }),
+                _ => true,
+            }
         }
     }
 
@@ -648,6 +753,16 @@ impl State {
         !(self.coordinator != None && next.coordinator == None && next.mailbox != {})
     }
 
+    // A turn that ended while `onod` was down is never reported if a later one has replaced it.
+    fn never_skips_a_turn(self) -> Bool {
+        all m in self.seen {
+            m.kind == Completed
+            && m.turn > 1
+            ==> self.logged(Signal { worker: m.worker, turn: m.turn - 1, kind: Completed })
+            || self.logged(Signal { worker: m.worker, turn: m.turn - 1, kind: Unknown })
+        }
+    }
+
     fn never_settles(self) -> Bool {
         self.settled == {}
     }
@@ -700,7 +815,8 @@ impl State {
 model ono_otp {
     type Session = {s1, s2};
     const MAX_TURNS = 1;
-    const HOOK_SPOOLS_WHILE_ONOD_DOWN = true;
+    const ASK_REX_ON_START = true;
+    const NEW_IDLE_IS_NEWS = true;
     const COMPARE_BOOT_ID = true;
     const STARTING_IS_BUSY = true;
     const WORKING_IS_BUSY = true;
@@ -722,6 +838,7 @@ model ono_otp {
     next = State::next;
     invariants = [
         State::no_owed_signal_lost,
+        State::no_session_stuck,
         State::settled_means_received,
         State::never_received_twice,
         State::signals_precede_ended,
@@ -740,7 +857,8 @@ model ono_otp {
     deadlock = false;
 }
 
-// Three sessions, so a coordinator can end and a successor inherit its worker's signals.
+// Three sessions, at most one of them with a supervised turn, so a coordinator can end and a
+// successor inherit its worker's signals.
 model coordinator_succession {
     ..ono_otp;
     type Session = {s1, s2, s3};
@@ -748,8 +866,19 @@ model coordinator_succession {
     constraints = [State::one_supervised_turn];
 }
 
-// Without faults, every owed signal reaches some coordinator. This assumes turns end: a session
-// promoted in the middle of one gets its mail when that turn is over.
+// One session with up to two supervised turns, plus a coordinator's own turns, and a host that
+// fails, so a whole turn can pass while `onod` is down.
+model turns_while_onod_is_down {
+    ..ono_otp;
+    const MAX_TURNS = 2;
+    next = State::next_one_worker;
+    constraints = [State::one_supervised_turn];
+}
+
+// Without faults or blocks, every owed signal is eventually settled. This assumes turns end, and
+// that starting, filling the role, ingestion and delivery keep getting their chance. A session
+// promoted in the middle of a turn gets its mail when that turn is over. Promotion drops mail about
+// the new coordinator's own turns, which then is no longer owed.
 model signals_arrive {
     ..ono_otp;
     next = State::next_without_faults;
@@ -776,11 +905,21 @@ model signals_arrive {
 
 // ─── Negative controls: drop one rule, break the invariant it protects ───────
 
-// `ono hook` exits silently when `onod` is down, as `axod hook` does today.
-model hook_drops_while_onod_down {
+// `onod` starts and only listens for the next change, so a block or an outcome that happened
+// meanwhile is never logged.
+model start_without_asking_rex {
     ..ono_otp;
-    const HOOK_SPOOLS_WHILE_ONOD_DOWN = false;
-    expect = invariant(State::no_owed_signal_lost);
+    const ASK_REX_ON_START = false;
+    invariants = [State::no_session_stuck];
+    expect = invariant(State::no_session_stuck);
+}
+
+// `Idle` on start is taken for "nothing happened", so a turn that ended before a person typed is lost.
+model new_idle_is_ignored {
+    ..ono_otp;
+    const NEW_IDLE_IS_NEWS = false;
+    invariants = [State::no_session_stuck];
+    expect = invariant(State::no_session_stuck);
 }
 
 // The startup paste race: a starting harness is told the prompt was delivered.
@@ -907,4 +1046,12 @@ model successor_receives_buffered_signal {
     invariants = [State::never_settles];
     step_properties = [];
     expect = invariant(State::never_settles);
+}
+
+// The limit of asking only for the last report: an outcome can be skipped, never the latest one.
+model a_turn_can_pass_unseen {
+    ..turns_while_onod_is_down;
+    invariants = [State::never_skips_a_turn];
+    step_properties = [];
+    expect = invariant(State::never_skips_a_turn);
 }

@@ -31,7 +31,7 @@ Paths of the form `axo:path` are in the Axo repository at `8644886f` plus its un
 | `axo:crates/axo-rex/src/lib.rs` | 911 | `crates/ono-rex` | Copy. Add `child_exited`, a server address and a driver trait. |
 | `axo:crates/axo-server/src/rex.rs` | 2,474 | split | Launch arguments and hook parsing to `ono-harnesses`; reconcile to `onod`. The follow-up queue is not copied. |
 | `axo:crates/axo-agent/src/hooks_install.rs` | 320 | `crates/ono-harnesses` | Copy. Codex moves from `notify` to its hooks file, because `notify` holds only one command and the installer fails if it is taken. |
-| `axo:crates/axod/src/hook.rs` | 102 | `crates/ono` | Rewrite: the socket when `onod` is up, the spool when it is down. |
+| `axo:crates/axod/src/hook.rs` | 102 | `crates/ono` | Rewrite: approvals, project context, prompt confirmation and the conversation id, over the socket; silent when `onod` is down. |
 | `axo:crates/axo-agent/src/agy/transcript.rs` | 894 | `crates/ono-harnesses` | Copy. |
 | `axo:crates/axo-server/src/callers.rs` | 477 | `crates/onod` | Copy the Rex ancestry check; drop panes and the app signature. |
 | `axo:crates/axo-ipc/src` | 1,724 | `crates/onod` | Copy the socket server and peer credentials only. |
@@ -49,23 +49,38 @@ One short lane, before anything runs in parallel. Everyone else builds against i
 
 - [x] Decide mid-turn closes, linking and MCP scope (RFD, "Decisions").
 - [ ] Cargo and pnpm workspaces, CI that runs `node tools/spock/check.mjs`, formatting and tests.
-- [ ] `ono-harnesses::event`: lifecycle events, `Delivery { id, session, text }` and
-  `DeliveryResult`, with `ts-rs` output committed.
+- [ ] `ono-harnesses::event`: the lifecycle events; `Delivery { message, session, attempt, text }`, with
+  the same `attempt` on a retry without a final answer, and a new one after `resend` or `release`; `DeliveryResult`;
+  `Unresolved { message, session, attempt }`; `Settle { message, session, attempt, read | resend | release }`;
+  `Clear { session, attempt }`; and `Assignment { role, projectId, projectName, instructions, revision }`.
+  `ts-rs` output committed.
 - [ ] `packages/ono-otp/src/contract.ts`: `State`, `Input`, `Effect` and the typed errors, plus the
   query and command interface `ono-mcp` calls. P1-otp implements it and P1-mcp builds against it.
-- [ ] The spooled hook payload format, in `ono-harnesses`. `ono` writes it and `onod` reads it.
+- [ ] Model the per-tab delivery states (RFD section 2, "Writing a prompt") in Spock: retries,
+  `onod` crashes, reconnects, late confirmations, settle, clear, handover and ended sessions. Two review rounds found
+  ordering gaps there that prose missed, so do this before P1-log and P1-harness build it.
 - [ ] The driver trait in `ono-rex` and the adapter trait in `ono-harnesses`, signatures only where a
   Phase 1 lane implements them.
 - [x] Show that a second Rex server can run beside the default one, and that `axod` ignores it.
 - [x] For each harness, record which hook fires when a turn finishes, is interrupted with Esc, fails
   on an API error, and has a permission denied or cancelled. Any ending with no event would leave the
   session busy forever. [Done](../research/2026-12-22-turn-endings.md): Codex and `agy` have gaps.
-- [ ] Decide whether agent state comes from the terminal (RFD, "Decisions"). It changes P1-rex,
-  P1-harness and P1-log, so settle it before they start.
+- [x] Decide where agent state comes from: Rex's program status events (RFD, "Decisions").
+- [ ] Record what each harness reports for cases not measured yet: a resumed session, a background
+  subagent still running after `done`, compaction, a question that is not a permission, and `agy` on an
+  API error.
+- [ ] Check that no harness repeats an old `done` or `error` between taking a prompt and reporting `working`. If one
+  does, only `working` or a person may free the tab.
+- [ ] Confirm that each harness passes hook text to the model, at the start and with a prompt, and that
+  the text stays in the conversation on later turns. Find out what `agy` fires after compaction, and whether
+  a smaller `initialNumSteps` reliably marks it.
+- [ ] Check whether Rex's `program_resume_records` gives the conversation id for all four harnesses. If
+  so, hooks are still needed for approvals, project context and prompt confirmation.
 - [ ] Record what Rex reports for ⌘W in the app, and for each real harness quitting normally, being
   interrupted twice, and being hung up on. Update the reason table if any of them surprises us.
 
-**Done when** the bindings compile on both sides and the Rex and hook questions have recorded answers.
+**Done when** the bindings compile on both sides, the Rex and hook questions have recorded answers, and
+the delivery model holds, with a control that fails for each rule it checks.
 
 ## Phase 1: five parallel lanes
 
@@ -73,10 +88,10 @@ The lanes share only the Phase 0 contracts. A lane that needs one changed stops 
 
 | Lane | Owns | Builds | Done when |
 |---|---|---|---|
-| **P1-rex** | `crates/ono-rex` | The Rex driver: open, split, close, focus, paste, event stream, exit reasons, reconcile snapshot | Against a real second Rex server: every row of the reason table, and a paste that arrives intact |
-| **P1-harness** | `crates/ono-harnesses` | Four adapters: launch, resume, hook parsing, readiness, transcript path; the hook installer; the spool writer | Recorded hook payloads parse for all four; each real CLI runs a launch prompt, started by hand in a tab; killing the spool writer at any point leaves no torn payload |
-| **P1-log** | `crates/onod/src/log` | The durable event log with `onod` as its only writer, acknowledgement, spool import, receipts per message and session, boot id | Killing `onod` at any point loses no completed append, yields no torn event and imports no payload twice |
-| **P1-otp** | `packages/ono-otp` | The state machine as a pure function, with traces checked against `specs/ono-otp.spock` and `specs/placement.spock` | Random runs conform to the specs with every `ono-otp` action covered, and each `ono-otp` rule has a test that fails without it |
+| **P1-rex** | `crates/ono-rex` | The Rex driver: open, split, close, focus, paste, Enter, event stream, program status records, exit reasons, reconcile snapshot | Against a real second Rex server: every row of the reason table, every status and record id in order with the exit, the current status after a reconnect, and a paste that arrives intact |
+| **P1-harness** | `crates/ono-harnesses` | Four adapters: launch, resume, approval hooks, project context in each harness's own format, conversation id, transcript path; the hook installer; the status table from RFD section 2 as a pure function | Recorded hook payloads parse for all four; each real CLI runs a launch prompt, started by hand in a tab; status sequences recorded from all four give the expected events, including repeats, a startup question answered before any turn, a blocked record that is cleared, and another record's `done` during a turn |
+| **P1-log** | `crates/onod/src/log` | The durable event log with `onod` as its only writer, acknowledgement, the last state per session (RFD section 2) and its comparison with Rex's on start, receipts per message, session and attempt, boot id | Killing `onod` at any point loses no completed append and yields no torn event; every row of the start table in RFD section 2 has a test |
+| **P1-otp** | `packages/ono-otp` | The state machine as a pure function, with traces checked against `specs/ono-otp.spock` and `specs/placement.spock` | Random runs conform to the specs with every `ono-otp` action covered, and each `ono-otp` rule has a test that fails without it. The models coalesce blocks by worker, so replacing them by record is tested apart from the traces |
 | **P1-mcp** | `packages/ono-mcp` | Tool schemas, argument checks, result and error mapping, over an in-memory `ono-otp` interface | Results match recorded Axo results for the tools in scope, apart from the additions in RFD section 5 |
 
 Suggested staffing: `lane-executor` on Sonnet for all but one. **P1-otp on Opus because** it is the
@@ -91,13 +106,69 @@ it runs long, ship Claude Code and Codex and let the other two follow.
 - [ ] `onod`: event log, delivery, reconcile on start, caller checks.
 - [ ] `ono`: `daemon`, `hooks`, `open`, `ls`, `watch`, `doctor`, `hook`.
 - [ ] End to end on the second Rex server, with real harnesses:
-  - [ ] For each harness, a paste sent on the first ready event is received. This needs both P1-rex
+  - [ ] For each harness, a paste sent on the first `idle` is received and answered `Delivered`.
+    This needs both P1-rex
     and P1-harness, so it is the first thing to test here.
-  - [ ] Finish a turn and exit at once. `ready { completed }` comes before `ended`.
-  - [ ] Restart `onod` in the middle of a turn. The agent keeps running and its `ready` arrives.
-  - [ ] Stop `onod`, let a turn finish, start it. The `ready` arrives.
+  - [ ] Finish a turn and exit at once. `turn_ended { completed }` comes before `ended`.
+  - [ ] Restart `onod` in the middle of a turn. The agent keeps running and its `turn_ended` arrives.
+  - [ ] Stop `onod`, let a turn finish, start it. `turn_ended { completed }` arrives; for a failed
+    turn `errored`, for an interrupted one `unknown`. For a turn stopped at a permission dialog,
+    `blocked` arrives, and pressing Esc then gives `turn_ended { unknown }`.
+  - [ ] Stop `onod`, let a turn finish, type a letter in the tab, start it. Codex and `agy` give
+    `turn_ended { unknown }`; Claude Code and Pi, whose `done` stays, give `completed`.
+  - [ ] Stop `onod`, run a whole turn, start it. Its outcome arrives.
+  - [ ] Stop `onod` while a second record is `blocked`, clear that record, start `onod`. The session is no
+    longer blocked, both with the main record `working` and with it `done`.
+  - [ ] Live: let another record block, then let the turn finish. `turn_ended { completed }` arrives at
+    once, and `ready` only when the block clears.
+  - [ ] Remove the main record of a live tab during a turn, with `onod` up and with it down. `turn_ended { unknown }`
+    arrives, nothing is typed, and the gate opens when it returns.
+  - [ ] Queue `working` and `done` before the snapshot on reconnect. Neither replays afterwards.
+  - [ ] Drop Rex's event stream during a turn. The same recovery runs.
+  - [ ] Swallow the first Enter. The prompt is sent once.
+  - [ ] Drop the event stream after the first Enter and let the agent reach a permission dialog. No
+    second Enter is pressed.
+  - [ ] Swallow the first Enter, then clear the text and submit something else by hand. The delivery
+    becomes unconfirmed, not `Delivered` (not for `agy`, where this is a known limit).
+  - [ ] Send two deliveries to one tab at once. One answers `Busy`.
+  - [ ] Let the prompt hook arrive before `working`, with a second delivery queued. The second waits
+    until that turn has started and ended. The same with `working` before the hook.
+  - [ ] Confirm by hook, then stop `onod` until the turn is done. After restart the tab is free, and a
+    retry answers `Delivered`. With the turn interrupted instead, the tab shows as stuck, and `clear`
+    frees it without typing the message again.
+  - [ ] Settle an unconfirmed attempt, then clear it: the next delivery starts at once. Clear before
+    settling: nothing changes, and `ono-web` can clear again once `onod` has acknowledged `dirty`.
+  - [ ] Repeat an old `done` or `error` with a new time after the prompt was taken and before `working`,
+    live and across a snapshot gap. No second prompt is pasted. Where the reports cannot tell a repeat
+    from a real end, only `working` or a person frees the tab.
+  - [ ] Settle and clear one attempt, leave a second one `dirty`, then replay the first `clear`. The tab
+    stays `dirty`.
+  - [ ] Time out an attempt, clear, `resend`, and let the first attempt's hook arrive during the second.
+    It confirms nothing.
+  - [ ] Change the role between the paste and Enter. In what the model receives, that turn has only
+    the old assignment, also from hooks, and the next prompt has the new one. Repeat with a compaction
+    during the turn, and with a person's own prompt submitted instead. Also abandon
+    a paste that never starts a turn, settle and clear it: later hooks use the newest assignment.
+  - [ ] Let a dialog open just before each of the two Enters, with `onod`'s own last state out of date.
+    Neither is pressed.
+  - [ ] Reconnect to `ono-worker` between the paste and Enter. The attempt is not reported
+    unresolved, and a retry of it answers `Busy`.
+  - [ ] Delay the prompt hook past the second wait. The attempt is `unconfirmed`, and the late hook
+    changes nothing.
+  - [ ] Kill `onod` after writing `typed` and before pasting. After restart the delivery is reported
+    unresolved and the tab stays closed until it is settled.
+  - [ ] Kill `onod` between the paste and Enter. The message becomes `unconfirmed` and is not typed again
+    until a person says so. After `clear`, `read` lets the next prompt through and `resend` types it once. A
+    repeated `settle` changes nothing. Lose the reply to `settle`, and to a delivery; replay a delivery
+    after its receipt was deleted. None types again.
   - [ ] Deliver while starting, working and at a permission dialog. Each answers `Busy`, and the
     screen is unchanged.
+  - [ ] Project context, for each harness: added once at the start; nothing added on a second prompt;
+    added again after a new revision, after compaction and after clearing; caught up after `onod` was
+    down for a prompt; added after `onod` was down during a clear or compaction, with the revision
+    unchanged; on resume, and after demotion, the new role; carried in every delivered prompt, also
+    when a clear or compaction hook was missed with `onod` up. For `agy`, nothing is expected after a
+    compaction inside a turn.
   - [ ] Close, crash and `kill -9` a tab. Each reports its reason.
   - [ ] Reboot the machine once, by hand, with a turn open.
 
@@ -111,13 +182,27 @@ it runs long, ship Claude Code and Codex and let the other two follow.
     another session; it receives the signal.
   - [ ] Drop the connection between delivery and reply. The prompt is pasted once. Promote another
     session before the retry: the new coordinator gets it too.
-  - [ ] Promote a worker, let it finish a turn. It is not prompted about itself.
+  - [ ] Promote a worker, let it finish a turn. It is not prompted about itself, and its first signal
+    arrives with its new role.
+  - [ ] Paste a delivery, kill `onod` before Enter, restart, then hand over the role. The message goes
+    to the new coordinator at once, and the old tab, with the text still in its composer, takes no
+    further prompt until a person clears it.
+  - [ ] With the coordinator busy: a worker's other record blocks, then its turn finishes. The
+    coordinator gets both the block and the outcome, and the block goes only when the record clears.
+  - [ ] Release an unresolved `blocked` after its record was unblocked, or its session ended. It is
+    dropped. A block still queued for a session that ended is dropped too.
+  - [ ] End a session with an unresolved delivery, and hand over while its host is offline. The message
+    reaches the new coordinator in both cases.
+  - [ ] Release an unconfirmed message, clear the tab, and hand the role back before the other coordinator
+    has taken it. The message is still pending and arrives as a new attempt. A late hook, settle or clear
+    for the old attempt changes nothing. A message already taken is not sent again.
   - [ ] Take the host offline, prompt it, bring it back.
 
 ## Phase 4: viewers
 
 - [ ] Transcript sync, on its own connection. Supervision still works with it switched off.
-- [ ] `ono-web`: session list, reader, approval inbox, vacancy notice, push notifications.
+- [ ] `ono-web`: session list, reader, approval inbox, unresolved deliveries with read, resend and
+  release, stuck and uncleared tabs with clear, vacancy notice, push notifications.
 - [ ] `ono-ios`, or the web app on the phone until it earns its own.
 
 ## Phase 5: cutover, one project at a time
