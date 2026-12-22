@@ -27,6 +27,7 @@ fn main() {
         Role::decl(&cfg),
         Harness::decl(&cfg),
         HostReport::decl(&cfg),
+        ActiveHold::decl(&cfg),
         ClearState::decl(&cfg),
         HostResult::decl(&cfg),
     ] {

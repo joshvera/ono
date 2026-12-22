@@ -104,6 +104,8 @@ pub enum BusyState {
     // Before paste only. Close the gate and reread until Rex answers.
     // Emit Ready when it reopens so the worker retries the same attempt.
     RexUnavailable,
+    // Only new attempts. A retry still gets its recorded answer.
+    Closing,
     Starting,
     Working,
     Blocked,
@@ -238,6 +240,8 @@ pub enum HostReport {
         gate_open: bool,
     },
     // A delivered submission can be cancelled only by its own working ID.
+    // Report as soon as the link is known and replay on reconnect even
+    // after receipt deletion. Never infer a link across a gap.
     TurnLinked {
         key: Unresolved,
         turn: String,
@@ -246,8 +250,13 @@ pub enum HostReport {
         stop: Stop,
         result: StopResult,
     },
-    // Report changes even without waiting mail. Replay on reconnect, including
-    // Freed for a key lifted while disconnected.
+    // On restart or reconnect, replace this host's entire list (even when
+    // empty) before applying subsequent TabHold changes in stream order.
+    TabHolds {
+        host: String,
+        holds: Vec<ActiveHold>,
+    },
+    // Report changes even without waiting mail.
     TabHold {
         #[serde(flatten)]
         change: ClearState,
@@ -261,11 +270,20 @@ pub enum HostReport {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "state", rename_all = "snake_case")]
-pub enum ClearState {
+pub enum ActiveHold {
     Dirty { key: AttemptKey },
     Submitted { key: AttemptKey },
     Held { key: HoldKey },
-    Freed { key: Clear },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ClearState {
+    Freed {
+        key: Clear,
+    },
+    #[serde(untagged)]
+    Active(ActiveHold),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

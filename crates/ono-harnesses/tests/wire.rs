@@ -116,8 +116,8 @@ fn host_acknowledgements_keep_attempt_and_gate_after_mail_leaves() {
         assert!(round_trip(report).contains(r#""gateOpen":"#));
     }
     for change in [
-        ClearState::Submitted { key: tab.clone() },
-        ClearState::Dirty { key: tab.clone() },
+        ClearState::Active(ActiveHold::Submitted { key: tab.clone() }),
+        ClearState::Active(ActiveHold::Dirty { key: tab.clone() }),
         ClearState::Freed {
             key: Clear::Attempt(tab),
         },
@@ -164,7 +164,7 @@ fn held_composer_uses_the_ending_independently_of_delivery() {
         hold: "ended-1".into(),
     };
     round_trip(HostReport::TabHold {
-        change: ClearState::Held { key: key.clone() },
+        change: ClearState::Active(ActiveHold::Held { key: key.clone() }),
     });
     round_trip(HostReport::Cleared {
         key: Clear::Hold(key.clone()),
@@ -279,4 +279,40 @@ fn linked_turn_requires_the_delivery_attempt() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn reconnect_requires_a_complete_list_of_active_holds() {
+    for holds in [
+        vec![],
+        vec![
+            ActiveHold::Held {
+                key: HoldKey {
+                    session: "s".into(),
+                    hold: "end".into(),
+                },
+            },
+            ActiveHold::Dirty {
+                key: AttemptKey {
+                    session: "s".into(),
+                    attempt: "a".into(),
+                },
+            },
+        ],
+    ] {
+        round_trip(HostReport::TabHolds {
+            host: "h".into(),
+            holds,
+        });
+    }
+    for invalid in [
+        r#"{"type":"tab_holds","host":"h"}"#,
+        r#"{"type":"tab_holds","holds":[]}"#,
+        r#"{"type":"tab_holds","host":"h","holds":[{"state":"freed","key":{"session":"s","hold":"end"}}]}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<HostReport>(invalid).is_err(),
+            "{invalid}"
+        );
+    }
 }
