@@ -141,6 +141,7 @@ impl Tab {
     }
 
     // `onod` asks Rex for the tab's record. Reports still on their way are older, so they are dropped.
+    // Here Rex always answers. If it does not, the RFD keeps the tab `Submitted` until it does.
     fn read_rex(self) -> Tab {
         Tab {
             ..self,

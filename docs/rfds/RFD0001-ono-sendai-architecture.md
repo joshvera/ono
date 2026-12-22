@@ -253,7 +253,9 @@ from the paste until its turn has been seen:
   - If it says `working`, the turn has started and the tab is `free`.
   - Otherwise the tab is `submitted` until a `working` with a newer `updated_at` than that read. Older
     reports still on their way go to the event log as usual, but do not count here.
-  - If Rex does not answer, the tab stays `submitted`.
+  - If Rex does not answer, the tab stays `submitted` and `onod` asks again. The first answer takes the
+    place of that read. Until then no report counts, and an earlier time such as the paste is never used
+    instead, because an old `working` could be newer than it. A person's `clear` still works.
 - **After a gap** in which `onod` or the event stream was down, a `working`, `blocked`, `done` or `error`
   newer than that read proves the turn too. A newer `idle` does not, since typing alone or an interrupted
   turn can cause it. This assumes that no agent repeats an old `done` or `error` between taking a
