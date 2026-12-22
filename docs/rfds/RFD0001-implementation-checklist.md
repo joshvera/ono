@@ -69,7 +69,7 @@ One short lane, before anything runs in parallel. Everyone else builds against i
 - [ ] Record what each harness reports for cases not measured yet: a resumed session, a background
   subagent still running after `done`, compaction, a question that is not a permission, and `agy` on an
   API error.
-- [ ] Check that no harness repeats an old `done` between taking a prompt and reporting `working`. If one
+- [ ] Check that no harness repeats an old `done` or `error` between taking a prompt and reporting `working`. If one
   does, only `working` or a person may free the tab.
 - [ ] Confirm that each harness passes hook text to the model, at the start and with a prompt, and that
   the text stays in the conversation on later turns. Find out what `agy` fires after compaction, and whether
@@ -138,15 +138,17 @@ it runs long, ship Claude Code and Codex and let the other two follow.
     frees it without typing the message again.
   - [ ] Settle an unconfirmed attempt, then clear it: the next delivery starts at once. Clear before
     settling: nothing changes, and `ono-web` can clear again once `onod` has acknowledged `dirty`.
-  - [ ] Repeat an old `done` with a new time after the prompt was taken and before `working`. No second
-    prompt is pasted.
+  - [ ] Repeat an old `done` or `error` with a new time after the prompt was taken and before `working`,
+    live and across a snapshot gap. No second prompt is pasted. Where the reports cannot tell a repeat
+    from a real end, only `working` or a person frees the tab.
   - [ ] Settle and clear one attempt, leave a second one `dirty`, then replay the first `clear`. The tab
     stays `dirty`.
   - [ ] Time out an attempt, clear, `resend`, and let the first attempt's hook arrive during the second.
     It confirms nothing.
   - [ ] Change the role between the paste and Enter. In what the model receives, that turn has only
     the old assignment, also from hooks, and the next prompt has the new one. Repeat with a compaction
-    during the turn, and with a person's own prompt submitted instead.
+    during the turn, and with a person's own prompt submitted instead. Also abandon
+    a paste that never starts a turn, settle and clear it: later hooks use the newest assignment.
   - [ ] Let a dialog open just before each of the two Enters, with `onod`'s own last state out of date.
     Neither is pressed.
   - [ ] Reconnect to `ono-worker` between the paste and Enter. The attempt is not reported
