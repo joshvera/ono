@@ -6,20 +6,29 @@
 //
 // Hooks here carry the marker, as in Claude Code, Codex and Pi. `agy`, whose hooks do not, is not
 // modeled, and neither is time: a deadline may pass at any moment, which allows more than the
-// real one does. A gap in Rex's event stream behaves like a stopped `onod`.
+// real one does. A gap in Rex's event stream behaves like a stopped `onod`. A question that comes up
+// during a turn is not modeled either, only one that comes up while the agent rests.
+//
+// Hooks and Rex's events travel separately, so `reports` can lag behind both. `view` is the last
+// report `onod` has handled. A real queue has no bound; here the agent waits while it holds `QUEUE`.
+//
+// `overlapped`, `answered_dialog` and `taken` are history. `person_clears` reads what the person
+// sees in the tab, which `onod` cannot check.
 
 const LAST: Int;
 const TAB_WAITS_FOR_TURN: Bool;
-const REST_ENDS_THE_EVIDENCE: Bool;
+const CONFIRMING_READS_REX: Bool;
 const SETTLE_LEAVES_TAB_DIRTY: Bool;
 const CLEAR_NAMES_ATTEMPT: Bool;
 const HOOK_NAMES_ATTEMPT: Bool;
 const NEW_ATTEMPT_AFTER_ANSWER: Bool;
 const RESTART_ABANDONS: Bool;
 const KEEP_RECEIPT: Bool;
-const READ_BEFORE_ENTER: Bool;
-// A fact about the agents that the design relies on, not a rule of ours.
-const OLD_DONE_IS_REPEATED: Bool;
+const READ_BEFORE_TYPING: Bool;
+const IDLE_PROVES_A_TURN: Bool;
+// What the design asks of the person: clear a tab only if nothing of ours is about to start there.
+const PERSON_LOOKS_FIRST: Bool;
+const QUEUE: Int;
 
 type Message;
 
@@ -46,6 +55,11 @@ type Agent =
     | Starting(Option<Attempt>)
     | Working(Option<Attempt>)
 
+type Report =
+    | Rests
+    | Works
+    | Asks
+
 // `Elsewhere` waits for another session that has the role now.
 type Mail =
     | Waiting
@@ -62,11 +76,12 @@ struct Tab {
     agent: Agent,
     // Rex's record proves a turn: `working` since the paste, or a rest since the confirmation.
     turn_on_record: Bool,
+    reports: Seq<Report>,
+    view: Report,
     // Prompt hooks on their way to `onod`.
     hooks: Set<Attempt>,
     unmarked_hook: Bool,
     slot: Slot,
-    turn_seen: Bool,
     enters: 0..=2,
     result: Map<Attempt, Result>,
     of: Map<Attempt, Option<Message>>,
@@ -88,10 +103,11 @@ impl Tab {
             composer: {},
             agent: Resting,
             turn_on_record: false,
+            reports: [],
+            view: Rests,
             hooks: {},
             unmarked_hook: false,
             slot: Free,
-            turn_seen: false,
             enters: 0,
             result: {a -> Untyped for a: Attempt},
             of: {a -> None for a: Attempt},
@@ -101,6 +117,35 @@ impl Tab {
             taken: {a -> 0 for a: Attempt},
             overlapped: false,
             answered_dialog: false,
+        }
+    }
+
+    // A starting agent still reports that it rests.
+    fn report(self) -> Report {
+        match self.agent {
+            Working(_) => Works,
+            Asking => Asks,
+            _ => Rests,
+        }
+    }
+
+    fn send_report(self, r: Report) -> Tab {
+        if self.onod_up {
+            Tab {
+                ..self,
+                reports: self.reports.push(r),
+            }
+        } else {
+            self
+        }
+    }
+
+    // `onod` asks Rex for the tab's record. Reports still on their way are older, so they are dropped.
+    fn read_rex(self) -> Tab {
+        Tab {
+            ..self,
+            view: self.report(),
+            reports: [],
         }
     }
 
@@ -148,80 +193,59 @@ impl Tab {
     }
 
     action dialog_opens(self) -> Tab {
-        require self.open && self.agent == Resting;
-        Self {
+        require self.open && self.agent == Resting && self.reports.len() < QUEUE;
+        let now = Tab {
             ..self,
             agent: Asking,
-        }
+        };
+        now.send_report(Asks)
     }
 
     action person_answers(self) -> Tab {
-        require self.open && self.agent == Asking;
-        Self {
-            ..self,
-            agent: Resting,
-        }
-    }
-
-    // `onod` learns that a turn has run since the paste.
-    fn see_turn(self) -> Tab {
-        match self.slot {
-            Typing(_) => Tab {
-                ..self,
-                turn_seen: true,
-            },
-            Submitted(_) => Tab {
-                ..self,
-                slot: Free,
-            },
-            _ => self,
-        }
-    }
-
-    action turn_starts(self) -> Tab {
-        require self.open;
-        let by = match self.agent {
-            Starting(by) => Some(by),
-            _ => None,
-        };
-        require by != None;
+        require self.open && self.agent == Asking && self.reports.len() < QUEUE;
         let now = Tab {
             ..self,
-            agent:
-                match by {
-                    Some(b) => Working(b),
-                    None => self.agent,
-                },
-            turn_on_record: true,
+            agent: Resting,
         };
-        if self.onod_up { now.see_turn() } else { now }
+        now.send_report(Rests)
     }
 
-    // A turn that ends before the attempt is confirmed was not the attempt's.
-    action turn_ends(self) -> Tab {
-        require self.open;
+    action turn_starts(self, by: Option<Attempt>) -> Tab {
+        require self.open && self.agent == Starting(by) && self.reports.len() < QUEUE;
+        let now = Tab {
+            ..self,
+            agent: Working(by),
+            turn_on_record: true,
+        };
+        now.send_report(Works)
+    }
+
+    // `idle` follows an interrupted turn, and proves nothing afterwards; `done` and `error` do.
+    action turn_ends(self, interrupted: Bool) -> Tab {
+        require self.open && self.reports.len() < QUEUE;
         require match self.agent {
             Working(_) => true,
             _ => false,
         };
-        Self {
+        let now = Tab {
             ..self,
             agent: Resting,
-            turn_seen: self.turn_seen && !REST_ENDS_THE_EVIDENCE,
-        }
+            turn_on_record: self.turn_on_record && !interrupted,
+        };
+        now.send_report(Rests)
     }
 
-    // Typing turns `done` into `idle`, which proves nothing.
+    // Typing turns `done` into a newer `idle`, which proves nothing either.
     action person_types_a_letter(self) -> Tab {
-        require self.open && self.agent == Resting && self.turn_on_record;
+        require self.open && self.report() == Rests;
         Self {
             ..self,
-            turn_on_record: false,
+            turn_on_record: IDLE_PROVES_A_TURN,
         }
     }
 
     action old_done_is_repeated(self) -> Tab {
-        require OLD_DONE_IS_REPEATED && self.open;
+        require self.open;
         require match self.agent {
             Starting(_) => true,
             _ => false,
@@ -240,6 +264,7 @@ impl Tab {
             composer: {},
             agent: Resting,
             turn_on_record: false,
+            reports: [],
             slot: Free,
             result:
                 {
@@ -262,17 +287,28 @@ impl Tab {
         }
     }
 
-    // The gate reads what the agent reports, and a starting agent still reports that it rests.
-    fn reports_resting(self) -> Bool {
-        match self.agent {
-            Resting => true,
-            Starting(_) => true,
-            _ => false,
+    action hear_report(self) -> Tab {
+        require self.onod_up && self.reports.len() > 0;
+        let r = self.reports.head();
+        Self {
+            ..self,
+            reports: self.reports.tail(),
+            view: r,
+            slot:
+                match self.slot {
+                    Submitted(_) => if r == Works { Free } else { self.slot },
+                    _ => self.slot,
+                },
         }
     }
 
+    // Before a paste and before each Enter, `onod` reads the tab instead of trusting its view.
+    fn may_type(self) -> Bool {
+        if READ_BEFORE_TYPING { self.report() == Rests } else { self.view == Rests }
+    }
+
     action paste(self, m: Message) -> Tab {
-        require self.open && self.onod_up && self.slot == Free && self.reports_resting();
+        require self.open && self.onod_up && self.slot == Free && self.may_type();
         let ready = {
             a for a: Attempt if self.mail[m] == Out(a)
             && (self.result[a] == Untyped || (self.result[a] == Took && !KEEP_RECEIPT))
@@ -283,6 +319,7 @@ impl Tab {
         };
         let ours_running = match self.agent {
             Starting(by) => by != None,
+            Working(by) => by != None,
             _ => false,
         };
         Self {
@@ -290,10 +327,10 @@ impl Tab {
             composer: self.composer | {a},
             turn_on_record: false,
             slot: Typing(a),
-            turn_seen: false,
             enters: 0,
             result: self.result.update(a, Typed),
             overlapped: self.overlapped || ours_running,
+            answered_dialog: self.answered_dialog || self.agent == Asking,
         }
     }
 
@@ -304,7 +341,7 @@ impl Tab {
             Typing(_) => true,
             _ => false,
         };
-        require self.reports_resting() || (!READ_BEFORE_ENTER && self.agent == Asking);
+        require self.may_type();
         let pressed = Tab {
             ..self,
             enters: self.enters + 1,
@@ -338,15 +375,12 @@ impl Tab {
             let b = choose b in confirmed {
                 true
             };
+            let read = if CONFIRMING_READS_REX { now.read_rex() } else { now };
             Tab {
-                ..now,
-                slot: if self.turn_seen || !TAB_WAITS_FOR_TURN { Free } else { Submitted(b) },
+                ..read,
+                slot: if read.view == Works || !TAB_WAITS_FOR_TURN { Free } else { Submitted(b) },
                 result: self.result.update(b, Took),
-                turn_on_record:
-                    match self.agent {
-                        Working(_) => true,
-                        _ => false,
-                    },
+                turn_on_record: self.report() == Works,
             }
         }
     }
@@ -369,6 +403,7 @@ impl Tab {
         Self {
             ..self,
             onod_up: false,
+            reports: [],
         }
     }
 
@@ -385,6 +420,7 @@ impl Tab {
         let up = Tab {
             ..self,
             onod_up: true,
+            view: self.report(),
         };
         match self.slot {
             Typing(a) => if RESTART_ABANDONS {
@@ -396,7 +432,14 @@ impl Tab {
                     result: self.result.update(a, Untyped),
                 }
             },
-            Submitted(_) => if self.turn_on_record { up.see_turn() } else { up },
+            Submitted(_) => if self.turn_on_record {
+                Tab {
+                    ..up,
+                    slot: Free,
+                }
+            } else {
+                up
+            },
             _ => up,
         }
     }
@@ -430,12 +473,13 @@ impl Tab {
 
     // ─── The person in `ono-web` ─────────────────────────────────────────────
 
-    // They looked at the tab, so nothing of ours is about to start in it.
+    // The person says that the composer is empty and nothing of ours is about to start. `onod` takes
+    // their word for it, because a starting agent looks the same to it as a resting one.
     action person_clears(self, a: Attempt) -> Tab {
         require self.open && !(a in self.clears);
         require self.slot == Submitted(a) || self.slot == Dirty(a);
         require match self.agent {
-            Starting(_) => false,
+            Starting(_) => !PERSON_LOOKS_FIRST,
             _ => true,
         };
         Self {
@@ -496,23 +540,26 @@ impl Tab {
         }
     }
 
-    action next(self) -> Tab {
+    // Everything but `resend`.
+    action next_without_resend(self) -> Tab {
         any {
             self.person_presses_enter(),
             self.person_prompts(),
             self.dialog_opens(),
             self.person_answers(),
-            self.turn_starts(),
-            self.turn_ends(),
+            self.turn_starts(None),
+            self.turn_ends(true),
+            self.turn_ends(false),
             self.person_types_a_letter(),
-            self.old_done_is_repeated(),
             self.tab_closes(),
+            self.hear_report(),
             self.press_enter(true),
             self.press_enter(false),
             self.unmarked_hook_arrives(),
             self.stop_onod(),
             self.boot_onod(),
             any a: Attempt {
+                self.turn_starts(Some(a)),
                 self.give_up(a),
                 self.hook_arrives(a),
                 self.hook_is_lost(a),
@@ -527,11 +574,26 @@ impl Tab {
                     self.choose_attempt(m, a),
                     self.learn_result(m, a),
                     self.settle(m, a, Gone),
-                    self.settle(m, a, Waiting),
                     self.settle(m, a, Elsewhere),
                 },
             },
         }
+    }
+
+    action next(self) -> Tab {
+        any {
+            self.next_without_resend(),
+            any m: Message {
+                any a: Attempt {
+                    self.settle(m, a, Waiting)
+                }
+            },
+        }
+    }
+
+    // The design relies on no agent doing this. Phase 0 checks it.
+    action next_if_old_done_is_repeated(self) -> Tab {
+        any { self.next(), self.old_done_is_repeated() }
     }
 
     // ─── Invariants ──────────────────────────────────────────────────────────
@@ -545,7 +607,7 @@ impl Tab {
         !self.overlapped
     }
 
-    fn enter_never_answers_a_dialog(self) -> Bool {
+    fn typing_never_answers_a_dialog(self) -> Bool {
         !self.answered_dialog
     }
 
@@ -588,21 +650,23 @@ model delivery {
     type Message = {m1, m2};
     const LAST = 3;
     const TAB_WAITS_FOR_TURN = true;
-    const REST_ENDS_THE_EVIDENCE = true;
+    const CONFIRMING_READS_REX = true;
     const SETTLE_LEAVES_TAB_DIRTY = true;
     const CLEAR_NAMES_ATTEMPT = true;
     const HOOK_NAMES_ATTEMPT = true;
     const NEW_ATTEMPT_AFTER_ANSWER = true;
     const RESTART_ABANDONS = true;
     const KEEP_RECEIPT = true;
-    const READ_BEFORE_ENTER = true;
-    const OLD_DONE_IS_REPEATED = false;
+    const READ_BEFORE_TYPING = true;
+    const IDLE_PROVES_A_TURN = false;
+    const PERSON_LOOKS_FIRST = true;
+    const QUEUE = 2;
     init = Tab::init;
     next = Tab::next;
     invariants = [
         Tab::one_text_in_the_composer,
         Tab::prompts_do_not_overlap,
-        Tab::enter_never_answers_a_dialog,
+        Tab::typing_never_answers_a_dialog,
         Tab::delivered_means_taken,
         Tab::no_silent_repeat,
     ];
@@ -615,9 +679,21 @@ model tab_is_free_once_taken {
     expect = invariant(Tab::prompts_do_not_overlap);
 }
 
-model earlier_turn_passes_for_ours {
+model old_report_confirms_the_turn {
     ..delivery;
-    const REST_ENDS_THE_EVIDENCE = false;
+    const CONFIRMING_READS_REX = false;
+    expect = invariant(Tab::prompts_do_not_overlap);
+}
+
+model new_idle_proves_the_turn {
+    ..delivery;
+    const IDLE_PROVES_A_TURN = true;
+    expect = invariant(Tab::prompts_do_not_overlap);
+}
+
+model tab_is_cleared_too_early {
+    ..delivery;
+    const PERSON_LOOKS_FIRST = false;
     expect = invariant(Tab::prompts_do_not_overlap);
 }
 
@@ -657,20 +733,22 @@ model taken_prompt_is_forgotten {
     expect = invariant(Tab::no_silent_repeat);
 }
 
-model enter_without_reading {
+model typing_without_reading {
     ..delivery;
-    const READ_BEFORE_ENTER = false;
-    expect = invariant(Tab::enter_never_answers_a_dialog);
+    const READ_BEFORE_TYPING = false;
+    expect = invariant(Tab::typing_never_answers_a_dialog);
 }
 
 model old_done_passes_for_the_turn {
     ..delivery;
-    const OLD_DONE_IS_REPEATED = true;
+    next = Tab::next_if_old_done_is_repeated;
     expect = invariant(Tab::prompts_do_not_overlap);
 }
 
-model second_attempt_arrives {
+// Without `resend`, the only way to a second attempt is a release and the role coming back.
+model released_message_comes_back {
     ..delivery;
+    next = Tab::next_without_resend;
     invariants = [Tab::no_second_attempt_is_delivered];
     expect = invariant(Tab::no_second_attempt_is_delivered);
 }

@@ -59,7 +59,10 @@ One short lane, before anything runs in parallel. Everyone else builds against i
 - [x] Model the per-tab delivery states (RFD section 2, "Writing a prompt") in Spock: retries,
   `onod` crashes, reconnects, late confirmations, settle, clear, handover and ended sessions. Two review rounds found
   ordering gaps there that prose missed, so do this before P1-log and P1-harness build it.
-  Done in `specs/delivery.spock`, which found one more.
+  Done in `specs/delivery.spock`. It and its review found two more.
+- [ ] Try `mode = drive` on this boundary: one Rust and one TypeScript driver, each with a stub that takes a
+  delivery, answers a retry from its receipt, and refuses a second one with `Busy`, with strict coverage. If it does not
+  work, Phase 1 checks recorded runs with `spock trace` instead.
 - [ ] The driver trait in `ono-rex` and the adapter trait in `ono-harnesses`, signatures only where a
   Phase 1 lane implements them.
 - [x] Show that a second Rex server can run beside the default one, and that `axod` ignores it.
@@ -96,26 +99,34 @@ The lanes share only the Phase 0 contracts. A lane that needs one changed stops 
 |---|---|---|---|
 | **P1-rex** | `crates/ono-rex` | The Rex driver: open, split, close, focus, paste, Enter, event stream, program status records, exit reasons, reconcile snapshot | Against a real second Rex server: every row of the reason table, every status and record id in order with the exit, the current status after a reconnect, and a paste that arrives intact |
 | **P1-harness** | `crates/ono-harnesses` | Four adapters: launch, resume, approval hooks, project context in each harness's own format, conversation id, transcript path; the hook installer; the status table from RFD section 2 as a pure function | Recorded hook payloads parse for all four; each real CLI runs a launch prompt, started by hand in a tab; status sequences recorded from all four give the expected events, including repeats, a startup question answered before any turn, a blocked record that is cleared, and another record's `done` during a turn |
-| **P1-log** | `crates/onod/src/log`, `crates/onod/src/delivery` | The durable event log with `onod` as its only writer, acknowledgement, the last state per session (RFD section 2) and its comparison with Rex's on start, receipts per message, session and attempt, boot id; the per-tab delivery states as a state machine whose tab and clock are passed in | Killing `onod` at any point loses no completed append and yields no torn event; every row of the start table in RFD section 2 has a test; the model drives the delivery code (below) |
-| **P1-otp** | `packages/ono-otp` | The state machine as a pure function | The model drives the code (below) for `specs/ono-otp.spock`, `specs/placement.spock` and the worker's steps of `specs/delivery.spock`. The models coalesce blocks by worker, so replacing them by record is tested apart from that |
+| **P1-log** | `crates/onod/src/log`, `crates/onod/src/delivery` | The durable event log with `onod` as its only writer, acknowledgement, the last state per session (RFD section 2) and its comparison with Rex's on start, receipts per message, session and attempt, boot id; the per-tab delivery states as a state machine whose tab and clock are passed in | Killing `onod` at any point loses no completed append and yields no torn event; every row of the start table in RFD section 2 has a test; a drive model for the delivery code (below) |
+| **P1-otp** | `packages/ono-otp` | The state machine as a pure function | Drive models (below) for the rules of `specs/ono-otp.spock` and `specs/placement.spock` and the worker's steps of `specs/delivery.spock`. The models coalesce blocks by worker, so replacing them by record is tested apart from that |
 | **P1-mcp** | `packages/ono-mcp` | Tool schemas, argument checks, result and error mapping, over an in-memory `ono-otp` interface | Results match recorded Axo results for the tools in scope, apart from the additions in RFD section 5 |
 
-**The model drives the code.** P1-log and P1-otp each add `test` blocks to their specs with Spock's
-`mode = drive`. Spock picks the steps, a small driver runs each one against the real code, and Spock
-compares the state after every step and shrinks a failure to a short run.
+**The models drive the code.** With Spock's `mode = drive`, Spock picks a step, a small driver runs it
+against the real code over stdin and stdout, and Spock compares the states and shrinks a failure to a short
+run. The design models hold things no code can show, such as what really happened in the tab. So each
+lane writes a smaller drive model next to them:
 
-- [ ] First, drive a stub of one action in Rust and one in TypeScript, to see that the setup works. If it
-  does not, fall back to checking recorded runs with `spock trace`.
-- [ ] The code under test is the shipped code with its real storage. Only the tab, the agent, the other
-  side of the connection and the clock are simulated. The driver reads the state back from the code. It never keeps a
-  copy of its own.
-- [ ] `coverage = strict`, so every action must have run, and `disabled_every`, so the code must also refuse
-  what the model refuses.
-- [ ] For each rule the models check, a `test` that breaks that rule in the code and expects `diverges`.
-- [ ] The tests run in the same check as the models. A change to a rule changes the spec first.
+- [ ] Its steps are the code's public inputs: for `onod`, a delivery or its retry, a hook, a status report, a
+  Rex read, a passed deadline, a settle, a clear, a stop and a start. Retries answered from the
+  receipt and `Busy` are steps of their own. Its state is what the code can show: tab state, attempt, receipt
+  and the last answer.
+- [ ] The simulated tab, agent, person and clock belong to the driver. History and assumptions about them
+  are ghost fields or stay out. The driver reads the code's state back and keeps no copy of it.
+- [ ] The code is the shipped code with its real storage.
+- [ ] `coverage = strict` on this model, so every step it names must have run.
+- [ ] `disabled_every` samples steps the model refuses. It does not try them all, so each refusal that a rule depends
+  on also has its own test.
+- [ ] For each rule in the code, a run with that rule broken, which must fail as `diverges`, or as
+  `refused_enabled` where the broken code refuses too much. Assumptions about agents and people are not
+  code, so they get a live test or a note instead.
+- [ ] Every drive model keeps the names of the design model's rules, and a review compares the two. Spock does
+  not prove that they agree.
+- [ ] `tools/spock/check.mjs` runs `spock test` beside `spock check`; today it runs only the second.
 
-This shows that the code follows the model. That real agents behave as the model assumes is what the
-live tests in Phase 2 are for.
+This shows that the code follows the model on the runs that were tried. That real agents behave as the
+model assumes is what the live tests in Phase 2 are for.
 
 Suggested staffing: `lane-executor` on Sonnet for all but one. **P1-otp on Opus because** it is the
 shared core: persistence and concurrency rules every other piece relies on. An independent review of
@@ -159,11 +170,18 @@ it runs long, ship Claude Code and Codex and let the other two follow.
   - [ ] Confirm by hook, then stop `onod` until the turn is done. After restart the tab is free, and a
     retry answers `Delivered`. With the turn interrupted instead, the tab shows as stuck, and `clear`
     frees it without typing the message again.
-  - [ ] Submit a prompt by hand just before the paste. When its turn ends, let ours be taken. The tab stays
-    taken until our own turn has started.
+  - [ ] Submit a prompt by hand just before the paste. When its turn ends, let ours be taken, with a second
+    delivery waiting. The tab stays `submitted` until our own turn has started. Repeat with Rex's events held back so
+    that the hook arrives first, after `working` and before the rest of the earlier turn, and with Rex not answering
+    the read. The earlier turn's outcome still reaches the event log.
+  - [ ] Confirm by hook, stop `onod`, interrupt the turn with Esc, start `onod`. The tab stays `submitted` until a
+    person clears it. The same if the turn never started and a letter was typed.
   - [ ] Open two Codex tabs in one folder, by hand and with the shared daemon, and send both the same words.
     Each delivery confirms its own tab. Approve something in a tab never prompted by `onod`: the
     question stays at the keyboard. Repeat with tabs `onod` opened, where approvals arrive.
+  - [ ] In a tied tab, start another conversation, then resume the first in a second tab. Neither tab gets its
+    approvals or context until a marker ties it again. A hand-typed prompt in an untied tab abandons no
+    attempt.
   - [ ] Let a subagent finish, and let an agent run `claude -p`, during a turn. Their hooks confirm nothing,
     end nothing and add no context.
   - [ ] Open a tab whose root process is `login`. Its hooks are accepted. A refused hook is in the log.
@@ -180,8 +198,8 @@ it runs long, ship Claude Code and Codex and let the other two follow.
     the old assignment, also from hooks, and the next prompt has the new one. Repeat with a compaction
     during the turn, and with a person's own prompt submitted instead. Also abandon
     a paste that never starts a turn, settle and clear it: later hooks use the newest assignment.
-  - [ ] Let a dialog open just before each of the two Enters, with `onod`'s own last state out of date.
-    Neither is pressed.
+  - [ ] Let a dialog open just before the paste and before each of the two Enters, with `onod`'s own last state
+    out of date. Nothing is typed.
   - [ ] Reconnect to `ono-worker` between the paste and Enter. The attempt is not reported
     unresolved, and a retry of it answers `Busy`.
   - [ ] Delay the prompt hook past the second wait. The attempt is `unconfirmed`, and the late hook
