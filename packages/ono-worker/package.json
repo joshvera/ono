@@ -1,0 +1,8 @@
+{
+  "name": "ono-worker",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "ono-otp": "workspace:*"
+  }
+}

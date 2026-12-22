@@ -1,0 +1,246 @@
+// Account-local domain interface. MCP owns external schemas and result formatting.
+import type {
+  Assignment, AttemptKey, BusyState, Clear, ClearState, Delivery, DeliveryResult, EndReason, Event, Harness,
+  HostReport, Lifecycle, Settle, Stop, StopResult, Unresolved,
+} from "./generated/event";
+
+export type * from "./generated/event";
+
+export type Placement =
+  | { group: string; splitWith?: never }
+  | { splitWith: string; group?: never };
+
+export type Host = { id: string; online: boolean };
+export type Project = {
+  id: string;
+  name: string;
+  instructions: string;
+  placement: Placement | null;
+  harness: Harness | null;
+  archived: boolean;
+  pinned: boolean;
+  icon: string;
+  coordinator: "vacant" | { session: string };
+  vacancyReason: EndReason | "moved" | null;
+};
+
+export type Session = {
+  id: string;
+  host: string;
+  name: string;
+  emoji: string;
+  harness: Harness;
+  workspace: string;
+  resumedFrom: string | null;
+  assignment: Assignment;
+  placement: Placement | null;
+  sequence: number;
+  ready: boolean;
+  // ID of the opening working event. A stop reply never closes a turn.
+  activeTurn: string | null;
+  // A later turn may start before the earlier turn's subagents end.
+  awaitingSubagents: ReadonlyMap<string, number>;
+  // null is the main record. Retain the event ID to reject superseded releases.
+  blocks: ReadonlyMap<string | null, { on: string; eventId: string }>;
+  ended: Extract<Lifecycle, { type: "ended" }> | null;
+  archived: boolean;
+};
+
+type Target = { session: string } | { coordinatorOf: string };
+type Signal = "completed" | "failed" | "blocked";
+type MonitorOptions = { on?: readonly Signal[]; once?: boolean; delivery?: "followUp" | "steer" };
+export type Supervision = MonitorOptions & { id: string; worker: string; target: Target };
+
+export type DeliveryMode = "turn" | "followUp" | "steer" | "interrupt";
+
+export type Mail = {
+  // Resolve omitted mode to followUp before dispatch. Steer queues like followUp.
+  delivery: DeliveryMode;
+  message: string;
+  target: Target;
+  text: string;
+  createdAt: number;
+  source:
+    | { type: "prompt"; requestId: string }
+    | { type: "signal"; worker: string; eventId: string; kind: Exclude<Signal, "blocked"> }
+    | { type: "signal"; worker: string; eventId: string; kind: "blocked"; record: string | null };
+};
+
+type Pending = { mail: Mail; key: Unresolved; startedAt: number };
+export type Submission = { id: string } & (
+  | { status: "queued" | "cancelled" }
+  | { status: "busy"; state: Exclude<BusyState, "unconfirmed"> }
+  | { status: "unconfirmed"; key: Unresolved }
+  // Until linked, cancellation must never guess from the session's current turn.
+  | { status: "delivered"; key: Unresolved; turn: string | null }
+);
+
+export type CancelResult =
+  | { status: "cancelled" | "unconfirmed" }
+  | { status: "stop"; stop: Stop; result: StopResult };
+
+export type State = {
+  readonly revision: number;
+  readonly hosts: ReadonlyMap<string, Host>;
+  readonly projects: ReadonlyMap<string, Project>;
+  readonly sessions: ReadonlyMap<string, Session>;
+  readonly supervisions: ReadonlyMap<string, Supervision>;
+  readonly seenEvents: ReadonlySet<string>;
+  readonly submissions: ReadonlyMap<string, Submission>;
+  readonly creations: ReadonlyMap<string, string>;
+  // Oldest first except interrupt, which goes ahead of that session's mail.
+  // Queued mail stays counted while in flight until the final answer.
+  // Immediate turns never queue. Busy refuses one without typing. A pasted
+  // but unconfirmed attempt still requires a person's decision.
+  readonly mailbox: readonly (Mail & { delivery: Exclude<DeliveryMode, "turn"> })[];
+  readonly inFlight: readonly Pending[];
+  readonly unresolved: readonly Pending[];
+  // A session can have both a dirty/submitted attempt and a composer hold.
+  // tab_hold is authoritative. A settled reply can arrive after clear or exit.
+  // Infer dirty only for a live session with gateOpen false and a still-pending
+  // matching settle. Never restore a cleared key. Match each freed ID independently.
+  // An ended session drops all outstanding holds.
+  readonly uncleared: readonly Exclude<ClearState, { state: "freed" }>[];
+  // Sent and uncertain prohibit another Esc for this ID. Lost retires the ID
+  // without redirecting the request to the new active turn.
+  readonly stops: readonly { stop: Stop; requestedAt: number; result: StopResult | null }[];
+  readonly pendingHostCommands: ReadonlyMap<string, HostCommand>;
+  readonly pendingSettles: readonly Settle[];
+  readonly pendingClears: readonly Clear[];
+  readonly pendingConfirmations: readonly Unresolved[];
+  readonly retained: readonly { mail: Mail; expiresAt: number }[];
+};
+
+export type ContractError =
+  | { code: "not_found"; resource: "host" | "project" | "session" | "submission" | "supervision"; id: string }
+  | { code: "coordinator_protected" | "session_ended" | "host_offline"; session: string }
+  | { code: "mailbox_full"; target: Target }
+  | { code: "revision_conflict"; current: number }
+  | { code: "sequence_gap"; session: string; expected: number }
+  | { code: "stale_attempt"; key: AttemptKey }
+  | { code: "stale_clear"; key: Clear }
+  | { code: "busy"; state: Exclude<BusyState, "unconfirmed"> }
+  | { code: "invalid_argument"; field: string; reason: string }
+  | { code: "unsupported" | "unavailable"; reason: string };
+
+export type Result<T> = { ok: true; value: T } | { ok: false; error: ContractError };
+
+type Agent = { agentId: string };
+type ProjectId = { projectId: string };
+type Page = { cursor?: string; limit?: number };
+type List<T> = { items: readonly T[]; cursor: string | null };
+type MonitorFilter = { supervisor?: string; worker?: string };
+type Revision = { revision?: number };
+type ProjectFields = Partial<Pick<Project, "name" | "instructions" | "placement" | "harness" | "icon" | "pinned">>;
+type AgentFields = Partial<Pick<Session, "name" | "emoji">>;
+type Operation<Args, Value> = { args: Args; value: Value };
+
+export type Queries = {
+  hosts_list: Operation<void, readonly Host[]>;
+  projects_list: Operation<{ includeArchived?: boolean }, readonly Project[]>;
+  projects_get: Operation<ProjectId | { name: string }, Project>;
+  projects_usage: Operation<ProjectId & { sessions?: readonly string[] }, readonly { session: string; tokens: number }[]>;
+  agents_list: Operation<Page & { projectId?: string; status?: readonly string[] }, List<Session>>;
+  agents_get: Operation<Agent, Session>;
+  agents_history: Operation<Agent & Page & { from?: "start" | "end"; format?: string }, List<unknown>>;
+  agents_models: Operation<{ agentId?: string; harness?: Harness; host?: string }, readonly { id: string; provider: string }[]>;
+  agents_submission: Operation<Agent & { submissionId: string; waitMs?: number }, Submission>;
+  agents_supervisions: Operation<MonitorFilter, readonly Supervision[]>;
+};
+
+export type Commands = {
+  projects_create: Operation<Revision & ProjectFields & { name: string; sessions?: readonly string[] }, Project>;
+  projects_update: Operation<Revision & ProjectId & ProjectFields & { archived?: boolean }, Project>;
+  projects_move: Operation<Revision & { sessions: readonly string[]; projectId: string | null }, readonly Session[]>;
+  projects_coordinate: Operation<Revision & ProjectId & { session: string; mode?: "coordinate" | "promote" }, Project>;
+  agents_create: Operation<AgentFields & {
+    idempotencyKey: string;
+    harness?: Harness;
+    workspace?: string;
+    projectId?: string;
+    sessionId?: string;
+    model?: string;
+    instructions?: string;
+    placement?: Placement;
+    prompt?: string;
+    supervisor?: string | null;
+    superviseOn?: readonly Signal[];
+    superviseOnce?: boolean;
+    superviseDelivery?: "followUp" | "steer";
+  }, Session>;
+  agents_update: Operation<Agent & AgentFields, Session>;
+  agents_configure: Operation<Agent & { modelId?: string; provider?: string; thinkingLevel?: string }, Session>;
+  agents_prompt: Operation<Agent & {
+    requestId: string; text: string; delivery?: DeliveryMode;
+  }, Submission>;
+  agents_cancel: Operation<Agent & { submissionId?: string }, CancelResult>;
+  agents_delete: Operation<Agent & { mode: "archive" | "erase"; projectId?: string }, void>;
+  agents_wake: Operation<Agent, Session>;
+  agents_supervise: Operation<MonitorOptions & { supervisor: string; worker: string }, Supervision>;
+  agents_unsupervise: Operation<MonitorFilter & { supervisionId?: string }, void>;
+  elicitation_create: Operation<{
+    message: string; host?: string; sessionId?: string; title?: string; timeoutMs?: number;
+  } & ({ mode: "url"; url: string } | { mode?: "form"; requestedSchema?: Record<string, unknown> }),
+    { action: "accept" | "decline" | "cancel"; content?: Record<string, unknown> }>;
+};
+
+export interface Otp {
+  query<K extends keyof Queries>(name: K, args: Queries[K]["args"]): Promise<Result<Queries[K]["value"]>>;
+  command<K extends keyof Commands>(name: K, args: Commands[K]["args"]): Promise<Result<Commands[K]["value"]>>;
+}
+
+export type Command = {
+  [K in keyof Commands]: { name: K; args: Commands[K]["args"] }
+}[keyof Commands];
+
+// Retry with the same request ID. onod deduplicates by request and replays
+// the stored host_result so a lost reply cannot open a second tab.
+// session is the newly allocated ID on open, including wake. An existing log
+// or conversation belongs in the command args.
+export type HostCommand = {
+  type: "host_command";
+  request: string;
+  host: string;
+  session: string;
+} & (
+  | {
+      command: Extract<Command, { name: "agents_create" | "agents_wake" }>;
+      harness: Harness;
+      workspace: string;
+      placement: Placement | null;
+      resumedFrom: string | null;
+    }
+  | { command: Extract<Command, { name: "agents_delete" | "agents_configure" }> }
+);
+
+// A failed open completes the matching request with an error. Never wait for ready.
+export type Input =
+  | HostReport
+  | { type: "command"; command: Command }
+  | { type: "connection"; host: Host }
+  | { type: "event"; event: Event }
+  | { type: "reply"; key: Unresolved; result: DeliveryResult }
+  | { type: "unresolved"; key: Unresolved }
+  | { type: "settle"; settle: Settle }
+  | { type: "clear"; clear: Clear }
+  | { type: "alarm" };
+
+// Persist the next state before dispatching these in order. Assign before delivering.
+export type Effect =
+  | { type: "assign"; session: string; assignment: Assignment }
+  // Interrupt requests stop first. Its mail waits at the front until ready.
+  | { type: "stop"; stop: Stop }
+  | { type: "deliver"; delivery: Delivery }
+  | { type: "ack_event"; session: string; id: string }
+  | { type: "ack_unresolved"; key: Unresolved }
+  | { type: "confirm"; key: Unresolved }
+  | { type: "settle"; settle: Settle }
+  | { type: "clear"; clear: Clear }
+  | HostCommand
+  | { type: "elicit"; host: string; command: Extract<Command, { name: "elicitation_create" }> }
+  | { type: "alarm"; at: number };
+
+// Time in Unix milliseconds. Allocate IDs deterministically from the supplied input ID.
+export type Transition = (
+  state: State, input: Input, context: { now: number; inputId: string; mailboxLimit: number },
+) => Result<{ state: State; effects: readonly Effect[] }>;

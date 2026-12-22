@@ -31,5 +31,6 @@ A tab is a session: close the tab and the session ends. A project's mail belongs
 node tools/spock/check.mjs
 ```
 
-Needs Node and `curl`. It downloads Spock v0.18.0, pinned by checksum, on first use, and takes
-between ten seconds and a minute and a half depending on how busy the machine is.
+Use Node 24, Cargo and `curl`. On first use the script downloads Spock v0.18.0, pinned by checksum.
+It runs the [Rust and TypeScript drive trial](tools/spock/drive/README.md) and checks the design
+models. To check just the models without Cargo, run `node tools/spock/check.mjs specs`.

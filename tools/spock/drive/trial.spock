@@ -1,0 +1,114 @@
+// One tab, two attempts. Busy is a successful call with a negative answer.
+struct Tab {
+    receipt: Bool,
+    delivered: Bool,
+    busy: Bool,
+    pastes: 0..=2,
+}
+
+impl Tab {
+    action init() -> Tab {
+        Tab { receipt: false, delivered: false, busy: false, pastes: 0, }
+    }
+
+    action deliver(self) -> Tab {
+        require !self.receipt;
+        Tab { receipt: true, delivered: true, busy: false, pastes: 1, }
+    }
+
+    action retry(self) -> Tab {
+        require self.receipt;
+        Self { ..self, delivered: true, busy: false, }
+    }
+
+    action second(self) -> Tab {
+        require self.receipt;
+        Self { ..self, delivered: false, busy: true, }
+    }
+
+    action next(self) -> Tab {
+        any { self.deliver(), self.retry(), self.second(), }
+    }
+}
+
+model receipt {
+    init = Tab::init;
+    next = Tab::next;
+}
+
+test typescript_receipt {
+    model = receipt;
+    mode = drive;
+    runtime = node;
+    entry = "tools/spock/drive/driver.mjs";
+    seeds = 4;
+    steps = 12;
+    coverage = strict;
+    disabled_every = 4;
+    expect = ok;
+}
+
+test rust_receipt {
+    model = receipt;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "ono-harnesses", "--example", "drive_trial", "--"];
+    seeds = 4;
+    steps = 12;
+    coverage = strict;
+    disabled_every = 4;
+    expect = ok;
+}
+
+test typescript_ignores_receipt {
+    model = receipt;
+    mode = drive;
+    runtime = node;
+    entry = "tools/spock/drive/driver.mjs";
+    args = ["--ignore-receipt"];
+    seeds = 4;
+    steps = 12;
+    coverage = strict;
+    disabled_every = 4;
+    expect = diverges;
+}
+
+test rust_ignores_receipt {
+    model = receipt;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "ono-harnesses", "--example", "drive_trial", "--", "--ignore-receipt"];
+    seeds = 4;
+    steps = 12;
+    coverage = strict;
+    disabled_every = 4;
+    expect = diverges;
+}
+
+test typescript_pastes_twice {
+    model = receipt;
+    mode = drive;
+    runtime = node;
+    entry = "tools/spock/drive/driver.mjs";
+    args = ["--paste-twice"];
+    seeds = 4;
+    steps = 12;
+    coverage = strict;
+    disabled_every = 4;
+    expect = diverges;
+}
+
+test rust_pastes_twice {
+    model = receipt;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "ono-harnesses", "--example", "drive_trial", "--", "--paste-twice"];
+    seeds = 4;
+    steps = 12;
+    coverage = strict;
+    disabled_every = 4;
+    expect = diverges;
+}

@@ -1,0 +1,34 @@
+name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: cargo fmt --check
+      - run: cargo clippy --all --benches --tests --examples --all-features --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: pnpm typecheck
+      - run: pnpm test
+      - name: Run drive trials and check every model
+        run: |
+          # ono_otp peaks around 17 GiB. Reclaim cold pages before Spock reaches
+          # the host RAM reserve, and release each spec's tables before the next.
+          sudo fallocate -l 10G /spock.swap
+          sudo chmod 600 /spock.swap
+          sudo mkswap /spock.swap
+          sudo swapon /spock.swap
+          "$(node tools/spock/ensure-spock.mjs)" test tools/spock/drive/trial.spock
+          shopt -s globstar
+          for spec in specs/**/*.spock; do
+            sudo systemd-run --scope -p MemoryHigh=10G -p MemoryMax=11G \
+              sudo -u "$USER" env "PATH=$PATH" node tools/spock/check.mjs "$spec"
+          done

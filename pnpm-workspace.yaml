@@ -1,0 +1,5 @@
+packages:
+  - packages/ono-otp
+  - packages/ono-mcp
+  - packages/ono-worker
+  - packages/ono-web
