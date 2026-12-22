@@ -158,34 +158,33 @@ fn clear_rejects_ambiguous_attempt_and_turn() {
 }
 
 #[test]
-fn held_composer_and_stop_name_the_turn() {
-    let stop = Stop {
+fn held_composer_uses_the_ending_independently_of_delivery() {
+    let key = HoldKey {
         session: "s".into(),
-        turn: "working-1".into(),
+        hold: "ended-1".into(),
     };
-    assert_eq!(
-        round_trip(Clear::Turn(stop.clone())),
-        round_trip(stop.clone())
-    );
     round_trip(HostReport::TabHold {
-        hold: TabHold::Held { key: stop.clone() },
+        hold: TabHold::Held { key: key.clone() },
     });
     round_trip(HostReport::Cleared {
-        key: Clear::Turn(stop.clone()),
+        key: Clear::Hold(key.clone()),
+        gate_open: false,
+    });
+    round_trip(HostReport::Cleared {
+        key: Clear::Both(AttemptAndHold {
+            session: key.session,
+            attempt: "a".into(),
+            hold: key.hold,
+        }),
         gate_open: true,
     });
+    assert!(
+        serde_json::from_str::<Clear>(
+            r#"{"session":"s","attempt":"a","hold":"ended-1","turn":"working-1"}"#
+        )
+        .is_err()
+    );
     assert_eq!(round_trip(BusyState::Held), r#""held""#);
-    for result in [
-        StopResult::Requested,
-        StopResult::AlreadyOver,
-        StopResult::Blocked,
-        StopResult::Unavailable,
-    ] {
-        round_trip(HostReport::StopResult {
-            stop: stop.clone(),
-            result,
-        });
-    }
     assert!(
         serde_json::from_str::<HostReport>(
             r#"{"type":"tab_hold","state":"held","key":{"session":"s","attempt":"a"}}"#
@@ -220,6 +219,44 @@ fn unknown_subagents_are_distinct_from_zero_and_finished() {
             reason: EndReason::Normal,
             stranded: true,
             evidence: Some(evidence),
+        });
+    }
+}
+
+#[test]
+fn retired_turn_clear_is_rejected() {
+    assert!(
+        serde_json::from_str::<Clear>(r#"{"session":"s","turn":"working-1"}"#).is_err(),
+        "a working event ID cannot release a hold created by an ending"
+    );
+}
+
+#[test]
+fn retired_stop_result_is_rejected() {
+    assert!(
+        serde_json::from_str::<StopResult>(r#""requested""#).is_err(),
+        "a stop reply must distinguish a confirmed Esc from a lost reply"
+    );
+}
+
+#[test]
+fn stop_results_distinguish_key_evidence_from_turn_outcome() {
+    let stop = Stop {
+        session: "s".into(),
+        turn: "working-1".into(),
+    };
+    for (result, name) in [
+        (StopResult::Sent, "sent"),
+        (StopResult::Uncertain, "uncertain"),
+        (StopResult::AlreadyOver, "already_over"),
+        (StopResult::Lost, "lost"),
+        (StopResult::Blocked, "blocked"),
+        (StopResult::Unavailable, "unavailable"),
+    ] {
+        assert_eq!(round_trip(result), format!(r#""{name}""#));
+        round_trip(HostReport::StopResult {
+            stop: stop.clone(),
+            result,
         });
     }
 }

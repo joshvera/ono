@@ -87,10 +87,11 @@ export type State = {
   readonly mailbox: readonly Mail[];
   readonly inFlight: readonly Pending[];
   readonly unresolved: readonly Pending[];
-  // Independent of mail and acknowledgement lifetimes. Settled records dirty,
-  // tab_hold reports dirty/stuck/held on reconnect. Remove only matching keys
-  // on cleared/freed, or drop all of the session's holds on ended.
+  // A session can have both a dirty/submitted attempt and a composer hold.
+  // Match each cleared/freed ID independently. Only ended drops both unconditionally.
   readonly uncleared: readonly Exclude<TabHold, { state: "freed" }>[];
+  // Sent and uncertain prohibit another Esc for this ID. Lost retires the ID
+  // without redirecting the request to the new active turn.
   readonly stops: readonly { stop: Stop; requestedAt: number; result: StopResult | null }[];
   readonly pendingHostCommands: ReadonlyMap<string, HostCommand>;
   readonly pendingSettles: readonly Settle[];

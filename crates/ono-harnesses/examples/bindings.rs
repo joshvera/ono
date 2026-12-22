@@ -19,6 +19,7 @@ fn main() {
         SubagentOutcome::decl(&cfg),
         ExitEvidence::decl(&cfg),
         AttemptKey::decl(&cfg),
+        HoldKey::decl(&cfg),
         Stop::decl(&cfg),
         StopResult::decl(&cfg),
         Clear::decl(&cfg),

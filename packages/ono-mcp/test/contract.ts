@@ -40,9 +40,19 @@ export const missingGate: Input = { type: "cleared", key: stuck.key };
 
 export const stop: Effect = { type: "stop", stop: { session: "s", turn: "working-1" } };
 export const blocked: Input = { type: "stop_result", stop: stop.stop, result: "blocked" };
-export const held: Input = { type: "tab_hold", key: stop.stop, state: "held" };
-export const clearTurn: Effect = { type: "clear", clear: held.key };
+export const held: Input = { type: "tab_hold", key: { session: "s", hold: "ended-1" }, state: "held" };
+export const clearHold: Effect = { type: "clear", clear: held.key };
 // @ts-expect-error An attempt cannot identify a turn to stop.
 export const stopAttempt: Effect = { type: "stop", stop: stuck.key };
 // @ts-expect-error An attempt and a turn cannot be mixed in one clear.
 export const mixed: Input = { type: "clear", clear: { session: "s", attempt: "a", turn: "t" } };
+
+export const clearBoth: Effect = { type: "clear", clear: { ...held.key, attempt: "a" } };
+export const uncertain: Input = { type: "stop_result", stop: stop.stop, result: "uncertain" };
+export const lost: Input = { type: "stop_result", stop: stop.stop, result: "lost" };
+// @ts-expect-error A working ID cannot clear a composer hold.
+export const clearWorking: Effect = { type: "clear", clear: stop.stop };
+// @ts-expect-error A hold ID cannot stop a turn.
+export const stopHold: Effect = { type: "stop", stop: held.key };
+// @ts-expect-error The old reply did not distinguish an unconfirmed key.
+export const requested: Input = { type: "stop_result", stop: stop.stop, result: "requested" };

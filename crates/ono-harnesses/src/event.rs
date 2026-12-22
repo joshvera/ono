@@ -23,6 +23,8 @@ pub enum Lifecycle {
     Unblocked {
         record: Option<String>,
     },
+    // Use the opening Working ID, or this ending's ID if no opening was seen.
+    // A synthetic ID is never a stop target.
     TurnEnded {
         turn: String,
         outcome: Outcome,
@@ -155,18 +157,39 @@ pub struct Stop {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum StopResult {
-    Requested,
+    // Never repeat Esc for this turn ID after either outcome.
+    Sent,
+    Uncertain,
     AlreadyOver,
+    // A gap retired the ID before Esc. Never retarget the request.
+    Lost,
     Blocked,
     Unavailable,
 }
 
-/// Dirty and submitted use an attempt. Held uses the interrupted turn.
+/// A hold names the TurnEnded event, independent of the working ID and delivery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct HoldKey {
+    pub session: String,
+    pub hold: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct AttemptAndHold {
+    pub session: String,
+    pub attempt: String,
+    pub hold: String,
+}
+
+/// Each named target clears only on a match. Omitting a hold leaves it intact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(untagged)]
 pub enum Clear {
-    Attempt(#[ts(type = "AttemptKey & { turn?: never }")] AttemptKey),
-    Turn(#[ts(type = "Stop & { attempt?: never }")] Stop),
+    Attempt(AttemptKey),
+    Hold(HoldKey),
+    Both(#[ts(inline)] AttemptAndHold),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -240,7 +263,7 @@ pub enum HostReport {
 pub enum TabHold {
     Dirty { key: AttemptKey },
     Submitted { key: AttemptKey },
-    Held { key: Stop },
+    Held { key: HoldKey },
     Freed { key: Clear },
 }
 
