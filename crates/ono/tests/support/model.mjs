@@ -1,0 +1,107 @@
+// A model for all four harnesses that answers every request with "ok reply":
+// Anthropic Messages, OpenAI Responses and Gemini. Prints its port, then appends
+// each request it understands to the file it is given.
+import { appendFileSync } from "node:fs";
+import { createServer } from "node:http";
+
+const log = process.argv[2];
+const REPLY = "ok reply";
+
+function json(res, body) {
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(JSON.stringify(body));
+}
+
+function stream(res, events) {
+  res.writeHead(200, { "content-type": "text/event-stream" });
+  for (const event of events) {
+    if (event.type) res.write(`event: ${event.type}\n`);
+    res.write(`data: ${JSON.stringify(event)}\n\n`);
+  }
+  res.end();
+}
+
+function anthropic(res, body, id) {
+  const message = {
+    id: `msg_${id}`,
+    type: "message",
+    role: "assistant",
+    model: body.model,
+    stop_sequence: null,
+  };
+  const usage = { input_tokens: 10, output_tokens: 5 };
+  const text = { type: "text", text: REPLY };
+  if (!body.stream) {
+    return json(res, { ...message, content: [text], stop_reason: "end_turn", usage });
+  }
+  stream(res, [
+    { type: "message_start", message: { ...message, content: [], stop_reason: null, usage } },
+    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: REPLY } },
+    { type: "content_block_stop", index: 0 },
+    {
+      type: "message_delta",
+      delta: { stop_reason: "end_turn", stop_sequence: null },
+      usage: { output_tokens: 5 },
+    },
+    { type: "message_stop" },
+  ]);
+}
+
+function openai(res, id) {
+  const item = {
+    type: "message",
+    id: `msg_${id}`,
+    role: "assistant",
+    content: [{ type: "output_text", text: REPLY }],
+  };
+  const usage = {
+    input_tokens: 10,
+    input_tokens_details: null,
+    output_tokens: 5,
+    output_tokens_details: null,
+    total_tokens: 15,
+  };
+  stream(res, [
+    { type: "response.created", response: { id: `resp_${id}` } },
+    { type: "response.output_item.done", output_index: 0, item },
+    { type: "response.completed", response: { id: `resp_${id}`, usage } },
+  ]);
+}
+
+function gemini(res, streamed) {
+  const body = {
+    candidates: [
+      {
+        content: { role: "model", parts: [{ text: REPLY }] },
+        finishReason: "STOP",
+        index: 0,
+      },
+    ],
+    usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+    modelVersion: "fake",
+  };
+  return streamed ? stream(res, [body]) : json(res, body);
+}
+
+let count = 0;
+const server = createServer(async (req, res) => {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  const path = req.url.split("?")[0];
+  const count_only = /count_?tokens$/i.test(path);
+  if (count_only) return json(res, { input_tokens: 10, totalTokens: 10 });
+  if (req.method !== "POST" || !/(\/messages|\/responses|enerateContent)$/.test(path)) {
+    return json(res, { data: [], models: [] });
+  }
+  const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  appendFileSync(log, `${JSON.stringify(body)}\n`);
+  count += 1;
+  if (path.endsWith("/messages")) return anthropic(res, body, count);
+  if (path.endsWith("/responses")) return openai(res, count);
+  return gemini(res, path.includes("stream"));
+});
+server.listen(0, "127.0.0.1", () => console.log(server.address().port));
+// The test holds the other end. This process ends with it, however it ends.
+process.stdin.resume();
+process.stdin.on("end", () => process.exit(0));

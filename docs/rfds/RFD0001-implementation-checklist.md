@@ -148,10 +148,10 @@ it runs long, ship Claude Code and Codex and let the other two follow.
 
 ## Phase 2: one machine, no cloud
 
-- [ ] `onod`: event log, delivery, reconcile on start, caller checks.
-- [ ] `ono`: `daemon`, `hooks`, `open`, `ls`, `watch`, `doctor`, `hook`.
+- [x] `onod`: event log, delivery, reconcile on start, caller checks.
+- [x] `ono`: `daemon`, `hooks`, `open`, `ls`, `watch`, `doctor`, `hook`.
 - [ ] End to end on the second Rex server, with real harnesses:
-  - [ ] For each harness, a paste sent on the first `idle` is received and answered `Delivered`.
+  - [x] For each harness, a paste sent on the first `idle` is received and answered `Delivered`.
     This needs both P1-rex
     and P1-harness, so it is the first thing to test here.
   - [ ] Stop `onod` during a turn, let the agent ask something, start `onod`, answer. `working` arrives with an id, and a stop for it works.
