@@ -268,6 +268,7 @@ mod tests {
             allow_default_rex: false,
             harnesses: BTreeMap::from([("claude".into(), entry)]),
             path: Some(dir.to_str().unwrap().into()),
+            trusted_roots: Vec::new(),
         }
     }
 

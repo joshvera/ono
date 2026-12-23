@@ -45,6 +45,22 @@ target/debug/ono open --harness claude "Say hello"
 `rex -S unix:///tmp/ono-rex/rex.sock` shows its tabs. `crates/ono/tests/first_idle.rs` tests the real
 harnesses and is ignored by default. It says what it needs.
 
+## Trust a repository
+
+Claude Code, Codex and `agy` ask about each folder that they have not seen, and so about every new
+worktree. Trust the repository instead:
+
+```sh
+target/debug/ono trust add ~/github/ono-sendai
+```
+
+An agent that `ono` starts in it, or in a linked worktree of it anywhere, then finds its folder marked
+as trusted in the harness's own settings. Any other folder is still asked about. `ono trust remove`
+stops this for later launches and leaves the marks that are there.
+
+After an upgrade from an `ono` without `trust`, run `ono daemon restart` first. An older `onod` cannot
+read a configuration with trusted folders in it and refuses what the worker asks it to open.
+
 ## Link a machine to a worker
 
 [`packages/ono-worker`](packages/ono-worker/README.md) says how to make a token and give the worker its hash.
