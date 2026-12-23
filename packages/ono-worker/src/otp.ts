@@ -171,7 +171,9 @@ export class AccountOtp implements Otp {
       .findLast(other => other.session === session && other.command.name === name && !other.confirmed);
     if (!pending) return null;
     const result = await this.#machine.until<HostResult>(
-      input => input.type === "host_result" && input.request === pending.request ? input.result : undefined, HOST_WAIT_MS);
+      // ono-otp ignores an answer that names another session, so it must not count here either.
+      input => input.type === "host_result" && input.request === pending.request && input.session === session
+        ? input.result : undefined, HOST_WAIT_MS);
     return result?.type === "failed" ? no({ code: "unavailable", reason: result.reason }) : null;
   }
 

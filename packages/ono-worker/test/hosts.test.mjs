@@ -64,6 +64,50 @@ test("a tab that never opened is an error, and the same key can try again", asyn
   assert.equal(created, true);
 });
 
+test("only the answer for the session that was asked about counts", async t => {
+  const cloud = await Worker.start(t);
+  const onod = await cloud.host();
+  onod.answers = false;
+  const opening = create(cloud);
+  const { request, session } = await eventually(() => onod.heard.find(({ type }) => type === "host_command"));
+  onod.say({ type: "host_result", request, session: "somebody-else", result: { type: "ok" } });
+  onod.say({ type: "host_result", request, session, result: { type: "failed", reason: "Rex said no" } });
+  const { error } = await opening;
+  assert.deepEqual([error?.code, error?.message], ["agentUnavailable", "Rex said no"]);
+  assert.deepEqual((await cloud.view()).sessions, []);
+});
+
+test("a host cannot answer another host's command, even one whose session is erased", async t => {
+  const { worker: cloud, onod, crew: [worker] } = await team(t);
+  // Two erases. The first removes the session, and the second still waits for its answer.
+  onod.answers = false;
+  const erase = () => cloud.tool("agents_delete", { agentId: worker.agentId, mode: "erase" });
+  const both = [erase(), erase()];
+  const commands = await eventually(() => {
+    const all = onod.heard.filter(({ command }) => command?.name === "agents_delete");
+    return all.length === 2 && all;
+  });
+  onod.carryOut(commands[0]);
+  await eventually(async () => !(await cloud.view()).sessions.some(({ id }) => id === worker.session));
+  const linux = await cloud.host("linux");
+  linux.say({ type: "host_result", request: commands[1].request, session: worker.session, result: { type: "ok" } });
+  await eventually(() => linux.closes.includes(4403), "the answer to be refused");
+  assert.equal((await cloud.stored("pendingHostCommands")).length, 1);
+  onod.say({ type: "host_result", request: commands[1].request, session: worker.session, result: { type: "ok" } });
+  await Promise.all(both);
+});
+
+test("a host that closes and connects again at once stays online", async t => {
+  const cloud = await Worker.start(t);
+  const onod = await cloud.host();
+  for (let n = 0; n < 20; n++) {
+    onod.disconnect();
+    await cloud.connect(onod);
+  }
+  await quiet();
+  assert.deepEqual((await cloud.view()).hosts, [{ id: "mac", online: true }]);
+});
+
 test("the connection drops before an open is answered: asked again, opened once", async t => {
   const cloud = await Worker.start(t);
   const onod = await cloud.host();

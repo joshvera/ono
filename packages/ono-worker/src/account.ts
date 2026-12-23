@@ -209,7 +209,10 @@ export class Account extends DurableObject {
 
   #hear(socket: WebSocket, host: string, message: HostMessage): void {
     const isForeign = (session: string) => (this.#machine.state.sessions.get(session)?.host ?? host) !== host;
-    if (sessionsOf(message).some(isForeign) || (message.type === "tab_holds" && message.host !== host)) {
+    // The session of a command can be erased before its answer, so the command says whose it is.
+    const asked = message.type === "host_result" ? this.#machine.state.pendingHostCommands.get(message.request)?.host : undefined;
+    if (sessionsOf(message).some(isForeign) || (message.type === "tab_holds" && message.host !== host)
+      || (asked !== undefined && asked !== host)) {
       this.#disconnect(socket, CLOSE.forbidden, "That session is on another host.");
       return;
     }
@@ -245,6 +248,8 @@ export class Account extends DurableObject {
     const { host, retired } = linkOf(socket);
     if (retired) return;
     this.#retire(socket, code, reason);
+    // One that was already closing when the host connected again is reported late.
+    if (this.#socket(host)) return;
     this.#apply({ type: "connection", host: { id: host, online: false } });
   }
 
