@@ -1,6 +1,7 @@
 // A person's decisions, sent to ono-worker. Nothing is assumed from the answer: the next View shows what happened.
 import type { Clear, SettleAction, Unresolved } from "ono-otp/contract";
 import { fields, isRecord, Malformed, record, text } from "#web/parse";
+import { proofOf } from "#web/settings";
 import type { Credentials } from "#web/settings";
 
 export type Outcome =
@@ -18,8 +19,8 @@ const REFUSALS = new Map([
   ["stale_clear", "This tab changed since you looked. The list shows how it is now."],
   ["not_found", "This no longer exists."],
   ["already_answered", "This was answered elsewhere, or nobody waits for it any more."],
-  ["unauthorized", "The token is no longer accepted."],
-  ["forbidden", "This token may not decide this. Use a viewer token."],
+  ["unauthorized", "The worker no longer accepts your token or sign-in."],
+  ["forbidden", "You may not decide this. It takes a viewer."],
 ]);
 
 export class Api {
@@ -56,11 +57,11 @@ export class Api {
 
   async #post(path: string, body: unknown, read: (answer: unknown) => Outcome): Promise<Outcome> {
     try {
-      const { endpoint, token } = this.#credentials;
-      const response = await this.#fetch(endpoint + path, {
-        method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      const { headers, credentials } = proofOf(this.#credentials);
+      const response = await this.#fetch(this.#credentials.endpoint + path, {
+        method: "POST", headers: { ...headers, "content-type": "application/json" },
         body: JSON.stringify(body), signal: AbortSignal.timeout(PATIENCE_MS),
-        cache: "no-store", credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
+        cache: "no-store", credentials, redirect: "error", referrerPolicy: "no-referrer",
       });
       if (response.status >= 500) return { type: "unknown" };
       const answer: unknown = await response.json();
