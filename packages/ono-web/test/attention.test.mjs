@@ -82,7 +82,7 @@ test("sessions are grouped by project: pinned, by name, archived, none; coordina
       session("l1", { projectId: null }), session("u1", { projectId: "unknown" }),
     ],
   });
-  assert.deepEqual(groupSessions(shown).map(({ id, sessions }) => [id, ...sessions.map(({ id }) => id)]), [
+  assert.deepEqual(groupSessions(shown).map(({ project, sessions }) => [project?.id ?? "", ...sessions.map(({ id }) => id)]), [
     ["z", "z1"], ["a", "a0", "a2", "a1", "a3"], ["b", "b1"], ["old", "o1"], ["", "l1", "u1"],
   ]);
   assert.deepEqual(shownProjects(shown).map(({ id }) => id), ["z", "a", "b", "empty"]);
@@ -99,4 +99,21 @@ test("the counts leave out what is still normal or already on its way", () => {
   const seen = observe(new Map(), shown, after(0));
   assert.deepEqual(countAttention(shown, seen, after(0)), { projects: 1, sessions: 0, deliveries: 2, tabs: 1, inbox: 2 });
   assert.equal(countAttention(shown, seen, after(60_000)).tabs, 3);
+});
+
+test("tabs group by placement within a project, using its default only for missing placements", () => {
+  const shown = view({
+    projects: [project("p", { placement: { group: "main" } })],
+    sessions: [
+      session("boss", { role: "coordinator" }),
+      session("same", { placement: { group: "main" } }),
+      session("other", { placement: { group: "side" } }),
+      session("split", { placement: { splitWith: "side" } }),
+      session("loose", { projectId: null, placement: { group: "side" } }),
+    ],
+  });
+  assert.deepEqual(groupSessions(shown).map(({ placement, sessions }) => [placement, ...sessions.map(s => s.id)]), [
+    [{ group: "main" }, "boss", "same"], [{ group: "side" }, "other"],
+    [{ splitWith: "side" }, "split"], [{ group: "side" }, "loose"],
+  ]);
 });

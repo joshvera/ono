@@ -37,6 +37,7 @@ const session: Parse<SessionView> = (value, at) => {
   return {
     id: get("id", text), agentId: get("agentId", text), host: get("host", text), name: get("name", text),
     emoji: get("emoji", text), harness: get("harness", keyOf(HARNESS)), workspace: get("workspace", text),
+    placement: get("placement", (value, at) => value === undefined ? null : nullable(placement)(value, at)),
     status: get("status", keyOf(STATUS)), role: get("role", keyOf(ROLE)), projectId: get("projectId", nullable(text)),
     createdAt: get("createdAt", number), resumedFrom: get("resumedFrom", nullable(text)), turn: get("turn", nullable(text)),
     subagents: get("subagents", number), ended: get("ended", nullable(ended)), waiting: get("waiting", number),

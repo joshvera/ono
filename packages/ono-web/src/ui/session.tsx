@@ -8,6 +8,7 @@ import { promotion, promotionKey } from "#ui/projects";
 import { Question } from "#ui/question";
 import { Link } from "#ui/router";
 import { Stop, Uncleared } from "#ui/tabs";
+import { placementLabel, tabPlacement } from "#web/attention";
 import { END, HARNESS, ROLE } from "#web/labels";
 import { pathOf } from "#web/route";
 
@@ -20,6 +21,7 @@ export function Session({ agentId }: { agentId: string }) {
   }
   const { id, name, emoji, role, harness, host, projectId, createdAt, resumedFrom, turn, subagents, ended, waiting } = session;
   const project = view.projects.find(other => other.id === projectId);
+  const placement = placementLabel(tabPlacement(session, project));
   const own = <T extends { session: string | null }>(entries: readonly T[]) => entries.filter(entry => entry.session === id);
   const open = [
     ...own(view.questions).map(question => <Question key={question.request} question={question} />),
@@ -36,6 +38,7 @@ export function Session({ agentId }: { agentId: string }) {
       {open.length > 0 && <ul className="rows">{open}</ul>}
       <dl className="about">
         <Fact name="Project">{project?.name ?? "None"}</Fact>
+        {placement && <Fact name="Placement">{placement}</Fact>}
         <Fact name="Role">{ROLE[role]}</Fact>
         <Fact name="Agent">{HARNESS[harness]}</Fact>
         <Fact name="Machine">{host}</Fact>

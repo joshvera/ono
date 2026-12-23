@@ -386,3 +386,21 @@ test("it works from the keyboard: sections, rows, a decision, and back", async t
   page.key("?");
   await page.shows("Next or previous row");
 });
+
+test("the sessions list shows the group or split each tab opened in", async t => {
+  const { worker: cloud, project, boss } = await team(t);
+  const page = await Page.open(t, cloud, { path: "/sessions" });
+  await page.shows("boss");
+  for (const [name, placement] of [["custom", { group: "Builds" }], ["beside", { splitWith: boss.agentId }]]) {
+    await cloud.tool("agents_create", {
+      idempotencyKey: `open-${name}`, harness: "codex", workspace: "file://mac/w", projectId: project.id, name, placement,
+    });
+  }
+  await page.shows("beside");
+  const heading = name => page.row(name).closest("section").querySelector("h2").textContent;
+  assert.match(heading("boss"), /Group Ono/);
+  assert.match(heading("custom"), /Group Builds/);
+  assert.ok(heading("beside").includes(`Split with ${boss.session}`));
+  page.row("custom").click();
+  await eventually(() => page.document.querySelector("article")?.textContent.includes("Group Builds"));
+});
