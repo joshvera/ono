@@ -299,6 +299,59 @@ fn the_longest_instructions_reach_an_orchestrator_with_the_contract() {
 
 #[test]
 #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_prompt_whose_hook_comes_after_onod_gave_up_is_delivered_without_a_person() {
+    let team = Team::new();
+    let agent = team.open("builder");
+    let unresolved = || team.cloud.view()["unresolved"].as_array().unwrap().len();
+    team.prompt(&agent, "slow", "LATE build it");
+    until("the question to a person", PATIENCE, || {
+        (unresolved() == 1).then_some(())
+    });
+    fs::write(team.rig.file("go"), "").unwrap();
+    until("the late prompt to count", PATIENCE, || {
+        (unresolved() == 0).then_some(())
+    });
+    team.prompt(&agent, "next", "something else");
+    team.until_state(&agent, "next", "completed");
+    assert_eq!(
+        (team.given("LATE build it"), team.given("something else")),
+        (1, 1)
+    );
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_draft_keeps_a_message_waiting_and_is_not_touched() {
+    let team = Team::new();
+    let agent = team.open("builder");
+    let (session, block) = team.rig.pane(session(&agent));
+    let typed = team
+        .rig
+        .rex(&["send", "-s", &session, "-b", &block, "my own draft"]);
+    assert!(typed.status.success(), "{typed:?}");
+    let shows_draft = || {
+        let screen = team.rig.screen_of(&(session.clone(), block.clone()));
+        screen.contains("my own draft").then_some(())
+    };
+    until("the draft", PATIENCE, shows_draft);
+    let waits = || team.cloud.view()["waits"].as_array().unwrap().clone();
+    team.prompt(&agent, "first", "build it");
+    let wait = until("the wait to be shown", PATIENCE, || waits().pop());
+    assert_eq!(wait["reason"], "composer", "{wait}");
+    assert!(shows_draft().is_some());
+    assert_eq!(team.given("build it"), 0);
+
+    let pane = (session.clone(), block.clone());
+    team.rig.press_in(&pane, "ctrl+u");
+    team.until_state(&agent, "first", "completed");
+    assert_eq!(team.given("build it"), 1);
+    until("the wait to be over", PATIENCE, || {
+        waits().is_empty().then_some(())
+    });
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
 fn an_unconfirmed_prompt_stays_in_the_way_until_a_person_settles_and_clears_it() {
     let mut team = Team::new();
     let agent = team.open("builder");
@@ -335,7 +388,7 @@ fn an_unconfirmed_prompt_stays_in_the_way_until_a_person_settles_and_clears_it()
     assert_eq!(team.submission(&agent, "next")["state"], "queued");
     assert_eq!(team.given("something else"), 0);
 
-    team.rig.press(&id, "ctrl+u");
+    // The clear deletes the text itself.
     team.cloud.decide("/api/clear", &tab["clear"]);
     team.until_state(&agent, "next", "completed");
     assert!(uncleared().is_empty());
