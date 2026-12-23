@@ -132,6 +132,10 @@ test("every field of a busy account is read back as it was, after every input", 
   assert.equal(account.state.pendingHostCommands.get(request).confirmed, true);
   account.end(loose);
 
+  // A clear that failed, and a composer with a draft in it.
+  account.must({ type: "clear_failed", key: account.state.pendingClears[0] });
+  account.must({ type: "composer_refusal", session: worker, refused: true });
+
   const lost = account.open(null);
   account.ready(lost);
   account.prompt(lost, "unconfirmed");

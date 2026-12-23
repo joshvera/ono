@@ -1,22 +1,29 @@
-import type { StopView, UnclearedView } from "ono-worker/view";
+import type { StopView, UnclearedView, WaitView } from "ono-worker/view";
 import { Decision } from "#ui/decision";
 import { useLive } from "#ui/live";
 import { Ago, Empty, Row, SessionLink } from "#ui/parts";
-import { hasStopFailed, isOnline, isStuck, settlingMs } from "#web/attention";
-import { STOP, TAB } from "#web/labels";
+import { hasStopFailed, isOnline, isOverdue, isStuck, settlingMs } from "#web/attention";
+import { STOP, TAB, WAIT } from "#web/labels";
 
 export function Tabs() {
-  const { view: { uncleared, stops } } = useLive();
+  const { view: { uncleared, waits, stops }, seen, now } = useLive();
+  const overdue = waits.filter(wait => isOverdue(wait, seen, now));
   return (
     <>
       <section aria-label="Uncleared tabs">
-        {uncleared.length === 0 ? <Empty>Every tab can take a prompt.</Empty> : (
+        {uncleared.length === 0 ? overdue.length === 0 && <Empty>Every tab can take a prompt.</Empty> : (
           <>
             <p className="intro">These tabs take no prompt until someone has looked at them.</p>
             <ul className="rows">{uncleared.map(tab => <Uncleared key={tab.session} tab={tab} />)}</ul>
           </>
         )}
       </section>
+      {overdue.length > 0 && (
+        <section aria-label="Tabs that keep mail waiting">
+          <h2>Mail waits for these tabs</h2>
+          <ul className="rows">{overdue.map(wait => <Wait key={wait.session} wait={wait} />)}</ul>
+        </section>
+      )}
       {stops.length > 0 && (
         <section aria-label="Stops">
           <h2>Stops that have not ended their turn</h2>
@@ -27,11 +34,13 @@ export function Tabs() {
   );
 }
 
-const CHECKS = ["Nothing of ours is in the composer.", "No turn is about to start."];
+const EMPTY = "Nothing of ours is in the composer.";
+const RESTS = "No turn is about to start.";
 
 export function Uncleared({ tab }: { tab: UnclearedView }) {
   const { view, seen, now, api } = useLive();
-  const { agentId, states, clear, clearing } = tab;
+  const { agentId, states, clear, clearing, failed } = tab;
+  const deletes = "state" in clear && clear.state === "dirty";
   const settling = settlingMs(tab, seen, now);
   const host = agentId.slice(0, agentId.indexOf(":"));
   const attempt = "attempt" in clear ? clear.attempt : null;
@@ -45,6 +54,7 @@ export function Uncleared({ tab }: { tab: UnclearedView }) {
       </div>
       {states.map(state => <p key={state}>{state === "submitted" && settling === 0
         ? "The agent took a prompt over a minute ago but shows no turn." : TAB[state].explain}</p>)}
+      {failed && <p className="problem">The last clear could not empty the composer. Empty it by hand, or try again.</p>}
       <p className="facts">
         {hold !== null && <span>Hold <code>{hold}</code></span>}
         {attempt !== null && <span>Attempt <code>{attempt}</code></span>}
@@ -57,10 +67,21 @@ export function Uncleared({ tab }: { tab: UnclearedView }) {
         <Decision key={JSON.stringify(clear)}
           blocked={settling > 0 ? `Normal for a moment. Stuck in ${Math.ceil(settling / 1_000)}s.` : null}
           choices={[{
-            id: "clear", label: "Clear", shortcut: "c", checks: CHECKS, run: () => api.clear(clear),
-            explain: `Lifts ${names.join(" and ")}, so the next prompt is typed into this tab. Nobody can check this for you: look at the tab on ${host} first.`,
+            id: "clear", label: "Clear", shortcut: "c", checks: deletes ? [RESTS] : [EMPTY, RESTS], run: () => api.clear(clear),
+            explain: deletes
+              ? `Deletes everything in the composer, also a draft that someone has typed there, and lifts ${names.join(" and ")}. Look at the tab on ${host} first.`
+              : `Lifts ${names.join(" and ")}, so the next prompt is typed into this tab. Nobody can check this for you: look at the tab on ${host} first.`,
           }]} />
       )}
+    </Row>
+  );
+}
+
+export function Wait({ wait: { agentId, reason, since } }: { wait: WaitView }) {
+  return (
+    <Row tone="alert">
+      <div className="line"><SessionLink agentId={agentId} /><strong className="stuck">{WAIT[reason].label}</strong><span>since <Ago at={since} /></span></div>
+      <p>{WAIT[reason].explain}</p>
     </Row>
   );
 }

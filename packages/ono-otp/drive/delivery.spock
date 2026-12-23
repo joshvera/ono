@@ -22,6 +22,12 @@ type Settle =
     | Resend
     | Release
 
+// The tab when a settle is answered: this attempt is still in it, it takes no prompt for another reason, or it is free.
+type Tab =
+    | Held
+    | Shut
+    | Open
+
 type Answer =
     | Accepted
     | Stale
@@ -34,13 +40,25 @@ struct Worker {
     here: Bool,
     ready: Bool,
     used: 0..=LAST,
+    // The message of each attempt.
+    whose: Seq<Message>,
+    // Undelivered messages that a person has decided about, with a turn on the screen that counts.
+    shown: Set<Message>,
     // 0 if nothing of ours is known to be in the composer.
     dirty: 0..=LAST,
     settles: Set<Attempt>,
-    clearing: Bool,
+    clearing: Set<Attempt>,
+    // The last clear could not empty the composer.
+    failed: Bool,
+    // onod does not paste, because the composer has something else in it.
+    refused: Bool,
+    // Attempts that onod says the agent took. onod never answers the confirmation here, so it is repeated.
+    taken: Set<Attempt>,
     // What this step sent to onod.
     typed: Seq<Attempt>,
+    typed_seen: Bool,
     settling: Set<Attempt>,
+    confirming: Set<Attempt>,
     answer: Answer,
 }
 
@@ -53,11 +71,18 @@ impl Worker {
             here: true,
             ready: false,
             used: 0,
+            whose: [],
+            shown: {},
             dirty: 0,
             settles: {},
-            clearing: false,
+            clearing: {},
+            failed: false,
+            refused: false,
+            taken: {},
             typed: [],
+            typed_seen: false,
             settling: {},
+            confirming: {},
             answer: Accepted,
         }
     }
@@ -66,7 +91,9 @@ impl Worker {
         Worker {
             ..self,
             typed: [],
+            typed_seen: false,
             settling: {},
+            confirming: {},
             answer: Accepted,
         }
     }
@@ -100,7 +127,9 @@ impl Worker {
             ..self,
             mail: self.mail.update(m, Out(a)),
             used: if old == 0 { a } else { self.used },
+            whose: if old == 0 { self.whose.push(m) } else { self.whose },
             typed: [a],
+            typed_seen: m in self.shown,
             ready: false,
         }
     }
@@ -124,15 +153,18 @@ impl Worker {
         now.done()
     }
 
-    // The gate is open only if nothing of ours is in the tab.
-    action gate_opens(self) -> Worker {
-        require self.used < LAST && self.dirty == 0 && self.settles == {};
-        require all m: Message {
+    fn nothing_is_unresolved(self) -> Bool {
+        all m: Message {
             match self.mail[m] {
                 Unresolved(_) => false,
                 _ => true,
             }
-        };
+        }
+    }
+
+    // The gate is open only if nothing of ours is in the tab.
+    action gate_opens(self) -> Worker {
+        require self.used < LAST && self.dirty == 0 && self.settles == {} && self.nothing_is_unresolved();
         let now = Worker {
             ..self.quiet(),
             ready: true,
@@ -145,6 +177,7 @@ impl Worker {
         let now = Worker {
             ..self.quiet(),
             settling: self.settles,
+            confirming: self.taken,
         };
         let open = {m for m: Message if self.attempt(m) != 0};
         if self.here && open != {} { now.type_next() } else { now }
@@ -156,8 +189,60 @@ impl Worker {
         let now = Worker {
             ..self.quiet(),
             mail: if self.here { self.mail.update(m, Delivered(a)) } else { self.mail },
+            shown: if self.here { self.shown - {m} } else { self.shown },
+            taken: self.taken | {a},
+            confirming: {a},
         };
         now.done()
+    }
+
+    // The prompt came after onod had given up on it. Its message is delivered, wherever it is by now, unless
+    // it has gone to another session. A newer attempt that a person was asked about is settled with it.
+    action taken_late(self, a: Attempt) -> Worker {
+        require a <= self.used && self.mail[self.whose[a - 1]] != Out(a);
+        let m = self.whose[a - 1];
+        let now = Worker {
+            ..self.quiet(),
+            taken: self.taken | {a},
+            confirming: {a},
+        };
+        let news = Worker {
+            ..now,
+            mail: self.mail.update(m, Delivered(a)),
+            shown: self.shown - {m},
+        };
+        match self.mail[m] {
+            Delivered(_) => now.done(),
+            Unresolved(b) => if b == a {
+                news.done()
+            } else {
+                Worker {
+                    ..news,
+                    settles: self.settles | {b},
+                    settling: {b},
+                }.done()
+            },
+            _ => if self.here { news.done() } else { now.done() },
+        }
+    }
+
+    // onod gave up on an attempt that nothing waits for any more, such as one overtaken by taken_late.
+    action nobody_waits_for_it(self, a: Attempt) -> Worker {
+        require a <= self.used && !(a in self.settles);
+        require self.mail[self.whose[a - 1]] != Out(a) && self.mail[self.whose[a - 1]] != Unresolved(a);
+        Self {
+            ..self.quiet(),
+            ready: false,
+            settles: self.settles | {a},
+            settling: {a},
+        }
+    }
+
+    action composer_refuses(self, now: Bool) -> Worker {
+        Self {
+            ..self.quiet(),
+            refused: now,
+        }
     }
 
     action answer_busy(self, m: Message) -> Worker {
@@ -191,12 +276,13 @@ impl Worker {
         }
     }
 
-    // Moves the message at once, and never frees the tab.
-    action settle(self, m: Message, to: Settle) -> Worker {
+    // Moves the message at once, and never frees the tab. seen says that the page sent what it showed.
+    action settle(self, m: Message, to: Settle, seen: Bool) -> Worker {
         require let Unresolved(a) = self.mail[m];
         let now = Worker {
             ..self.quiet(),
             mail: self.mail.update(m, if to == Read { Delivered(a) } else { Waiting }),
+            shown: if to == Read { self.shown - {m} } else if seen { self.shown | {m} } else { self.shown },
             settles: self.settles | {a},
             settling: {a},
         };
@@ -211,13 +297,30 @@ impl Worker {
         }
     }
 
-    action settle_arrives(self, a: Attempt) -> Worker {
+    // onod reports by itself that the attempt is in the way. A closed gate alone does not say so.
+    action settle_arrives(self, a: Attempt, tab: Tab) -> Worker {
         require a in self.settles;
-        Self {
+        require tab == Shut || self.dirty == 0;
+        require tab != Open
+            || (self.used < LAST && self.settles == {a} && self.nothing_is_unresolved());
+        let now = Worker {
             ..self.quiet(),
             settles: self.settles - {a},
-            dirty: a,
-            ready: false,
+            dirty: if tab == Held { a } else { self.dirty },
+            failed: self.failed && tab != Held,
+            ready: tab == Open,
+        };
+        now.done()
+    }
+
+    // A turn has run in it, or its message was read, and the composer is empty.
+    action tab_frees_itself(self) -> Worker {
+        require self.dirty != 0;
+        Self {
+            ..self.quiet(),
+            dirty: 0,
+            settles: self.settles - {self.dirty},
+            failed: false,
         }
     }
 
@@ -226,20 +329,35 @@ impl Worker {
         require a <= self.used;
         Self {
             ..self.quiet(),
-            clearing: self.clearing || self.dirty == a,
+            clearing: if self.dirty == a { self.clearing | {a} } else { self.clearing },
+            failed: self.failed && self.dirty != a,
             answer: if self.dirty == a { Accepted } else { Stale },
         }
     }
 
-    action clear_arrives(self) -> Worker {
-        require self.clearing && self.used < LAST;
+    // One that comes after the tab has freed itself frees nothing.
+    action clear_arrives(self, a: Attempt) -> Worker {
+        require a in self.clearing && self.used < LAST;
+        let rest = self.settles - {a};
         let now = Worker {
             ..self.quiet(),
-            clearing: false,
-            dirty: 0,
-            ready: true,
+            clearing: self.clearing - {a},
+            dirty: if self.dirty == a { 0 } else { self.dirty },
+            failed: self.failed && self.dirty != a,
+            settles: rest,
+            ready: self.dirty == a && rest == {} && self.nothing_is_unresolved(),
         };
         now.done()
+    }
+
+    // The tab stays dirty, and a person can clear it again.
+    action clear_fails(self) -> Worker {
+        require self.dirty != 0 && self.dirty in self.clearing;
+        Self {
+            ..self.quiet(),
+            clearing: self.clearing - {self.dirty},
+            failed: true,
+        }
     }
 
     // A delayed report about an earlier attempt.
@@ -289,19 +407,28 @@ impl Worker {
                 self.answer_busy(m),
                 self.answer_unconfirmed(m, true),
                 self.answer_unconfirmed(m, false),
-                self.settle(m, Read),
-                self.settle(m, Resend),
-                self.settle(m, Release),
+                self.settle(m, Read, true),
+                self.settle(m, Resend, true),
+                self.settle(m, Resend, false),
+                self.settle(m, Release, true),
             },
             any a: Attempt {
                 self.settle_again(a),
-                self.settle_arrives(a),
+                self.settle_arrives(a, Held),
+                self.settle_arrives(a, Shut),
+                self.settle_arrives(a, Open),
+                self.taken_late(a),
+                self.nobody_waits_for_it(a),
+                self.clear_arrives(a),
                 self.person_clears(a),
                 self.old_attempt_is_freed(a),
             },
             self.gate_opens(),
             self.reconnect(),
-            self.clear_arrives(),
+            self.clear_fails(),
+            self.tab_frees_itself(),
+            self.composer_refuses(true),
+            self.composer_refuses(false),
             self.hand_over(),
             self.role_returns(),
         }
@@ -328,7 +455,7 @@ test delivery_drive {
     runtime = node;
     entry = "drive/driver.mjs";
     args = ["delivery"];
-    seeds = 64;
+    seeds = 256;
     steps = 40;
     coverage = strict;
     disabled_every = 4;
@@ -388,5 +515,61 @@ test settle_is_not_repeated {
 test read_message_comes_back {
     ..delivery_drive;
     args = ["delivery", "read_message_comes_back"];
+    expect = diverges;
+}
+
+test late_prompt_is_ignored {
+    ..delivery_drive;
+    args = ["delivery", "late_prompt_is_ignored"];
+    expect = diverges;
+}
+
+test late_prompt_counts_after_a_handover {
+    ..delivery_drive;
+    args = ["delivery", "late_prompt_counts_after_a_handover"];
+    expect = diverges;
+}
+
+test overtaken_attempt_stays_with_a_person {
+    ..delivery_drive;
+    args = ["delivery", "overtaken_attempt_stays_with_a_person"];
+    // It takes a rare order: two attempts, the newer one unresolved, then the prompt of the first.
+    seeds = 1024;
+    expect = diverges;
+}
+
+test late_prompt_is_not_confirmed {
+    ..delivery_drive;
+    args = ["delivery", "late_prompt_is_not_confirmed"];
+    expect = diverges;
+}
+
+test seen_is_not_sent {
+    ..delivery_drive;
+    args = ["delivery", "seen_is_not_sent"];
+    expect = diverges;
+}
+
+test closed_gate_is_taken_for_our_text {
+    ..delivery_drive;
+    args = ["delivery", "closed_gate_is_taken_for_our_text"];
+    expect = diverges;
+}
+
+test failed_clear_goes_on {
+    ..delivery_drive;
+    args = ["delivery", "failed_clear_goes_on"];
+    expect = diverges;
+}
+
+test failed_clear_is_not_shown {
+    ..delivery_drive;
+    args = ["delivery", "failed_clear_is_not_shown"];
+    expect = diverges;
+}
+
+test refusal_never_ends {
+    ..delivery_drive;
+    args = ["delivery", "refusal_never_ends"];
     expect = diverges;
 }

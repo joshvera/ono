@@ -1,4 +1,6 @@
-import type { ActiveHold, Clear, DeliveryResult, Host, HostCommand, HostReport, Settle, State, Stop, Unresolved } from "./contract";
+import type {
+  ActiveHold, AttemptState, Clear, DeliveryResult, Host, HostCommand, HostReport, Input, State, Stop, Unresolved,
+} from "./contract";
 import { notFound, sameKey, without, type Draft, type Refusal } from "#otp/draft";
 import { replaceHostHolds } from "#otp/holds";
 import { abandoned, busy, forget, receive, resolve, taken } from "#otp/mailbox";
@@ -50,21 +52,25 @@ export function unresolved(draft: Draft, key: Unresolved): Refusal {
 
 // ─── A person's decisions ────────────────────────────────────────────────────
 
-export function settle(draft: Draft, { action, ...key }: Settle): Refusal {
+export function settle(draft: Draft, { action, seen, ...key }: Extract<Input, { type: "settle" }>["settle"]): Refusal {
   const pending = draft.next.unresolved.find(other => sameKey(other.key, key));
   if (!pending) return { code: "stale_attempt", key: { session: key.session, attempt: key.attempt } };
-  resolve(draft, pending, action);
+  resolve(draft, pending, action, seen);
   return undefined;
 }
 
-type Named = { session: string; attempt?: string; hold?: string };
+type Named = { session: string; attempt?: string; state?: AttemptState; hold?: string };
 
-/** The parts of a clear are matched apart: one can be stale while the other still holds. */
-const names = (clear: Named, { key }: ActiveHold) => clear.session === key.session
-  && ("hold" in key ? clear.hold === key.hold : clear.attempt === key.attempt);
+/**
+ * The parts of a clear are matched apart: one can be stale while the other still holds. An attempt that
+ * has changed its state since is another matter as well.
+ */
+const names = (clear: Named, { key, state }: ActiveHold) => clear.session === key.session
+  && ("hold" in key ? clear.hold === key.hold
+    : clear.attempt === key.attempt && (clear.state === undefined || clear.state === state));
 
 const sameClear = (a: Named, b: Named) =>
-  a.session === b.session && a.attempt === b.attempt && a.hold === b.hold;
+  a.session === b.session && a.attempt === b.attempt && a.state === b.state && a.hold === b.hold;
 
 /**
  * Only the parts on show are sent. onod repeats the whole key in its answer, even if it did not free
@@ -73,9 +79,11 @@ const sameClear = (a: Named, b: Named) =>
 export function clear(draft: Draft, asked: Clear): Refusal {
   const { session } = asked;
   if (!draft.next.sessions.has(session)) return notFound("session", session);
-  const [first, second] = draft.next.uncleared.filter(hold => names(asked, hold)).map(hold => hold.key);
+  const [first, second] = draft.next.uncleared.filter(hold => names(asked, hold)).map(hold =>
+    hold.state === "held" || !draft.knows(session, "recovery") ? hold.key : { ...hold.key, state: hold.state });
   if (!first) return { code: "stale_clear", key: asked };
   const key: Clear = second ? { ...first, ...second } : first;
+  draft.next.failedClears = without(draft.next.failedClears, session);
   if (!draft.next.pendingClears.some(other => sameClear(other, key))) {
     draft.next.pendingClears = [...draft.next.pendingClears, key];
   }
@@ -92,6 +100,9 @@ function gate(draft: Draft, session: string, open: boolean): void {
 const dirty = ({ session, attempt }: Unresolved): ActiveHold => ({ state: "dirty", key: { session, attempt } });
 
 function lift(draft: Draft, key: Clear): void {
+  if ("attempt" in key && draft.next.failedClears.get(key.session) === key.attempt) {
+    draft.next.failedClears = without(draft.next.failedClears, key.session);
+  }
   draft.next.uncleared = draft.next.uncleared.filter(hold => !names(key, hold));
 }
 
@@ -106,6 +117,12 @@ function show(draft: Draft, hold: ActiveHold): void {
   if (!session || session.ended) return;
   draft.next.uncleared = [...draft.next.uncleared.filter(other =>
     other.key.session !== hold.key.session || (other.state === "held") !== (hold.state === "held")), hold];
+}
+
+function refuse(draft: Draft, id: string, refused: boolean): void {
+  const session = draft.next.sessions.get(id);
+  if (refused === draft.next.refusals.has(id) || !session || session.ended) return;
+  draft.next.refusals = refused ? new Map(draft.next.refusals).set(id, draft.now) : without(draft.next.refusals, id);
 }
 
 function stopResult(draft: Draft, { stop, result }: Extract<HostReport, { type: "stop_result" }>): void {
@@ -140,7 +157,9 @@ export function report(draft: Draft, input: HostReport): Refusal {
       const shown = draft.next.uncleared.some(hold => hold.state !== "held" && hold.key.session === key.session);
       // A clear without an answer may already have freed the tab.
       const clearing = draft.next.pendingClears.some(other => names(other, dirty(key)));
-      if (pending && !gateOpen && !shown && !clearing) show(draft, dirty(key));
+      // A newer onod reports the tab by itself. It may have freed it already, and the agent works again.
+      const isTold = draft.knows(key.session, "recovery");
+      if (pending && !gateOpen && !shown && !clearing && !isTold) show(draft, dirty(key));
       gate(draft, key.session, gateOpen);
       return undefined;
     }
@@ -150,6 +169,25 @@ export function report(draft: Draft, input: HostReport): Refusal {
       retireSettle(draft, input.key);
       lift(draft, input.key);
       gate(draft, input.key.session, input.gateOpen);
+      return undefined;
+    case "clear_failed": {
+      const { key } = input;
+      draft.next.pendingClears = draft.next.pendingClears.filter(other => !sameClear(other, key));
+      if ("attempt" in key && draft.next.sessions.has(key.session)) {
+        draft.next.failedClears = new Map(draft.next.failedClears).set(key.session, key.attempt);
+      }
+      return undefined;
+    }
+    case "taken":
+      taken(draft, input.key, null);
+      return undefined;
+    case "composer_refusal":
+      refuse(draft, input.session, input.refused);
+      return undefined;
+    case "composer_refusals":
+      for (const { id, host } of draft.next.sessions.values()) {
+        if (host === input.host) refuse(draft, id, input.sessions.includes(id));
+      }
       return undefined;
     case "confirmed":
       draft.next.pendingConfirmations = draft.next.pendingConfirmations.filter(other => !sameKey(other, input.key));

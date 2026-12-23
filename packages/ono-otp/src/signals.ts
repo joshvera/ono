@@ -51,6 +51,7 @@ export function describe(event: Lifecycle): { kind: Signal; detail: string } | n
     }
     case "ready":
     case "working":
+    case "gap":
     case "unblocked":
       return null;
   }

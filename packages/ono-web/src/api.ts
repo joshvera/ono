@@ -32,11 +32,12 @@ export class Api {
     this.#fetch = request;
   }
 
-  settle(key: Unresolved, action: SettleAction): Promise<Outcome> {
-    return this.#post("/api/settle", { ...key, action }, () => ({ type: "done" }));
+  /** seen is the session's last event on the page when the person decided. A later turn makes the machine ask again. */
+  settle(key: Unresolved, action: SettleAction, seen: number): Promise<Outcome> {
+    return this.#post("/api/settle", { ...key, action, seen }, () => ({ type: "done" }));
   }
 
-  /** Only after the person has said that the composer is empty and that no turn is about to start. */
+  /** Only after the person has said that no turn is about to start. It can delete what is in the composer. */
   clear(clear: Clear): Promise<Outcome> {
     return this.#post("/api/clear", clear, () => ({ type: "done" }));
   }

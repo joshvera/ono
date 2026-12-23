@@ -1,6 +1,6 @@
 import type { ActiveHold, AttemptKey, Lifecycle, Placement, SettleAction, StopResult, Unresolved } from "../src/contract";
 import { cancelled } from "#otp/queries";
-import { completed, World } from "#drive/world";
+import { completed, HOST, World } from "#drive/world";
 
 /**
  * Each fixture maps a model's steps to inputs and ono-otp's state back to the model's. It holds names and
@@ -190,13 +190,14 @@ const ACTIONS: Record<string, SettleAction> = { Read: "read", Resend: "resend", 
 
 function delivery(): Fixture {
   const world = new World();
-  world.online();
+  world.online(HOST, ["recovery"]);
   const project = world.project("p");
   const here = world.open(project);
   const elsewhere = world.open(project);
   world.promote(project, here);
   // Attempts in the order they were first sent. The key is what onod remembers of each.
   const attempts: Unresolved[] = [];
+  const whose: string[] = [];
   let others = 0;
   let quiet = true;
 
@@ -217,11 +218,18 @@ function delivery(): Fixture {
     quiet = false;
     for (const effect of world.effects) {
       if (effect.type !== "deliver" || number(effect.delivery)) continue;
-      const { message, session, attempt } = effect.delivery;
+      const { message, session, attempt, text } = effect.delivery;
       attempts.push({ message, session, attempt });
+      whose.push(text);
     }
   };
   const room = () => attempts.length < 4;
+  const shownAttempt = () => {
+    const shown = dirty();
+    return shown && "attempt" in shown.key ? number(shown.key) : 0;
+  };
+  const isOut = ({ attempt }: Unresolved) => world.state.inFlight.some(({ key }) => key.attempt === attempt);
+  const isAsked = ({ attempt }: Unresolved) => world.state.unresolved.some(({ key }) => key.attempt === attempt);
 
   return {
     step(action, args) {
@@ -242,7 +250,18 @@ function delivery(): Fixture {
           send({ type: "event", event: world.event(here, `e${others++}`, { type: "ready" }) });
           return true;
         case "reconnect":
-          send({ type: "connection", host: { id: "h", online: true } });
+          send({ type: "connection", host: { id: HOST, online: true, features: ["recovery"] } });
+          return true;
+        case "taken_late":
+          if (!settling || isOut(settling)) return false;
+          send({ type: "taken", key: settling });
+          return true;
+        case "nobody_waits_for_it":
+          if (!settling || isSettling || isOut(settling) || isAsked(settling)) return false;
+          send({ type: "unresolved", key: settling });
+          return true;
+        case "composer_refuses":
+          send({ type: "composer_refusal", session: here, refused: args[0] === true });
           return true;
         case "answer_delivered":
           if (!pending) return false;
@@ -261,7 +280,7 @@ function delivery(): Fixture {
           const open = unresolved(args[0]);
           const how = ACTIONS[text(args[1])];
           if (!open || !how) return false;
-          send({ type: "settle", settle: { ...open.key, action: how } });
+          send({ type: "settle", settle: { ...open.key, action: how, ...(args[2] === true && { seen: 1 }) } });
           return true;
         }
         case "settle_again":
@@ -269,17 +288,37 @@ function delivery(): Fixture {
           send({ type: "settle", settle: { ...settling, action: "resend" } });
           return true;
         case "settle_arrives":
+{
           if (!settling || !isSettling) return false;
-          send({ type: "settled", key: settling, gateOpen: false });
+          const tab = text(args[1]);
+          if (tab !== "Shut" && dirty()) return false;
+          if (tab === "Open" && (!room() || world.state.pendingSettles.length > 1 || world.state.unresolved.length)) return false;
+          if (tab === "Held") send({ type: "tab_hold", state: "dirty", key: { session: here, attempt: settling.attempt } });
+          send({ type: "settled", key: settling, gateOpen: tab === "Open" });
           return true;
+        }
+        case "tab_frees_itself": {
+          const attempt = attempts[shownAttempt() - 1]?.attempt;
+          if (attempt === undefined) return false;
+          send({ type: "tab_hold", state: "freed", key: { session: here, attempt, state: "dirty" } });
+          return true;
+        }
         case "person_clears":
           if (!settling) return false;
           send({ type: "clear", clear: { session: here, attempt: settling.attempt } });
           return true;
         case "clear_arrives": {
-          const [clear] = world.state.pendingClears;
+          const clear = world.state.pendingClears.find(other => "attempt" in other && other.attempt === settling?.attempt);
           if (!clear || !room()) return false;
-          send({ type: "cleared", key: clear, gateOpen: true });
+          const isRest = world.state.pendingSettles.every(({ attempt }) => attempt === settling?.attempt);
+          const gateOpen = shownAttempt() === args[0] && isRest && world.state.unresolved.length === 0;
+          send({ type: "cleared", key: clear, gateOpen });
+          return true;
+        }
+        case "clear_fails": {
+          const clear = world.state.pendingClears.find(other => "attempt" in other && number(other) === shownAttempt());
+          if (!clear) return false;
+          send({ type: "clear_failed", key: clear });
           return true;
         }
         case "old_attempt_is_freed": {
@@ -310,7 +349,8 @@ function delivery(): Fixture {
         if (submission.status === "unconfirmed") return { Unresolved: number(submission.key) };
         return open ? { Out: number(open.key) } : "Waiting";
       };
-      const shown = dirty();
+      const shown = shownAttempt();
+      const decided = [...state.mailbox, ...state.unresolved.map(pending => pending.mail)].filter(({ seen }) => seen);
       return {
         mail: ["m1", "m2"].map(m => [m, mail(m)]),
         asked: [...state.submissions.values()].map(s => s.id),
@@ -318,10 +358,17 @@ function delivery(): Fixture {
         here: isHere(),
         ready: state.sessions.get(here)?.ready ?? false,
         used: attempts.length,
-        dirty: shown && "attempt" in shown.key ? number(shown.key) : 0,
+        whose,
+        shown: decided.map(({ source }) => source.type === "prompt" ? source.requestId : "signal"),
+        dirty: shown,
         settles: state.pendingSettles.map(number),
-        clearing: state.pendingClears.length > 0,
+        clearing: state.pendingClears.flatMap(clear => "attempt" in clear ? [number(clear)] : []),
+        failed: shown > 0 && state.failedClears.get(here) === attempts[shown - 1]?.attempt,
+        refused: state.refusals.has(here),
+        taken: state.pendingConfirmations.map(number),
         typed: typed.map(number),
+        typed_seen: typed.some(({ seen }) => seen !== undefined),
+        confirming: quiet ? [] : world.effects.flatMap(effect => effect.type === "confirm" ? [number(effect.key)] : []),
         settling: quiet ? [] : world.effects.flatMap(effect => effect.type === "settle" ? [number(effect.settle)] : []),
         answer: world.refused === null ? "Accepted"
           : ["stale_attempt", "stale_clear"].includes(world.refused) ? "Stale" : world.refused,

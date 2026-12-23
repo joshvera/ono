@@ -98,6 +98,8 @@ export function end(draft: Draft, id: string, ended: Extract<Lifecycle, { type: 
   });
   draft.next.uncleared = draft.next.uncleared.filter(({ key }) => key.session !== id);
   draft.next.pendingClears = draft.next.pendingClears.filter(key => key.session !== id);
+  draft.next.failedClears = without(draft.next.failedClears, id);
+  draft.next.refusals = without(draft.next.refusals, id);
   draft.next.stops = draft.next.stops.filter(({ stop }) => stop.session !== id);
 
   unsupervise(draft, other => other.worker === id);

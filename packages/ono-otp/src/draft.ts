@@ -1,4 +1,4 @@
-import type { ContractError, Effect, Project, Session, State, SubmissionStatus, CommandResponse, Unresolved } from "./contract";
+import type { ContractError, Effect, HostFeature, Project, Session, State, SubmissionStatus, CommandResponse, Unresolved } from "./contract";
 
 export type Pending = State["inFlight"][number];
 export type Mail = Pending["mail"];
@@ -101,6 +101,12 @@ export class Draft {
   online(session: string): boolean {
     const host = this.next.sessions.get(session)?.host;
     return host !== undefined && this.next.hosts.get(host)?.online === true;
+  }
+
+  /** Whether the onod of this session has said that it knows this. */
+  knows(session: string, feature: HostFeature): boolean {
+    const host = this.next.sessions.get(session)?.host;
+    return host !== undefined && this.next.hosts.get(host)?.features?.includes(feature) === true;
   }
 
   /** Dropped while the host is offline. Reconnecting sends everything still pending. */

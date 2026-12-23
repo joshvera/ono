@@ -11,7 +11,8 @@ export type Placement =
   | { splitWith: string; group?: never };
 
 // What an onod says that it knows when it connects. An older one ignores the fields silently.
-export type HostFeature = "effort";
+// "recovery" is `seen` in a delivery and `state` in a clear, which one from before that refuses.
+export type HostFeature = "effort" | "recovery";
 export type Host = { id: string; online: boolean; features?: readonly HostFeature[] };
 export type Project = {
   id: string;
@@ -50,6 +51,8 @@ export type Session = {
   // Last observed opening working ID. It may be stale after a host restart.
   // A stop reply never closes a turn or retargets a stop to a replacement ID.
   activeTurn: string | null;
+  // The sequence number of the last event that can stand for a turn. Older states do not have it.
+  lastTurn?: number;
   // A later turn may start before the earlier turn's subagents end.
   awaitingSubagents: ReadonlyMap<string, number>;
   // null is the main record. Retain the event ID to reject superseded releases.
@@ -75,13 +78,22 @@ export type Mail = {
   target: Target;
   text: string;
   createdAt: number;
+  // The last event of that session that a person was shown when they decided about this message.
+  // Every later attempt in that session has it, so that onod asks again if a turn has come since.
+  seen?: { session: string; sequence: number };
   source:
     | { type: "prompt"; quiet?: boolean; agentId: string; requestId: string; digest: string }
     | { type: "signal"; worker: string; eventId: string; kind: Exclude<Signal, "blocked">; supervision?: string; lines?: readonly SignalLine[] }
     | { type: "signal"; worker: string; eventId: string; kind: "blocked"; record: string | null };
 };
 
-type Pending = { mail: Mail; key: Unresolved; startedAt: number; turn: string | null; outcome: TurnOutcome | null };
+type Pending = {
+  mail: Mail; key: Unresolved; startedAt: number; turn: string | null; outcome: TurnOutcome | null;
+  // The session's last event when nothing of this attempt was typed yet. Older states do not have it.
+  sequence?: number;
+  // Since when onod has answered nothing but Busy(typing). It waits as long as the agent works or asks.
+  typingSince?: number;
+};
 export type TurnOutcome = Outcome;
 export type SubmissionMeta = {
   quiet?: boolean;
@@ -137,6 +149,10 @@ export type State = {
   readonly pendingHostCommands: ReadonlyMap<string, HostCommand & { confirmed: boolean }>;
   readonly pendingSettles: readonly Settle[];
   readonly pendingClears: readonly Clear[];
+  // The attempt in a session's tab whose composer onod could not empty.
+  readonly failedClears: ReadonlyMap<string, string>;
+  // Since when onod has found text or a menu in a session's composer and pastes nothing.
+  readonly refusals: ReadonlyMap<string, number>;
   readonly pendingConfirmations: readonly Unresolved[];
   readonly retained: readonly { mail: Mail; expiresAt: number }[];
 };
@@ -260,7 +276,8 @@ export type Input =
   | { type: "event"; event: Event }
   | { type: "reply"; key: Unresolved; result: DeliveryResult }
   | { type: "unresolved"; key: Unresolved }
-  | { type: "settle"; settle: Settle }
+  // seen is the sequence number of the last event of that session on the person's screen.
+  | { type: "settle"; settle: Settle & { seen?: number } }
   | { type: "clear"; clear: Clear }
   | { type: "alarm" };
 

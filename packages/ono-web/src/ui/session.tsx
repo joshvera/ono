@@ -7,13 +7,13 @@ import { Ago, folder, Row, SessionLink, Status } from "#ui/parts";
 import { promotion, promotionKey } from "#ui/projects";
 import { Question } from "#ui/question";
 import { Link } from "#ui/router";
-import { Stop, Uncleared } from "#ui/tabs";
-import { placementLabel, tabPlacement } from "#web/attention";
+import { Stop, Uncleared, Wait } from "#ui/tabs";
+import { isOverdue, placementLabel, tabPlacement } from "#web/attention";
 import { END, HARNESS, ROLE } from "#web/labels";
 import { pathOf } from "#web/route";
 
 export function Session({ agentId }: { agentId: string }) {
-  const { view, api } = useLive();
+  const { view, seen, now, api } = useLive();
   const session = view.sessions.find(other => other.agentId === agentId);
   const back = <Link className="back" to={pathOf("sessions")}>All sessions</Link>;
   if (!session) {
@@ -28,6 +28,7 @@ export function Session({ agentId }: { agentId: string }) {
     ...own(view.approvals).map(approval => <Approval key={approval.eventId} approval={approval} />),
     ...view.unresolved.filter(({ key }) => key.session === id).map(entry => <Unresolved key={entry.key.attempt} entry={entry} />),
     ...own(view.uncleared).map(tab => <Uncleared key={tab.session} tab={tab} />),
+    ...own(view.waits).filter(wait => isOverdue(wait, seen, now)).map(wait => <Wait key={wait.reason} wait={wait} />),
     ...own(view.stops).map(stop => <Stop key={stop.turn} stop={stop} />),
   ];
   const canPromote = project && !project.archived && !ended && project.orchestrator !== id;

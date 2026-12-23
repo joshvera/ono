@@ -142,12 +142,12 @@ test("an unresolved delivery is settled with read, resend or release, each after
     assert.deepEqual(await cloud.post("/api/clear", clear), [200]);
   };
   const decide = async (label, explanation) => {
-    await page.press(label, () => page.row("typed"));
+    await page.press(label, () => page.row("sent"));
     await page.shows(explanation);
     const before = settles().length;
     await quiet();
     assert.equal(settles().length, before, "nothing is sent before confirming");
-    await page.press(label, () => page.row("typed"));
+    await page.press(label, () => page.row("sent"));
     await page.shows("Every message arrived");
   };
 
@@ -185,6 +185,69 @@ test("a decision that someone else made first is explained, not repeated", async
   assert.deepEqual(await cloud.post("/api/settle", { ...key, action: "read" }), [200]);
   await page.shows("Every message arrived");
   assert.equal(page.requests.filter(({ path }) => path === "/api/settle").length, 0);
+});
+
+test("a turn since the message is shown, and the answer carries the event that the page had", async t => {
+  const run = await team(t);
+  const { worker: cloud, onod, crew: [worker] } = run;
+  await lose(run, worker, "one");
+  const page = await Page.open(t, cloud, { path: "/deliveries" });
+  await page.shows("one");
+  assert.doesNotMatch(page.text, /A turn has run in this tab since/);
+  worker.work();
+  worker.finish();
+  await acknowledged(onod);
+  await page.shows("A turn has run in this tab since");
+  const [{ seen }] = (await cloud.view()).unresolved;
+  await page.press("Resend", () => page.row("sent"));
+  await page.shows("you are asked again");
+  await page.press("Resend", () => page.row("sent"));
+  await page.shows("Every message arrived");
+  assert.equal(page.requests.find(({ path }) => path === "/api/settle").body.seen, seen);
+});
+
+test("a composer that keeps mail waiting is shown after a minute, and no longer once it is empty", async t => {
+  const { worker: cloud, crew: [worker], prompt } = await team(t);
+  const page = await Page.open(t, cloud, { path: "/tabs" });
+  await page.shows("Live");
+  worker.hasDraft = true;
+  await prompt(worker, "one");
+  await eventually(async () => (await cloud.view()).waits.length === 1);
+  await quiet();
+  await page.shows("Every tab can take a prompt.");
+  page.ahead = 61_000;
+  await page.shows("Composer not empty");
+  await eventually(() => page.document.title.startsWith("(1) "), "the count in the title");
+  assert.equal(page.find("Clear"), null, "there is no way around it");
+  worker.deleteDraft();
+  await page.hides("Composer not empty");
+  await got(worker, "one");
+});
+
+test("clearing a dirty tab says that it deletes a draft too, and a failure is shown", async t => {
+  const run = await team(t);
+  const { worker: cloud, crew: [worker] } = run;
+  await lose(run, worker, "one");
+  const [{ key, seen }] = await eventually(async () => {
+    const { unresolved } = await cloud.view();
+    return unresolved.length === 1 && unresolved;
+  });
+  await cloud.post("/api/settle", { ...key, action: "read", seen });
+  const page = await Page.open(t, cloud, { path: "/tabs" });
+  const clear = async () => {
+    await page.press("Clear");
+    await page.shows("also a draft that someone has typed there");
+    const boxes = page.document.querySelectorAll("input[type=checkbox]");
+    assert.equal(boxes.length, 1, "only that nothing is about to start");
+    boxes[0].click();
+    await page.press("Clear");
+  };
+  worker.isStubborn = true;
+  await clear();
+  await page.shows("could not empty the composer");
+  worker.isStubborn = false;
+  await clear();
+  await page.shows("Every tab can take a prompt.");
 });
 
 test("a held tab is cleared by naming its hold, once the person has said both things", async t => {
@@ -237,7 +300,7 @@ test("a submitted tab is stuck after a minute here, and only then can be cleared
   for (const box of page.document.querySelectorAll("input[type=checkbox]")) box.click();
   await page.press("Clear");
   await page.shows("Every tab can take a prompt.");
-  assert.deepEqual(page.requests.find(({ path }) => path === "/api/clear").body, { session: worker.session, attempt: "att-9" });
+  assert.deepEqual(page.requests.find(({ path }) => path === "/api/clear").body, { session: worker.session, attempt: "att-9", state: "submitted" });
 });
 
 test("correcting the clock neither ends the stuck minute early nor starts it again", async t => {
@@ -368,7 +431,7 @@ test("it works from the keyboard: sections, rows, a decision, and back", async t
   page.key("3");
   await page.shows("nothing shows whether the agent got them");
   page.key("j");
-  assert.equal(page.document.activeElement, page.row("typed"));
+  assert.equal(page.document.activeElement, page.row("sent"));
   page.key("r");
   await page.shows("It is not typed again.");
   assert.equal(page.document.activeElement.textContent, "Read", "the focus is on what confirms it");

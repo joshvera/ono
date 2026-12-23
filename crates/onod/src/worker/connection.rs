@@ -50,7 +50,7 @@ const REPLACED: u16 = 4409;
 
 /// What this onod knows that an older one would ignore without a word. It is in the
 /// handshake, since the worker repeats its commands before onod has said anything.
-const FEATURES: (&str, &str) = ("ono-features", "effort");
+const FEATURES: (&str, &str) = ("ono-features", "effort, recovery");
 
 type Tls = MaybeTlsStream<TcpStream>;
 pub(super) struct Socket {
