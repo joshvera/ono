@@ -252,7 +252,7 @@ it runs long, ship Claude Code and Codex and let the other two follow.
   - [ ] Settle and clear one attempt, leave a second one `dirty`, then replay the first `clear`. The tab
     stays `dirty`.
   - [ ] Time out an attempt, clear, `resend`, and let the first attempt's hook arrive during the second.
-    It confirms nothing.
+    It confirms the first and never the second, which gets no more Enters.
   - [ ] Change the role between the paste and Enter. In what the model receives, that turn has only
     the old assignment, also from hooks, and the next prompt has the new one. Repeat with a compaction
     during the turn, and with a person's own prompt submitted instead. Also abandon
@@ -262,9 +262,9 @@ it runs long, ship Claude Code and Codex and let the other two follow.
   - [ ] Reconnect to `ono-worker` between the paste and Enter. The attempt is not reported
     unresolved, and a retry of it answers `Busy`.
   - [ ] Delay the prompt hook past the second wait. The attempt is `unconfirmed`, and the late hook
-    changes nothing.
+    makes it `taken`.
   - [ ] Kill `onod` after writing `typed` and before pasting. After restart the delivery is reported
-    unresolved and the tab stays closed until it is settled.
+    unresolved and the tab stays closed until `read`, a turn or a `clear` frees it.
   - [ ] Kill `onod` between the paste and Enter. The message becomes `unconfirmed` and is not typed again
     until a person says so. After `clear`, `read` lets the next prompt through and `resend` types it once. A
     repeated `settle` changes nothing. Lose the reply to `settle`, and to a delivery; replay a delivery
@@ -323,6 +323,14 @@ it runs long, ship Claude Code and Codex and let the other two follow.
   - [ ] The same after `resend`: before the new paste, and between that paste and its Enter. The message is taken once. `packages/ono-otp/src/mailbox.ts` ignores `taken` for an unresolved attempt today.
   - [ ] Clear a `dirty` tab with each of the four agents and a text of 3 and of 40 lines in the composer, in Claude Code also while it suggests a next prompt. The next prompt arrives alone. With Codex and 450 lines the tab stays `dirty`.
   - [ ] Paste behind a person's draft, and two texts into one prompt. Every attempt in it is delivered. A prompt that quotes only an opening marker delivers nothing.
+  - [ ] Leave an attempt `unconfirmed`, delete its text by hand and send a prompt in the tab. After that turn the tab takes other mail without `ono-web`, and the message is still `unresolved`.
+  - [ ] The same, but leave the text in the composer and let the agent run a turn of its own. The tab stays held. Do it also with a draft of the person's, which is not deleted.
+  - [ ] End that turn with an error, and with Esc. The tab stays held until a turn ends with `done`.
+  - [ ] Lose the hook of an attempt that the agent took, and answer `read`. The tab is free in the same step, without a `clear`. Answer it while the agent works: the tab is free after the turn.
+  - [ ] Answer `read` for an attempt while the tab has a newer one in `typing` or `submitted`. Nothing changes for that one.
+  - [ ] Press Enter by hand on an `unconfirmed` text with its hook held back, and answer `resend` while that turn runs. The tab frees itself, nothing is typed, and `ono-web` asks again. A second `resend` types it once, without a `clear`.
+    Let the hook arrive instead of the second answer: the message is delivered and nothing is typed.
+  - [ ] The same with `onod` stopped for a moment after the first `resend`.
   - [ ] Deliver a text with tabs, Windows line endings and `</pasted_content>` in it to all four.
 
 ## Phase 3: the worker
@@ -344,7 +352,7 @@ it runs long, ship Claude Code and Codex and let the other two follow.
     arrives with its new role.
   - [ ] Paste a delivery, kill `onod` before Enter, restart, then hand over the role. The message goes
     to the new orchestrator at once, and the old tab, with the text still in its composer, takes no
-    further prompt until a person clears it.
+    further prompt until a person sends or deletes that text, or clears the tab.
   - [ ] With the orchestrator busy: a worker's other record blocks, then its turn finishes. The
     orchestrator gets both the block and the outcome, and the block goes only when the record clears.
   - [ ] Release an unresolved `blocked` after its record was unblocked, or its session ended. It is
