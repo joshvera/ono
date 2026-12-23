@@ -1,0 +1,29 @@
+[
+  {
+    "browser": "Chrome 159",
+    "alg": "ES256",
+    "id": "sNPlxHWxloR3fBbmPd78u1jMTZf3QAp20ZwAQxVhKjU",
+    "publicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE1uHU_CBzqi2sTBLaDRvm8DVq_gMPmBOkuPB1qIkCbC1_Z902kSPcqlRw192ZkHo5ok_S7yqvlaMbafs1_PWgww",
+    "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiWVNCamFHRnNiR1Z1WjJVIiwib3JpZ2luIjoiaHR0cDovL2xvY2FsaG9zdDoxODcxMSIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+    "authenticatorData": "SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MFAAAAAg",
+    "signature": "MEQCIAh6WYhOaJcTjOcGbOYX_zi9rq8bNFl59lbyQyQMJSgnAiBUQ0zV1a7hMIn52rpLi9bm2IZQMe_t-Dkhj2Q-ce5wAg"
+  },
+  {
+    "browser": "Chrome 159",
+    "alg": "RS256",
+    "id": "gzcZFVZHatNe1RLQVn0oXcTtiZqfgF8wWg9O0t9M1FE",
+    "publicKey": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4jZ1bkULI_2UVYRsYlIyTz-a9umrzGHvJ3JQWwIqll3qQRk_2pIEI-z4Ekn0Tr0L8E1p_GLt1ZEbafASGdDy-3fSHrwYxmivrHWIEtdDGvFR0DzeAsYZgC3RaAyaRkh7T-ZTbpmRBupxBtD-gtYLb-l-FHVGJg5ADOa5BCd0u6kofEGPKGWDnJWxObxbvB2i3kPQf-wMBsSvd9-NDcdKb1MKhTekyjvkClj4knnZKTjVWtL733U1AP2vPZY4MfgVRP0VZsnZnAd0pDNqA4lZUx0RTmseum-rAs3HHQAihNejcZYWZXjGMXac5iHhfS_iipMANhJtbegPr3R9wY2EKwIDAQAB",
+    "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiWVNCamFHRnNiR1Z1WjJVIiwib3JpZ2luIjoiaHR0cDovL2xvY2FsaG9zdDoxODcxMSIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+    "authenticatorData": "SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MFAAAAAg",
+    "signature": "xh6DTCvmlovhxNS_eh5Ppp5HupZL7WE-FNy7XAqQyhBaP4LhhGFMPDCqYeZW-v7dKgk8AlQLNz8F1iIy_U0nXzQUm6NsOtL83YZp1jiXDB6Hfx2yqdMxv7wx-2LpP2pjuhOimXZy8ceWUd4k2PpGwJb246QxdRw8wlgGB_frF7WLpTfnJxkrggEC7sD3uoAoEPEzmOUHFLlcCXvA0kRoYKHv-u6tL-CmHEPghwwrqGRHBehKNYfvOqJeEuciLl2jtXb28Zfa5UEd1loEep3Cv9USBALsRgcHsWoeivRIRPV-X2Ms6O4a0wb3isIILslzVmFaifi91KUfIKFTFzmCkg"
+  },
+  {
+    "browser": "Firefox 147",
+    "alg": "ES256",
+    "id": "HhvArD9NpPZurxXzPR8lsHy526wKt19IodiuZrXY1Z0",
+    "publicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAETcQB4XQfJ9ITA49Uun-IZCNYoVT8n1GgXouIlwsa9NmXrNq9OadM9pR4YAwg4nmLDydCeCJy-VAlAJ7s6oTwwA",
+    "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiWVNCamFHRnNiR1Z1WjJVIiwib3JpZ2luIjoiaHR0cDovL2xvY2FsaG9zdDoxODcxMSIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+    "authenticatorData": "SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MFAAAAAQ",
+    "signature": "MEUCIQCblEOu3pxNqi9V4AaTjgZhIwPSX81581-AsOZze9xAsgIgZF4XkO6uyT2YoRcpAJA9wHRo8Nm7fq5BTA4H17g1YhU"
+  }
+]
