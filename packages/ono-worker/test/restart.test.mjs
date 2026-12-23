@@ -60,6 +60,7 @@ test("hibernation keeps the connection, the state and what is in flight", async 
   worker.work();
   worker.finish();
   await got(boss, "completed");
+  await acknowledged(onod);
   const before = await cloud.view();
   await cloud.hibernate();
   assert.deepEqual(await cloud.view(), before);
@@ -78,6 +79,7 @@ test("the alarm asks again about a paste that nobody confirmed, also after hiber
   worker.work();
   worker.finish();
   await got(boss, "completed");
+  await acknowledged(onod);
   // The hook confirms, but the link and the turn never reach the worker.
   onod.receipts.set(boss.pasted[0].attempt, "taken");
   await cloud.hibernate();
