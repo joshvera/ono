@@ -292,6 +292,8 @@ it runs long, ship Claude Code and Codex and let the other two follow.
     - [ ] Stop `onod` for five minutes with the tab gone. `onod` does not say `failed`, and `ono settle --no-tab` does.
     - [ ] Restart Rex so that the tab is restored. The open stays unanswered while the tab is there, `ono settle --no-tab` lists it, and it is settled only after the
       tab has been closed for good. Do the same with the tab detached, and hidden for Undo.
+    - [ ] List all sessions again and again while a tab moves, and compare the `seq` of each answer with those of `block_closed` and `block_created`. If no
+      answer falls between them, `onod` may skip the two-minute wait.
   - [ ] Move an agent's tab to another session. Rex sends `block_closed` for the old place, but the session must not end. "A closed tab can come back" and
     `ono-rex` do not cover this yet.
   - [ ] Refuse an open, and break the connection before it is sent. `failed` at once, and a retry opens a tab.

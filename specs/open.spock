@@ -459,7 +459,7 @@ impl World {
         }
     }
 
-    action next(self) -> World {
+    action without_a_person_settling(self) -> World {
         any {
             self.works(),
             self.onod_restarts(),
@@ -467,8 +467,11 @@ impl World {
             self.rex_restarts(false),
             self.time_passes(),
             self.rex_forgets_the_key(),
-            self.person_settles(),
         }
+    }
+
+    action next(self) -> World {
+        any { self.without_a_person_settling(), self.person_settles(), }
     }
 
     // `failed` lets a second tab open, so the first must not be there, now or later.
@@ -705,6 +708,7 @@ model a_late_request_opens_nothing {
 
 model a_trusted_answer_is_used_later {
     ..open_without_answer;
+    next = World::without_a_person_settling;
     invariants = [];
     step_properties = [World::no_answer_is_used_later];
     expect = step_property(World::no_answer_is_used_later);

@@ -548,7 +548,8 @@ can no longer get a tab.
 
 - **Gone for good** means one of two things. Either the event stream has not broken since the answer and the last event about the block is `block_closed`, with no `block_created` after it, once `onod` has caught up
   to a list it asked for afterwards that lacks the block. Or the block was missing for the whole two-minute wait of "A closed tab can come back". `block_closed`
-  alone is not enough: moving a tab to another session sends it too, followed by `block_created` with the same id. Rex
+  alone is not enough: moving a tab to another session sends it too, followed by `block_created` with the same id. The first way is safe only if no list can be taken between those two events. Until that
+  has been checked on the wire, `onod` always uses the wait. Rex
   gives the same answer for a hidden block and for one that is gone, so the answer alone does not tell.
 - **Another id in the file proves nothing.** Rex can start a placeholder and then fail the request, which leaves the key unused. Two placeholders can then
   run at once, so each adds a line and none overwrites the other's. The file is deleted only once the outcome is stored.
