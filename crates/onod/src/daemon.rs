@@ -39,6 +39,22 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
+    /// And the other end of the waker.
+    pub(crate) fn new(engine: Engine, socket: PathBuf) -> io::Result<(Self, UnixStream)> {
+        let (waker, woken) = UnixStream::pair()?;
+        waker.set_nonblocking(true)?;
+        woken.set_nonblocking(true)?;
+        let shared = Self {
+            engine: Mutex::new(engine),
+            changed: Condvar::new(),
+            waker,
+            stopped: Mutex::new(None),
+            stopping: Condvar::new(),
+            socket,
+        };
+        Ok((shared, woken))
+    }
+
     /// A step that panicked may have left half a decision in memory, never on
     /// disk. Whoever comes next stops the daemon instead of building on it.
     pub(crate) fn engine(&self) -> io::Result<MutexGuard<'_, Engine>> {
@@ -103,17 +119,8 @@ impl Daemon {
         }
         let listener = UnixListener::bind(&socket)?;
         fs::set_permissions(&socket, Permissions::from_mode(0o600))?;
-        let (waker, woken) = UnixStream::pair()?;
-        waker.set_nonblocking(true)?;
-        woken.set_nonblocking(true)?;
-        let shared = Arc::new(Shared {
-            engine: Mutex::new(engine),
-            changed: Condvar::new(),
-            waker,
-            stopped: Mutex::new(None),
-            stopping: Condvar::new(),
-            socket,
-        });
+        let (shared, woken) = Shared::new(engine, socket)?;
+        let shared = Arc::new(shared);
         let run = |f: fn(&Arc<Shared>)| {
             let shared = Arc::clone(&shared);
             thread::spawn(move || f(&shared))
@@ -141,7 +148,7 @@ impl Daemon {
     /// None if it is not known yet whether a tab opened, or has closed and not only
     /// moved. Repeat the command until there is an answer. It opens nothing twice.
     pub fn command(&self, command: &HostCommand) -> io::Result<Option<HostReport>> {
-        carry_out(&self.shared, command)
+        carry_out(&self.shared, command, || true)
     }
 
     /// Returns when the disk fails or a step panics. launchd then starts onod again.
@@ -247,7 +254,7 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
                 session,
                 action: Action::Open(Box::new(open)),
             };
-            let report = carry_out(shared, &command)?;
+            let report = carry_out(shared, &command, || true)?;
             let response = match report {
                 Some(HostReport::HostResult {
                     session, result, ..
@@ -314,10 +321,22 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
 
 /// Rex may take seconds to answer, so the engine's lock is not held meanwhile.
 ///
-/// None if the outcome is not known yet, see `Daemon::command`.
-pub(crate) fn carry_out(shared: &Shared, command: &HostCommand) -> io::Result<Option<HostReport>> {
+/// None if the outcome is not known yet, see `Daemon::command`, or if the command is no
+/// longer `wanted` before it has begun.
+pub(crate) fn carry_out(
+    shared: &Shared,
+    command: &HostCommand,
+    wanted: impl Fn() -> bool,
+) -> io::Result<Option<HostReport>> {
     loop {
-        match change(shared, |engine| engine.begin(command))? {
+        let next = change(shared, |engine| {
+            if wanted() {
+                engine.begin(command)
+            } else {
+                Ok(Next::Unknown)
+            }
+        })?;
+        match next {
             Next::Done(report) => return Ok(Some(report)),
             Next::Unknown => return Ok(None),
             Next::Wait => shared.wait_for_change(Duration::from_millis(100))?,

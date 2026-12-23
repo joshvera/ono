@@ -243,6 +243,12 @@ impl Approvals {
     }
 
     fn read(&self) -> io::Result<Approval> {
+        // Whoever can write to the directory can put another file there.
+        let directory = self.file.parent().ok_or(io::ErrorKind::NotFound)?;
+        let found = fs::symlink_metadata(directory)?;
+        if !found.is_dir() || found.uid() != self.owner || found.mode() & 0o022 != 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let mut file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -370,6 +376,18 @@ mod tests {
         let alias = dir.join("alias.json");
         std::os::unix::fs::symlink(&file, &alias).unwrap();
         assert!(!Approvals::at(alias, me).allow(&approved));
+
+        // Nor does a file in a place where they could put another one.
+        for mode in [0o775, 0o757] {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(!mine.allow(&approved), "{mode:o}");
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(mine.allow(&approved));
+        let elsewhere = dir.with_extension("alias");
+        std::os::unix::fs::symlink(&dir, &elsewhere).unwrap();
+        assert!(!Approvals::at(elsewhere.join("approval.json"), me).allow(&approved));
+        fs::remove_file(elsewhere).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 }

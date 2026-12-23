@@ -26,7 +26,7 @@ Agents that the worker opens get the PATH of the shell that this is run in.";
 
 /// Runs as root, and nothing else does: no file that an agent could replace. Its
 /// arguments are a directory, a file's name and what goes into the file.
-const APPROVE: &str = r#"umask 022 && /bin/mkdir -p "$1" && new=$(/usr/bin/mktemp "$1/.new.XXXXXX") && printf '%s\n' "$3" >"$new" && /bin/chmod 644 "$new" && /bin/mv -f "$new" "$1/$2""#;
+const APPROVE: &str = r#"umask 022 && /bin/mkdir -p "$1" && if [ -L "$1" ] || [ ! -O "$1" ] || [ -n "$(/usr/bin/find "$1" -prune \( -perm -020 -o -perm -002 \))" ]; then echo "$1 is not a directory that only an administrator can write to" >&2; exit 1; fi && new=$(/usr/bin/mktemp "$1/.new.XXXXXX") && printf '%s\n' "$3" >"$new" && /bin/chmod 644 "$new" && /bin/mv -f "$new" "$1/$2""#;
 
 pub fn run(mut args: Args) -> Outcome {
     if args.help(USAGE) {
@@ -127,7 +127,10 @@ fn quoted(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::MetadataExt};
+    use std::{
+        fs,
+        os::unix::fs::{MetadataExt, PermissionsExt},
+    };
 
     #[test]
     fn the_command_for_an_administrator_writes_an_approval_that_onod_accepts() {
@@ -136,12 +139,13 @@ mod tests {
         let file = root.join("it's here/501.json");
         // Run as this user, who then has to be the owner.
         let approvals = Approvals::at(file.clone(), fs::metadata(&root).unwrap().uid());
+        let link = |host: &str| Link {
+            worker: WorkerUrl::try_from("https://ono.test".to_owned()).unwrap(),
+            host: HostName::try_from(host.to_owned()).unwrap(),
+            token: Token::try_from("t".repeat(43)).unwrap(),
+        };
         for host in ["mac", "linux"] {
-            let link = Link {
-                worker: WorkerUrl::try_from("https://ono.test".to_owned()).unwrap(),
-                host: HostName::try_from(host.to_owned()).unwrap(),
-                token: Token::try_from("t".repeat(43)).unwrap(),
-            };
+            let link = link(host);
             assert!(!approvals.allow(&link));
             // As a person pastes it.
             let words = approval(&link, &file).unwrap();
@@ -152,6 +156,23 @@ mod tests {
                 .status();
             assert!(status.unwrap().success());
             assert!(approvals.allow(&link));
+        }
+        // Not into a directory where others could replace it.
+        let directory = file.parent().unwrap();
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(directory, &alias).unwrap();
+        let open = root.join("open");
+        fs::create_dir(&open).unwrap();
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o775)).unwrap();
+        for bad in [&alias, &open] {
+            let [program, args @ ..] = approval(&link("mac"), &bad.join("new.json")).unwrap();
+            let output = Command::new(program).args(args).output().unwrap();
+            let said = String::from_utf8(output.stderr).unwrap();
+            assert!(
+                !output.status.success() && said.contains("only an administrator"),
+                "{said}"
+            );
+            assert!(!bad.join("new.json").exists());
         }
         let left = fs::read_dir(file.parent().unwrap()).unwrap().count();
         assert_eq!(left, 1);

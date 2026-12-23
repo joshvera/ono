@@ -899,7 +899,8 @@ over, because an agent can run a CLI.
 - **Linking:** an agent running `ono link` could attach the machine to someone else's account. So
   linking needs administrator authorization: `ono link` runs one step under `sudo -k`, which ignores
   a cached password, and writes the worker's address, the host's name and the token's SHA-256 to
-  `/etc/ono-sendai/<uid>.json`, owned by root. The hash stands for the account, which only the token
+  `/etc/ono-sendai/<uid>.json`. Both the file and its directory must belong to root, and nobody else may
+  write to them. The hash stands for the account, which only the token
   names. `onod` connects nowhere else. The token itself is in `worker.json` in `onod`'s state directory,
   which only its owner can read. `ono link` takes it on stdin and shows it nowhere.
 

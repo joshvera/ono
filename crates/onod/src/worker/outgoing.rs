@@ -5,7 +5,7 @@ use crate::{
     delivery::Session,
     engine::Engine,
     worker::{
-        link::HostName,
+        link::Link,
         wire::{HostMessage, Own, Refusal},
     },
 };
@@ -29,10 +29,10 @@ pub(super) struct Outgoing {
 impl Outgoing {
     /// What onod says first on every connection: the holds, also if there are none,
     /// then whatever nobody has acknowledged, then which turns took which message.
-    pub(super) fn begin(engine: &mut Engine, host: &HostName) -> Self {
+    pub(super) fn begin(engine: &mut Engine, link: &Link) -> Self {
         let mut outgoing = Self::default();
         let (holds, links): (Vec<_>, Vec<_>) = engine
-            .replay(host.to_string())
+            .replay(link)
             .into_iter()
             .partition(|report| matches!(report, HostReport::TabHolds { .. }));
         outgoing.queue.extend(holds.into_iter().map(Into::into));

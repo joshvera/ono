@@ -2,8 +2,8 @@
 //! missed, and carries out what the worker asks for.
 //!
 //! One thread has the socket and never waits for Rex, so that its pings go out in time.
-//! Another one carries out the messages in their order. Commands that open or
-//! close a tab have a thread each, because Rex can take long over them.
+//! Another one carries out the messages in their order. Commands that open or close a
+//! tab can take long, so each session has a thread for them while there are any.
 mod connection;
 pub mod link;
 mod outgoing;
@@ -109,6 +109,8 @@ pub(crate) fn run(shared: &Arc<Shared>, state: &Path, approvals: &Approvals, wok
                 let still_linked =
                     || usable(state, approvals).is_ok_and(|l| l.as_ref() == Some(&link));
                 let end = match connection::open(&link) {
+                    // The handshake can take long enough for a person to change their mind.
+                    Ok(_) if !still_linked() => End::Relinked,
                     Ok(socket) => {
                         connection::serve(shared, state, &link, socket, woken, still_linked)
                     }

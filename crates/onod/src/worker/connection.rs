@@ -12,6 +12,7 @@ use crate::{
 };
 use ono_harnesses::event::{Clear, DeliveryResult, HostReport, Unresolved};
 use std::{
+    collections::{BTreeMap, VecDeque, btree_map::Entry},
     io,
     net::{TcpStream, ToSocketAddrs},
     os::{
@@ -112,6 +113,8 @@ struct Connection {
     shared: Arc<Shared>,
     open: AtomicBool,
     outgoing: Mutex<Outgoing>,
+    /// By session, the commands that wait for the one that is being carried out.
+    waiting: Mutex<BTreeMap<String, VecDeque<engine::HostCommand>>>,
 }
 
 impl Connection {
@@ -124,12 +127,16 @@ impl Connection {
         self.outgoing.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Carries out one request. Whatever it caused is said before its answer.
+    /// Carries out one request. Whatever it caused is said before its answer. Once the
+    /// connection is over it does nothing: the news is for the next one.
     fn answer<M: Into<HostMessage>>(
         &self,
         f: impl FnOnce(&mut Engine) -> io::Result<Option<M>>,
     ) -> io::Result<()> {
         change(&self.shared, |engine| {
+            if !self.is_open() {
+                return Ok(());
+            }
             let answer = f(engine)?;
             let mut outgoing = self.outgoing();
             outgoing.add_news(engine);
@@ -202,9 +209,7 @@ impl Connection {
                 Ok(())
             }),
             WorkerMessage::HostCommand(command) => {
-                let command = command.into_engine(|| Config::load(state));
-                let connection = Arc::clone(self);
-                thread::spawn(move || connection.carry_out(&command));
+                self.admit(command.into_engine(|| Config::load(state)));
                 Ok(())
             }
             WorkerMessage::Elicit | WorkerMessage::ElicitClosed => Ok(()),
@@ -215,14 +220,51 @@ impl Connection {
         }
     }
 
+    fn waiting(&self) -> MutexGuard<'_, BTreeMap<String, VecDeque<engine::HostCommand>>> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The commands for one session run one after another, in the order they came. A
+    /// delete that overtook its open would leave a tab behind. Other sessions do not wait.
+    fn admit(self: &Arc<Self>, command: engine::HostCommand) {
+        match self.waiting().entry(command.session.clone()) {
+            Entry::Occupied(mut waiting) => waiting.get_mut().push_back(command),
+            Entry::Vacant(free) => {
+                free.insert(VecDeque::new());
+                let connection = Arc::clone(self);
+                thread::spawn(move || {
+                    let mut next = Some(command);
+                    while let Some(command) = next {
+                        connection.carry_out(&command);
+                        next = connection.after(&command.session);
+                    }
+                });
+            }
+        }
+    }
+
+    /// The next command for this session. The rest comes again on the next connection
+    /// if this one is over.
+    fn after(&self, session: &str) -> Option<engine::HostCommand> {
+        let mut waiting = self.waiting();
+        let next = waiting.get_mut(session).and_then(VecDeque::pop_front);
+        if next.is_none() {
+            waiting.remove(session);
+        }
+        next.filter(|_| self.is_open())
+    }
+
     /// Says nothing until the outcome is known. If the connection ends before that, the
     /// worker repeats the command on the next one.
     fn carry_out(&self, command: &engine::HostCommand) {
         while self.is_open() {
             // An error has stopped the daemon.
-            match carry_out(&self.shared, command) {
+            match carry_out(&self.shared, command, || self.is_open()) {
                 Ok(Some(report)) => {
-                    let _ = self.answer(|_| Ok(Some(report)));
+                    let _ = self.answer(|engine| {
+                        engine.answered_command(&command.session);
+                        Ok(Some(report))
+                    });
                     return;
                 }
                 Ok(None) => thread::sleep(ASK_AGAIN),
@@ -283,7 +325,7 @@ pub(super) fn serve(
             worker: link.worker.to_string(),
             host: link.host.to_string(),
         });
-        Ok(Outgoing::begin(engine, &link.host))
+        Ok(Outgoing::begin(engine, link))
     });
     let Ok(outgoing) = begun else {
         return End::Stopping;
@@ -292,6 +334,7 @@ pub(super) fn serve(
         shared: Arc::clone(shared),
         open: AtomicBool::new(true),
         outgoing: Mutex::new(outgoing),
+        waiting: Mutex::default(),
     });
     let (orders, inbox) = mpsc::channel();
     let hands = {
@@ -432,10 +475,10 @@ fn hear(
                 let _ = web.flush();
                 return Err(match frame {
                     Some(frame) if u16::from(frame.code) == REPLACED => End::Replaced,
+                    // Without its reason, which could repeat the token.
                     Some(frame) => End::Lost(format!(
-                        "it closed the connection: {} {}",
-                        u16::from(frame.code),
-                        frame.reason
+                        "it closed the connection with code {}",
+                        u16::from(frame.code)
                     )),
                     None => End::Lost("it closed the connection".into()),
                 });
@@ -472,6 +515,80 @@ pub(super) fn poll(files: &mut [libc::pollfd], limit: Duration) -> io::Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{log::Log, worker::link::Approvals};
+    use ono_harnesses::event::{ActiveHold, ClearState, Harness, HostResult};
+    use ono_rex::{Change, RecordId, Report, Status};
+
+    /// A command can take so long that its connection is over by then.
+    #[test]
+    fn a_late_answer_takes_no_news_from_the_next_connection() {
+        let state = std::env::temp_dir().join(format!("onod-late-{}", std::process::id()));
+        let sessions = state.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let mut log = Log::open(&sessions).unwrap();
+        log.register("s", Harness::Claude, "boot").unwrap();
+        for (at, status) in [Status::Idle, Status::Working, Status::Idle]
+            .into_iter()
+            .enumerate()
+        {
+            let report = Report {
+                status,
+                updated_at: at as u64 + 1,
+            };
+            let (record, reporter) = (RecordId::Main, None);
+            log.change(
+                "s",
+                Change::Reported {
+                    record,
+                    reporter,
+                    report,
+                },
+            )
+            .unwrap();
+        }
+        let Some(ActiveHold::Held { key: hold }) =
+            log.session("s").unwrap().holds().into_iter().next()
+        else {
+            panic!("no hold");
+        };
+        drop(log);
+
+        let engine = Engine::open(engine::Settings {
+            state: state.clone(),
+            rex: state.join("no-rex.sock"),
+            placeholder: vec!["unused".into()],
+            approvals: Approvals::at(state.join("approval.json"), u32::MAX),
+        })
+        .unwrap();
+        let (shared, _woken) = Shared::new(engine, state.join("sock")).unwrap();
+        let shared = Arc::new(shared);
+        let connection = |open| Connection {
+            shared: Arc::clone(&shared),
+            open: AtomicBool::new(open),
+            outgoing: Mutex::default(),
+            waiting: Mutex::default(),
+        };
+        let (old, new) = (connection(false), connection(true));
+        change(&shared, |e| e.clear(Clear::Hold(hold.clone()))).unwrap();
+        let result = HostResult::Ok;
+        let (request, session) = ("r".to_owned(), "other".to_owned());
+        let late = HostReport::HostResult {
+            request,
+            session,
+            result,
+        };
+        old.answer(|_| Ok(Some(late))).unwrap();
+        assert!(old.outgoing().next().is_none());
+
+        new.outgoing().add_news(&mut shared.engine().unwrap());
+        let first = serde_json::to_value(new.outgoing().next().unwrap()).unwrap();
+        let change = ClearState::Freed {
+            key: Clear::Hold(hold),
+        };
+        let freed = HostReport::TabHold { change };
+        assert_eq!(first, serde_json::to_value(freed).unwrap());
+        std::fs::remove_dir_all(state).unwrap();
+    }
 
     #[test]
     fn a_silent_connection_is_pinged_and_given_up_only_without_an_answer() {

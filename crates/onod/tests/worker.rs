@@ -421,6 +421,79 @@ fn onod_only_connects_where_an_administrator_said_so() {
 }
 
 #[test]
+fn an_approval_taken_back_during_the_handshake_ends_the_connection_before_it_says_anything() {
+    let machine = Machine::linked(None);
+    let stream = machine.knock();
+    // onod has sent its request, and waits for the answer.
+    fs::remove_file(machine.dir.0.join("approval.json")).unwrap();
+    let mut worker = Worker(tungstenite::accept(stream).unwrap());
+    if let Ok(message) = worker.0.read() {
+        assert!(!message.is_text(), "{message:?}");
+    }
+    machine.until(
+        "refusal",
+        |s| matches!(s, WorkerStatus::Unusable { reason } if reason.contains("no administrator")),
+    );
+}
+
+#[test]
+fn what_the_worker_says_on_closing_is_shown_nowhere() {
+    let machine = Machine::linked(None);
+    let mut worker = machine.accept(TOKEN);
+    worker.holds();
+    let code = CloseCode::from(4400);
+    let reason = format!("Bearer {TOKEN}").into();
+    worker.0.close(Some(CloseFrame { code, reason })).unwrap();
+    machine.until(
+        "end",
+        |s| matches!(s, WorkerStatus::Offline { reason, .. } if reason.contains("4400")),
+    );
+    let shown = format!("{:?} {}", machine.status(), machine.journal());
+    assert!(!shown.contains(TOKEN), "{shown}");
+}
+
+#[test]
+fn the_commands_for_one_session_are_carried_out_in_the_order_they_came() {
+    let machine = Machine::linked(None);
+    let mut worker = machine.accept(TOKEN);
+    worker.holds();
+    let sessions: Vec<_> = (0..40).map(|n| format!("s{n}")).collect();
+    let daemon = machine.daemon.as_ref().unwrap();
+    // Nothing can begin until all of them have arrived.
+    let sent = daemon.with(|_| {
+        for session in &sessions {
+            let mut open = json!({
+                "type": "host_command", "request": format!("open {session}"), "host": "mac",
+                "session": session, "harness": "claude", "workspace": "file://mac/",
+                "placement": null, "resumedFrom": null,
+                "command": {"name": "agents_create", "args": {"idempotencyKey": "k", "digest": "d"}},
+            });
+            worker.say(&open);
+            open["request"] = json!(format!("delete {session}"));
+            open["command"] = json!({"name": "agents_delete", "args": {"mode": "archive"}});
+            worker.say(&open);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        Ok(())
+    });
+    sent.unwrap();
+    let mut answered = Vec::new();
+    while answered.len() < 2 * sessions.len() {
+        match worker.hear() {
+            Said::Report(HostReport::HostResult { request, .. }) => answered.push(request),
+            other => panic!("{other:?}"),
+        }
+    }
+    for session in &sessions {
+        let at = |what: &str| {
+            let request = format!("{what} {session}");
+            answered.iter().position(|r| *r == request).unwrap()
+        };
+        assert!(at("open") < at("delete"), "{session}: {answered:?}");
+    }
+}
+
+#[test]
 fn a_refused_token_is_tried_again_later_and_a_new_link_at_once() {
     let machine = Machine::linked(None);
     for _ in 0..4 {

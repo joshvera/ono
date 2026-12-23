@@ -88,6 +88,13 @@ impl Requests {
         }
     }
 
+    /// Whether anything has succeeded for this session. If it is unknown all the same, it
+    /// was deleted.
+    pub fn has_been(&self, session: &str) -> bool {
+        let ok = |r: &Request| matches!(r.state, State::Answered(HostResult::Ok));
+        self.known.values().any(|r| r.session == session && ok(r))
+    }
+
     /// The opens without an answer, and the session that each is for.
     pub fn opening(&self) -> impl Iterator<Item = (&str, &str)> {
         let known = self.known.iter();
