@@ -6,8 +6,7 @@ For [RFD 0003](RFD0003-tab-adoption-and-rename-sync.md). Nothing starts before t
 
 - [x] Labels, titles, events and attribution measured with Rex 1.1.0-preview.2 ([measurements](../research/2026-12-23-tab-adoption-and-rename-sync.md)).
 - [x] `specs/adoption-and-rename.spock` checked, with a control for each rule.
-- [x] First review by another model. Its findings are in the RFD, and section 5 has answers.
-- [ ] Its second look.
+- [x] Review by another model, accepted after one revision. Section 5 of the RFD has answers.
 - [ ] The Rex app: what a rename by hand, a dragged pane and Undo send. If a rename there does not send `window_label_changed`, section 2 changes.
 - [ ] Whether Rex carries out `session.set_window_label` after its client is gone, and how late. The RFD assumes four minutes at most. If never, `lost_labels` still has to cover a write whose answer was lost.
 - [ ] `Intl.Segmenter` and `RGI_Emoji` in `workerd`. The format was tried only in Node.js.
