@@ -79,6 +79,20 @@ After a lost connection only the label of now can be read, with no time and no a
 **Undo can last ten minutes.** `session.close_window` takes `undoable_for_secs`, up to 600, at API revision 64. A tab came back after 150 seconds, 30 longer than `onod` waits for one
 (RFD 0001, "A closed tab can come back"). `undoable: true` is ignored there, and still works at revision 31. What the Rex app sends was not measured.
 
+
+## A rename whose client is gone
+
+A client sent `session.set_window_label` and dropped its connection at once, without waiting for the answer:
+
+| | |
+|---|--:|
+| Sent | 300 |
+| Carried out all the same | 235 |
+| Later than the request by, median and at most | 1.3 ms, 149.2 ms |
+
+With the server stopped (`SIGSTOP`) while the request was in its socket, and the client gone, Rex carried the rename out after a pause of 0.5 seconds. After 5 and 20 seconds it did not. So a lost answer
+says nothing about the label, and `lost_labels` is needed. Four minutes are far more than was ever seen.
+
 ## Titles
 
 OSC 0 and OSC 2 give `title_changed`, an empty one too. OSC 1, 30 and 1337 give nothing. OSC 9 is a notification, and the `title=` of an OSC 7501 status belongs to that status.
@@ -108,11 +122,15 @@ Read in the code, not measured:
   on this connection. The events stay on disk and are sent again on the next one.
 - `ono-worker` closes a connection on a message of a type that it does not know. `onod` ignores one that it does not know.
 
+## Emoji in `workerd`
+
+With the `workerd` of miniflare 5.20261217.1 and the compatibility date 2026-12-01, `Intl.Segmenter` is there. A family, a flag of a country, the one of England, a heart with a variation selector and an `e` with a combining
+accent are one grapheme each. `new RegExp("^\\p{RGI_Emoji}$", "v")` takes the first four and none of a bare heart, a digit and a letter, as in Node.js.
+
 ## Checks with this Rex
 
 `cargo test -p ono-rex` (23 tests) and `cargo test -p ono --test by_hand -- --include-ignored` (24 tests, with the four real agents) pass with 1.1.0-preview.2.
 
 ## Not tested
 
-The Rex app: a rename by hand there, dragging a pane, and which Undo it asks for. Renames with several people's Rex clients on other machines. Whether Rex can carry out a rename after its client's
-connection was lost: [it does so with `session.new_window`](2026-12-22-opens-without-an-answer.md), so RFD 0003 assumes it. Linux.
+The Rex app: a rename by hand there, dragging a pane, and which Undo it asks for. Renames with several people's Rex clients on other machines. Linux.
