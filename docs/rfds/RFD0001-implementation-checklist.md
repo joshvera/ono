@@ -292,10 +292,13 @@ it runs long, ship Claude Code and Codex and let the other two follow.
     - [ ] Stop `onod` for five minutes with the tab gone. `onod` does not say `failed`, and `ono settle --no-tab` does.
     - [ ] Restart Rex so that the tab is restored. The open stays unanswered while the tab is there, `ono settle --no-tab` lists it, and it is settled only after the
       tab has been closed for good. Do the same with the tab detached, and hidden for Undo.
-    - [ ] List all sessions again and again while a tab moves, and compare the `seq` of each answer with those of `block_closed` and `block_created`. If no
-      answer falls between them, `onod` may skip the two-minute wait.
-  - [ ] Move an agent's tab to another session. Rex sends `block_closed` for the old place, but the session must not end. "A closed tab can come back" and
-    `ono-rex` do not cover this yet.
+  - [ ] Move an agent's tab to another session, in a turn and at rest, and back. The session goes on, `turn_ended` and `ready` arrive, and a prompt is typed into the
+    tab in its new place. A stop sent while it moves works or says why not.
+    - [ ] The same while `onod` is stopped, while its event stream is broken, and moved twice in quick succession.
+    - [ ] Move it, then close it: with Undo and undone (it goes on), with Undo and left (it ends), and for good (it ends within seconds).
+    - [ ] Move it, and let the agent crash right after. The reason is `crashed`.
+    - [ ] Close a tab whose program ignores hangup and terminate, and one whose process `onod` does not know. The first ends within seconds, the second after two minutes.
+    - [ ] Detach a tab from its window. The session goes on.
   - [ ] Refuse an open, and break the connection before it is sent. `failed` at once, and a retry opens a tab.
 
 ## Phase 3: the worker

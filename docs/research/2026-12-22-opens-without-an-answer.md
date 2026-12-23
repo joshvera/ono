@@ -37,6 +37,8 @@ A tab closed with Undo was freed after 60 seconds, with `block_closed`. One clos
 
 ## A moved tab looks closed
 
+More in [Moving a tab in Rex](2026-12-22-moving-a-tab-in-rex.md).
+
 `session.transfer_window` sent `block_closed` in the old session and then `block_created` in the new one, with the same block id. A client attached to all sessions saw both, in
 that order. Closing the moved tab with Undo then sent no `block_closed`, and it was in no list. So a tab can be hidden although a `block_closed` for it has come.
 
