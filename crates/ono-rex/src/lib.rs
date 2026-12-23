@@ -1,5 +1,9 @@
 //! One driver instance targets one explicitly selected server.
-use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
+    path::PathBuf,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TabId(pub String);
@@ -22,6 +26,8 @@ pub struct Launch {
     pub args: Vec<OsString>,
     pub cwd: PathBuf,
     pub env: BTreeMap<OsString, OsString>,
+    /// Environment variables to unset from the Rex server's inherited environment.
+    pub env_remove: BTreeSet<OsString>,
     /// Unique to this open: Rex's `idempotency_key`. At most 128 bytes.
     pub key: String,
 }

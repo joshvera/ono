@@ -72,6 +72,7 @@ impl Mux for Asked {
             args: command.collect(),
             cwd: "/".into(),
             env: BTreeMap::from([(placeholder::FILE_VARIABLE.into(), file.into())]),
+            env_remove: Default::default(),
             key: String::new(),
         };
         self.driver.reopen(key, opened_as, &launch)
@@ -2047,6 +2048,7 @@ mod tests {
             args: vec![],
             cwd: state.clone(),
             env: BTreeMap::new(),
+            env_remove: Default::default(),
             key: "other".into(),
         };
         let driver = Arc::clone(engine.link.as_ref().unwrap().driver());
@@ -2228,6 +2230,7 @@ mod tests {
                 args: vec![],
                 cwd: state.clone(),
                 env: BTreeMap::new(),
+                env_remove: Default::default(),
                 key: "stays".into(),
             };
             let driver = Arc::clone(engine.link.as_ref().unwrap().driver());

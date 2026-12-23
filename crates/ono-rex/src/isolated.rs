@@ -30,6 +30,7 @@ fn shell(script: &str) -> Launch {
         args: vec!["-c".into(), script.into()],
         cwd: "/tmp".into(),
         env: Default::default(),
+        env_remove: Default::default(),
         key: format!("test {next}"),
     }
 }

@@ -418,14 +418,23 @@ fn gone(mut stream: &UnixStream) -> bool {
     }
 }
 
-/// Refuses the server that people and Axo use. Until cutover onod may only work
-/// on one of its own (RFD 0001's checklist, "Rules while both exist").
-pub fn allowed_rex(socket: &Path, home: &Path) -> Result<(), String> {
-    let default = if cfg!(target_vendor = "apple") {
+fn default_rex_dir(home: &Path) -> PathBuf {
+    if cfg!(target_vendor = "apple") {
         home.join("Library/Application Support/rex")
     } else {
         home.join(".local/state/rex")
-    };
+    }
+}
+
+/// The default Rex server socket for `home`.
+pub fn default_rex(home: &Path) -> PathBuf {
+    default_rex_dir(home).join("server.sock")
+}
+
+/// Refuses the server that people and Axo use. Until cutover onod may only work
+/// on one of its own (RFD 0001's checklist, "Rules while both exist").
+pub fn allowed_rex(socket: &Path, home: &Path) -> Result<(), String> {
+    let default = default_rex_dir(home);
     if !socket.is_absolute() {
         return Err(format!("{} is not an absolute path", socket.display()));
     }
@@ -442,6 +451,22 @@ pub fn allowed_rex(socket: &Path, home: &Path) -> Result<(), String> {
 
 /// How `onod` and `ono daemon run` start. Returns only when something failed.
 pub fn run(settings: Settings, home: &Path) -> io::Result<()> {
-    allowed_rex(&settings.rex, home).map_err(io::Error::other)?;
+    run_with_default_rex(settings, home, false)
+}
+
+/// Starts `onod`, optionally allowing the default Rex server after cutover.
+pub fn run_with_default_rex(
+    settings: Settings,
+    home: &Path,
+    allow_default: bool,
+) -> io::Result<()> {
+    if !allow_default {
+        allowed_rex(&settings.rex, home).map_err(io::Error::other)?;
+    } else if !settings.rex.is_absolute() {
+        return Err(io::Error::other(format!(
+            "{} is not an absolute path",
+            settings.rex.display()
+        )));
+    }
     Daemon::start(settings)?.wait()
 }

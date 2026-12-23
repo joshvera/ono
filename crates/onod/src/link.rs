@@ -663,6 +663,7 @@ mod tests {
             args: vec!["60".into()],
             cwd: "/tmp".into(),
             env: BTreeMap::new(),
+            env_remove: Default::default(),
             key: "test".into(),
         };
         let first = open(&driver, &Target::Group("tests".into()), &launch).unwrap();
@@ -801,6 +802,7 @@ mod tests {
             args: vec!["60".into()],
             cwd: "/tmp".into(),
             env: BTreeMap::new(),
+            env_remove: Default::default(),
             key: "test".into(),
         };
         let opened = open(link.driver(), &Target::Group("tests".into()), &launch).unwrap();

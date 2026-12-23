@@ -265,6 +265,7 @@ mod tests {
         };
         Config {
             rex: None,
+            allow_default_rex: false,
             harnesses: BTreeMap::from([("claude".into(), entry)]),
             path: Some(dir.to_str().unwrap().into()),
         }

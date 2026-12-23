@@ -42,6 +42,8 @@ pub fn name(harness: Harness) -> &'static str {
 pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rex: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_default_rex: bool,
     #[serde(default)]
     pub harnesses: BTreeMap<String, HarnessConfig>,
     /// The `PATH` of agents that the worker opens. launchd gives onod a bare one, so

@@ -15,19 +15,22 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, ExitCode},
+    thread,
+    time::{Duration, Instant},
 };
 
 const LABEL: &str = "dev.ono-sendai.onod";
 const USAGE: &str = "\
-usage: ono daemon install [--rex SOCKET]   start onod now and at every login
-       ono daemon restart                  no tab notices
+usage: ono daemon install [--rex SOCKET | --default-rex]   start onod now and at every login
+       ono daemon restart                                  no tab notices
        ono daemon status
        ono daemon remove
-       ono daemon run [--rex SOCKET]       run it here until it is interrupted
+       ono daemon run [--rex SOCKET | --default-rex]       run it here until it is interrupted
 
 SOCKET is the Unix socket of a Rex server of ono's own, from
 `rex server run --listen unix://SOCKET --state-dir DIR`. The default server is
-refused while Axo watches it. It is remembered after the first time.";
+refused unless --default-rex is passed after stopping Axo. It is remembered
+after the first time.";
 
 pub fn run(mut args: Args) -> Outcome {
     if args.help(USAGE) {
@@ -37,19 +40,22 @@ pub fn run(mut args: Args) -> Outcome {
     let state = State::from(&mut args)?;
     match action.as_deref() {
         Some("run") => {
-            let rex = rex(&state, &mut args)?;
+            let selection = parse_rex(&mut args)?;
             args.done()?;
+            let (rex, allow_default) = resolve_rex(&state, selection)?;
             let settings = Settings {
                 state: state.0,
                 rex,
                 placeholder: own_placeholder().map_err(|e| e.to_string())?,
                 approvals: Approvals::of_this_machine(),
             };
-            daemon::run(settings, &config::home()?).map_err(|e| format!("onod: {e}"))?;
+            daemon::run_with_default_rex(settings, &config::home()?, allow_default)
+                .map_err(|e| format!("onod: {e}"))?;
         }
         Some("install") => {
-            rex(&state, &mut args)?;
+            let selection = parse_rex(&mut args)?;
             args.done()?;
+            resolve_rex(&state, selection)?;
             install(&state)?;
         }
         Some("restart") => {
@@ -96,20 +102,58 @@ pub fn describe(worker: &WorkerStatus) -> String {
     }
 }
 
-/// `--rex`, which is then remembered, or the remembered one.
-fn rex(state: &State, args: &mut Args) -> Result<PathBuf, String> {
-    let mut config = state.load()?;
-    if let Some(given) = args.option("--rex")? {
-        let path = given.strip_prefix("unix://").unwrap_or(&given);
-        let path = crate::args::absolute(path)?;
-        daemon::allowed_rex(&path, &config::home()?)?;
-        if config.rex.as_ref() != Some(&path) {
-            config.rex = Some(path);
-            state.save(&config)?;
-        }
-    }
-    config.rex.ok_or_else(|| "--rex is missing".into())
+enum RexSelection {
+    Remembered,
+    Default,
+    Custom(String),
 }
+
+fn parse_rex(args: &mut Args) -> Result<RexSelection, String> {
+    let default_rex = args.flag("--default-rex");
+    let given = args.option("--rex")?;
+    if default_rex && given.is_some() {
+        return Err("pass either --rex or --default-rex, not both".into());
+    }
+    Ok(if default_rex {
+        RexSelection::Default
+    } else if let Some(given) = given {
+        RexSelection::Custom(given)
+    } else {
+        RexSelection::Remembered
+    })
+}
+
+/// `--rex` or `--default-rex`, which is then remembered, or the remembered one.
+fn resolve_rex(state: &State, selection: RexSelection) -> Result<(PathBuf, bool), String> {
+    let mut config = state.load()?;
+    match selection {
+        RexSelection::Default => {
+            let path = daemon::default_rex(&config::home()?);
+            if config.rex.as_ref() != Some(&path) || !config.allow_default_rex {
+                config.rex = Some(path);
+                config.allow_default_rex = true;
+                state.save(&config)?;
+            }
+        }
+        RexSelection::Custom(given) => {
+            let path = given.strip_prefix("unix://").unwrap_or(&given);
+            let path = crate::args::absolute(path)?;
+            daemon::allowed_rex(&path, &config::home()?)?;
+            if config.rex.as_ref() != Some(&path) || config.allow_default_rex {
+                config.rex = Some(path);
+                config.allow_default_rex = false;
+                state.save(&config)?;
+            }
+        }
+        RexSelection::Remembered => {}
+    }
+    let path = config.rex.ok_or_else(|| "--rex is missing".to_owned())?;
+    Ok((path, config.allow_default_rex))
+}
+
+/// Slightly above launchd's default 20 s ExitTimeOut.
+const BOOTOUT_WAIT: Duration = Duration::from_secs(25);
+const BOOTOUT_POLL: Duration = Duration::from_millis(100);
 
 fn install(state: &State) -> Result<(), String> {
     let ono = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -121,10 +165,46 @@ fn install(state: &State) -> Result<(), String> {
         fs::write(&path, plist(&ono, &state.0))
     };
     write().map_err(|e: std::io::Error| format!("{}: {e}", path.display()))?;
-    // An older one would keep its old arguments.
-    let _ = launchctl(&["bootout", &service()?]);
+    // An older one would keep its old arguments. Wait for launchd to finish
+    // unloading it before bootstrapping the replacement.
+    let service = service()?;
+    match launchctl(&["bootout", &service]) {
+        Ok(()) => wait_for_unload(&service)?,
+        Err(err) => {
+            if service_loaded(&service)? {
+                return Err(err);
+            }
+        }
+    }
     launchctl(&["bootstrap", &domain()?, &path.to_string_lossy()])?;
     println!("onod runs now and at every login");
+    Ok(())
+}
+
+fn service_loaded(service: &str) -> Result<bool, String> {
+    if !cfg!(target_vendor = "apple") {
+        return Err("there is no launchd here; run `ono daemon run` under your own".into());
+    }
+    let status = Command::new("/bin/launchctl")
+        .args(["print", service])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| format!("launchctl: {e}"))?;
+    Ok(status.success())
+}
+
+fn wait_for_unload(service: &str) -> Result<(), String> {
+    let deadline = Instant::now() + BOOTOUT_WAIT;
+    while service_loaded(service)? {
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out after {}s waiting for launchd to unload {service}",
+                BOOTOUT_WAIT.as_secs()
+            ));
+        }
+        thread::sleep(BOOTOUT_POLL);
+    }
     Ok(())
 }
 
@@ -219,5 +299,32 @@ mod tests {
         let arguments: Vec<String> = serde_json::from_slice(&output.stdout).unwrap();
         let state = "/Application Support/<x>";
         assert_eq!(arguments, ["/a & b/ono", "daemon", "run", "--state", state]);
+    }
+
+    #[test]
+    fn switching_from_default_rex_to_custom_clears_allow_default_rex() {
+        let dir = std::env::temp_dir().join(format!("ono-daemon-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let state = State(dir.clone());
+
+        let (default_path, allow) = resolve_rex(&state, RexSelection::Default).unwrap();
+        assert!(allow);
+        assert_eq!(default_path, daemon::default_rex(&config::home().unwrap()));
+        assert!(state.load().unwrap().allow_default_rex);
+
+        let custom = dir.join("custom-rex.sock");
+        let (custom_path, allow) = resolve_rex(
+            &state,
+            RexSelection::Custom(custom.to_string_lossy().into()),
+        )
+        .unwrap();
+        assert!(!allow);
+        assert_eq!(custom_path, custom);
+        let saved = state.load().unwrap();
+        assert_eq!(saved.rex.as_deref(), Some(custom.as_path()));
+        assert!(!saved.allow_default_rex);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

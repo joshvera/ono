@@ -20,12 +20,14 @@ const CONTEXT_LIMIT: usize = 10_000;
 #[derive(Debug, Clone)]
 pub struct Claude {
     pub program: OsString,
+    home: Option<PathBuf>,
 }
 
 impl Default for Claude {
     fn default() -> Self {
         Self {
             program: "claude".into(),
+            home: None,
         }
     }
 }
@@ -72,8 +74,30 @@ fn as_typed(prompt: String) -> String {
 }
 
 impl Claude {
+    /// Overrides the home directory used to detect `~/.claude` (mainly for tests).
+    pub fn with_home(mut self, home: PathBuf) -> Self {
+        self.home = Some(home);
+        self
+    }
+
     fn command(&self, request: &LaunchRequest<'_>) -> Result<Command, HarnessError> {
-        Ok(Command::new(&self.program, request)?.env("CLAUDE_CONFIG_DIR", request.config_dir))
+        let mut command = Command::new(&self.program, request)?;
+        // Setting CLAUDE_CONFIG_DIR to ~/.claude makes Claude Code read
+        // ~/.claude/.claude.json instead of ~/.claude.json, losing onboarding
+        // and trusted-folder state. Unset it for the default directory so any
+        // value inherited from the Rex server cannot leak into the tab.
+        let home = self.home.clone().or_else(std::env::home_dir);
+        let is_default = home.is_some_and(|home| {
+            let default = home.join(".claude");
+            let resolve = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
+            resolve(request.config_dir) == resolve(&default)
+        });
+        if is_default {
+            command = command.env_remove("CLAUDE_CONFIG_DIR");
+        } else {
+            command = command.env("CLAUDE_CONFIG_DIR", request.config_dir);
+        }
+        Ok(command)
     }
 }
 
