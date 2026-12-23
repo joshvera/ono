@@ -20,8 +20,8 @@ export const hostTools = [
   }),
 ];
 
-function unavailable(reason: string): ToolFailure {
-  return new ToolFailure({ type: "contract", error: { code: "unavailable", reason } });
+function offline({ id }: Host): ToolFailure {
+  return new ToolFailure({ type: "noTarget", message: `Machine "${id}" is currently offline.` });
 }
 
 function unknown(id: string): ToolFailure {
@@ -34,15 +34,27 @@ export async function onlineHost(account: Account, named: string | undefined): P
   if (named !== undefined) {
     const host = hosts.find(({ id }) => id === named);
     if (!host) throw unknown(named);
-    if (!host.online) throw unavailable(`Machine "${named}" is currently offline.`);
+    if (!host.online) throw offline(host);
     return host;
   }
   const [only, ...others] = hosts.filter(({ online }) => online);
-  if (!only) throw unavailable("No machine is currently online.");
+  if (!only) throw new ToolFailure({ type: "noTarget", message: "No machine is currently online." });
   if (others.length > 0) {
     throw invalid("host", `is required (online machines: ${[only, ...others].map(({ id }) => id).join(", ")})`);
   }
   return only;
+}
+
+// The chosen machine can go offline before the call. No agent was named, so none is unknown.
+export async function stillOnline<T>(host: Host, call: () => Promise<T>): Promise<T> {
+  try {
+    return await call();
+  } catch (error) {
+    if (error instanceof ToolFailure && error.reason.type === "contract" && error.reason.error.code === "host_offline") {
+      throw offline(host);
+    }
+    throw error;
+  }
 }
 
 // Accepts Axo's spellings: file://<host>/<path>, file://<host>:/<path>, <host>:/<path>, <host> and /<path>.

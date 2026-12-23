@@ -1,5 +1,4 @@
 import type { Supervision } from "ono-otp/contract";
-import { optional } from "#src/account";
 import type { Account } from "#src/account";
 import { invalid, ToolFailure } from "#src/errors";
 import { agentId, array, boolean, describe, id, object, oneOf } from "#src/schema";
@@ -11,9 +10,14 @@ export const signals = array(oneOf(SIGNALS), 1);
 export const signalDelivery = oneOf(["followUp", "steer"]);
 
 async function sessionAddress(account: Account, session: string): Promise<string> {
-  const found = await optional(() => account.query("agents_get", { agentId: session }));
-  // An erased session has no host left to name.
-  return found ? address(found.host, found.id) : session;
+  try {
+    const found = await account.query("agents_get", { agentId: session });
+    return address(found.host, found.id);
+  } catch (error) {
+    // An erased session has no host left to name. Any other failure must not pass for one.
+    if (error instanceof ToolFailure && isUnknown(error, "session")) return session;
+    throw error;
+  }
 }
 
 async function supervisorOf(account: Account, { target }: Supervision): Promise<string> {

@@ -362,7 +362,7 @@ test("every ono-otp error has a code and retry hint in each tool family", async 
     [{ code: "not_found", resource: "supervision", id: "s" }, ["unsupported", "never"], ["invalid_argument", "never"], ["invalid_argument", "never"]],
     [{ code: "coordinator_protected", session: "s" }, ["forbidden", "never"], ["forbidden", "never"], ["forbidden", "never"]],
     [{ code: "session_ended", session: "s" }, ["agentUnavailable", "never"], ["unavailable", "never"], ["agentUnavailable", "never"]],
-    [{ code: "host_offline", session: "s" }, ["agentUnavailable", "safe"], ["unavailable", "safe"], ["agentUnavailable", "afterBackoff"]],
+    [{ code: "host_offline", session: "s" }, ["agentUnavailable", "safe"], ["unavailable", "safe"], ["unknownAgent", "never"]],
     [{ code: "mailbox_full", target: { session: "s" } }, ["busy", "safe"], ["unavailable", "safe"], ["agentUnavailable", "afterBackoff"]],
     [{ code: "revision_conflict", current: 1 }, ["busy", "safe"], ["conflict", "safe"], ["agentUnavailable", "afterBackoff"]],
     [{ code: "busy", state: "held" }, ["busy", "safe"], ["unavailable", "safe"], ["agentUnavailable", "afterBackoff"]],
@@ -408,4 +408,84 @@ test("pagination that never advances fails instead of looping", async () => {
   const otp = account();
   otp.query = async () => ({ ok: true, value: { items: [], cursor: "same" } });
   assert.deepEqual(await refused(otp, "projects_move", { projectId: null, sessions: ["mac:w1"] }), ["internal", "unknown"]);
+});
+
+test("agents_create reports only the link it asked for, even when replayed", async () => {
+  const args = { idempotencyKey: "create-01", harness: "pi", supervisor: "mac:boss" };
+  const otp = account();
+  const first = await ok(otp, "agents_create", args);
+  const worker = first.agent.id;
+  const { supervision: other } = await ok(otp, "agents_supervise", { supervisor: "mac:loose", worker });
+  assert.deepEqual((await ok(otp, "agents_create", args)).supervision, first.supervision);
+  await ok(otp, "agents_unsupervise", { supervisionId: first.supervision.id });
+  const replay = await ok(otp, "agents_create", args);
+  assert.equal(JSON.stringify(replay).includes(other.id), false);
+  assert.equal(typeof replay.supervisionError, "string");
+
+  const byRole = { idempotencyKey: "create-02", projectId: "p1" };
+  const filed = await ok(otp, "agents_create", byRole);
+  await ok(otp, "agents_supervise", { supervisor: "mac:loose", worker: filed.agent.id });
+  await ok(otp, "agents_unsupervise", { supervisionId: filed.supervision.id });
+  assert.equal(typeof (await ok(otp, "agents_create", byRole)).supervisionError, "string");
+});
+
+test("agents_supervisions falls back to a bare ID only for an erased session", async () => {
+  const otp = account();
+  otp.supervisions.set("s", { id: "s", worker: "gone", target: { session: "boss" } });
+  assert.equal((await ok(otp, "agents_supervisions")).supervisions[0].worker, "gone");
+  otp.intercept = (name) => (name === "agents_get" ? { code: "unavailable", reason: "restarting" } : null);
+  assert.deepEqual(await refused(otp, "agents_supervisions"), ["agentUnavailable", "safe"]);
+  otp.intercept = (name) => { if (name === "agents_get") throw new Error("connection lost"); return null; };
+  assert.deepEqual(await refused(otp, "agents_supervisions"), ["agentUnavailable", "safe"]);
+});
+
+test("a form must be flat before anyone is asked", async () => {
+  const form = (properties, rest = {}) => ({ type: "object", properties, ...rest });
+  const text = { type: "string" };
+  const many = (count) => Object.fromEntries(Array.from({ length: count }, (_, index) => [`f${index}`, text]));
+  const good = [
+    form(many(1)), form(many(16)),
+    form({
+      env: { type: "string", enum: ["staging", "prod"] }, mail: { type: "string", format: "email" },
+      pick: { type: "string", oneOf: [{ const: "a", title: "A" }] }, n: { type: "number" }, i: { type: "integer", minimum: 1 },
+      b: { type: "boolean" }, many: { type: "array", items: { type: "string", enum: ["us", "eu"] } },
+      titled: { type: "array", items: { anyOf: [{ const: "x", title: "X" }] } },
+    }, { required: ["env", "i"] }),
+  ];
+  const bad = [
+    {}, { type: "object" }, { type: "string", properties: { a: text } }, form([]), form({}), form(many(17)),
+    form({ nested: form({ a: text }) }), form({ a: "string" }), form({ a: {} }), form({ a: { type: ["string"] } }), form({ a: { type: "null" } }),
+    form({ a: { ...text, $ref: "#/x" } }), form({ a: { $ref: "#/x" } }), form({ "": text }), form({ ["k".repeat(65)]: text }), form({ "a\n": text }),
+    form({ a: { ...text, enum: [] } }), form({ a: { ...text, enum: [1] } }), form({ a: { ...text, enum: "x" } }),
+    form({ a: { ...text, oneOf: [] } }), form({ a: { ...text, oneOf: [{ title: "x" }] } }), form({ a: { ...text, format: "hostname" } }), form({ a: { ...text, format: 1 } }),
+    form({ a: { type: "array" } }), form({ a: { type: "array", items: text } }), form({ a: { type: "array", items: { enum: [] } } }),
+    form({ a: { type: "array", items: { anyOf: [{ type: "string" }] } } }),
+    form({ a: text }, { required: "a" }), form({ a: text }, { required: [1] }), form({ a: text }, { required: ["b"] }), form({ a: text }, { required: ["toString"] }),
+  ];
+  for (const requestedSchema of good) {
+    const otp = account();
+    await ok(otp, "elicitation_create", { message: "m", requestedSchema });
+    assert.deepEqual(last(otp, "elicitation_create").requestedSchema, requestedSchema);
+  }
+  const otp = account();
+  for (const requestedSchema of bad) {
+    assert.deepEqual(await refused(otp, "elicitation_create", { message: "m", requestedSchema }), ["invalid_argument", "never"], JSON.stringify(requestedSchema));
+  }
+  assert.deepEqual(mutations(otp), []);
+});
+
+test("an offline machine is a target when chosen, and hides the agent when addressed", async () => {
+  const otp = account();
+  assert.deepEqual(await refused(otp, "agents_models", { host: "linux" }), ["target_unavailable", "afterBackoff"]);
+  const lost = { code: "unavailable", reason: "relay lost" };
+  otp.intercept = (name) => (name === "agents_models" ? lost : null);
+  assert.deepEqual(await refused(otp, "agents_models", { host: "mac" }), ["agentUnavailable", "afterBackoff"]);
+  // It went offline between the choice and the call. No agent was named.
+  otp.intercept = (name) => (name === "agents_models" ? { code: "host_offline", session: "" } : null);
+  assert.deepEqual(await refused(otp, "agents_models", { host: "mac" }), ["target_unavailable", "afterBackoff"]);
+  assert.deepEqual(await refused(otp, "agents_models", { agentId: "mac:w1" }), ["unknownAgent", "never"]);
+  otp.intercept = () => null;
+  otp.hosts = [{ id: "mac", online: false }];
+  assert.deepEqual(await refused(otp, "agents_models"), ["target_unavailable", "afterBackoff"]);
+  assert.deepEqual(await refused(otp, "elicitation_create", { message: "m", sessionId: "mac:w1" }), ["target_unavailable", "afterBackoff"]);
 });

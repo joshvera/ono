@@ -19,6 +19,8 @@ type Reason =
   | { type: "lost"; command: boolean }
   // The change was applied but its result could not be read back.
   | { type: "unread" }
+  // No machine could be chosen for the call, so nothing was sent.
+  | { type: "noTarget"; message: string }
   | { type: "unknownAgent"; id: string }
   | { type: "unknownSubmission" }
   | { type: "malformed"; what: string };
@@ -90,6 +92,8 @@ function contractError(tool: string, family: Family, error: ContractError): Tool
     case "session_ended":
       return { code: codes.unavailable, message: "The agent has ended. Reopen it with agents_wake.", retry: "never" };
     case "host_offline":
+      // Axo's extensions do not route to an offline machine, so its agents are unknown to them.
+      if (family === "extension") return { code: codes.agent, message: "No such agent on an online machine.", retry: "never" };
       return { code: codes.unavailable, message: "The agent's machine is currently offline.", retry: codes.later };
     case "mailbox_full":
       return { code: codes.busy, message: "Agent queue is full.", retry: codes.later };
@@ -141,6 +145,8 @@ export function toToolError(tool: string, family: Family, { reason }: ToolFailur
         code: codes.internal, retry: "unknown",
         message: "The change was applied, but its result could not be read. Read it before trying again.",
       };
+    case "noTarget":
+      return { code: "target_unavailable", message: reason.message, retry: "afterBackoff" };
     case "unknownAgent":
       return { code: codes.agent, message: `Unknown agent "${reason.id}". Expected <host>:<sessionId>.`, retry: "never" };
     case "unknownSubmission":

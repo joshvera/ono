@@ -1,8 +1,8 @@
-import type { CancelResult, Placement } from "ono-otp/contract";
+import type { CancelResult, Placement, Supervision } from "ono-otp/contract";
 import { OPEN_STATUSES, optional, STATUSES } from "#src/account";
 import type { Account } from "#src/account";
 import { invalid, ToolFailure } from "#src/errors";
-import { onlineHost, parseWorkspace } from "#src/hosts";
+import { onlineHost, parseWorkspace, stillOnline } from "#src/hosts";
 import { projectId } from "#src/projects";
 import { agentId, array, boolean, describe, either, id, integer, isRecord, key, nullable, object, oneOf, string } from "#src/schema";
 import { signalDelivery, signals, wireSupervision } from "#src/supervision";
@@ -103,19 +103,19 @@ export const agentTools = [
       if (chosen === undefined && rest.projectId === undefined) {
         throw invalid("harness", "is required without a projectId");
       }
+      const supervisorId = typeof supervisor === "string" ? (await account.session(supervisor)).id : supervisor;
       const session = await account.command("agents_create", {
         ...rest,
         ...(chosen === undefined ? {} : { harness: toHarness(chosen) }),
         ...(sessionId === undefined ? {} : { sessionId: (await account.session(sessionId)).id }),
         ...(workspace === undefined ? {} : { workspace: await parseWorkspace(account, workspace) }),
         ...(place === undefined ? {} : { placement: await resolvePlacement(account, place) }),
-        ...(supervisor === undefined ? {} : {
-          supervisor: supervisor === null ? null : (await account.session(supervisor)).id,
-        }),
+        ...(supervisorId === undefined ? {} : { supervisor: supervisorId }),
       });
       const filed = rest.projectId === undefined ? {} : { projectId: rest.projectId, projectFiled: true };
-      const supervised = supervisor === null || (supervisor === undefined && rest.projectId === undefined)
-        ? {} : await supervisionOf(account, session.id);
+      const target = typeof supervisorId === "string" ? { session: supervisorId }
+        : supervisorId === undefined && rest.projectId !== undefined ? { coordinatorOf: rest.projectId } : null;
+      const supervised = target ? await supervisionOf(account, session.id, target) : {};
       return { agent: wireAgent(session), ...supervised, ...filed };
     },
   }),
@@ -211,12 +211,21 @@ export const agentTools = [
 ];
 
 // The link was made with the session. Failing to read it must not fail the create.
-async function supervisionOf(account: Account, workerId: string): Promise<Record<string, unknown>> {
+// On a replay it may be gone while others watch the same worker, so never report another one's link.
+async function supervisionOf(
+  account: Account, workerId: string, target: Supervision["target"],
+): Promise<Record<string, unknown>> {
   const supervision = await optional(async () => {
-    const [first] = await account.query("agents_supervisions", { worker: workerId });
-    return first ? wireSupervision(account, first) : null;
+    const links = await account.query("agents_supervisions", { worker: workerId });
+    const own = links.find((link) => sameTarget(link.target, target));
+    return own ? wireSupervision(account, own) : null;
   });
-  return supervision ? { supervision } : { supervisionError: "Could not read the supervision link. Check agents_supervisions." };
+  return supervision ? { supervision } : { supervisionError: "Could not find the supervision link. Check agents_supervisions." };
+}
+
+function sameTarget(left: Supervision["target"], right: Supervision["target"]): boolean {
+  if ("session" in left) return "session" in right && left.session === right.session;
+  return "coordinatorOf" in right && left.coordinatorOf === right.coordinatorOf;
 }
 
 export const extensionTools = [
@@ -258,7 +267,8 @@ export const extensionTools = [
       }
       const host = await onlineHost(account, args.host);
       const chosen = args.harness ?? "pi";
-      return { harness: chosen, models: await account.query("agents_models", { host: host.id, harness: toHarness(chosen) }) };
+      return { harness: chosen, models: await stillOnline(host, () =>
+        account.query("agents_models", { host: host.id, harness: toHarness(chosen) })) };
     },
   }),
   define({

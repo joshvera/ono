@@ -1,4 +1,5 @@
 import { invalid } from "#src/errors";
+import { checkForm } from "#src/form";
 import { onlineHost } from "#src/hosts";
 import { agentId, describe, integer, object, oneOf, record, string } from "#src/schema";
 import type { Field } from "#src/schema";
@@ -47,6 +48,7 @@ export const elicitationTools = [
       if (mode === "url" && url === undefined) throw invalid("url", 'is required by mode="url"');
       if (mode === "form" && url !== undefined) throw invalid("url", 'cannot be used with mode="form"');
       if (url !== undefined && requestedSchema !== undefined) throw invalid("requestedSchema", "cannot be used with url");
+      if (requestedSchema !== undefined) checkForm(requestedSchema);
       const question = url === undefined
         ? { mode: "form" as const, ...(requestedSchema ? { requestedSchema } : {}) }
         : { mode: "url" as const, url: checkUrl(url) };
