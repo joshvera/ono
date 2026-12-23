@@ -75,7 +75,8 @@ impl Log {
         clock: &impl Clock,
         deadline: u64,
     ) -> io::Result<Option<Report>> {
-        if self.session(id)?.closing || self.session(id)?.ended {
+        let s = self.session(id)?;
+        if s.closing || s.ended || s.displaced.contains(&RecordId::Main) {
             return Ok(None);
         }
         let records = match tab.read(deadline) {

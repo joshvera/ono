@@ -144,10 +144,7 @@ fn reports_and_removals_precede_exit() {
                 assert!(report.updated_at > 0);
                 reports.push((record, report.status));
             }
-            Change::Removed {
-                record,
-                child_exited,
-            } => removed.push((record, child_exited)),
+            Change::Removed { record, why } => removed.push((record, why)),
             Change::ChildExited { exit_code: 7, .. } => break,
             other => panic!("{other:?}"),
         }
@@ -170,9 +167,45 @@ fn reports_and_removals_precede_exit() {
         ]
     );
     assert!(
-        removed.contains(&(Named("startup/hooks".into()), true)),
+        removed.contains(&(Named("startup/hooks".into()), crate::Removal::ChildExited)),
         "{removed:?}"
     );
+}
+
+/// Once the shell has had the foreground for a moment, Rex takes away what a killed
+/// program last reported, unless that was a status at rest.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn rex_removes_the_status_of_a_killed_program_that_was_at_work() {
+    let server = Server::start();
+    let driver = RexDriver::new(&server.socket);
+    let mut events = Stream::new(driver.events().unwrap());
+    for (state, removed) in [
+        ("working", true),
+        ("blocked:kind=permission", true),
+        ("idle", false),
+        ("done", false),
+        ("error", false),
+    ] {
+        let script = format!(
+            "set -m\n/bin/sh -c 'printf \"\\033]7501;state={state}\\007\"; sleep 0.3; kill -9 $$'\n\
+             sleep 1\nprintf '\\033]7501;state=done:id=last\\007'\nexec sleep 60"
+        );
+        let tab = driver.open("killed", &shell(&script)).unwrap();
+        let mut removals = vec![];
+        loop {
+            match events.until(&tab, |c| {
+                matches!(c, Change::Reported { .. } | Change::Removed { .. })
+            }) {
+                Change::Removed { record, why } => removals.push((record, why)),
+                Change::Reported { record, .. } if record != RecordId::Main => break,
+                _ => {}
+            }
+        }
+        let expected = removed.then_some((RecordId::Main, crate::Removal::ByRex));
+        assert_eq!(removals, Vec::from_iter(expected), "{state}");
+        driver.close(&tab).unwrap();
+    }
 }
 
 /// Agents that follow each other in one shell. Rex keeps the report of one that was
@@ -210,6 +243,13 @@ fn each_report_names_the_process_that_made_it() {
             reporter,
         } = change
         else {
+            assert!(matches!(
+                change,
+                Change::Removed {
+                    why: crate::Removal::Cleared,
+                    ..
+                }
+            ));
             seen.push(None);
             continue;
         };
@@ -222,6 +262,7 @@ fn each_report_names_the_process_that_made_it() {
         assert_eq!(now[&record], reporter);
         driver.enter(&tab).unwrap();
     }
+    // The one that cleared its status did that itself.
     use Status::{Done, Idle, Working};
     assert_eq!(seen, [Some(Working), Some(Idle), None, Some(Done)]);
     reporters.dedup();

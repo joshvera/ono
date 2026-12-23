@@ -16,10 +16,14 @@ and with Codex's shared daemon nothing in a hook says which tab it is about.
 |---|---|---|
 | Claude Code, Codex or Pi quits | gone | the shell |
 | `agy` quits with Ctrl+C twice | still `idle` | the shell |
-| Claude Code, Codex, `agy` or Pi is killed with `kill -9` | still `idle` | the shell |
+| Claude Code, Codex, `agy` or Pi is killed with `kill -9` at rest | still `idle` | the shell |
 | Claude Code is suspended with Ctrl+Z | still `idle` | the shell |
 
-If another agent starts in that shell, its first report replaces the one of a killed agent, with its own process as the owner. No `program_status_removed` comes before it. After a clean exit the
+That is so for a status at rest. When a program is killed that last reported `working` or `blocked`, Rex removes the record itself, with the reason `foreground` where a program's own removal has
+`clear`. It did that when the shell went on for half a second, and not when the next program reported within 50 ms. `idle`, `done` and `error` stayed
+(`rex_removes_the_status_of_a_killed_program_that_was_at_work` in `crates/ono-rex`).
+
+If another agent starts in that shell at once, its first report replaces the one of a killed agent, with its own process as the owner. No `program_status_removed` comes before it. After a clean exit the
 removal comes first (`each_report_names_the_process_that_made_it` in `crates/ono-rex`).
 
 A paste on that `idle` runs in the shell. With `onod`'s check for the foreground taken out, it did.

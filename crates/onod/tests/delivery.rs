@@ -46,7 +46,7 @@ fn gate_refuses_starting_working_approvals_named_blocks_and_unavailable_reads() 
     h.tab.records.remove(&RecordId::Named("startup".into()));
     h.tab.pending.push_back(Change::Removed {
         record: RecordId::Named("startup".into()),
-        child_exited: false,
+        why: Removal::Cleared,
     });
     h.flush();
     h.block_closes();
@@ -511,7 +511,7 @@ fn stale_read_with_missing_record_cannot_send_input() {
     assert!(h.tab.pastes.is_empty());
     h.tab.pending.push_back(Change::Removed {
         record: RecordId::Named("q".into()),
-        child_exited: false,
+        why: Removal::Cleared,
     });
     h.tick(1);
     assert!(h.s().gate_open());

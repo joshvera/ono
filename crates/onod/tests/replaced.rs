@@ -28,7 +28,7 @@ fn clear(h: &mut Host) {
     h.tab.records.clear();
     h.tab.pending.push_back(Change::Removed {
         record: RecordId::Main,
-        child_exited: false,
+        why: Removal::Cleared,
     });
     h.flush();
 }
@@ -87,7 +87,7 @@ fn a_read_of_the_next_agent_is_no_read_of_the_one_before() {
                 h.tab.pending.clear();
                 h.read();
                 assert_eq!(events(&h), before);
-                assert!(h.s().replaced() && h.s().closing());
+                assert!(h.s().out_of_sight() && h.s().closing());
                 assert!(!h.s().gate_open());
                 assert_ne!(h.send("a"), DeliveryResult::Delivered);
                 assert!(h.tab.pastes.is_empty());
@@ -107,7 +107,7 @@ fn an_agent_that_comes_back_reports_for_itself_again() {
     clear(&mut h);
     h.tab.reporter = AGENT;
     h.report(Status::Done);
-    assert!(!h.s().replaced());
+    assert!(!h.s().out_of_sight());
     let completed = events(&h)
         .iter()
         .filter(|e| {
@@ -164,4 +164,87 @@ fn a_marker_that_two_sessions_were_given_names_neither() {
     h.log.deliver(&same, &mut h.tab, &h.time).unwrap();
     assert_eq!(h.tab.pastes, [prompt.clone(), prompt.clone()]);
     assert_eq!(sent(&h), 2);
+}
+
+fn removed_by_rex(h: &mut Host) {
+    h.tab.records.clear();
+    h.tab.pending.push_back(Change::Removed {
+        record: RecordId::Main,
+        why: Removal::ByRex,
+    });
+    h.flush();
+}
+
+/// The next agent has quit too by the time of a later read, which finds nothing.
+#[test]
+fn an_empty_read_does_not_undo_that_an_agent_was_replaced() {
+    for first in [Status::Idle, Status::Working] {
+        for restart_again in [false, true] {
+            let mut h = by_hand(first.clone());
+            let before = events(&h);
+            h = h.reopen();
+            replace(&mut h, Status::Idle);
+            h.tab.pending.clear();
+            h.read();
+            clear(&mut h);
+            if restart_again {
+                h = h.reopen();
+            }
+            for _ in 0..3 {
+                h.seconds(5);
+                h.read();
+            }
+            assert!(h.s().out_of_sight());
+            assert_eq!(events(&h), before, "{first:?}");
+            assert_eq!(end(&mut h), (EndReason::Crashed, true));
+        }
+    }
+}
+
+/// Rex does that to `working` and `blocked` when the shell has the foreground again.
+#[test]
+fn a_status_that_rex_took_away_is_not_one_that_the_agent_took_back() {
+    let blocked = Status::Blocked { kind: "ask".into() };
+    for (status, stranded) in [(Status::Working, true), (blocked, false)] {
+        for gap in [false, true] {
+            let mut h = by_hand(status.clone());
+            let before = events(&h);
+            if gap {
+                // The removal comes while `onod` is down.
+                h = h.reopen();
+                h.tab.records.clear();
+                h.read();
+            } else {
+                removed_by_rex(&mut h);
+            }
+            assert_eq!(events(&h), before);
+            assert_eq!(end(&mut h), (EndReason::Crashed, stranded || gap));
+        }
+    }
+}
+
+#[test]
+fn a_suspended_agents_turn_goes_on_when_it_comes_back() {
+    let mut h = by_hand(Status::Working);
+    let turn = h.s().turn().unwrap().to_owned();
+    removed_by_rex(&mut h);
+    assert_eq!(h.s().turn(), Some(turn.as_str()));
+    assert_ne!(h.send("a"), DeliveryResult::Delivered);
+    assert!(h.tab.pastes.is_empty());
+    h.report(Status::Done);
+    assert!(!h.s().out_of_sight());
+    let ended = events(&h).into_iter().find_map(|e| match e {
+        Lifecycle::TurnEnded { turn, outcome, .. } => Some((turn, outcome)),
+        _ => None,
+    });
+    assert_eq!(ended, Some((turn, Outcome::Completed)));
+}
+
+#[test]
+fn an_agent_that_rested_and_left_no_status_has_quit() {
+    let mut h = by_hand(Status::Idle).reopen();
+    h.tab.records.clear();
+    h.read();
+    assert!(!h.s().out_of_sight());
+    assert_eq!(end(&mut h).0, EndReason::Normal);
 }

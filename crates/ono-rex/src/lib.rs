@@ -106,6 +106,18 @@ pub type Records = BTreeMap<RecordId, Report>;
 pub type Reporter = Option<u32>;
 pub type Reporters = BTreeMap<RecordId, Reporter>;
 
+/// Why a record is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removal {
+    /// The tab's own program has ended. The exit follows.
+    ChildExited,
+    /// The program that reports has taken it back.
+    Cleared,
+    /// Rex took it away itself. It does so with `working` and `blocked` when another
+    /// program has the foreground, for example the shell after a `kill -9`.
+    ByRex,
+}
+
 #[derive(Debug, Clone)]
 pub enum Change {
     Reported {
@@ -116,7 +128,7 @@ pub enum Change {
     },
     Removed {
         record: RecordId,
-        child_exited: bool,
+        why: Removal,
     },
     ChildExited {
         exit_code: i32,
@@ -185,7 +197,7 @@ pub struct TabSnapshot {
 /// apply only updated_at newer than the same record in that tab's snapshot
 /// (and any already applied report). A missing record has no time to compare.
 /// Re-read the tab for that case and for untimed removals instead of replaying
-/// them blindly. Keep child_exited removals paired with the ordered exit.
+/// them blindly. Keep ChildExited removals paired with the ordered exit.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     /// Sequence included in the session list read on the events connection.

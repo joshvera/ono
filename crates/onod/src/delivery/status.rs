@@ -66,6 +66,26 @@ pub(super) mod records {
             .collect())
     }
 }
+pub(super) mod record_ids {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(
+        ids: &BTreeSet<RecordId>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        s.collect_seq(ids.iter().map(|id| match id {
+            RecordId::Main => None,
+            RecordId::Named(name) => Some(name),
+        }))
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<BTreeSet<RecordId>, D::Error> {
+        let ids = Vec::<Option<String>>::deserialize(d)?.into_iter();
+        Ok(ids
+            .map(|id| id.map_or(RecordId::Main, RecordId::Named))
+            .collect())
+    }
+}
 impl Session {
     fn next_event_id(&self) -> io::Result<String> {
         let next = self
@@ -113,7 +133,6 @@ impl Session {
     }
     fn hide(&mut self) -> io::Result<()> {
         self.closing = true;
-        self.others.clear();
         self.gate = false;
         self.absence = None;
         self.closed = None;
@@ -163,7 +182,7 @@ impl Session {
         self.end(reason, true, None)
     }
     /// Claude Code, Codex and Pi take back their status when they quit. Without having
-    /// seen that, it counts as a crash, also if another program's status hides it.
+    /// seen that, it counts as a crash.
     pub(super) fn leave(&mut self) -> io::Result<()> {
         if self.ended {
             return Ok(());
@@ -189,6 +208,18 @@ impl Session {
         let others: BTreeSet<_> = others.cloned().collect();
         records.retain(|id, _| !others.contains(id));
         others
+    }
+    /// Whether a read says nothing of how this agent is. Rex keeps the last status of one
+    /// that rests, so that its absence means that the agent has quit. Of one that was at
+    /// work it means nothing: Rex may have taken that away.
+    fn loses_sight(&self, own: &Records, others: &BTreeSet<RecordId>) -> bool {
+        let at_work = |r: &Report| matches!(r.status, Status::Working | Status::Blocked { .. });
+        let unclear = || {
+            !others.is_empty()
+                || self.out_of_sight()
+                || self.by_hand().is_some() && self.records.values().any(at_work)
+        };
+        others.contains(&RecordId::Main) || own.is_empty() && unclear()
     }
     /// What the harness crate's status table needs to know about this session.
     fn status(&self) -> StatusState {
@@ -392,15 +423,27 @@ impl Session {
         }
         match &change {
             Change::Reported {
-                record, reporter, ..
+                record,
+                reporter,
+                report,
             } if self.is_anothers(*reporter) => {
-                self.others.insert(record.clone());
+                let known = self.records.get(record);
+                if known.is_none_or(|known| report.updated_at > known.updated_at) {
+                    self.displaced.insert(record.clone());
+                }
                 return Ok(());
             }
-            Change::Removed {
-                record,
-                child_exited: false,
-            } if self.others.remove(record) => return Ok(()),
+            Change::Removed { record, why }
+                if self.displaced.contains(record)
+                    || self.by_hand().is_some() && *why == Removal::ByRex =>
+            {
+                if self.records.contains_key(record) {
+                    self.displaced.insert(record.clone());
+                } else {
+                    self.displaced.remove(record);
+                }
+                return Ok(());
+            }
             _ => {}
         }
         // Of two reports with one time nothing tells which came first. The known
@@ -410,7 +453,7 @@ impl Session {
             if known.is_some_and(|known| report.updated_at <= known.updated_at) {
                 return Ok(());
             }
-            self.others.remove(record);
+            self.displaced.remove(record);
         }
         match change {
             Change::Hidden | Change::Returned => self.hide(),
@@ -516,9 +559,11 @@ impl Log {
             Change::Reported { reporter, .. } if s.is_anothers(*reporter) => {
                 self.change(id, change)
             }
-            Change::Removed { record, .. } if s.others.contains(record) => self.change(id, change),
+            Change::Removed { record, .. } if s.displaced.contains(record) => {
+                self.change(id, change)
+            }
             Change::Removed {
-                child_exited: false,
+                why: Removal::Cleared | Removal::ByRex,
                 ..
             } => self.change(id, Change::Hidden),
             Change::Reported { record, .. } if !s.records.contains_key(record) => {
@@ -563,7 +608,7 @@ impl Log {
                     reporters,
                     ..
                 }) => {
-                    s.others = s.take_out_others(&mut records, &reporters);
+                    let others = s.take_out_others(&mut records, &reporters);
                     for (id, r) in &mut records {
                         if let Some(old) = s.records.get(id)
                             && old.updated_at >= r.updated_at
@@ -576,11 +621,12 @@ impl Log {
                     }
                     s.absence = None;
                     s.closed = None;
-                    // It says nothing of this agent's own last status, so it is no
-                    // read of it.
-                    if s.others.contains(&RecordId::Main) || records.is_empty() && s.replaced() {
+                    if s.loses_sight(&records, &others) {
+                        s.displaced.extend(others);
+                        s.displaced.extend(s.records.keys().cloned());
                         return Ok(());
                     }
+                    s.displaced = others;
                     s.unavailable = false;
                     s.boot = boot.into();
                     s.reopen(records)

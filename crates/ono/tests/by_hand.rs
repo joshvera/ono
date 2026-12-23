@@ -199,12 +199,13 @@ fn a_scripted_agent_is_known_again_after_a_restart() {
     known_again_after_a_restart(None);
 }
 
-/// The shell starts the next agent the moment the first one is killed in a turn, so
-/// that its reports come while the first one's session is still open.
-fn the_next_agent_in_the_shell_is_another_session(restart: bool) {
+/// The first agent is killed in a turn. If the shell starts the next one at once, its
+/// reports replace the first one's while that session is still open. If it takes a
+/// moment, Rex removes the first one's `working` before that.
+fn the_next_agent_in_the_shell_is_another_session(pause: &str, restart: bool) {
     let mut rig = Rig::scripted();
     let pane = rig.shell();
-    let first = rig.start_in(&pane, "; start");
+    let first = rig.start_in(&pane, &format!("; {pause} start"));
     rig.until_ready(&first);
     rig.say(&first, "HOLD one");
     rig.wait(&first, "its turn", || {
@@ -229,7 +230,8 @@ fn the_next_agent_in_the_shell_is_another_session(restart: bool) {
     if restart {
         rig.start_daemon();
     }
-    assert_eq!(end(&rig, &first), (EndReason::Crashed, true));
+    let ended = end(&rig, &first);
+    assert_eq!(ended, (EndReason::Crashed, true), "{}", rig.explain(&first));
     let events = rig.events(&first);
     assert_eq!(events.len(), before + 1, "{events:#?}");
 
@@ -246,12 +248,22 @@ fn the_next_agent_in_the_shell_is_another_session(restart: bool) {
 #[test]
 #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
 fn the_next_agent_in_the_shell_is_another_session_at_once() {
-    the_next_agent_in_the_shell_is_another_session(false);
+    the_next_agent_in_the_shell_is_another_session("", false);
 }
 #[test]
 #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
 fn the_next_agent_in_the_shell_is_another_session_after_a_restart() {
-    the_next_agent_in_the_shell_is_another_session(true);
+    the_next_agent_in_the_shell_is_another_session("", true);
+}
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn the_next_agent_in_the_shell_is_another_session_after_a_pause() {
+    the_next_agent_in_the_shell_is_another_session("sleep 0.6;", false);
+}
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn the_next_agent_in_the_shell_is_another_session_after_a_pause_and_a_restart() {
+    the_next_agent_in_the_shell_is_another_session("sleep 0.6;", true);
 }
 
 /// Two tabs in one folder whose turns run in one daemon. Its hooks descend from the

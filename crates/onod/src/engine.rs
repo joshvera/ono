@@ -611,8 +611,8 @@ impl Engine {
         for id in live {
             let session = self.log.session(id)?;
             let gone = session.by_hand().is_some_and(|agent| !agent.is_running());
-            // While another program reports in its place, no read is about this one.
-            let read = !session.closing() || session.replaced();
+            // Rex may have nothing more to say about it.
+            let read = !session.closing() || session.out_of_sight();
             if gone && read && !session.ended() {
                 if !self.gone.contains_key(id) {
                     self.look_wait = RETRY_MS;
@@ -637,7 +637,7 @@ impl Engine {
         let ready = blocks.filter_map(|(block, id)| {
             let seq = self.left.get(id)?;
             let session = self.log.session(id).ok()?;
-            let read = !session.closing() || session.replaced();
+            let read = !session.closing() || session.out_of_sight();
             (read && link.processed(block) >= *seq).then(|| (block.clone(), id.clone()))
         });
         for (block, id) in ready.collect::<Vec<_>>() {

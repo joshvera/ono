@@ -364,7 +364,7 @@ fn buffered_reports_do_not_reopen_an_old_turn_and_untimed_removals_require_a_rea
             "s",
             Change::Removed {
                 record: RecordId::Main,
-                child_exited: false,
+                why: Removal::Cleared,
             },
         )
         .unwrap();

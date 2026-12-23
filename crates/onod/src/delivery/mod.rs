@@ -5,7 +5,9 @@ mod status;
 
 use crate::{log::Log, process::ProcessIdentity};
 use ono_harnesses::{Moment, event::*};
-use ono_rex::{Change, RecordId, Records, Report, Reporter, Reporters, Status, TabId, TabRead};
+use ono_rex::{
+    Change, RecordId, Records, Removal, Report, Reporter, Reporters, Status, TabId, TabRead,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -131,9 +133,11 @@ pub struct Session {
     events: VecDeque<Event>,
     #[serde(with = "status::records")]
     records: Records,
-    /// Those of Rex's records that another program in the shell has made its own.
-    #[serde(skip)]
-    others: BTreeSet<RecordId>,
+    /// Which of the records Rex no longer has, though the agent did not take them back.
+    /// Another program in the shell can have made them its own. They stay what is last
+    /// known of the agent, until it reports again.
+    #[serde(default, with = "status::record_ids")]
+    displaced: BTreeSet<RecordId>,
     turn: Option<Turn>,
     owed: BTreeMap<String, BTreeSet<String>>,
     ended: bool,
@@ -185,7 +189,7 @@ impl Session {
             next_id: 0,
             events: VecDeque::new(),
             records: Records::new(),
-            others: BTreeSet::new(),
+            displaced: BTreeSet::new(),
             turn: None,
             owed: BTreeMap::new(),
             ended: false,
@@ -236,9 +240,9 @@ impl Session {
         self.by_hand()
             .is_some_and(|agent| reporter != Some(agent.pid))
     }
-    /// Whether another program reports in this agent's place.
-    pub fn replaced(&self) -> bool {
-        !self.others.is_empty()
+    /// Whether Rex can no longer tell how this agent is.
+    pub fn out_of_sight(&self) -> bool {
+        !self.displaced.is_empty()
     }
     pub(crate) fn placed(mut self, place: Place) -> Self {
         self.place = Some(place);

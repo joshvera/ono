@@ -625,8 +625,12 @@ A hook belongs to the tab whose root process it descends from. Two kinds of hook
   session ends: `normal` if the agent took back its status, `crashed` if it left it, which is what a killed agent does. `agy` leaves it even when it quits at rest, so
   there that is `normal`. Rex does not tell the exit code of a program inside a shell.
 - **Only the agent's own reports count for its session.** Rex names the process behind each one. Another agent in the same shell replaces the record of one that was killed, with
-  no removal in between, so without that check its turns would be taken for the first one's. `onod` leaves such a report out, live or read, and so the removal of it. A read that finds only
-  another's says nothing about this agent, so the session stays closed to input. If the agent has gone by then, it ends as `crashed`, since nobody saw it take back its status. Then the other agent gets its own session.
+  no removal in between, so without that check its turns would be taken for the first one's. `onod` leaves such a report out, live or read, and so the removal of it. Then the other agent gets its own session.
+- **Only a `clear` says that the agent took its status back.** Rex itself removes a `working` or `blocked`, with the reason `foreground`, when another program has the foreground, such as the shell
+  after `kill -9` or Ctrl+Z. After that, or once another agent's report is in its place, the session keeps the agent's last status and its open turn, and takes no input. That lasts, over
+  restarts of `onod` too, until the agent reports again or has gone, and then it is `crashed`.
+  - A read that finds no status says that an agent last seen at rest has quit, since Rex keeps that status. Of one last seen at work it says nothing. So one that quits cleanly during a turn while `onod` is down
+    counts as `crashed`. And one that was at rest, began a turn while `onod` was down and was then killed counts as `normal`, after a `turn_ended { unknown }`.
 - **`onod` types only while the agent is in the foreground.** After Ctrl+Z or `kill -9` Rex still says `idle`, and the shell would run the prompt as a command.
   This check comes just before each paste and each Enter. As with every key, the agent can still leave in between.
 - **A tie to a conversation of Codex's daemon does not survive a restart of `onod`**, since the conversation can move to another tab meanwhile. The next delivery ties it again.

@@ -1,5 +1,5 @@
 use crate::{
-    Change, MuxEvent, TabId,
+    Change, MuxEvent, Removal, TabId,
     control::{Reply, Result, invalid},
     driver::{Connection, Known},
     wire::{self, field, tab},
@@ -132,7 +132,11 @@ fn terminal(id: TabId, name: &str, p: &Value) -> Result<Changes> {
         }
         "program_status_removed" => {
             let removed: Vec<String> = serde_json::from_value(p["ids"].clone())?;
-            let child_exited = field(p, "reason")? == "child_exited";
+            let why = match field(p, "reason")? {
+                "child_exited" => Removal::ChildExited,
+                "clear" => Removal::Cleared,
+                _ => Removal::ByRex,
+            };
             return Ok(removed
                 .into_iter()
                 .map(|key| {
@@ -140,7 +144,7 @@ fn terminal(id: TabId, name: &str, p: &Value) -> Result<Changes> {
                         id.clone(),
                         Change::Removed {
                             record: wire::record_id(&key),
-                            child_exited,
+                            why,
                         },
                     )
                 })

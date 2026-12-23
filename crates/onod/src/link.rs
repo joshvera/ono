@@ -7,8 +7,8 @@ use crate::delivery::{Clock, Tab};
 use crate::process::ProcessIdentity;
 use ono_harnesses::event::Harness;
 use ono_rex::{
-    Change, Exit, Launch, MuxDriver, MuxEvent, OpenError, Records, Reporters, RexDriver, TabId,
-    TabRead,
+    Change, Exit, Launch, MuxDriver, MuxEvent, OpenError, Records, Removal, Reporters, RexDriver,
+    TabId, TabRead,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -412,7 +412,7 @@ fn only_opening(change: &Change) -> bool {
         change,
         Change::Returned
             | Change::Removed {
-                child_exited: false,
+                why: Removal::Cleared | Removal::ByRex,
                 ..
             }
     )
@@ -701,7 +701,7 @@ mod tests {
         };
         let removed = Change::Removed {
             record: RecordId::Main,
-            child_exited: false,
+            why: Removal::Cleared,
         };
         for (seq, tab, change) in [
             (1, &tab, Change::Returned),
