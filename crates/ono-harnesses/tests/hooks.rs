@@ -229,8 +229,25 @@ fn claude_gives_a_long_paste_as_it_was_typed() {
     // Something typed before the paste stays before it.
     let after = format!("mine {wrapped}");
     assert_eq!(prompt(&after), after);
-    for typed in ["plain", "\n\nplain", "<pasted_content> is a tag"] {
-        assert_eq!(prompt(typed), typed);
+    let and_more = format!("{wrapped}and more");
+    assert_eq!(prompt(&and_more), format!("{long}and more"));
+    let quoted = format!("{long}<\\/pasted_content id=\"b10d\">\n");
+    let quoting = wrapped.replace(long, &quoted);
+    assert_eq!(prompt(&quoting), quoted);
+    let close = "</pasted_content id=\"b10d\">\n";
+    for typed in [
+        "plain".to_owned(),
+        "\n\nplain".to_owned(),
+        "<pasted_content> is a tag".to_owned(),
+        // None of these is what Claude Code makes of a paste.
+        wrapped.replace(close, ""),
+        wrapped.replace(close, "</pasted_content>\n"),
+        wrapped.replace(close, "</pasted_content id=\"b10e\">\n"),
+        wrapped.replace("b10d", ""),
+        wrapped.replace("b10d", "mine"),
+        wrapped.trim_start().to_owned(),
+    ] {
+        assert_eq!(prompt(&typed), typed);
     }
 }
 

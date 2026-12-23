@@ -79,6 +79,7 @@ impl Session {
         self.see(Observation::Live(Change::Reported {
             record,
             report: Report { status, updated_at },
+            reporter: None,
         }))
     }
 

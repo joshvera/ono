@@ -40,7 +40,7 @@ pub(crate) fn transition(
             state.tab = TabState::Open;
             after_gap(&mut state, before.get(&RecordId::Main), inputs)
         }
-        Observation::Live(Change::Reported { record, report }) => {
+        Observation::Live(Change::Reported { record, report, .. }) => {
             // A report queued before a read must not replay after it.
             let stale = before
                 .get(&record)

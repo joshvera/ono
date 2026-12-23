@@ -55,15 +55,19 @@ struct PermissionRequest {
     tool_input: Map<String, Value>,
 }
 
-/// A prompt without the tag that Claude Code puts before a paste of more than a few
-/// lines. Whatever follows the paste stays, with the closing tag.
+/// A prompt without the two tags that Claude Code puts around a paste of more than a
+/// few lines, if it begins with one. Anything else stays as it is.
 fn as_typed(prompt: String) -> String {
-    let tag = prompt.trim_start_matches('\n');
-    let tag = tag.strip_prefix("<pasted_content id=\"");
-    match tag.and_then(|tag| tag.split_once("\">\n")) {
-        Some((id, text)) if id.bytes().all(|b| b.is_ascii_hexdigit()) => text.to_owned(),
-        _ => prompt,
-    }
+    let unwrapped = || {
+        let tag = prompt.strip_prefix("\n\n<pasted_content id=\"")?;
+        let (id, rest) = tag.split_once("\">\n")?;
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let (text, after) = rest.split_once(&format!("</pasted_content id=\"{id}\">\n"))?;
+        Some(format!("{text}{after}"))
+    };
+    unwrapped().unwrap_or(prompt)
 }
 
 impl Claude {
