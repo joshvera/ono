@@ -12,6 +12,8 @@ Codex 0.180.0, `agy` 1.6.3, Pi 1.10.0.
 - **Pasted text can wait.** It was still there and arrived whole after a minute, and after a turn that the agent had started by itself.
 - **The prompt in a hook is not the text that was pasted.** Tabs, line endings, control characters and trailing spaces change. A marker on each side of the text survived every time.
 - **`!` in the composer is dangerous.** Except in Pi, a prompt pasted behind it runs as a shell command.
+- **Rex 1.1.0-preview.2 does not say that a person is typing.** It keeps the time of the last input for itself. But one look at the composer before the paste avoids the collision: 80 of 80
+  deliveries during a person's typing left both texts whole, against 0 of 80 as `onod` types today ([below](#a-person-who-is-typing)).
 
 ## The four causes
 
@@ -65,19 +67,27 @@ Ctrl+K × 64, Ctrl+U × 64 and Backspace as key events in one `input` call. Then
 
 The 3 failures were Codex with a paste of 450 lines that it does not fold. Twelve rounds do not get through it, the row never read as empty, and the next prompt did join the rest.
 
+Claude Code had its suggestions switched off in that run. With them on, and the check described next, 11 kinds of draft were emptied three times each in all four agents: 132 of 132 seen as empty and clean, in one round,
+but for 3 in Codex that needed two.
+
 - These keys only delete. Sent during a turn, with and without a draft, they left it running in all four (one try each).
 - **They have to be key events.** Claude Code ignores the same bytes sent as text, and with 1024 of each as bytes, Codex and `agy` often did not send the next prompt. `agy` needs about 1 second for 128 of each, and 6 to 7 seconds for 1024.
 - Backspace at the end leaves shell mode.
 
 ### Seeing that it is empty
 
-`format` gives the text around the cursor. The composer is empty if the row holds only the agent's own sign, and nothing follows the cursor:
+`format` with `"format": "vt"`, `extra_style` and `extra_cursor` gives the screen, its styles and the cursor in one answer. The composer is empty if the row with the cursor holds only the agent's own sign, or that sign and **dim** text with the cursor at its start:
 
-| Claude Code | Codex | `agy` | Pi |
-|---|---|---|---|
-| `❯` | `›`, then its placeholder "Ask Codex to do anything" | `>` | nothing, between two rules |
+| | Sign | Dim text in an empty composer |
+|---|---|---|
+| Claude Code | `❯`, between two rules | `Try "how do I log an error?"` at the start; a suggested next prompt after two turns. The first letter is under the cursor and not dim. |
+| Codex | `›` | `Ask Codex to do anything` |
+| `agy` | `>`, between two rules | none seen |
+| Pi | none, between two rules | none seen |
 
-It told every kind of draft from an empty composer but two: one of spaces only, which does no harm, and in Codex one whose cursor is on an empty first row. None of the 189 above was a false reading.
+- **Plain text is not enough.** Without the styles, Claude Code's suggestion looks like a draft, and a tab would never count as empty.
+- 280 readings, 70 for each agent, were all right: at the start, after one to three turns, with 11 kinds of draft, and after emptying. One draft had the very words of a suggestion.
+- An earlier check without styles took a draft of spaces for empty, which does no harm, and in Codex one whose cursor was on an empty first row. The second was not tried again.
 
 ## How long pasted text can wait
 
@@ -126,7 +136,66 @@ Unicode normalized (NFKC), all of them matched. But the next version of an agent
 - Pasted into a word, or behind other pastes, our text stayed in one piece.
 - Claude Code gave two stacked pastes in one `<pasted_content>` block, so the tags can be around several texts, or between one text and the next.
 
+## A person who is typing
+
+Can `onod` see that a person has just typed in a tab, and wait?
+
+### What Rex says
+
+Nothing that helps. All 117 methods of the API (84 of the server, 33 of blocks), the events and the documentation were searched, and a letter was sent to each agent in four ways (`client.key`, `block.event`, `write`, `rex send`), at `idle` and after `done`:
+
+| Looked at | After a letter |
+|---|---|
+| `session.view`, `describe_block`, `list_blocks`, `session.list`, `server.status` | no change |
+| `size`, `input_mode`, `modes`, `process`, `ports`, `pwd`, `title` | no change |
+| Events of the session and of the whole server | none |
+| `program_status` | Codex and `agy` turn `done` into `idle` at the first letter, and only then. A paste can do the same. Claude Code and Pi report nothing. |
+
+- **Clients** have `connected_at` and no time of their last input. **Focus** belongs to the session and says where typing would go, not that anyone types.
+- **The owner of a block** decides its size. `block_owner_changed` comes when it changes, not with each key.
+- **Lua** in a configuration file gets only the keys it binds, and only those of its own client.
+- The server's binary has functions named `recordInput` and `LastInput` for a terminal block. So it seems to keep that time, but no method or event gives it out.
+
+**What to ask Rex for**, in this order:
+
+1. A condition on `input`, such as `unless_input_within_ms: 3000`: if another client has typed into the block since, nothing is written and the call fails with `conflict`. Only the server can check and write in one step.
+2. `last_input_at` for each block, with the client and its `kind`, so that a person in Rex.app differs from `onod` or a script. In `session.describe_block` and as a method of the terminal.
+3. An event when input starts after a pause, at most once a second for each block, so that `onod` can tell `ono-worker` when the tab is free again.
+
+It has to count keys from Rex.app, which come over the data connection, and leave out `onod`'s own.
+
+### Looking at the composer before the paste
+
+`rex capture` prints the screen, also with styles (`--format vt`), but not where the cursor is. `format` with `extra_cursor`, as above, has both in one answer.
+
+A simulated person typed 22 or 23 letters, one about every 130 ms, and pressed Enter. A delivery started at 20 different moments of that, for each agent:
+
+| Delivery | Both prompts whole | What happened otherwise |
+|---|--:|---|
+| Paste, 200 ms, Enter, as today | **0 of 80** | `per[ono …]…[/ono …]son` was sent, then `0x asks for tea` |
+| Paste and Enter in one write | 1 of 80 | the same, with the word cut at our Enter |
+| Look, then paste and Enter in one write | **80 of 80** | it waited up to 5.8 s, until the person had sent theirs |
+
+In the failures our own text was always whole between its markers, so RC4's rule counts the delivery. **It repairs our side only.** The person's sentence is still cut in two and sent early.
+
+**An open menu is the other reason to look.** With `/model` open, all four still report `idle` or `done`. A paste and an Enter then went into the menu, once in each agent. No prompt arrived. Claude Code **saved another default model for new sessions**, `agy` set
+its model, Codex went on to the next menu, and Pi searched for our text. The look refused all four.
+
+| For it | Against it |
+|---|---|
+| Prevents cut sentences, mixed drafts, pastes into menus, and commands run behind `!` | Depends on what each agent draws. A new version can make every look fail, and then nothing is delivered to that agent. |
+| Needs nothing from Rex | A draft that a person leaves behind blocks the tab until it is sent or deleted |
+| Sees a draft of any age. The time of the last input would miss one from ten minutes ago, and menus. | Does not see a first letter between the look and the write, nor a person who is about to type |
+
+**Recommendation:** look before each paste, and send the paste and the first Enter in one write. Refuse when the row is not clearly empty, answer `Busy` with a state of its own, and show it in `ono-web` after a minute, so that a wrong look is noticed
+and not silent. Keep RC4's rule for what still slips through. Rex's condition on `input` would close the last gap, but does not replace the look. This is not in the model or the RFD's contract yet: it lets the screen hold back every delivery,
+and that is a decision to make first.
+
 ## Not covered
+
+- Rex.app itself. The letters came from the API and the command line, so what the app sends with a person's keys was not seen, such as claims to own a block.
+- Input methods and dead keys, whose letters are not in the composer yet.
+- The look in a narrow tab, with other themes, or with a status line of a person's own.
 
 - The keys in a permission question, in vim mode, and with key bindings of a person's own.
 - Whether pasted text outlasts a question that opens over it.
