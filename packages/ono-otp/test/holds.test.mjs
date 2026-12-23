@@ -12,6 +12,11 @@ test("an empty reconnect clears only the reporting host", () => {
   assert.deepEqual(replaceHostHolds(state, empty), [other]);
 });
 
+test("a snapshot cannot claim a session missing from the directory", () => {
+  const unknown = { state: "held", key: { session: "unknown", hold: "end" } };
+  assert.deepEqual(replaceHostHolds(state, { ...empty, holds: [unknown] }), [other]);
+});
+
 test("replaying a snapshot replaces stale keys without accumulating duplicates", () => {
   const held = { state: "held", key: { session: "s", hold: "new" } };
   const dirty = { state: "dirty", key: { session: "s", attempt: "b" } };

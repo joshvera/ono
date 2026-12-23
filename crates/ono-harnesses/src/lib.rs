@@ -74,7 +74,17 @@ pub enum Turn {
 pub struct StatusState {
     pub records: Records,
     pub turn: Turn,
+    /// Start in Closing with no read when recovering a session.
+    pub tab: TabState,
     pub gate_open: bool,
+}
+
+/// Only finding the tab on this connection establishes that it was read.
+/// A live hide can close the gate without losing that evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabState {
+    Open,
+    Closing { read_since_connect: bool },
 }
 
 /// Gate inputs are recomputed even if no program report changed.
@@ -96,6 +106,11 @@ pub struct TurnInputs {
 
 pub enum Observation {
     Live(Change),
+    /// Enter Closing with read_since_connect false before processing any
+    /// events from a new connection, including a possible BlockClosed.
+    ConnectionGap,
+    /// A fresh read found the tab after a gap or Undo. NotFound and timeout
+    /// leave it closing, even if a Returned event was observed.
     Reconnected(Records),
     GateChanged,
 }
@@ -128,6 +143,12 @@ pub trait HarnessAdapter {
     fn submitted_prompt<'a>(&self, hook: &'a Self::Hook) -> Option<&'a str>;
 
     /// Pure status table. onod supplies the previous state and numbers the output in order.
+    /// Hidden and Returned enter Closing, preserving read_since_connect
+    /// (true from Open). Closing forces gate_open false and never emits Ready,
+    /// even on GateChanged. Reconnected restores Open and emits Ready if the
+    /// gate permits it, even when every record is unchanged.
+    /// BlockClosed is stranded if a turn remains open or possibly open, or
+    /// if Closing has read_since_connect false, even with no recorded turn.
     /// Retire the previous ID on a newer working/blocked snapshot. Use the
     /// published working ID on TurnEnded, or fresh_id for an unseen opening.
     /// In Claude Code, idle ending an open turn always sets a hold and
