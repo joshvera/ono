@@ -130,11 +130,14 @@ test("projects refuse a taken name and instructions that hooks could not carry",
   refuses(account, command("projects_create", { name: "ONO" }), taken);
   account.project("Other");
   refuses(account, command("projects_update", { projectId, name: "other" }), taken);
-  const long = { code: "invalid_argument", field: "instructions", reason: "The name and instructions must fit in 9000 characters." };
-  refuses(account, command("projects_update", { projectId, instructions: "x".repeat(9_000) }), long);
+  const long = { code: "invalid_argument", field: "instructions", reason: "The name and instructions must fit in 8000 characters." };
+  refuses(account, command("projects_update", { projectId, instructions: "x".repeat(8_000) }), long);
   // Escaping doubles a newline, and onod sends JSON.
-  refuses(account, command("projects_update", { projectId, instructions: "\n".repeat(4_600) }), long);
+  refuses(account, command("projects_update", { projectId, instructions: "\n".repeat(4_100) }), long);
   refuses(account, command("projects_update", { projectId: "none" }), missing("project", "none"));
+  const room = 8_000 - JSON.stringify({ name: "Ono", instructions: "" }).length;
+  refuses(account, command("projects_update", { projectId, instructions: "x".repeat(room + 1) }), long);
+  account.run("projects_update", { projectId, instructions: "x".repeat(room) });
 });
 
 test("an archived project takes no sessions", () => {

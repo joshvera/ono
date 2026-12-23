@@ -711,7 +711,9 @@ restart, `ono-worker` sends the assignments of the host's sessions before any de
 - A change made during a turn is seen at the next prompt.
 - The project's name and instructions are marked as text from the user, not system rules, as in Axo.
 - Only the session's own conversation gets it, not a subagent running in the same tab.
-- `onod` passes the role on as text and decides nothing from it.
+- `onod` passes the role on as text and decides one thing from it: the orchestrator of a project also gets `ono`'s
+  contract. These few lines say how to run any project with `ono`, and stand between the project's name and its
+  instructions, which win where they differ.
 
 | Harness | At the start | With a prompt | Returned as |
 |---|---|---|---|
@@ -727,8 +729,8 @@ without it. A `PreInvocation` for `/compact` itself adds nothing, since its text
 the first `PreInvocation` counts as the start.
 
 In tests, all four passed the hook's text to the model, and it stayed in the conversation on later turns. The
-`CHECKPOINT` was measured too, but not yet this use of it. `projects_update`
-refuses instructions that would not fit in Claude Code's limit.
+`CHECKPOINT` was measured too, but not yet this use of it. A project's name and instructions may have
+8,000 characters as JSON. The rest of Claude Code's limit is for what `onod` puts around them, the contract included.
 
 ### Ending and reopening
 

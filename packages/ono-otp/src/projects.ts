@@ -5,8 +5,9 @@ import { isOrchestrator, promote, superviseByRole, unsupervise, vacate } from "#
 
 type Args<K extends keyof Commands> = Commands[K]["args"];
 
-// Claude Code takes at most 10,000 characters of hook context. The rest is for the framing.
-export const ASSIGNMENT_LIMIT = 9_000;
+// Claude Code takes at most 10,000 characters of hook context. The rest is for the framing
+// and the orchestrator's contract, which onod adds.
+export const ASSIGNMENT_LIMIT = 8_000;
 
 const nameKey = (name: string) => name.normalize("NFC").toLowerCase();
 

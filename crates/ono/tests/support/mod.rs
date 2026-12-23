@@ -584,8 +584,8 @@ impl Rig {
         let instructions = format!("Instructions {revision} of {id}.");
         let assignment = Assignment {
             role,
-            project_id: None,
-            project_name: None,
+            project_id: Some("p1".into()),
+            project_name: Some("Ono".into()),
             instructions: instructions.clone(),
             revision,
         };
