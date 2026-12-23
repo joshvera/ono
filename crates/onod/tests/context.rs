@@ -4,7 +4,7 @@ mod common;
 use common::*;
 use ono_harnesses::{Moment, event::*};
 use ono_rex::*;
-use onod::delivery::{Conversation, Injection};
+use onod::delivery::{Conversation, Injection, Slot};
 
 /// An agent at rest, and the conversation in its tab.
 struct Chat {
@@ -235,6 +235,20 @@ fn an_untied_session_has_to_be_told_again() {
     let mut chat = Chat::told(Harness::Codex);
     chat.h.log.untie("s").unwrap();
     assert!(chat.prompt());
+}
+
+/// Esc while its hook runs: the agent took the prompt, but no turn began that could
+/// tell of the interruption.
+#[test]
+fn a_full_prompt_that_is_cleared_before_its_turn_proves_nothing() {
+    let mut chat = Chat::new(Harness::Claude);
+    assert!(chat.paste());
+    assert_eq!(chat.take(Moment::Prompt), None, "the text has it");
+    assert!(matches!(chat.h.s().slot(), Slot::Submitted { .. }));
+    let attempt = format!("a{}", chat.attempts);
+    chat.h.log.clear(clear(&attempt)).unwrap();
+    assert!(chat.prompt(), "the conversation may lack it");
+    assert!(!chat.prompt());
 }
 
 /// If the start hook of a compaction never reaches onod, nothing else tells of it.

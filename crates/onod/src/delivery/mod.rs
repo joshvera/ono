@@ -647,6 +647,10 @@ impl Log {
         };
         self.update(id, |s| {
             if matches!(&s.slot,Slot::Submitted{key,..}|Slot::Dirty(key) if Some(&key.attempt)==a) {
+                // Its turn was never seen to start, so Esc may have taken the prompt back.
+                if matches!(s.slot, Slot::Submitted { .. }) {
+                    s.forget_injected();
+                }
                 s.slot = Slot::Free;
                 s.expecting = None;
                 s.pasted = None;

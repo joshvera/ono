@@ -164,6 +164,7 @@ impl Log {
                 due: u64::MAX,
             };
             s.pasted = s.assignment.clone();
+            s.full = false;
             s.refresh()
         })?;
         let read = self.checked_read(id, tab, clock, clock.awake_ms().saturating_add(READ_MS))?;

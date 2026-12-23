@@ -715,7 +715,7 @@ restart, `ono-worker` sends the assignments of the host's sessions before any de
   person typed the prompt and it gets the newest assignment.
 - `last_injected_revision` is set after the hook has its answer. A crash in between adds the text
   twice, which is harmless. It is not set if `onod` had a reason to forget it in the meantime. `onod` forgets it when a turn ends `interrupted` or `unknown`, because Esc kills a
-  running hook and its text with it.
+  running hook and its text with it. It also does when a person clears a prompt that was taken but whose turn was never seen to start.
 - **Offline, nothing is added.** A turn a person starts while `onod` is down, including one right after
   a resume, runs with whatever the conversation still holds. The next prompt with `onod` up catches up.
 - A session that leaves its project is told so. One that never had a project gets nothing.
