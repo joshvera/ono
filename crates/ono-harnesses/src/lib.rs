@@ -5,6 +5,7 @@ mod codex;
 mod context;
 pub mod event;
 mod hook;
+pub mod install;
 mod launch;
 mod pi;
 mod status;
