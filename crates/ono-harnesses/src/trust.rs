@@ -43,26 +43,28 @@ impl TrustedWorkspace {
             .filter_map(|root| fs::canonicalize(root).ok())
             .collect();
         let inside = |path: &Path| roots.iter().any(|root| path.starts_with(root));
-        let is_git_of_a_root = |git: &Path| {
-            // Any file in a root can come from a branch, except below a `.git`, which Git
-            // never tracks. So nothing else there can pass for a repository.
-            let mut below = roots.iter().filter_map(|root| git.strip_prefix(root).ok());
-            // And a repository can keep its Git directory elsewhere, behind a link.
-            let mut linked = roots.iter().map(|root| fs::canonicalize(root.join(".git")));
-            below.any(|path| path.iter().any(|part| part == ".git"))
-                || linked.any(|known| known.is_ok_and(|known| known == git))
-        };
         let top = top_of(&folder);
         let link = top.and_then(Link::of);
-        let trusted = inside(&folder)
-            || link
-                .as_ref()
-                .is_some_and(|link| link.registered && is_git_of_a_root(&link.common));
-        if !trusted {
+        let common = link.as_ref().map(|link| link.common.as_path());
+        // Any file in a root can come from a branch, except below a `.git`, which Git
+        // never tracks. So nothing else there can pass for a repository.
+        let mut below = roots
+            .iter()
+            .filter_map(|root| common?.strip_prefix(root).ok());
+        let in_a_root = below.any(|path| path.iter().any(|part| part == ".git"));
+        // And a repository can keep its Git directory elsewhere, behind a link.
+        let owners = roots.iter().filter(|root| {
+            let git = fs::canonicalize(root.join(".git"));
+            git.is_ok_and(|git| Some(git.as_path()) == common)
+        });
+        let owners: Vec<&Path> = owners.map(PathBuf::as_path).collect();
+        let registered = link.as_ref().is_some_and(|link| link.registered);
+        if !(inside(&folder) || registered && (in_a_root || !owners.is_empty())) {
             return Ok(None);
         }
-        let main = link.as_ref().and_then(|link| link.common.parent());
-        let above = top.into_iter().chain(main).map(Path::to_owned).collect();
+        let main = common.and_then(Path::parent);
+        let above = top.into_iter().chain(main).chain(owners);
+        let above = above.map(Path::to_owned).collect();
         Ok(Some(Self { folder, above }))
     }
 

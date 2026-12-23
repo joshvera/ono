@@ -468,6 +468,25 @@ fn an_answer_that_codex_has_for_the_repository_is_not_overruled() {
 }
 
 #[test]
+fn an_answer_for_a_repository_that_keeps_its_git_directory_elsewhere_counts_too() {
+    let fixture = Fixture::new();
+    let git = fixture.root.join("stores/trusted.git");
+    fs::create_dir(git.parent().unwrap()).unwrap();
+    fs::rename(fixture.trusted.join(".git"), &git).unwrap();
+    symlink(&git, fixture.trusted.join(".git")).unwrap();
+    let sibling = fixture.worktree(&fixture.trusted, "github/sibling");
+    let before = format!(
+        "[projects.\"{}\"]\ntrust_level = \"untrusted\"\n",
+        fixture.trusted.display()
+    );
+    let path = fixture.write("config.toml", &before);
+    let workspace = fixture.find(&sibling).unwrap();
+    let changed = workspace.accept(Harness::Codex, &fixture.config, &fixture.home);
+    assert_eq!(changed.unwrap(), None);
+    assert_eq!(text(&path), before);
+}
+
+#[test]
 fn a_name_that_would_need_escapes_is_left_to_the_harness() {
     let fixture = Fixture::new();
     let folder = fixture.folder("github/trusted/two\nlines");
