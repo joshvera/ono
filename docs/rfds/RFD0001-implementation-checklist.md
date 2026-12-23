@@ -282,12 +282,18 @@ it runs long, ship Claude Code and Codex and let the other two follow.
     has caught up. A tab that comes back meanwhile is open again.
   - [ ] Retry a taken attempt while its tab is closing. The answer is `Delivered`.
   - [ ] Reboot the machine once, by hand, with a turn open.
-  - [ ] Lose the answer to an open ("An open without an answer"), once for a new tab and once for a split. Each case ends with one agent running, or none and `failed`:
+  - [ ] Lose the answer to an open ("An open without an answer"): for the first tab of a new group, for another tab, and for a split. Each case ends with one agent running, or none and `failed`:
     - [ ] Rex carries it out before `onod` asks again, and only after `onod` has said `failed`.
-    - [ ] Rename the tab, also to the placeholder's name. Give another tab its label. Move it to another session, and detach it. `ok` each time.
+    - [ ] Rename the tab, also to the placeholder's name. Give another tab its label. Move it to another session, also while `onod` is listing, and detach it. `ok` each time.
     - [ ] Close it with Undo. No answer until Undo brings it back (`ok`) or Rex lets go of it (`failed`).
     - [ ] Kill the placeholder before it writes its file, and rename it while it runs. It is never followed.
-    - [ ] Stop `onod` for five minutes, and restart Rex with the tab restored. `onod` does not say `failed`, and `ono settle` ends it.
+    - [ ] Move it, then close it with Undo. `block_closed` came, but nothing is settled until it is back or freed.
+    - [ ] Stop `onod` after the placeholder has opened and before the outcome is stored, then start it. Restart it while the tab is hidden, too.
+    - [ ] Stop `onod` for five minutes with the tab gone. `onod` does not say `failed`, and `ono settle --no-tab` does.
+    - [ ] Restart Rex so that the tab is restored. The open stays unanswered while the tab is there, `ono settle --no-tab` lists it, and it is settled only after the
+      tab has been closed for good. Do the same with the tab detached, and hidden for Undo.
+  - [ ] Move an agent's tab to another session. Rex sends `block_closed` for the old place, but the session must not end. "A closed tab can come back" and
+    `ono-rex` do not cover this yet.
   - [ ] Refuse an open, and break the connection before it is sent. `failed` at once, and a retry opens a tab.
 
 ## Phase 3: the worker

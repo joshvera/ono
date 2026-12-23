@@ -18,6 +18,7 @@ const SAME_METHOD: Bool;
 const LABEL_IS_NO_PROOF: Bool;
 const NAME_IS_NO_PROOF: Bool;
 const MISSING_IS_NO_PROOF: Bool;
+const MOVED_IS_NOT_GONE: Bool;
 const PROGRAM_IS_CHECKED: Bool;
 const FILE_MUST_NAME_THE_ANSWER: Bool;
 const OLD_KEY_PROVES_NOTHING: Bool;
@@ -25,6 +26,8 @@ const NEW_REX_PROVES_NOTHING: Bool;
 // The assumptions.
 const KEY_OUTLASTS_TRUST: Bool;
 const REQUEST_DIES_IN_TIME: Bool;
+const FAILED_LAUNCH_IS_UNDONE: Bool;
+const PERSON_IS_RIGHT: Bool;
 
 type Holder = 1..=PLACEHOLDERS;
 
@@ -59,6 +62,8 @@ struct World {
     req: Req,
     tab: Place,
     label: Label,
+    // It was moved to another session. Rex sent `block_closed` and then `block_created` for it.
+    moved: Bool,
     key: Block,
     // Placeholders opened so far, and those still there.
     opened: 0..=PLACEHOLDERS,
@@ -78,7 +83,6 @@ struct World {
     report: Report,
     // History.
     was_hidden: Bool,
-    came_late: Bool,
 }
 
 impl World {
@@ -88,6 +92,7 @@ impl World {
                 req: Unsent,
                 tab: Unborn,
                 label: Mark,
+                moved: false,
                 key: Nothing,
                 opened: 0,
                 holders: {},
@@ -101,7 +106,6 @@ impl World {
                 trusted: false,
                 report: Pending,
                 was_hidden: false,
-                came_late: false,
             }
         }
     }
@@ -131,7 +135,6 @@ impl World {
             tab: if first { Shown } else { self.tab },
             key: if first { Tab } else { self.key },
             report: if self.line { Follows(Tab) } else { self.report },
-            came_late: !self.line,
         }
     }
 
@@ -141,6 +144,18 @@ impl World {
         Self {
             ..self,
             req: Over,
+            report: if self.line { Failed } else { self.report },
+        }
+    }
+
+    // Rex starts the agent and then fails the request. It says that it closes what it started. The key is still unused.
+    action launch_fails_late(self) -> World {
+        require self.req == Sent && self.key == Nothing;
+        require REQUEST_DIES_IN_TIME ==> !self.old;
+        Self {
+            ..self,
+            req: Over,
+            tab: if FAILED_LAUNCH_IS_UNDONE { Gone } else { Shown },
             report: if self.line { Failed } else { self.report },
         }
     }
@@ -182,7 +197,7 @@ impl World {
         }
     }
 
-    // Rex starts the placeholder and then fails the request, so the key is still unused. It does not go on doing so:
+    // The same with the placeholder, which may even stay. It does not go on doing so:
     // one placeholder is always left for a later try.
     action spend_fails_late(self) -> World {
         require self.settles()
@@ -261,14 +276,23 @@ impl World {
         }
     }
 
-    // Rex sent `block_closed`, or the block was missing for the whole wait. Whichever of the two it was, no tab is left.
+    // Rex sent `block_closed` and no `block_created` since, or the block was missing for the whole wait. Whichever of the two it
+    // was, no tab is left.
     action fail_because_it_is_gone(self) -> World {
-        require self.settles() && self.trusted;
-        require if MISSING_IS_NO_PROOF {
-            self.answer_is_gone()
-        } else {
-            self.answer != Nothing && !self.answer_is_listed()
-        };
+        require self.settles() && self.trusted && self.answer != Nothing;
+        require self.answer_is_gone()
+        || !MISSING_IS_NO_PROOF && !self.answer_is_listed()
+        || !MOVED_IS_NOT_GONE && self.answer == Tab && self.moved;
+        Self {
+            ..self,
+            report: Failed,
+        }
+    }
+
+    // The key can no longer prove anything, and a person says that there is no tab.
+    action person_settles(self) -> World {
+        require self.settles() && !self.may_trust();
+        require PERSON_IS_RIGHT ==> !self.there();
         Self {
             ..self,
             report: Failed,
@@ -312,6 +336,14 @@ impl World {
         Self {
             ..self,
             label,
+        }
+    }
+
+    action person_moves(self) -> World {
+        require self.tab == Shown && !self.moved;
+        Self {
+            ..self,
+            moved: true,
         }
     }
 
@@ -398,6 +430,7 @@ impl World {
             self.send(),
             self.rex_carries_it_out(),
             self.rex_refuses(),
+            self.launch_fails_late(),
             self.connection_breaks(),
             any heard: Bool {
                 self.spend(heard)
@@ -418,6 +451,7 @@ impl World {
             any label: Label {
                 self.person_renames(label)
             },
+            self.person_moves(),
             self.person_closes(),
             self.person_undoes(),
             self.undo_runs_out(),
@@ -433,6 +467,7 @@ impl World {
             self.rex_restarts(false),
             self.time_passes(),
             self.rex_forgets_the_key(),
+            self.person_settles(),
         }
     }
 
@@ -467,10 +502,26 @@ impl World {
     }
 
     // Witnesses.
-    fn no_late_request_is_stopped(self) -> Bool {
+    fn no_late_request_is_stopped(self, after: World) -> Bool {
         !(
-            self.report == Failed && self.came_late && self.tab == Unborn && self.req == Over
-            && self.key != Nothing
+            self.report == Failed
+            && self.req == Sent
+            && self.answer_proved_itself()
+            && after.key == self.answer
+            && after.req == Over
+            && after.tab == Unborn
+        )
+    }
+
+    // An answer stays trusted, even if the time runs out before it is used.
+    fn no_answer_is_used_later(self, after: World) -> Bool {
+        !(
+            self.settles()
+            && self.trusted
+            && self.old
+            && self.same_rex
+            && self.answer_proved_itself()
+            && after.report == Failed
         )
     }
 
@@ -479,7 +530,7 @@ impl World {
     }
 
     fn no_finished_agent_is_reported_failed(self) -> Bool {
-        !(self.report == Failed && self.tab == Gone)
+        !(self.report == Failed && self.tab == Gone && self.answer == Tab)
     }
 
     fn no_open_is_left_to_a_person(self) -> Bool {
@@ -496,12 +547,15 @@ model open_without_answer {
     const LABEL_IS_NO_PROOF = true;
     const NAME_IS_NO_PROOF = true;
     const MISSING_IS_NO_PROOF = true;
+    const MOVED_IS_NOT_GONE = true;
     const PROGRAM_IS_CHECKED = true;
     const FILE_MUST_NAME_THE_ANSWER = true;
     const OLD_KEY_PROVES_NOTHING = true;
     const NEW_REX_PROVES_NOTHING = true;
     const KEY_OUTLASTS_TRUST = true;
     const REQUEST_DIES_IN_TIME = true;
+    const FAILED_LAUNCH_IS_UNDONE = true;
+    const PERSON_IS_RIGHT = true;
     init = World::init;
     next = World::next;
     invariants = [
@@ -579,6 +633,13 @@ model missing_counts_as_gone {
     expect = invariant(World::failed_means_no_tab);
 }
 
+model moved_counts_as_gone {
+    ..open_without_answer;
+    const MOVED_IS_NOT_GONE = false;
+    invariants = [World::failed_means_no_tab];
+    expect = invariant(World::failed_means_no_tab);
+}
+
 model placeholder_is_followed {
     ..open_without_answer;
     const PROGRAM_IS_CHECKED = false;
@@ -621,10 +682,32 @@ model rex_carries_out_an_old_request {
     expect = invariant(World::failed_means_no_tab);
 }
 
+model a_failed_launch_leaves_the_agent {
+    ..open_without_answer;
+    const FAILED_LAUNCH_IS_UNDONE = false;
+    invariants = [World::failed_means_no_tab];
+    expect = invariant(World::failed_means_no_tab);
+}
+
+model a_person_overlooks_the_tab {
+    ..open_without_answer;
+    const PERSON_IS_RIGHT = false;
+    invariants = [World::failed_means_no_tab];
+    expect = invariant(World::failed_means_no_tab);
+}
+
 model a_late_request_opens_nothing {
     ..open_without_answer;
-    invariants = [World::no_late_request_is_stopped];
-    expect = invariant(World::no_late_request_is_stopped);
+    invariants = [];
+    step_properties = [World::no_late_request_is_stopped];
+    expect = step_property(World::no_late_request_is_stopped);
+}
+
+model a_trusted_answer_is_used_later {
+    ..open_without_answer;
+    invariants = [];
+    step_properties = [World::no_answer_is_used_later];
+    expect = step_property(World::no_answer_is_used_later);
 }
 
 model a_hidden_tab_is_followed_later {

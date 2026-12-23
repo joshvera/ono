@@ -29,9 +29,16 @@ tell whether that block is there, hidden or gone, and it stops working when Rex 
 | Rex restarted, with `--restore=false` | a new block. The old tab is gone |
 | Rex restarted, with `--restore=true` | a new block, **although the old tab is back** |
 
+Two calls of `session.create` with the same label make two sessions. With the same key they make one.
+
 `server.status` has an `instance_id`, which changed with each restart.
 
 A tab closed with Undo was freed after 60 seconds, with `block_closed`. One closed for good had it at once.
+
+## A moved tab looks closed
+
+`session.transfer_window` sent `block_closed` in the old session and then `block_created` in the new one, with the same block id. A client attached to all sessions saw both, in
+that order. Closing the moved tab with Undo then sent no `block_closed`, and it was in no list. So a tab can be hidden although a `block_closed` for it has come.
 
 ## How long a key is known
 
