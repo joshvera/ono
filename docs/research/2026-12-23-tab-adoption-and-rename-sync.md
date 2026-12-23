@@ -14,7 +14,24 @@ answer to `onod`'s own request does tell: the event with that revision is `onod`
 | Block label, `shell` by default | `session.set_block_label` | only `session_view_changed` |
 | Terminal title | the program, with OSC 0 or 2 | `block_event` with `title_changed` and the process |
 
-`ono-rex` sets and reads block labels today, and ignores `window_label_changed`.
+They do not affect each other. A tab opened with `window_label`, a block label and an OSC 0 title kept all three apart, and setting either label later left the other alone.
+
+## Why ono's tabs are called `Window …`
+
+`ono-rex` opens a tab with `session.new_window { session_id, layout, idempotency_key }` (`driver.rs`). The same request gave `Window 7347bf50`, with `shell` as the label of its block. With a label for the block it was `Window 44057916` all the same.
+Only `window_label` names the tab. `onod` could not send one, since the host commands `agents_create` and `agents_wake` have no name in them (`worker/wire.rs`). `ono-rex` sets a block label for its placeholders and nothing else, and ignores
+`window_label_changed`.
+
+What `session.new_window` does with `window_label`, the same with API revisions 31 and 64:
+
+| | |
+|---|---|
+| `🧭 vrai-orchestrator` | is the label |
+| Empty, or only blanks | the default |
+| `null`, a control character, or 129 code points | `bad_request`, and **no tab is opened**. The same `idempotency_key` works afterwards with a good label |
+| A second request with the same `idempotency_key` and another label | is answered with the first tab, **which keeps its first label** |
+| The same after somebody has renamed the tab | the tab keeps their label |
+| `window_label` in `session.new_split` | is ignored without an error. The window keeps its label |
 
 ## The window label
 
