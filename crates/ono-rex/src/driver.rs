@@ -1,5 +1,6 @@
 use crate::{
-    Launch, MuxDriver, MuxEvent, OpenError, Snapshot, TabId, TabRead, TabSnapshot,
+    Launch, MuxDriver, MuxEvent, OpenError, OpenedAs, Settled, Snapshot, TabId, TabRead,
+    TabSnapshot,
     control::{Control, Result, invalid},
     wire::{self, Locations, Session, field, ids, tab},
 };
@@ -39,6 +40,9 @@ fn lock<T>(m: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
     m.lock()
         .map_err(|_| io::Error::other("Rex connection lock poisoned"))
 }
+
+/// The label of the tab, and of the session, on which `settle` spends a key.
+const PLACEHOLDER: &str = "ono placeholder";
 
 impl From<io::Error> for OpenError<io::Error> {
     /// For whatever comes before the request that opens the tab.
@@ -165,7 +169,7 @@ impl Connection {
         for session in sessions {
             let id = session.session_id;
             let (_, locations) = self.view(&id)?;
-            for (target, location) in locations {
+            for target in locations.into_keys() {
                 let (_, block) = ids(&target)?;
                 let process = self.control.call(
                     "com.superlogical.terminal.process",
@@ -180,7 +184,6 @@ impl Connection {
                             group: session.label.clone(),
                             root_pid,
                             exit,
-                            mark: location.label,
                             seq,
                             records,
                         },
@@ -192,7 +195,7 @@ impl Connection {
     }
 
     /// Finds or creates the session. An empty one is no tab yet.
-    fn group(&mut self, group: &str) -> Result<(String, bool)> {
+    fn group(&mut self, group: &str) -> Result<String> {
         let (_, sessions) = self.sessions()?;
         let mut matches = sessions
             .into_iter()
@@ -201,12 +204,70 @@ impl Connection {
             if matches.next().is_some() {
                 return Err(invalid("ambiguous Rex group"));
             }
-            return Ok((session.session_id, false));
+            return Ok(session.session_id);
         }
         let reply = self
             .control
             .call("session.create", json!({"label":group}))?;
-        Ok((field(&reply.payload, "session_id")?.into(), true))
+        Ok(field(&reply.payload, "session_id")?.into())
+    }
+
+    /// Every tab there is, with its label.
+    fn labels(&mut self) -> Result<Vec<(TabId, String)>> {
+        let (_, sessions) = self.sessions()?;
+        let mut labels = vec![];
+        for session in sessions {
+            match self.view(&session.session_id) {
+                Ok((_, tabs)) => labels.extend(tabs.into_iter().map(|(id, at)| (id, at.label))),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(labels)
+    }
+
+    /// The mark is also the open's idempotency key. Using it again gives back the
+    /// tab that it opened, even if that is only just being opened. If there was
+    /// none, the key is spent on a placeholder, and the open can only get that
+    /// placeholder as its answer if Rex should still come to it.
+    ///
+    /// Rex does not say how long it knows a key. It was still known after 330
+    /// seconds.
+    fn spend(&mut self, mark: &str, opened_as: OpenedAs) -> Result<Settled> {
+        // It closes by itself.
+        let layout = wire::layout(&Launch {
+            program: "/bin/sleep".into(),
+            args: vec!["5".into()],
+            cwd: "/".into(),
+            env: BTreeMap::new(),
+            mark: PLACEHOLDER.into(),
+        })?;
+        let session = self.group(PLACEHOLDER)?;
+        self.view(&session)?;
+        let mut window = json!({"session_id":session,"layout":layout,"focus":false});
+        let reply = match opened_as {
+            OpenedAs::Tab => {
+                window["idempotency_key"] = json!(mark);
+                self.control.call("session.new_window", window)?
+            }
+            OpenedAs::Split => {
+                let beside = self.control.call("session.new_window", window)?;
+                let split = json!({"session_id":session,"anchor_id":beside.payload["block_ids"][0],
+                    "direction":"horizontal","side":"after","layout":layout,"focus":false,
+                    "idempotency_key":mark});
+                self.control.call("session.new_split", split)?
+            }
+        };
+        let block = reply.payload["block_ids"][0]
+            .as_str()
+            .ok_or_else(|| invalid("missing launched block"))?;
+        // If it is not there, it was the placeholder of an earlier attempt, or a
+        // person has closed the tab.
+        let opened = self
+            .labels()?
+            .into_iter()
+            .find(|(tab, label)| label != PLACEHOLDER && ids(tab).is_ok_and(|(_, b)| b == block));
+        Ok(opened.map_or(Settled::Never, |(tab, _)| Settled::Opened(tab)))
     }
 
     /// Sends the one request that opens a tab.
@@ -279,20 +340,14 @@ impl MuxDriver for RexDriver {
         self.connected(|c| {
             // Under load Rex sends nothing of a tab's first moments if the session
             // was created together with it.
-            let (id, created) = c.group(group)?;
-            let opened = c.view(&id).map_err(OpenError::from).and_then(|_| {
-                let args = json!({"session_id":id,"layout":layout});
-                c.launch(&id, "session.new_window", args, |reply| {
-                    reply["window_id"].as_str().map(str::to_owned)
-                })
-            });
-            if created && matches!(opened, Err(OpenError::Refused(_))) {
-                // Nobody asked for an empty session. It does no harm if it stays.
-                if c.view(&id).is_ok_and(|(_, tabs)| tabs.is_empty()) {
-                    let _ = c.control.call("session.destroy", json!({"session_id":id}));
-                }
-            }
-            Ok(opened)
+            // If Rex refuses the window, a new session stays. Another client may
+            // already use it, and the next open in this group does.
+            let id = c.group(group)?;
+            c.view(&id)?;
+            let args = json!({"session_id":id,"layout":layout,"idempotency_key":launch.mark});
+            Ok(c.launch(&id, "session.new_window", args, |reply| {
+                reply["window_id"].as_str().map(str::to_owned)
+            }))
         })?
     }
 
@@ -302,9 +357,22 @@ impl MuxDriver for RexDriver {
         self.connected(|c| {
             let window = c.known.get(beside).cloned().flatten();
             let args = json!({"session_id":session,"anchor_id":block,
-                "direction":"horizontal","side":"after","layout":layout,"focus":true});
+                "direction":"horizontal","side":"after","layout":layout,"focus":true,
+                "idempotency_key":launch.mark});
             Ok(c.launch(session, "session.new_split", args, |_| window))
         })?
+    }
+
+    fn settle(&self, mark: &str, opened_as: OpenedAs) -> Result<Settled> {
+        self.connected(|c| {
+            let labels = c.labels()?;
+            let mut marked = labels.into_iter().filter(|(_, label)| label == mark);
+            match (marked.next(), marked.next()) {
+                (Some((tab, _)), None) => Ok(Settled::Opened(tab)),
+                (Some(_), Some(_)) => Ok(Settled::Ambiguous),
+                (None, _) => c.spend(mark, opened_as),
+            }
+        })
     }
 
     fn close(&self, t: &TabId) -> Result<()> {

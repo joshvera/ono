@@ -5,6 +5,7 @@
 //! ended, which can be after onod has already forgotten it.
 use crate::log::{Log, replace};
 use ono_harnesses::event::{Harness, HostResult};
+use ono_rex::OpenedAs;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -20,6 +21,9 @@ pub struct Plan {
     pub cwd: PathBuf,
     pub config_dir: PathBuf,
     pub resumed_from: Option<String>,
+    /// These two find the tab if Rex does not answer.
+    pub mark: String,
+    pub opened_as: OpenedAs,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,6 +135,8 @@ mod tests {
             cwd: state.clone(),
             config_dir: state.clone(),
             resumed_from: Some("other".into()),
+            mark: "mark".into(),
+            opened_as: OpenedAs::Split,
         };
         requests.start("stored", "s", plan.clone()).unwrap();
         requests.start("lost", "t", plan.clone()).unwrap();

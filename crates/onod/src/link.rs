@@ -205,6 +205,15 @@ impl Link {
         self.taken
     }
 
+    /// As if Rex had just sent this.
+    #[cfg(test)]
+    pub fn inject(&mut self, tab: TabId, change: Change) -> u64 {
+        self.taken += 1;
+        let seq = self.taken;
+        self.items.push_back(Item { seq, tab, change });
+        seq
+    }
+
     /// Everything up to here has been handled for this tab.
     fn processed(&self, tab: &TabId) -> u64 {
         let waiting = self.items.iter().find(|item| item.tab == *tab);
@@ -325,7 +334,6 @@ fn only_opening(change: &Change) -> bool {
 
 /// What Rex knows of a tab, whoever opened it.
 pub struct Listed {
-    pub mark: String,
     pub root: Option<ProcessIdentity>,
     /// Set once the program has ended, with the last event before the listing.
     pub exit: Option<(u64, Exit)>,
@@ -344,7 +352,6 @@ pub fn list(driver: &RexDriver) -> io::Result<Listing> {
     }
     let tabs = result?.tabs.into_iter().map(|(tab, found)| {
         let listed = Listed {
-            mark: found.mark,
             root: found.root_pid.and_then(ProcessIdentity::of),
             exit: found.exit.map(|exit| (found.seq, exit)),
         };

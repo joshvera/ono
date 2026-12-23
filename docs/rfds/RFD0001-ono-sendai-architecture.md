@@ -527,10 +527,16 @@ prompts must not carry secrets. That is already true of transcripts.
 tab was sent, there is no tab, and `onod` answers `failed`. If the answer is lost, or `onod` stops meanwhile, there may be
 one. Then `onod` sends no `host_result` yet: to `ono-otp`, `failed` means that no tab exists, and it would open a second one.
 
-- Every tab gets its session's id in its label, in the same request that opens it. After reconnecting, `onod` looks for that label.
-  If the tab is there, `onod` follows it and answers `ok`. If it is not in a list read at least five seconds after the reconnect, the answer is `failed`.
-- Until then, a repeated request opens nothing, and a delete of that session waits as well.
-- One limit: if a person renames or closes the tab before `onod` has found it, `onod` takes it for one that never opened.
+- Each open has a random mark, written down with it. The request that opens the tab carries it twice: as the tab's label and as
+  Rex's `idempotency_key`. After reconnecting, `onod` looks for the label. If exactly one tab has it, `onod` follows that tab and answers `ok`.
+- A missing tab proves nothing yet, since Rex can still carry out a request whose connection is gone. So `onod` uses the key
+  itself, to open a placeholder that closes after five seconds. If Rex gives back the tab of the first request, that is the one. If it opens the
+  placeholder, the first request can only get the placeholder as its answer, and `onod` answers `failed`.
+- Until then, a repeated request opens nothing, and a delete of that session waits as well. If several tabs have the label, or the
+  tab already belongs to a session, `onod` never guesses, and the request stays open.
+- One limit: Rex promises to remember a key only for "a short time". It still knew one after 330 seconds, the longest measured.
+  If it has forgotten the key, a tab that a person has renamed counts as one that never opened, and a request that Rex carries
+  out only then opens a tab after all.
 
 Rex keeps the tab of a program that fails within its first moments, and tells how it ended. `onod` reads that too, so an agent
 that failed at launch has `ended` even if `onod` missed the event. A later exit closes the tab.
@@ -566,7 +572,7 @@ process. `onod` logs every hook it refuses, with the reason. Axo hit each of the
 2. return the current reports of a tab on request;
 3. tell a program's exit code from a closed tab, in order with its reports;
 4. paste text, and press Enter, Esc and Ctrl+C, each as a call of its own that says whether the key was confirmed;
-5. label a tab in the request that opens it, and list the labels.
+5. label a tab in the request that opens it, list the labels, and open only one tab for requests with the same key.
 
 It never falls back to reading the screen. `ono open` refuses a multiplexer without a driver.
 

@@ -10,10 +10,27 @@ pub struct Launch {
     pub args: Vec<OsString>,
     pub cwd: PathBuf,
     pub env: BTreeMap<OsString, OsString>,
-    /// Shown as the pane's label, and part of every snapshot. It is set in the
-    /// same step that opens the tab, so it finds a tab whose open got no answer.
-    /// A person can change it.
+    /// Unique to this open, so that `settle` can tell what became of it. It is
+    /// shown as the pane's label. At most 100 bytes.
     pub mark: String,
+}
+
+/// Which of the two calls an open was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenedAs {
+    Tab,
+    Split,
+}
+
+/// What became of an open without an answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Settled {
+    Opened(TabId),
+    /// There is no such tab, and the request can open none any more.
+    Never,
+    /// Several tabs have the mark, so it does not tell which one is meant.
+    Ambiguous,
 }
 
 /// Why there is no tab to give back.
@@ -21,8 +38,8 @@ pub struct Launch {
 pub enum OpenError<E> {
     /// No tab was opened, and none will be.
     Refused(E),
-    /// The request may have reached the server. Look for the mark before opening
-    /// another tab in its place.
+    /// The request may have reached the server, or still reach it. `settle` it
+    /// before opening another tab in its place.
     Unanswered(E),
 }
 
@@ -115,7 +132,6 @@ pub struct TabSnapshot {
     /// Set if the program has ended and the tab is still there. Rex keeps a tab
     /// only if its program failed almost at once.
     pub exit: Option<Exit>,
-    pub mark: String,
     /// Every event about `exit` and `records` is at or before this one.
     pub seq: u64,
     pub records: Records,
@@ -142,6 +158,9 @@ pub trait MuxDriver {
     /// The stream has every report of the new tab, from its first one on.
     fn open(&self, group: &str, launch: &Launch) -> Result<TabId, OpenError<Self::Error>>;
     fn split(&self, beside: &TabId, launch: &Launch) -> Result<TabId, OpenError<Self::Error>>;
+    /// Finds out what became of an unanswered open, over a new connection. On
+    /// error nothing is known yet, and it can be called again.
+    fn settle(&self, mark: &str, opened_as: OpenedAs) -> Result<Settled, Self::Error>;
     fn close(&self, tab: &TabId) -> Result<(), Self::Error>;
     fn focus(&self, tab: &TabId) -> Result<(), Self::Error>;
     fn paste(&self, tab: &TabId, text: &str) -> Result<(), Self::Error>;

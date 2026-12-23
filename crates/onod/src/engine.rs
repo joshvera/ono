@@ -12,9 +12,9 @@ use crate::{
 use ono_harnesses::{
     Agy, Claude, Codex, HarnessAdapter, HarnessError, Hook, LaunchRequest, Moment, Pi, event::*,
 };
-use ono_rex::{Launch, MuxDriver, OpenError, RexDriver, TabId};
+use ono_rex::{Launch, MuxDriver, OpenError, OpenedAs, RexDriver, Settled, TabId};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{File, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::OpenOptionsExt,
@@ -29,9 +29,6 @@ const RECONNECT_MS: u64 = 1000;
 /// How often a read is repeated that Rex did not answer.
 const RETRY_MS: u64 = 250;
 const MAX_LOOK_MS: u64 = 5000;
-/// How long a tab whose open got no answer may still turn up. Rex has never been
-/// seen to carry out a request after its connection was gone, so this is caution.
-const LATE_TAB_MS: u64 = 5000;
 /// What a prompt hook may cost altogether is a second, half of it for the read.
 const CATCH_UP_MS: u64 = 300;
 
@@ -129,8 +126,17 @@ pub struct HookAnswer {
 /// A look through Rex's tabs.
 struct Look {
     driver: Arc<RexDriver>,
-    began: u64,
-    answer: mpsc::Receiver<io::Result<(Listing, Vec<Opened>)>>,
+    answer: mpsc::Receiver<io::Result<Found>>,
+}
+struct Found {
+    /// What became of each unanswered open, by request.
+    settled: Vec<(String, Outcome)>,
+    listing: Listing,
+}
+enum Outcome {
+    Opened(Opened),
+    Never,
+    Ambiguous,
 }
 
 struct Running {
@@ -199,11 +205,6 @@ impl Work {
     }
 }
 
-/// The mark on a session's tab.
-fn mark(session: &str) -> String {
-    format!("ono {session}")
-}
-
 pub struct Engine {
     settings: Settings,
     log: Log,
@@ -221,9 +222,10 @@ pub struct Engine {
     look_wait: u64,
     /// The commands that wait for Rex, by request.
     running: BTreeMap<String, Running>,
-    /// The opens that Rex never answered, by request, and since when a listing
-    /// could show their tab.
-    unanswered: BTreeMap<String, u64>,
+    /// The requests whose open Rex never answered.
+    unanswered: BTreeSet<String>,
+    /// Those of them for which several tabs could be the one.
+    unclear: BTreeSet<String>,
     rex_error: Option<String>,
     connect_at: u64,
     /// Live sessions by tab, and the root process of each one's tab.
@@ -258,7 +260,7 @@ impl Engine {
             .filter_map(|s| Some((TabId(s.place()?.tab.clone()), s.id().to_owned())))
             .collect();
         // onod stopped before it knew what became of these.
-        let unanswered = requests.opening().map(|(r, _)| (r.to_owned(), 0)).collect();
+        let unanswered = requests.opening().map(|(r, _)| r.to_owned()).collect();
         let mut engine = Self {
             settings,
             log,
@@ -279,6 +281,7 @@ impl Engine {
             look_wait: RETRY_MS,
             running: BTreeMap::new(),
             unanswered,
+            unclear: BTreeSet::new(),
             rex_error: Some("not connected yet".into()),
             connect_at: 0,
             tabs,
@@ -358,7 +361,7 @@ impl Engine {
 
     /// Hooks are matched by the root process of each tab. Until it is known
     /// they are refused, so an answer that Rex did not have is asked for again.
-    /// Tabs whose open got no answer are found in the same listing.
+    /// The opens that got no answer are settled at the same time.
     fn look(&mut self) -> io::Result<()> {
         if let Some(look) = &self.looking {
             let found = match look.answer.try_recv() {
@@ -366,12 +369,14 @@ impl Engine {
                 Ok(Ok(found)) => Some(found),
                 Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => None,
             };
-            let (driver, began) = (Arc::clone(&look.driver), look.began);
+            let driver = Arc::clone(&look.driver);
             self.looking = None;
             let link = self.link.as_ref();
             let current = link.is_some_and(|l| Arc::ptr_eq(l.driver(), &driver));
-            if let Some((listing, opened)) = found.filter(|_| current) {
-                self.settle_opens(&listing, opened, &driver, began)?;
+            if let Some(Found { settled, listing }) = found.filter(|_| current) {
+                for (request, outcome) in settled {
+                    self.settle_open(&request, outcome, &listing, &driver)?;
+                }
                 self.learn(listing);
             }
         }
@@ -387,59 +392,71 @@ impl Engine {
         self.look_wait = (self.look_wait * 2).min(MAX_LOOK_MS);
         let driver = Arc::clone(link.driver());
         let asked = Arc::clone(&driver);
-        let sessions = self.requests.opening().map(|(_, session)| mark(session));
-        let marks: Vec<_> = sessions.collect();
+        // Not the ones that still run: their requests are meant to open a tab.
+        let unsettled = self.unanswered.iter().filter_map(|request| {
+            let plan = self.requests.plan(request)?;
+            Some((request.clone(), plan.mark.clone(), plan.opened_as))
+        });
+        let unsettled: Vec<_> = unsettled.collect();
         let (done, answer) = mpsc::channel();
         thread::spawn(move || {
-            let found = link::list(&asked).and_then(|listing| {
-                let wanted = listing.iter().filter(|(_, l)| marks.contains(&l.mark));
-                let opened = wanted.map(|(tab, _)| link::read(&asked, tab.clone()));
-                let opened = opened.collect::<io::Result<_>>()?;
-                Ok((listing, opened))
-            });
+            let settle = |(request, mark, opened_as): (String, String, OpenedAs)| {
+                let outcome = match asked.settle(&mark, opened_as)? {
+                    Settled::Opened(tab) => Outcome::Opened(link::read(&asked, tab)?),
+                    Settled::Never => Outcome::Never,
+                    Settled::Ambiguous => Outcome::Ambiguous,
+                };
+                Ok((request, outcome))
+            };
+            // Whatever fails here is asked again, and holds up nothing else.
+            let settled = unsettled.into_iter().map(settle);
+            let settled = settled.filter_map(io::Result::ok).collect();
+            let found = link::list(&asked).map(|listing| Found { settled, listing });
             // The link may have broken meanwhile.
             let _ = done.send(found);
         });
-        self.looking = Some(Look {
-            driver,
-            began: now,
-            answer,
-        });
+        self.looking = Some(Look { driver, answer });
         Ok(())
     }
 
-    /// Finds out what became of the opens that Rex never answered.
-    fn settle_opens(
+    /// Takes in what became of an open that Rex never answered.
+    fn settle_open(
         &mut self,
+        request: &str,
+        outcome: Outcome,
         listing: &Listing,
-        mut opened: Vec<Opened>,
         driver: &Arc<RexDriver>,
-        began: u64,
     ) -> io::Result<()> {
-        for (request, since) in self.unanswered.clone() {
-            let opening = self.requests.opening().find(|(r, _)| *r == request);
-            let Some(session) = opening.map(|(_, session)| session.to_owned()) else {
-                self.unanswered.remove(&request);
-                continue;
-            };
-            let mark = mark(&session);
-            let is_ours = |o: &Opened| listing.get(&o.tab).is_some_and(|l| l.mark == mark);
-            let result = if let Some(at) = opened.iter().position(is_ours) {
-                let found = opened.swap_remove(at);
-                let root = listing.get(&found.tab).and_then(|l| l.root);
-                self.follow(&request, &session, found, root, driver)?;
+        let mut opening = self.requests.opening();
+        let Some((_, session)) = opening.find(|(r, _)| *r == request) else {
+            return Ok(());
+        };
+        let session = session.to_owned();
+        drop(opening);
+        let result = match outcome {
+            Outcome::Opened(opened) if !self.tabs.contains_key(&opened.tab) => {
+                let root = listing.get(&opened.tab).and_then(|l| l.root);
+                self.follow(request, &session, opened, root, driver)?;
                 HostResult::Ok
-            } else if began >= since + LATE_TAB_MS {
+            }
+            Outcome::Never => {
                 self.note(&format!("session {session} never got a tab"));
                 HostResult::Failed {
-                    reason: "Rex did not answer, and has no such tab".into(),
+                    reason: "Rex did not answer, and opened no tab".into(),
                 }
-            } else {
-                continue;
-            };
-            self.requests.finish(&request, &session, &result)?;
-            self.unanswered.remove(&request);
-        }
+            }
+            // Following the wrong tab could later close it. A person has to
+            // close the copy.
+            Outcome::Opened(_) | Outcome::Ambiguous => {
+                if self.unclear.insert(request.to_owned()) {
+                    self.note(&format!("it is not clear which tab is session {session}"));
+                }
+                return Ok(());
+            }
+        };
+        self.requests.finish(request, &session, &result)?;
+        self.unanswered.remove(request);
+        self.unclear.remove(request);
         Ok(())
     }
 
@@ -505,8 +522,6 @@ impl Engine {
         self.rex_error = None;
         self.note("connected to Rex");
         self.learn(listing);
-        let now = self.clock.awake_ms();
-        self.unanswered.values_mut().for_each(|since| *since = now);
         self.look_wait = RETRY_MS;
         // Every session has been closing since the link broke or onod started.
         for id in self.tabs.values().cloned().collect::<Vec<_>>() {
@@ -713,15 +728,20 @@ impl Engine {
                     return Ok(failed(NOT_CONNECTED.into()));
                 }
                 match self.opening(session, open)? {
-                    Ok(call) => {
+                    Ok((target, launch)) => {
                         let plan = Plan {
+                            mark: launch.mark.clone(),
+                            opened_as: match target {
+                                Target::Group(_) => OpenedAs::Tab,
+                                Target::Beside(_) => OpenedAs::Split,
+                            },
                             harness: open.harness,
                             cwd: open.cwd.clone(),
                             config_dir: open.config_dir.clone(),
                             resumed_from: open.resumed_from.clone(),
                         };
                         self.requests.start(request, session, plan)?;
-                        (call, true)
+                        (Call::Open { target, launch }, true)
                     }
                     Err(reason) => {
                         let result = HostResult::Failed { reason };
@@ -776,7 +796,7 @@ impl Engine {
             },
             Answer::Open(Err(OpenError::Unanswered(error))) => {
                 self.note(&format!("it is not known if {session} has a tab: {error}"));
-                self.unanswered.insert(request, self.clock.awake_ms());
+                self.unanswered.insert(request);
                 self.look_wait = RETRY_MS;
                 return Ok(None);
             }
@@ -819,6 +839,7 @@ impl Engine {
             cwd,
             config_dir,
             resumed_from,
+            ..
         } = plan.clone();
         let place = Place {
             tab: opened.tab.0.clone(),
@@ -853,7 +874,7 @@ impl Engine {
     }
 
     /// What to ask of Rex, or why nothing can be.
-    fn opening(&self, id: &str, open: &OpenTab) -> io::Result<Result<Call, String>> {
+    fn opening(&self, id: &str, open: &OpenTab) -> io::Result<Result<(Target, Launch), String>> {
         let failed = |reason: String| Ok(Err(reason));
         if self.known(id) {
             return failed(format!("session {id} exists already"));
@@ -881,7 +902,7 @@ impl Engine {
             Ok(launch) => launch,
             Err(error) => return failed(error.to_string()),
         };
-        launch.mark = mark(id);
+        launch.mark = format!("ono {}", new_id()?);
         if let Some(program) = &open.program {
             launch.program = program.into();
         }
@@ -905,7 +926,7 @@ impl Engine {
                 _ => return failed(format!("there is no open session {other}")),
             },
         };
-        Ok(Ok(Call::Open { target, launch }))
+        Ok(Ok((target, launch)))
     }
 
     fn resumed(&self, open: &OpenTab) -> Result<Option<ono_harnesses::Conversation>, String> {
@@ -1130,7 +1151,7 @@ impl Private for std::fs::DirBuilder {
 mod tests {
     use super::*;
     use crate::link::support::Server;
-    use ono_rex::{RecordId, Status, TabRead};
+    use ono_rex::{Change, Exit, RecordId, Report, Status, TabRead};
     use std::time::Instant;
 
     fn until(engine: &mut Engine, what: &str, done: impl Fn(&Engine) -> bool) {
@@ -1411,8 +1432,18 @@ mod tests {
 
     #[test]
     #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
-    fn an_open_that_got_no_answer_fails_once_rex_surely_has_no_tab() {
+    fn an_open_that_never_reached_rex_fails_and_takes_no_other_tab() {
         let (mut engine, server, state) = connected();
+        // Not onod's, though it looks like it.
+        let other = Launch {
+            program: state.join("agent").into(),
+            args: vec![],
+            cwd: state.clone(),
+            env: BTreeMap::new(),
+            mark: "ono s".into(),
+        };
+        let driver = Arc::clone(engine.link.as_ref().unwrap().driver());
+        driver.open("tests", &other).unwrap();
         let open = command("s", "r", sleeper(&state));
         // Rex never got the request.
         let Work {
@@ -1436,20 +1467,76 @@ mod tests {
         })
         .unwrap();
         until(&mut engine, "Rex again", |e| e.link.is_some());
-        let connected = engine.clock.awake_ms();
         let deadline = Instant::now() + Duration::from_secs(20);
         while matches!(engine.begin(&open).unwrap(), Next::Unknown) {
             assert!(Instant::now() < deadline, "it never failed");
             engine.step().unwrap();
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(engine.clock.awake_ms() >= connected + LATE_TAB_MS);
         let result = answer(&mut engine, &open);
         assert!(matches!(result, HostResult::Failed { .. }), "{result:?}");
-        assert_eq!(tab_count(&engine), 0);
         assert!(!engine.known("s"));
-        // Nothing keeps onod looking.
+        assert!(engine.tabs.is_empty());
+        // Nothing keeps onod looking, and only the other tab stays.
         assert!(engine.unanswered.is_empty());
+        until(&mut engine, "the placeholder to go", |e| tab_count(e) == 1);
+    }
+
+    #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+    fn an_open_whose_tab_is_unclear_stays_unanswered() {
+        let (mut engine, _server, state) = connected();
+        let first = work(&mut engine, &command("s", "r", sleeper(&state))).run();
+        engine.complete(first).unwrap();
+        let (tab, _) = engine.tabs.first_key_value().unwrap();
+        let tab = tab.clone();
+        let open = command("t", "q", sleeper(&state));
+        unanswered(&mut engine, &open);
+        let driver = Arc::clone(engine.link.as_ref().unwrap().driver());
+        let taken = Outcome::Opened(link::read(&driver, tab.clone()).unwrap());
+        for outcome in [Outcome::Ambiguous, taken] {
+            let listing = link::list(&driver).unwrap();
+            engine.settle_open("q", outcome, &listing, &driver).unwrap();
+            assert!(matches!(engine.begin(&open).unwrap(), Next::Unknown));
+            assert_eq!(engine.tabs.get(&tab).map(String::as_str), Some("s"));
+            assert!(!engine.known("t"));
+        }
+    }
+
+    /// The listing already tells of the exit while the end of the turn still waits.
+    #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+    fn a_listed_exit_comes_after_the_reports_before_it() {
+        let (mut engine, _server, state) = connected();
+        reporting(&state, "working", "while :; do sleep 1; done");
+        let open = work(&mut engine, &command("s", "r", sleeper(&state))).run();
+        engine.complete(open).unwrap();
+        until(&mut engine, "the turn", |e| {
+            e.log.session("s").is_ok_and(|s| s.turn().is_some())
+        });
+        let tab = engine.tabs.keys().next().unwrap().clone();
+        let link = engine.link.as_mut().unwrap();
+        let tabs = link.driver().reconcile().unwrap().tabs;
+        let (record, working) = tabs[&tab].records.first_key_value().unwrap();
+        let report = Report {
+            status: Status::Idle,
+            updated_at: working.updated_at + 1,
+        };
+        let record = record.clone();
+        let seq = link.inject(tab.clone(), Change::Reported { record, report });
+        let exit = Exit {
+            exit_code: 7,
+            error: None,
+        };
+        link.exited(tab, seq, exit);
+        until(&mut engine, "the end", |e| {
+            e.log.session("s").is_ok_and(Session::ended)
+        });
+        let events = engine.log.session("s").unwrap().events();
+        let at = |wanted: fn(&Lifecycle) -> bool| events.iter().position(|e| wanted(&e.event));
+        let turn = at(|e| matches!(e, Lifecycle::TurnEnded { .. }));
+        let end = at(|e| matches!(e, Lifecycle::Ended { .. }));
+        assert!(turn.is_some() && turn < end, "{turn:?} {end:?}");
     }
 
     /// Rex keeps the tab of a program that fails at once, so the tab alone does
@@ -1467,10 +1554,12 @@ mod tests {
                     let open = command(&id, &format!("r{n}"), sleeper(&state));
                     let finished = work(&mut engine, &open).run();
                     let driver = engine.link.as_ref().unwrap().driver();
+                    let Answer::Open(Ok((opened, _))) = &finished.answer else {
+                        panic!("the tab did not open");
+                    };
                     let deadline = Instant::now() + Duration::from_secs(10);
                     let kept = loop {
-                        let mut tabs = link::list(driver).unwrap().into_values();
-                        match tabs.find(|t| t.mark == mark(&id)) {
+                        match link::list(driver).unwrap().remove(&opened.tab) {
                             Some(tab) if tab.exit.is_none() => {}
                             other => break other.is_some(),
                         }
