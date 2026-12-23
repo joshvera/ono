@@ -1,5 +1,5 @@
-import type { CancelResult, Project, Result, State, Submission, Supervision } from "./contract";
-import { notFound, recipient } from "#otp/draft";
+import type { CancelResult, Project, Queries, Result, Session, State, Submission, Supervision } from "./contract";
+import { invalid, notFound, recipient } from "#otp/draft";
 
 type Lookup<T> = Result<T>;
 
@@ -9,6 +9,38 @@ export function project(state: State, by: { projectId: string } | { name: string
     : [...state.projects.values()].find(({ name }) => key(name) === key(by.name));
   return found ? { ok: true, value: found }
     : { ok: false, error: notFound("project", "projectId" in by ? by.projectId : by.name) };
+}
+
+export type SessionStatus = "starting" | "idle" | "working" | "input_required" | "unavailable" | "archived";
+
+/** The status that agents_list filters by. Keep it equal to what ono-mcp shows (wire.ts). */
+export function sessionStatus(session: Session): SessionStatus {
+  if (session.archived) return "archived";
+  if (session.ended) return "unavailable";
+  if (session.blocks.size > 0) return "input_required";
+  // activeTurn may be stale after a host restart, so an open gate wins.
+  if (session.ready) return "idle";
+  if (session.activeTurn !== null) return "working";
+  // Nothing is running. The gate may still be shut, for example by a composer hold.
+  return session.sequence === 0 ? "starting" : "idle";
+}
+
+/** Oldest first. Filtered before paging, so only the last page is short. Archived sessions only on request. */
+export function agents(state: State, by: Queries["agents_list"]["args"]): Lookup<Queries["agents_list"]["value"]> {
+  const { projectId, status, cursor, limit = 50 } = by;
+  const all = [...state.sessions.values()];
+  // The cursor is the last session seen. It keeps its place even if it no longer matches.
+  const from = cursor === undefined ? 0 : all.findIndex(({ id }) => id === cursor) + 1;
+  if (cursor !== undefined && from === 0) {
+    return { ok: false, error: invalid("cursor", "That session is gone. Start again without a cursor.") };
+  }
+  const matching = all.slice(from).filter(session => {
+    const now = sessionStatus(session);
+    return (projectId === undefined || session.assignment.projectId === projectId)
+      && (status ? status.includes(now) : now !== "archived");
+  });
+  const items = matching.slice(0, limit);
+  return { ok: true, value: { items, cursor: matching.length > limit ? items.at(-1)?.id ?? null : null } };
 }
 
 export function submission(state: State, id: string): Lookup<Submission> {
