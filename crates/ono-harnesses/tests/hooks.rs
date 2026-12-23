@@ -613,6 +613,50 @@ fn leaving_a_project_is_said() {
 }
 
 #[test]
+fn only_the_orchestrator_of_a_project_gets_the_contract() {
+    const CONTRACT: &str = "Orchestrator contract, from ono";
+    let orchestrator = assignment("Be kind.");
+    let text = ono_harnesses::assignment_text(&orchestrator);
+    let [project, contract, instructions] =
+        ["Ono (p1)", CONTRACT, "Be kind."].map(|part| text.find(part).expect(part));
+    assert!(project < contract && contract < instructions, "{text}");
+
+    let worker = Assignment {
+        role: Role::Worker,
+        ..orchestrator.clone()
+    };
+    let unfiled = Assignment {
+        project_id: None,
+        project_name: None,
+        ..orchestrator
+    };
+    for other in [worker, unfiled] {
+        let text = ono_harnesses::assignment_text(&other);
+        assert!(!text.contains(CONTRACT), "{text}");
+    }
+}
+
+/// `crates/ono/tests/cloud.rs` checks that this is the limit.
+#[test]
+fn the_longest_project_that_ono_otp_takes_fits_in_claude_codes_limit() {
+    const ASSIGNMENT_LIMIT: usize = 8_000;
+    const CLOSING: &str = "</ono-assignment";
+    let mut longest = assignment("");
+    longest.project_id = Some(format!("{}.project.{}", "a".repeat(36), u64::MAX));
+    longest.revision = u32::MAX;
+    let empty = json!({"name": "Ono", "instructions": ""}).to_string();
+    // Each of these gets one character longer in the assignment, but not in the count.
+    let room = ASSIGNMENT_LIMIT - empty.len();
+    longest.instructions = CLOSING.repeat(room / CLOSING.len());
+    longest.instructions += &"x".repeat(room % CLOSING.len());
+
+    let hook = parse(&Claude::default(), &case("hooks-claude.jsonl", "startup"));
+    let answer = Claude::default().project_context(&hook, &longest).unwrap();
+    let context = reply(answer)["hookSpecificOutput"]["additionalContext"].to_string();
+    assert!(context.contains("Orchestrator contract"));
+}
+
+#[test]
 fn claude_refuses_context_it_would_cut_off() {
     let hook = parse(&Claude::default(), &case("hooks-claude.jsonl", "startup"));
     let long = assignment(&"x".repeat(10_000));

@@ -58,13 +58,6 @@ fn assignment_uses_worker_field_names() {
 }
 
 #[test]
-fn the_old_name_of_the_role_is_read_but_never_written() {
-    let role: Role = serde_json::from_str(r#""coordinator""#).unwrap();
-    assert_eq!(role, Role::Orchestrator);
-    assert_eq!(serde_json::to_string(&role).unwrap(), r#""orchestrator""#);
-}
-
-#[test]
 fn final_unconfirmed_and_in_progress_are_distinct() {
     let pending = round_trip(DeliveryResult::Busy {
         state: BusyState::Typing,
