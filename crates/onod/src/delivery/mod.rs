@@ -1,7 +1,10 @@
 //! One serialized event loop per tab. Deadlines use awake milliseconds.
 //! The worker owns prompt text. Only identity and the pasted assignment survive.
 mod input;
+mod note;
 mod status;
+
+pub use note::{Abandoned, Ignored, Note, Unread};
 
 use crate::{log::Log, process::ProcessIdentity};
 use ono_harnesses::{Moment, event::*};
@@ -62,6 +65,9 @@ struct Entry {
     result: Receipt,
     revision: Option<u32>,
     ack: bool,
+    /// How many there were once it was taken or abandoned. Only for onod's log.
+    #[serde(skip)]
+    enters: Option<u8>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Turn {
@@ -178,6 +184,9 @@ pub struct Session {
     /// From when on that is allowed. `tick` sets it, on the awake clock.
     #[serde(skip)]
     wipe_due: Option<u64>,
+    /// For onod's log, once this image is on disk.
+    #[serde(skip)]
+    pub(crate) notes: Vec<Note>,
 }
 impl Session {
     pub(crate) fn new(id: &str, harness: Harness, boot: &str) -> Self {
@@ -219,6 +228,7 @@ impl Session {
             sent: None,
             wipe: None,
             wipe_due: None,
+            notes: vec![],
         }
     }
     pub fn id(&self) -> &str {
@@ -403,11 +413,17 @@ impl Session {
         out.extend(self.links().skip(old.links.len()));
         out
     }
-    fn abandon(&mut self) {
-        if let Slot::Typing { key, .. } = &self.slot {
+    fn abandon(&mut self, why: Abandoned) {
+        if let Slot::Typing { key, enters, .. } = &self.slot {
             if let Some(r) = self.receipts.iter_mut().find(|r| r.key == *key) {
-                r.result = Receipt::Abandoned
+                r.result = Receipt::Abandoned;
+                r.enters = Some(*enters);
             }
+            self.notes.push(Note::Abandoned {
+                key: key.clone(),
+                enters: *enters,
+                why,
+            });
             self.slot = Slot::Unconfirmed(key.clone());
         }
     }

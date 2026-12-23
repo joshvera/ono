@@ -1,7 +1,7 @@
 //! A transaction replaces one session image (outbox and checkpoint together).
 //! Only the directory lock owner writes. A failed publish poisons that owner:
 //! after a rename followed by a failed sync only reopening can resolve the commit.
-use crate::delivery::{Place, Session};
+use crate::delivery::{Abandoned, Note, Place, Session};
 use ono_harnesses::event::*;
 use std::{
     collections::BTreeMap,
@@ -17,6 +17,7 @@ pub struct Log {
     sessions: BTreeMap<String, Session>,
     poisoned: bool,
     reports: Vec<HostReport>,
+    notes: Vec<Note>,
 }
 
 impl Log {
@@ -31,6 +32,7 @@ impl Log {
             sessions: BTreeMap::new(),
             poisoned: false,
             reports: vec![],
+            notes: vec![],
         };
         for entry in fs::read_dir(&log.path)? {
             let file = entry?.path();
@@ -44,7 +46,7 @@ impl Log {
         }
         for id in log.sessions.keys().cloned().collect::<Vec<_>>() {
             if !log.session(&id)?.ended() {
-                log.update(&id, |s| s.disconnect())?;
+                log.update(&id, |s| s.disconnect(Abandoned::Restarted))?;
             }
         }
         log.reports.clear();
@@ -102,7 +104,7 @@ impl Log {
         }
         Ok(())
     }
-    fn publish(&mut self, state: Session) -> io::Result<()> {
+    fn publish(&mut self, mut state: Session) -> io::Result<()> {
         if self.poisoned {
             return Err(io::Error::other("reopen log after sync failure"));
         }
@@ -110,6 +112,7 @@ impl Log {
         self.poisoned = true;
         replace(&self.directory, &file, &serde_json::to_vec(&state)?)?;
         self.poisoned = false;
+        self.notes.append(&mut state.notes);
         if let Some(old) = self.sessions.get(state.id()) {
             self.reports.extend(state.changes_since(old));
         }
@@ -143,6 +146,18 @@ impl Log {
     }
     pub fn drain_reports(&mut self) -> Vec<HostReport> {
         std::mem::take(&mut self.reports)
+    }
+    pub(crate) fn note(&mut self, notes: Vec<Note>) {
+        self.notes.extend(notes);
+    }
+    /// Nothing was pasted after all, so the attempt starts over.
+    pub(crate) fn forget_notes_of(&mut self, attempt: &Unresolved) {
+        self.notes
+            .retain(|n| !matches!(n, Note::Abandoned { key, .. } if key == attempt));
+    }
+    /// What onod's own log has to say about deliveries since the last call.
+    pub fn drain_notes(&mut self) -> Vec<Note> {
+        std::mem::take(&mut self.notes)
     }
     /// Worker reconnection replaces all live hold deltas, even with an empty list.
     pub fn replay(&mut self, host: String) -> Vec<HostReport> {

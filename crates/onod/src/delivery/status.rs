@@ -125,13 +125,13 @@ impl Session {
         }
         Ok(())
     }
-    pub(crate) fn disconnect(&mut self) -> io::Result<()> {
+    pub(crate) fn disconnect(&mut self, why: Abandoned) -> io::Result<()> {
         self.read_since_connect = false;
         // No hook waits for an answer from a daemon that has gone.
         self.approval = false;
-        self.hide()
+        self.hide(why)
     }
-    fn hide(&mut self) -> io::Result<()> {
+    fn hide(&mut self, why: Abandoned) -> io::Result<()> {
         self.closing = true;
         self.gate = false;
         self.absence = None;
@@ -141,7 +141,7 @@ impl Session {
         self.sent = None;
         self.wipe = None;
         self.expecting = None;
-        self.abandon();
+        self.abandon(why);
         if let Some(t) = &mut self.turn {
             t.unknown = true
         }
@@ -154,7 +154,7 @@ impl Session {
         evidence: Option<ExitEvidence>,
     ) -> io::Result<()> {
         self.settle_notices()?;
-        self.abandon();
+        self.abandon(Abandoned::Ended);
         self.turn = None;
         self.slot = Slot::Free;
         self.hold = None;
@@ -466,11 +466,11 @@ impl Session {
             self.displaced.remove(record);
         }
         match change {
-            Change::Hidden | Change::Returned => self.hide(),
+            Change::Hidden | Change::Returned => self.hide(Abandoned::OutOfSight),
             Change::BlockClosed => {
                 // It has not come back, so the long wait goes on.
                 let absence = self.absence;
-                self.hide()?;
+                self.hide(Abandoned::OutOfSight)?;
                 self.absence = absence;
                 self.closed = Some(Closed::default());
                 Ok(())
@@ -556,7 +556,7 @@ impl Log {
         if self.session(id)?.ended {
             return Ok(());
         }
-        self.update(id, Session::disconnect)
+        self.update(id, |s| s.disconnect(Abandoned::LostRex))
     }
     pub fn change(&mut self, id: &str, change: Change) -> io::Result<()> {
         self.update(id, |s| s.live(change))

@@ -2,8 +2,11 @@ mod common;
 use common::*;
 use ono_harnesses::{Moment, event::*};
 use ono_rex::*;
-use onod::delivery::{Receipt, Slot};
+use onod::delivery::{Abandoned, Ignored, Note, Receipt, Slot, Unread};
+use onod::engine::{Engine, Settings};
 use onod::log::Log;
+use onod::process::ProcessIdentity;
+use onod::worker::link::Approvals;
 use std::process::Command;
 
 fn ready() -> Host {
@@ -585,4 +588,230 @@ fn resting_needs_ten_minutes_of_silence_in_one_process_and_keeps_the_turn_open()
     assert_eq!(rests(&h, &turn), 1);
     assert_eq!(h.s().turn(), Some(turn.as_str()));
     assert!(!h.s().gate_open());
+}
+
+/// The one abandon that the log has to tell of, with its Enters.
+fn abandoned(h: &mut Host) -> (u8, Abandoned) {
+    let notes = h.log.drain_notes();
+    let [
+        Note::Abandoned {
+            key: k,
+            enters,
+            why,
+        },
+    ] = &notes[..]
+    else {
+        panic!("not one abandon: {notes:?}");
+    };
+    assert_eq!(k, &key());
+    assert_eq!(h.s().slot(), &Slot::Unconfirmed(key()));
+    (*enters, *why)
+}
+fn ignored(attempt: &str, enters: Option<u8>, why: Ignored) -> Note {
+    Note::Ignored {
+        session: "s".into(),
+        attempt: Some(attempt.into()),
+        enters,
+        why,
+    }
+}
+/// Pasted, with this many Enters.
+fn typed(enters: u32) -> Host {
+    let mut h = ready();
+    h.send("a");
+    for ms in [200, 5000].into_iter().take(enters as usize) {
+        h.tick(ms);
+    }
+    assert_eq!(h.tab.enters, enters);
+    assert_eq!(h.log.drain_notes(), []);
+    h
+}
+#[test]
+fn a_failed_check_before_enter_is_noted_with_what_failed() {
+    let unread = |why| Abandoned::Unchecked { why, ms: 0 };
+    let mut h = typed(0);
+    h.tab.timeout = true;
+    h.tick(200);
+    assert_eq!(abandoned(&mut h), (0, unread(Unread::NoAnswer)));
+
+    let mut h = typed(1);
+    h.queue(RecordId::Main, Status::Idle);
+    h.tab.pending.clear();
+    h.tick(5000);
+    assert_eq!(abandoned(&mut h), (1, unread(Unread::Behind)));
+
+    let mut h = typed(0);
+    h.report(Status::Working);
+    h.tick(200);
+    assert_eq!(abandoned(&mut h), (0, Abandoned::Busy(BusyState::Working)));
+
+    let mut h = typed(0);
+    h.queue(RecordId::Main, Status::Working);
+    h.queue(RecordId::Main, Status::Idle);
+    h.tick(200);
+    assert_eq!(abandoned(&mut h), (0, Abandoned::Held));
+
+    let mut h = typed(2);
+    h.tick(5000);
+    assert_eq!(abandoned(&mut h), (2, Abandoned::Unanswered));
+    h.tick(5000);
+    assert_eq!(h.log.drain_notes(), []);
+}
+#[test]
+fn another_prompt_and_a_lost_tab_are_noted_as_reasons() {
+    let mut h = typed(1);
+    h.hook("person");
+    assert_eq!(abandoned(&mut h), (1, Abandoned::AnotherPrompt));
+
+    let mut h = typed(1);
+    let draft = format!("half a wor{}d", h.tab.pastes[0]);
+    h.hook(&draft);
+    assert_eq!(abandoned(&mut h), (1, Abandoned::MarkerNotFirst));
+
+    let mut h = typed(1);
+    h.tab.home = 1;
+    h.tick(5000);
+    assert_eq!(abandoned(&mut h), (1, Abandoned::OutOfSight));
+
+    let mut h = typed(1);
+    h.log.gap("s").unwrap();
+    assert_eq!(abandoned(&mut h), (1, Abandoned::LostRex));
+
+    let mut h = typed(1).reopen();
+    assert_eq!(abandoned(&mut h), (1, Abandoned::Restarted));
+}
+#[test]
+fn an_attempt_that_was_never_pasted_is_not_noted() {
+    let mut h = ready();
+    h.tab.home = 1;
+    h.send("a");
+    assert!(h.tab.pastes.is_empty());
+    assert_eq!(h.s().receipt(&key()), None);
+    assert_eq!(h.log.drain_notes(), []);
+}
+#[test]
+fn a_confirmation_that_comes_too_late_is_noted() {
+    let mut h = typed(0);
+    h.tab.timeout = true;
+    h.tick(200);
+    h.log.drain_notes();
+    assert!(!h.take());
+    assert_eq!(h.log.drain_notes(), [ignored("a", Some(0), Ignored::Late)]);
+    assert_eq!(h.s().slot(), &Slot::Unconfirmed(key()));
+
+    let mut h = h.reopen();
+    assert!(!h.take());
+    assert_eq!(h.log.drain_notes(), [ignored("a", None, Ignored::Late)]);
+}
+#[test]
+fn both_markers_of_a_prompt_with_two_pastes_are_noted() {
+    let mut h = typed(0);
+    h.tab.timeout = true;
+    h.tick(200);
+    h.tab.timeout = false;
+    h.log.settle(settle()).unwrap();
+    h.log.clear(clear("a")).unwrap();
+    h.send("b");
+    h.tick(200);
+    h.log.drain_notes();
+    let both = h.tab.pastes.concat();
+    assert!(!h.hook(&both));
+    let expected = [
+        ignored("a", Some(0), Ignored::Late),
+        ignored("b", Some(1), Ignored::NotFirst),
+    ];
+    assert_eq!(h.log.drain_notes(), expected);
+    assert!(matches!(h.s().slot(), Slot::Typing { .. }));
+}
+fn marked(attempt: &str) -> String {
+    let ids = serde_json::to_string(&("m", attempt)).unwrap();
+    format!("[ono {ids}]\nprivate prompt")
+}
+#[test]
+fn only_markers_that_change_nothing_are_noted() {
+    let mut h = typed(1);
+    assert!(h.take());
+    assert_eq!(h.log.drain_notes(), []);
+    h.take();
+    assert_eq!(
+        h.log.drain_notes(),
+        [ignored("a", Some(1), Ignored::Repeated)]
+    );
+    h.hook(&marked("z"));
+    assert_eq!(h.log.drain_notes(), [ignored("z", None, Ignored::Unknown)]);
+    h.hook("[ono private");
+    let notes = h.log.drain_notes();
+    assert!(
+        matches!(
+            &notes[..],
+            [Note::Ignored {
+                attempt: None,
+                why: Ignored::Unreadable,
+                ..
+            }]
+        ),
+        "{notes:?}"
+    );
+    h.hook(&format!("what is this? {}", marked("z")));
+    assert_eq!(h.log.drain_notes(), []);
+}
+#[test]
+fn a_note_is_one_line_with_the_attempt_the_enters_and_the_reason() {
+    let mut h = typed(1);
+    h.tab.timeout = true;
+    h.tick(5000);
+    h.take();
+    h.hook(&marked("\x1b\nz"));
+    let lines: Vec<_> = h.log.drain_notes().iter().map(Note::to_string).collect();
+    assert_eq!(
+        lines,
+        [
+            "session s: abandoned attempt a (Enters: 1): the check before Enter failed after 0 ms: Rex did not answer",
+            "session s: ignored the marker of attempt a (Enters: 1): the attempt was abandoned before",
+            "session s: ignored the marker of attempt z (Enters: unknown): this session has no such attempt",
+        ]
+    );
+}
+
+/// Through the engine, without a Rex: a restart, and then the hook that came too late.
+#[test]
+fn onod_log_tells_of_an_abandoned_attempt_and_of_its_late_hook() {
+    let agent = ProcessIdentity::of(std::process::id()).unwrap();
+    let mut h = Host::with_agent(Harness::Claude, Some(agent));
+    h.tab.reporter = Some(agent.pid);
+    h.report(Status::Idle);
+    assert_eq!(h.send("a"), busy(BusyState::Typing));
+    h.tick(200);
+    let state = Directory::create();
+    let sessions = state.0.join("sessions");
+    std::fs::create_dir(&sessions).unwrap();
+    for file in std::fs::read_dir(&h.dir.0).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), sessions.join(file.file_name())).unwrap();
+    }
+    let mut engine = Engine::open(Settings {
+        state: state.0.clone(),
+        rex: state.0.join("no-rex"),
+        placeholder: vec!["onod".into()],
+        approvals: Approvals::at(state.0.join("approval.json"), u32::MAX),
+    })
+    .unwrap();
+    let hook = serde_json::json!({
+        "hook_event_name": "UserPromptSubmit",
+        "session_id": "conversation",
+        "transcript_path": null,
+        "prompt": h.tab.pastes[0],
+    });
+    let hook = serde_json::to_vec(&hook).unwrap();
+    engine
+        .hook(Some(agent), Harness::Claude, "UserPromptSubmit", &hook)
+        .unwrap();
+    let log = std::fs::read_to_string(state.0.join("onod.log")).unwrap();
+    for line in [
+        " session s: abandoned attempt a (Enters: 1): onod restarted\n",
+        " session s: ignored the marker of attempt a (Enters: 1): the attempt was abandoned before\n",
+    ] {
+        assert_eq!(log.matches(line).count(), 1, "{line}{log}");
+    }
+    assert!(!log.contains("private prompt"), "{log}");
 }
