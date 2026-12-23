@@ -370,6 +370,7 @@ impl Engine {
             worker: WorkerStatus::default(),
         };
         engine.note("started");
+        engine.write_notes();
         Ok(engine)
     }
 
@@ -378,6 +379,13 @@ impl Engine {
         let at = self.clock.unix_ms();
         let line = line.replace('\n', " ");
         let _ = writeln!(self.journal, "{}.{:03} {line}", at / 1000, at % 1000);
+    }
+
+    /// What became of deliveries, which only the session log knows.
+    fn write_notes(&mut self) {
+        for note in self.log.drain_notes() {
+            self.note(&note.to_string());
+        }
     }
 
     pub fn log(&self) -> &Log {
@@ -421,6 +429,7 @@ impl Engine {
             }
         }
         self.pump()?;
+        self.write_notes();
         Ok((self.link.as_ref().map(Link::queue), wait))
     }
 
@@ -850,7 +859,9 @@ impl Engine {
             only_to: self.log.session(id)?.by_hand(),
             clock: &self.clock,
         };
-        let result = f(&mut self.log, &mut view, &self.clock)?;
+        let result = f(&mut self.log, &mut view, &self.clock);
+        self.write_notes();
+        let result = result?;
         self.retire(id)?;
         Ok(result)
     }

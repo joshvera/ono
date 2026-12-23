@@ -97,7 +97,9 @@ fn context(harness: Harness) {
 
     rig.assign_role(&id, 4, Role::Orchestrator);
     ask(&rig, &id, "Prompt nine.");
-    assert_eq!(rig.in_request_of("Prompt nine.", "Role: orchestrator"), 1);
+    for part in ["Role: orchestrator", "Orchestrator contract, from ono"] {
+        assert_eq!(rig.in_request_of("Prompt nine.", part), 1, "{part}");
+    }
     let last = rig.assign_role(&id, 5, Role::Worker);
     ask(&rig, &id, "Prompt ten.");
     assert_eq!(rig.in_request_of("Prompt ten.", &last), 1, "after demotion");

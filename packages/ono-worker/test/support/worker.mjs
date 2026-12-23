@@ -112,12 +112,6 @@ export class Worker {
     return rows.map(({ value }) => JSON.parse(value));
   }
 
-  /** Runs SQL on the account's storage. */
-  async sql(query, ...params) {
-    const storage = await this.#flare.unsafeGetDurableObjectStorage("ono", "Account", { name: "vera" });
-    return storage.exec(query, ...params);
-  }
-
   fetch(path, { token, headers, ...init } = {}) {
     return this.#flare.dispatchFetch(URL_BASE + path, {
       ...init, headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...headers },

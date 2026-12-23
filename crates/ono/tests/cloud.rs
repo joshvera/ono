@@ -9,7 +9,10 @@
 #![cfg(unix)]
 mod support;
 
-use ono_harnesses::event::{Harness, Lifecycle};
+use ono_harnesses::{
+    Moment,
+    event::{Harness, Lifecycle},
+};
 use serde_json::{Value, json};
 use std::{
     fs, thread,
@@ -206,7 +209,7 @@ fn a_prompt_whose_answer_is_lost_is_typed_once_and_its_events_come_again() {
         events.iter().find(ended).map(drop)
     });
     assert_eq!(team.submission(&worker, "lost")["state"], "queued");
-    assert_eq!(team.given("[Supervision"), 0);
+    assert_eq!(team.given(SIGNAL), 0);
     team.cloud.cut();
     team.cloud.mend();
     team.until_state(&worker, "lost", "completed");
@@ -244,7 +247,49 @@ fn a_prompt_whose_answer_is_lost_is_typed_once_and_its_events_come_again() {
     for text in ["build it", "HOLD on", "and again"] {
         assert_eq!(team.given(text), 1, "{text}");
     }
-    assert_eq!(team.given("[Supervision"), 3);
+    assert_eq!(team.given(SIGNAL), 3);
+}
+
+/// ono-otp has the limit, onod adds the frame and the contract, and Claude Code cuts off what is too long.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn the_longest_instructions_reach_an_orchestrator_with_the_contract() {
+    const LIMIT: usize = 8_000;
+    const END: &str = "The last line.";
+    let team = Team::new();
+    let boss = team.orchestrator();
+    let update =
+        |instructions: &str| json!({"projectId": team.project, "instructions": instructions});
+    let empty = json!({"name": "Ono", "instructions": ""}).to_string();
+    // The assignment escapes each of these.
+    let mut longest = "</ono-assignment".repeat(400);
+    longest += &"x".repeat(LIMIT - empty.len() - longest.len() - END.len());
+    longest += END;
+    let error = team
+        .cloud
+        .refused("projects_update", &update(&format!("x{longest}")));
+    assert!(error.to_string().contains("8000 characters"), "{error}");
+    team.cloud.tool("projects_update", &update(&longest));
+    until("the assignment", PATIENCE, || {
+        let has_it = |s: &onod::delivery::Session| {
+            let assignment = s.context(&Moment::Start, false);
+            assignment.is_some_and(|a| a.instructions == longest)
+        };
+        team.rig.session(session(&boss), has_it).then_some(())
+    });
+
+    // Only a prompt that a person types depends on the hook.
+    team.rig.say(session(&boss), "by hand");
+    team.until_given("by hand");
+    let log = fs::read_to_string(team.rig.file("agent.jsonl")).unwrap();
+    let seen: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(seen["prompt"], "by hand");
+    for part in ["Orchestrator contract, from ono", END] {
+        assert!(
+            seen["context"].as_str().unwrap().contains(part),
+            "{part}: {seen}"
+        );
+    }
 }
 
 #[test]

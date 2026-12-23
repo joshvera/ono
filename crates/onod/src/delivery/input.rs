@@ -27,6 +27,12 @@ impl Session {
             Receipt::Typed => Some(busy(BusyState::Typing)),
         }
     }
+    fn hidden(&self) -> Option<Unread> {
+        if self.ended {
+            return Some(Unread::Ended);
+        }
+        self.closing.then_some(Unread::Closing)
+    }
     /// Whether this prompt has the marker of the attempt in progress.
     pub(super) fn is_being_sent(&self, prompt: &str) -> bool {
         let Slot::Typing { key, .. } = &self.slot else {
@@ -74,10 +80,13 @@ impl Log {
         tab: &mut impl Tab,
         clock: &impl Clock,
         deadline: u64,
-    ) -> io::Result<Option<Report>> {
+    ) -> io::Result<Result<Report, Unread>> {
         let s = self.session(id)?;
-        if s.closing || s.ended || s.displaced.contains(&RecordId::Main) {
-            return Ok(None);
+        if let Some(why) = s.hidden() {
+            return Ok(Err(why));
+        }
+        if s.displaced.contains(&RecordId::Main) {
+            return Ok(Err(Unread::Displaced));
         }
         let records = match tab.read(deadline) {
             Some(TabRead::Found {
@@ -88,31 +97,31 @@ impl Log {
             }) if self.session(id)?.is_at(&tab) => {
                 let others = self.session(id)?.take_out_others(&mut records, &reporters);
                 if others.contains(&RecordId::Main) {
-                    return Ok(None);
+                    return Ok(Err(Unread::Another));
                 }
                 records
             }
             // Closed or moved, whether or not the events have said so yet.
             Some(_) => {
                 self.change(id, Change::Hidden)?;
-                return Ok(None);
+                return Ok(Err(Unread::Moved));
             }
-            None => return Ok(None),
+            None => return Ok(Err(Unread::NoAnswer)),
         };
         while clock.awake_ms() <= deadline {
             let s = self.session(id)?;
-            if s.closing || s.ended {
-                return Ok(None);
+            if let Some(why) = s.hidden() {
+                return Ok(Err(why));
             }
             if s.records == records {
-                return Ok(main(&records).cloned());
+                return Ok(main(&records).cloned().ok_or(Unread::NoStatus));
             }
             let Some(change) = tab.pending(deadline) else {
                 break;
             };
             self.change(id, change)?;
         }
-        Ok(None)
+        Ok(Err(Unread::Behind))
     }
     /// Busy(Typing) is provisional. A later retry reads the durable result.
     pub fn deliver(
@@ -152,6 +161,7 @@ impl Log {
                 result: Receipt::Typed,
                 revision: s.assignment.as_ref().map(|a| a.revision),
                 ack: false,
+                enters: None,
             });
             s.slot = Slot::Typing {
                 key: key.clone(),
@@ -163,18 +173,19 @@ impl Log {
         })?;
         let read = self.checked_read(id, tab, clock, clock.awake_ms().saturating_add(READ_MS))?;
         let s = self.session(id)?;
-        if read.is_none()
+        if read.is_err()
             || s.program_busy().is_some()
             || s.hold.is_some()
             || s.closing
             || s.ended
             || !matches!(s.slot, Slot::Typing { .. })
         {
+            self.forget_notes_of(&key);
             return self.update(id, |s| {
                 s.receipts.retain(|r| r.key != key);
                 s.slot = Slot::Free;
                 s.pasted = None;
-                s.unavailable = read.is_none() && !s.closing;
+                s.unavailable = read.is_err() && !s.closing;
                 s.refresh()?;
                 if s.ended {
                     return Ok(DeliveryResult::SessionEnded);
@@ -232,6 +243,10 @@ impl Log {
                 Moment::Foreign { .. } | Moment::AgentPrompt | Moment::Clear
             )
         {
+            if let Some(text) = prompt {
+                let ignored = self.session(id)?.ignored(text, false);
+                self.note(ignored);
+            }
             return Ok(false);
         }
         let Some(text) = prompt else {
@@ -242,11 +257,14 @@ impl Log {
         let s = self.session(id)?;
         let marked = text.starts_with("[ono ");
         let confirmed = s.is_being_sent(text);
+        let ignored = s.ignored(text, confirmed || !marked);
+        self.note(ignored);
         self.update(id, |s| {
             s.expecting = None;
-            if confirmed && let Slot::Typing { key, .. } = &s.slot {
+            if confirmed && let Slot::Typing { key, enters, .. } = &s.slot {
                 if let Some(r) = s.receipts.iter_mut().find(|r| r.key == *key) {
-                    r.result = Receipt::Taken
+                    r.result = Receipt::Taken;
+                    r.enters = Some(*enters);
                 }
                 s.marked = true;
                 s.injected = s.pasted.as_ref().map(|a| a.revision);
@@ -255,14 +273,18 @@ impl Log {
                     after: None,
                 };
             } else if !marked {
-                s.abandon();
+                s.abandon(if s.has_marker_in(text) {
+                    Abandoned::MarkerNotFirst
+                } else {
+                    Abandoned::AnotherPrompt
+                });
                 s.pasted = None;
             }
             Ok(())
         })?;
         if confirmed || !marked && self.session(id)?.hold.is_some() {
             let prior = self.session(id)?.hold.clone();
-            if let Some(report) = self.checked_read(id, tab, clock, deadline)? {
+            if let Ok(report) = self.checked_read(id, tab, clock, deadline)? {
                 self.update(id, |s| {
                     if confirmed {
                         return s.confirmation(report, true);
@@ -334,7 +356,7 @@ impl Log {
             let s = self.session(id)?;
             let wiped = s.wipe == Some(at)
                 && read
-                    == Some(Report {
+                    == Ok(Report {
                         status: Status::Idle,
                         updated_at: at,
                     })
@@ -350,7 +372,7 @@ impl Log {
             });
         }
         if s.unavailable || matches!(s.slot, Slot::Submitted { after: None, .. }) {
-            if let Some(report) = self.checked_read(id, tab, clock, deadline)? {
+            if let Ok(report) = self.checked_read(id, tab, clock, deadline)? {
                 self.update(id, |s| {
                     s.unavailable = false;
                     s.confirmation(report, false)
@@ -364,12 +386,18 @@ impl Log {
         if now < due {
             return Ok(());
         }
-        if enters < 2 && self.checked_read(id, tab, clock, deadline)?.is_some() {
+        let why = if enters >= 2 {
+            Abandoned::Unanswered
+        } else if let Err(why) = self.checked_read(id, tab, clock, deadline)? {
+            let ms = clock.awake_ms().saturating_sub(now);
+            Abandoned::Unchecked { why, ms }
+        } else {
             let s = self.session(id)?;
-            if s.hold.is_none()
-                && s.program_busy().is_none()
-                && matches!(s.slot, Slot::Typing { .. })
-            {
+            if s.hold.is_some() {
+                Abandoned::Held
+            } else if let Some(state) = s.program_busy() {
+                Abandoned::Busy(state)
+            } else if matches!(s.slot, Slot::Typing { .. }) {
                 tab.enter();
                 return self.update(id, |s| {
                     if let Slot::Typing { due, enters, .. } = &mut s.slot {
@@ -378,10 +406,12 @@ impl Log {
                     }
                     Ok(())
                 });
+            } else {
+                return self.update(id, Session::refresh);
             }
-        }
+        };
         self.update(id, |s| {
-            s.abandon();
+            s.abandon(why);
             s.refresh()
         })
     }
@@ -409,13 +439,13 @@ impl Log {
             Some(StopResult::Lost)
         } else if s.turn() != Some(turn) {
             Some(StopResult::AlreadyOver)
-        } else if read.is_none() {
+        } else if read.is_err() {
             Some(StopResult::Unavailable)
         } else if blocked(&s.records) || s.approval {
             Some(StopResult::Blocked)
         } else if !matches!(
             read,
-            Some(Report {
+            Ok(Report {
                 status: Status::Working,
                 ..
             })

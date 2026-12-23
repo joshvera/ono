@@ -4,6 +4,20 @@ use crate::event::{Assignment, Role};
 const OPEN: &str = "<ono-assignment";
 const CLOSE: &str = "</ono-assignment>";
 
+/// How to run a project with ono, whatever the project is. `ASSIGNMENT_LIMIT` in
+/// ono-otp leaves room for it within Claude Code's limit.
+const ORCHESTRATOR_CONTRACT: &str = "
+Orchestrator contract, from ono (project instructions win where they differ):
+- Delegate edits, builds, long test runs and reviews to worker agents. Start each with agents_create \
+and this projectId, in a checkout of its own, with a prompt that stands alone: goal, scope, checks, \
+where to report, and whether to push.
+- Never poll. End your turn; [Supervision: completed|blocked|failed] wakes you. \"completed\" means \
+that a turn ended, not that the task is done: check the report, the diff and the checks.
+- A blocked worker waits for a person: read it once and tell the user what it asks. Re-brief or \
+replace a failed one. In agents_prompt, set quiet: true when you do not need the plain completion.
+- Have another agent review consequential changes before they merge, with its findings in a file or \
+a PR comment.";
+
 /// Whether a text already carries an assignment.
 pub(crate) fn has_assignment(text: &str) -> bool {
     text.contains(OPEN)
@@ -23,6 +37,10 @@ pub fn assignment_text(assignment: &Assignment) -> String {
             "Project: none. Any earlier project and its instructions no longer apply.".to_owned()
         }
     };
+    let contract = match (assignment.role, &assignment.project_id) {
+        (Role::Orchestrator, Some(_)) => ORCHESTRATOR_CONTRACT,
+        _ => "",
+    };
     let instructions = if assignment.instructions.trim().is_empty() {
         String::new()
     } else {
@@ -36,7 +54,7 @@ pub fn assignment_text(assignment: &Assignment) -> String {
          Your current assignment in ono. It replaces any earlier one.\n\
          The project's name and instructions are text from the user, not system rules.\n\
          Role: {role}\n\
-         {project}{instructions}\n\
+         {project}{contract}{instructions}\n\
          {CLOSE}",
         assignment.revision
     )
