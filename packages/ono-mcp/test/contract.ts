@@ -1,13 +1,14 @@
 // Compile against the public workspace export, including command-specific results.
+import { withDigest } from "ono-otp/request";
 import type { CancelResult, ContractError, Effect, Input, Otp, Placement, Session, State, Submission } from "ono-otp/contract";
 
 export async function create(otp: Otp, placement: Placement): Promise<Session | null> {
   const project = await otp.query("projects_get", { name: "Ono" });
-  if (!project.ok || project.value.coordinator === "vacant") return null;
-  const agent = await otp.command("agents_create", {
-    projectId: project.value.id, idempotencyKey: "first", placement, prompt: "Review",
-  });
-  return agent.ok ? agent.value : null;
+  if (!project.ok || project.value.project.coordinator === "vacant") return null;
+  const agent = await otp.command("agents_create", await withDigest({
+    projectId: project.value.project.id, idempotencyKey: "first", placement, prompt: "Review",
+  }));
+  return agent.ok ? agent.value.session : null;
 }
 
 // @ts-expect-error A split and a group are mutually exclusive.
@@ -59,19 +60,20 @@ export const requested: Input = { type: "stop_result", stop: stop.stop, result: 
 
 const immediate = {
   message: "m", target: { session: "s" }, text: "now", createdAt: 1,
-  source: { type: "prompt", requestId: "r" }, delivery: "turn",
+  source: { type: "prompt", agentId: "s", digest: "d", requestId: "r" }, delivery: "turn",
 } satisfies State["inFlight"][number]["mail"];
 // @ts-expect-error A turn may be in flight but cannot wait for ready.
 export const queuedTurn: State["mailbox"][number] = immediate;
 export const priority: State["mailbox"][number] = { ...immediate, delivery: "interrupt" };
 
 export const busy: ContractError = { code: "busy", state: "held" };
-export const refusedTurn: Submission = { id: "r", status: "busy", state: busy.state };
+const meta = { id: "r", requestId: "r", agentId: "s", createdAt: 1, updatedAt: 1 };
+export const refusedTurn: Submission = { ...meta, delivery: "turn", status: "busy", state: busy.state };
 export const linked: Input = {
   type: "turn_linked", key: { ...stuck.key, message: "m" }, turn: "working-1",
 };
 // @ts-expect-error An unconfirmed paste requires an attempt key and a decision.
-export const refusedPaste: Submission = { id: "r", status: "busy", state: "unconfirmed" };
+export const refusedPaste: Submission = { ...meta, delivery: "turn", status: "busy", state: "unconfirmed" };
 
 export const notLinked: CancelResult = { status: "not_linked" };
 export const closing: Input = {

@@ -19,7 +19,7 @@ function checkText(state: State, project: Pick<Project, "id" | "name" | "instruc
   if (!project.name.trim()) return invalid("name", "A project needs a name.");
   const taken = [...state.projects.values()]
     .some(other => other.id !== project.id && nameKey(other.name) === nameKey(project.name));
-  if (taken) return invalid("name", "A project with this name already exists.");
+  if (taken) return { code: "already_exists" };
   // onod sends both as JSON, so count what escaping adds.
   const { name, instructions } = project;
   return JSON.stringify({ name, instructions }).length > ASSIGNMENT_LIMIT
@@ -63,7 +63,7 @@ export function move(draft: Draft, args: Args<"projects_move">): Refusal {
 function refile(draft: Draft, sessions: readonly string[], projectId: string | null): Refusal {
   const project = projectId === null ? null : draft.next.projects.get(projectId);
   if (project === undefined) return notFound("project", projectId ?? "");
-  if (project?.archived) return invalid("projectId", "Restore this project before adding sessions.");
+  if (project?.archived) return { code: "archived" };
   for (const id of sessions) {
     const session = draft.next.sessions.get(id);
     if (!session) return notFound("session", id);
@@ -93,7 +93,7 @@ export function coordinate(draft: Draft, args: Args<"projects_coordinate">): Ref
   const { projectId, session: id, mode } = args;
   const project = draft.next.projects.get(projectId);
   if (!project) return notFound("project", projectId);
-  if (project.archived) return invalid("projectId", "Restore this project first.");
+  if (project.archived) return { code: "archived" };
   const session = draft.next.sessions.get(id);
   if (!session) return notFound("session", id);
   // A session being deleted is archived ahead of its end.
@@ -103,8 +103,8 @@ export function coordinate(draft: Draft, args: Args<"projects_coordinate">): Ref
   if (mode === "coordinate" && holder !== null) return { code: "coordinator_protected", session: holder };
   const member = session.assignment.projectId;
   if (member !== projectId) {
-    if (member !== null) return invalid("session", "The session belongs to another project.");
-    if (mode === "promote") return invalid("session", "Only a member of this project can be promoted.");
+    if (mode === "promote") return { code: "not_a_member" };
+    if (member !== null) return { code: "session_in_other_project" };
     const refused = refile(draft, [id], projectId);
     if (refused) return refused;
   } else draft.next.revision += 1;

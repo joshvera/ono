@@ -22,7 +22,7 @@ async function sessionAddress(account: Account, session: string): Promise<string
 
 async function supervisorOf(account: Account, { target }: Supervision): Promise<string> {
   if ("session" in target) return sessionAddress(account, target.session);
-  const { coordinator } = await account.query("projects_get", { projectId: target.coordinatorOf });
+  const { project: { coordinator } } = await account.query("projects_get", { projectId: target.coordinatorOf });
   return coordinator === "vacant" ? "vacant" : sessionAddress(account, coordinator.session);
 }
 
@@ -31,7 +31,7 @@ export async function wireSupervision(account: Account, supervision: Supervision
     supervisorOf(account, supervision), sessionAddress(account, supervision.worker),
   ]);
   return {
-    id: supervision.id,
+    id: supervision.id, createdAt: supervision.createdAt, updatedAt: supervision.updatedAt,
     supervisor,
     worker,
     on: supervision.on ?? SIGNALS,
@@ -79,12 +79,13 @@ export const supervisionTools = [
     async run(account, args) {
       const [from, to] = await Promise.all([account.session(args.supervisor), account.session(args.worker)]);
       if (from.id === to.id) throw invalid("worker", "must be a different agent from supervisor");
-      const supervision = await account.command("agents_supervise", {
+      const { supervision, created } = await account.command("agents_supervise", {
         ...args, supervisor: from.id, worker: to.id,
       });
       return {
+        created,
         supervision: {
-          id: supervision.id,
+          id: supervision.id, createdAt: supervision.createdAt, updatedAt: supervision.updatedAt,
           supervisor: address(from.host, from.id),
           worker: address(to.host, to.id),
           on: supervision.on ?? SIGNALS,
@@ -110,12 +111,12 @@ export const supervisionTools = [
       if (!resolved) return { removed: false };
       const chosen = supervisionId === undefined ? {} : { supervisionId };
       try {
-        await account.command("agents_unsupervise", { ...resolved, ...chosen });
+        const { removed } = await account.command("agents_unsupervise", { ...resolved, ...chosen });
+        return removed ? { removed, ...chosen } : { removed };
       } catch (error) {
         if (error instanceof ToolFailure && isUnknown(error, "supervision")) return { removed: false };
         throw error;
       }
-      return { removed: true, ...chosen };
     },
   }),
   define({

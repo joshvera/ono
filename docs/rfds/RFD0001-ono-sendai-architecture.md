@@ -736,6 +736,19 @@ the person answers, and the hook returns the decision. If anything fails, the ho
 the agent asks in its own tab. Nothing is ever approved by default, and no screen is scraped. Claude Code's
 questions also arrive as `PermissionRequest`; they are not approvals, and stay in the tab.
 
+### Axo fields omitted or deferred
+
+- `Host.name`, `Host.label` and `Host.kind` have no separate stored values. `host.id` is the stable
+  address prefix. The compatibility field `hosts_list.name` echoes it.
+- `Submission.reply` is omitted. Use `agents_history` for the conversation.
+- `projects_usage` omits cost, cache and message breakdowns. Each session's `tokens` counts tokens
+  used in that session, excluding the resumed prefix.
+- `agents_models` keeps `harness` and the available models. Current selection and `Session.model` are deferred.
+- `agents_wake.wakeRequested`, `Host.lastSeenAt` and `lastActivityAt` are omitted.
+
+Project reads return the account revision alongside the project or list. Each project's members and
+coordinator come from that same snapshot. Pass the revision on a write to reject intervening changes.
+
 ### Ways to deliver a prompt
 
 `agents_prompt` keeps Axo's four values for `delivery`. `onod` sees no difference between them: it gets a
@@ -747,6 +760,11 @@ delivery, and for `interrupt` a stop before it.
 | `turn` | Delivered now, or refused as `Busy`. It never waits. |
 | `steer` | The same as `followUp`. Agents have their own ways to take text during a turn, but `onod` could not confirm which turn took it. |
 | `interrupt` | The current turn is asked to stop. The prompt waits like any other, but ahead of the session's other mail, so it is never typed into a turn that did not stop. |
+
+A prompt's `requestId` belongs to the addressed agent. Retrying it after a handover still finds the same
+submission. Reusing a key with different arguments returns `idempotencyConflict`. Poll with the original
+address. The winning delivery's session determines the outcome. `completed` means that turn ended normally.
+The task and its subagents may still need work. Without a link, an unrelated turn ending proves nothing.
 
 `agents_cancel` with a submission removes it if it is still in the mailbox. If it was delivered, it stops the
 turn that took it, and no other ("Which turn took a message"). If it is unconfirmed, it says so and leaves the decision to a person.

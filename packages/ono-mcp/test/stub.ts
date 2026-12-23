@@ -1,4 +1,5 @@
 // An in-memory ono-otp. It keeps enough state to refuse what the real one refuses.
+import { project, projects } from "ono-otp/queries";
 import type {
   Commands, ContractError, Host, Otp, Project, Queries, Result, Session, Submission, Supervision,
 } from "ono-otp/contract";
@@ -14,7 +15,7 @@ const missing = (resource: Resource, id: string) => no({ code: "not_found", reso
 
 export function session(fields: Partial<Session> & { id: string }): Session {
   return {
-    host: "mac", name: fields.id, emoji: "", harness: "claude", workspace: "/work", resumedFrom: null,
+    createdAt: 1, host: "mac", name: fields.id, emoji: "", harness: "claude", workspace: "/work", resumedFrom: null,
     assignment: { role: "worker", projectId: null, projectName: null, instructions: "", revision: 0 },
     placement: null, sequence: 1, ready: true, activeTurn: null, awaitingSubagents: new Map(), blocks: new Map(),
     ended: null, archived: false, ...fields,
@@ -89,14 +90,8 @@ export class Stub implements Otp {
 
   readonly #queries: Handlers<Queries> = {
     hosts_list: () => ok(this.hosts),
-    projects_list: ({ includeArchived }) =>
-      ok([...this.projects.values()].filter((project) => includeArchived || !project.archived)),
-    projects_get: (args) => {
-      const found = "projectId" in args
-        ? this.projects.get(args.projectId)
-        : [...this.projects.values()].find((project) => project.name.toLowerCase() === args.name.toLowerCase());
-      return found ? ok(found) : missing("project", "projectId" in args ? args.projectId : args.name);
-    },
+    projects_list: args => ok(projects(this, args)),
+    projects_get: args => project(this, args),
     projects_usage: ({ projectId, sessions }) => {
       const members = [...this.sessions.values()].filter((one) => one.assignment.projectId === projectId);
       return ok(members.filter(({ id }) => !sessions || sessions.includes(id))
@@ -116,8 +111,8 @@ export class Stub implements Otp {
     },
     agents_history: () => ok({ items: this.history, cursor: "older" }),
     agents_models: () => ok([{ id: "opus", provider: "anthropic" }]),
-    agents_submission: ({ submissionId }) => {
-      const found = this.submissions.get(submissionId);
+    agents_submission: ({ agentId, submissionId }) => {
+      const found = this.submissions.get(JSON.stringify([agentId, submissionId]));
       return found ? ok(found) : missing("submission", submissionId);
     },
     agents_supervisions: ({ supervisor, worker }) => ok([...this.supervisions.values()].filter((one) =>
@@ -155,16 +150,16 @@ export class Stub implements Otp {
     },
     agents_create: ({ idempotencyKey, projectId, supervisor, superviseOn, ...args }) => {
       const replay = this.sessions.get(this.#created.get(idempotencyKey) ?? "");
-      if (replay) return ok(replay);
+      if (replay) return ok({ session: replay, created: false });
       const id = `new-${this.#next++}`;
       this.#created.set(idempotencyKey, id);
       const target = typeof supervisor === "string" ? { session: supervisor }
         : supervisor === undefined && projectId !== undefined ? { coordinatorOf: projectId } : null;
-      if (target) this.supervisions.set(`sup-${id}`, { id: `sup-${id}`, worker: id, target, ...(superviseOn ? { on: superviseOn } : {}) });
-      return ok(this.add({
+      if (target) this.supervisions.set(`sup-${id}`, { createdAt: 1, updatedAt: 1, id: `sup-${id}`, worker: id, target, ...(superviseOn ? { on: superviseOn } : {}) });
+      return ok({ created: true, session: this.add({
         id, name: args.name ?? id, emoji: args.emoji ?? "", harness: args.harness ?? "claude",
         workspace: args.workspace ?? "/home", ready: false, sequence: 0,
-      }, projectId));
+      }, projectId) });
     },
     agents_update: ({ agentId, ...fields }) => this.#update(agentId, fields),
     agents_configure: ({ agentId }) => this.#update(agentId, {}),
@@ -176,28 +171,32 @@ export class Stub implements Otp {
     agents_prompt: ({ agentId, requestId, delivery }) => {
       const found = this.sessions.get(agentId);
       if (!found) return missing("session", agentId);
-      const replay = this.submissions.get(requestId);
-      if (replay) return ok(replay);
-      if (delivery === "turn" && !found.ready) return ok({ id: requestId, status: "busy", state: "working" });
+      const key = JSON.stringify([agentId, requestId]);
+      const replay = this.submissions.get(key);
+      if (replay) return ok({ submission: replay, duplicate: true });
+      const meta = { id: requestId, agentId, requestId, delivery: delivery ?? "followUp", createdAt: 1, updatedAt: 1 };
+      if (delivery === "turn" && !found.ready) {
+        return ok({ duplicate: false, submission: { ...meta, status: "busy", state: "working" } });
+      }
       const queued = [...this.submissions.values()].filter(({ status }) => status === "queued").length;
       if (queued >= this.mailboxLimit) return no({ code: "mailbox_full", target: { session: agentId } });
-      const submission: Submission = { id: requestId, status: "queued" };
-      this.submissions.set(requestId, submission);
-      return ok(submission);
+      const submission: Submission = { ...meta, status: "queued" };
+      this.submissions.set(key, submission);
+      return ok({ submission, duplicate: false });
     },
     agents_cancel: ({ agentId, submissionId }) => {
       const turn = this.sessions.get(agentId)?.activeTurn;
       if (submissionId === undefined) {
         return ok({ status: "stop", stop: { session: agentId, turn: turn ?? "none" }, result: turn ? "sent" : "already_over" });
       }
-      const found = this.submissions.get(submissionId);
+      const found = this.submissions.get(JSON.stringify([agentId, submissionId]));
       if (!found) return missing("submission", submissionId);
       if (found.status === "unconfirmed") return ok({ status: "unconfirmed" });
       if (found.status === "delivered") {
         return found.turn === null ? ok({ status: "not_linked" })
           : ok({ status: "stop", stop: { session: agentId, turn: found.turn }, result: "sent" });
       }
-      this.submissions.set(submissionId, { id: submissionId, status: "cancelled" });
+      this.submissions.set(JSON.stringify([agentId, submissionId]), { ...found, status: "cancelled" });
       return ok({ status: "cancelled" });
     },
     agents_delete: ({ agentId, mode }) => {
@@ -209,17 +208,15 @@ export class Stub implements Otp {
       return ok(undefined);
     },
     agents_supervise: ({ supervisor, ...rest }) => {
-      const link: Supervision = { id: `sup-${this.#next++}`, target: { session: supervisor }, ...rest };
+      const link: Supervision = { createdAt: 1, updatedAt: 1, id: `sup-${this.#next++}`, target: { session: supervisor }, ...rest };
       this.supervisions.set(link.id, link);
-      return ok(link);
+      return ok({ supervision: link, created: true });
     },
     agents_unsupervise: ({ supervisionId, supervisor, worker }) => {
       const link = [...this.supervisions.values()].find((one) => supervisionId === undefined
         ? one.worker === worker && "session" in one.target && one.target.session === supervisor
         : one.id === supervisionId);
-      if (!link) return missing("supervision", supervisionId ?? "");
-      this.supervisions.delete(link.id);
-      return ok(undefined);
+      return ok({ removed: link !== undefined && this.supervisions.delete(link.id) });
     },
     elicitation_create: ({ mode }) => ok(mode === "url" ? { action: "decline" } : { action: "accept", content: { yes: true } }),
   };

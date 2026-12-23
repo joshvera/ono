@@ -1,5 +1,5 @@
-import type { Command, Commands, HostCommand, Placement, Project, Session, Supervision } from "./contract";
-import { invalid, notFound, recipient, type Draft, type Mail, type Refusal, type Signal, type Target } from "#otp/draft";
+import type { Command, Commands, HostCommand, Placement, Project, Session, MonitorOptions } from "./contract";
+import { submissionKey, invalid, notFound, recipient, type Draft, type Mail, type Refusal, type Signal, type Target } from "#otp/draft";
 import { erase, requestStop } from "#otp/host";
 import { deliver, forget, isFull, place } from "#otp/mailbox";
 import { isCoordinator, supervise, superviseByRole, unsupervise } from "#otp/roles";
@@ -17,7 +17,7 @@ const isRefusal = (value: Session | Refusal): value is Refusal => value === unde
 const hostOf = (workspace: string) => /^file:\/\/([^/]+)\//.exec(workspace)?.[1];
 
 function command(draft: Draft, effect: HostCommand): void {
-  draft.next.pendingHostCommands = new Map(draft.next.pendingHostCommands).set(effect.request, effect);
+  draft.next.pendingHostCommands = new Map(draft.next.pendingHostCommands).set(effect.request, { ...effect, confirmed: false });
   draft.send(effect.session, effect);
 }
 
@@ -38,10 +38,11 @@ function open(draft: Draft, plan: Plan, project: Project | null, opening: Openin
   if (!known.online) return { code: "unavailable", reason: `Host ${host} is offline.` };
   const id = draft.id("session");
   draft.next.sessions = new Map(draft.next.sessions).set(id, {
-    ...plan, id, host, sequence: 0, ready: false, activeTurn: null, awaitingSubagents: new Map(),
+    ...plan, id, host, createdAt: draft.now, sequence: 0, ready: false, activeTurn: null, awaitingSubagents: new Map(),
     blocks: new Map(), ended: null, archived: false,
     assignment: { role: "worker", projectId: null, projectName: null, instructions: "", revision: 0 },
   });
+  draft.next.revision += 1;
   draft.assign(id, project
     ? { projectId: project.id, projectName: project.name, instructions: project.instructions } : {});
   command(draft, {
@@ -53,10 +54,17 @@ function open(draft: Draft, plan: Plan, project: Project | null, opening: Openin
 
 export function create(draft: Draft, opening: Extract<Command, { name: "agents_create" }>): Refusal {
   const { args } = opening;
-  if (draft.next.creations.has(args.idempotencyKey)) return undefined;
+  const previous = draft.next.creations.get(args.idempotencyKey);
+  if (previous) {
+    if (previous.digest !== args.digest) return { code: "idempotencyConflict" };
+    const session = draft.next.sessions.get(previous.session);
+    if (!session) return notFound("session", previous.session);
+    draft.response = { session, created: false };
+    return undefined;
+  }
   const project = args.projectId === undefined ? null : draft.next.projects.get(args.projectId);
   if (project === undefined) return notFound("project", args.projectId ?? "");
-  if (project?.archived) return invalid("projectId", "Restore this project before adding sessions.");
+  if (project?.archived) return { code: "archived" };
   const resumed = args.sessionId === undefined ? undefined : draft.next.sessions.get(args.sessionId);
   const harness = args.harness ?? resumed?.harness ?? project?.harness;
   if (!harness) return invalid("harness", "Neither the request nor the project names a harness.");
@@ -71,7 +79,9 @@ export function create(draft: Draft, opening: Extract<Command, { name: "agents_c
     placement: placementOf(args.placement, project), resumedFrom: args.sessionId ?? null,
   }, project, opening);
   if (typeof id !== "string") return id;
-  draft.next.creations = new Map(draft.next.creations).set(args.idempotencyKey, id);
+  draft.next.creations = new Map(draft.next.creations).set(args.idempotencyKey, { session: id, digest: args.digest });
+  const session = draft.next.sessions.get(id);
+  if (session) draft.response = { session, created: true };
   // Registered with the session, so no event can come before its supervisor.
   const target: Target | null = typeof args.supervisor === "string" ? { session: args.supervisor }
     : args.supervisor === undefined && project ? { coordinatorOf: project.id } : null;
@@ -116,7 +126,7 @@ export function remove(draft: Draft, request: Extract<Command, { name: "agents_d
   const session = draft.next.sessions.get(agentId);
   if (!session) return notFound("session", agentId);
   if (projectId !== undefined && session.assignment.projectId !== projectId) {
-    return invalid("projectId", "The session belongs to another project.");
+    return { code: "forbidden" };
   }
   if (isCoordinator(draft, agentId)) return { code: "coordinator_protected", session: agentId };
   if (session.ended) {
@@ -137,7 +147,12 @@ export function remove(draft: Draft, request: Extract<Command, { name: "agents_d
 
 export function prompt(draft: Draft, args: Args<"agents_prompt">): Refusal {
   const { agentId, requestId, text, delivery = "followUp" } = args;
-  if (draft.next.submissions.has(requestId)) return undefined;
+  const message = submissionKey(agentId, requestId);
+  const previous = draft.next.submissions.get(message);
+  if (previous) {
+    if (previous.digest !== args.digest) return { code: "idempotencyConflict" };
+    return undefined;
+  }
   const session = live(draft, agentId);
   if (isRefusal(session)) return session;
   const project = session.assignment.projectId;
@@ -145,12 +160,12 @@ export function prompt(draft: Draft, args: Args<"agents_prompt">): Refusal {
   const target = project && delivery !== "turn" && isCoordinator(draft, agentId)
     ? { coordinatorOf: project } : { session: agentId };
   const mail: Mail = {
-    delivery, message: `prompt.${requestId}`, target, text, createdAt: draft.now,
-    source: { type: "prompt", requestId },
+    delivery, message, target, text, createdAt: draft.now,
+    source: { type: "prompt", agentId, requestId, digest: args.digest },
   };
   if (delivery === "turn") {
     if (!draft.online(agentId)) return { code: "host_offline", session: agentId };
-    draft.submission(mail, id => ({ id, status: "queued" }));
+    draft.submission(mail, { status: "queued" });
     deliver(draft, mail, agentId);
     return undefined;
   }
@@ -168,18 +183,20 @@ export function cancel(draft: Draft, { agentId, submissionId }: Args<"agents_can
     if (isRefusal(session)) return session;
     return session.activeTurn === null ? undefined : stop(draft, agentId, session.activeTurn);
   }
-  const submission = draft.next.submissions.get(submissionId);
+  const message = submissionKey(agentId, submissionId);
+  const submission = draft.next.submissions.get(message);
   if (!submission) return notFound("submission", submissionId);
   if (submission.status === "queued") {
-    const mail = draft.next.mailbox.find(({ source }) => source.type === "prompt" && source.requestId === submissionId);
+    const mail = draft.next.mailbox.find(item => item.message === message);
     // An attempt without a final answer may be in the composer. Taking it back would be a guess.
     if (!mail || draft.next.inFlight.some(({ key }) => key.message === mail.message)) return undefined;
     forget(draft, mail.message);
-    draft.submission(mail, id => ({ id, status: "cancelled" }));
+    draft.submission(mail, { status: "cancelled" });
     return undefined;
   }
   // Without a link nothing is pressed: the turn that is open now may be another one.
   if (submission.status !== "delivered" || submission.turn === null) return undefined;
+  if (submission.outcome !== null) return undefined;
   return stop(draft, submission.key.session, submission.turn);
 }
 
@@ -197,7 +214,7 @@ function stop(draft: Draft, session: string, turn: string): Refusal {
 
 function monitor(
   on: readonly Signal[] | undefined, once: boolean | undefined, delivery: "followUp" | "steer" | undefined,
-): Omit<Supervision, "id" | "worker" | "target"> {
+): MonitorOptions {
   return { ...(on?.length ? { on } : {}), ...(once ? { once } : {}), ...(delivery ? { delivery } : {}) };
 }
 
@@ -208,7 +225,7 @@ export function watch(draft: Draft, args: Args<"agents_supervise">): Refusal {
     const session = live(draft, id);
     if (isRefusal(session)) return session;
   }
-  supervise(draft, worker, { session: supervisor }, monitor(on, once, delivery));
+  draft.response = supervise(draft, worker, { session: supervisor }, monitor(on, once, delivery));
   return undefined;
 }
 
@@ -220,8 +237,10 @@ export function unwatch(draft: Draft, { supervisionId, supervisor, worker }: Arg
     return notFound("supervision", supervisionId);
   }
   const { next } = draft;
+  const count = next.supervisions.size;
   unsupervise(draft, supervision => (supervisionId ?? supervision.id) === supervision.id
     && (worker ?? supervision.worker) === supervision.worker
     && (supervisor === undefined || recipient(next, supervision.target) === supervisor));
+  draft.response = { removed: next.supervisions.size < count };
   return undefined;
 }

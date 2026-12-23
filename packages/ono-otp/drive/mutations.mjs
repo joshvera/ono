@@ -30,8 +30,11 @@ export const mutations = {
   settle_is_not_repeated: ["host", "for (const settle of draft.next.pendingSettles)", "for (const settle of [])"],
   read_message_comes_back: ["mailbox", 'if (action === "read")', "if (false)"],
   // cancel.spock
+  unlinked_submission_settles_on_the_next_turn_ended: ["outcomes", "turn !== null && item.turn !== turn", "turn !== null && item.turn !== null && item.turn !== turn"],
+  a_replaced_turn_takes_the_new_turns_outcome: ["outcomes", "item.outcome !== null) continue;\n    if (turn !== null && item.turn !== turn) continue;", 'item.outcome !== null && item.outcome !== "unknown") continue;\n    if (turn !== null && item.turn !== turn && item.outcome !== "unknown") continue;'],
+  a_link_after_the_end_is_ignored: ["outcomes", "state.endedTurns.get(key.session)?.get(turn) ?? null", "null"],
   cancel_stops_whatever_runs: ["agents", "return stop(draft, submission.key.session, submission.turn);", "return stop(draft, submission.key.session, draft.next.sessions.get(submission.key.session).activeTurn ?? submission.turn);"],
-  cancel_without_a_link_guesses: ["agents", 'if (submission.status !== "delivered" || submission.turn === null) return undefined;\n  return', 'if (submission.status !== "delivered") return undefined;\n  submission.turn ??= draft.next.sessions.get(agentId).activeTurn;\n  return'],
+  cancel_without_a_link_guesses: ["agents", 'if (submission.status !== "delivered" || submission.turn === null) return undefined;', 'if (submission.status !== "delivered") return undefined;\n  submission.turn ??= draft.next.sessions.get(agentId).activeTurn;'],
   escape_is_pressed_twice: ["host", "if (old && (old.result === null || !mayStop(old.result))) return;", ""],
   refused_stop_is_final: ["host", 'result === null || result === "blocked" || result === "unavailable"', "result === null"],
   finished_turn_is_stopped: ["events", "draft.next.stops = turnIsOver(draft.next, worker, event.turn, draft.now);", ""],

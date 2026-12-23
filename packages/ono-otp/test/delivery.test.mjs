@@ -1,3 +1,4 @@
+import { prepare } from "#drive/world";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { transition } from "#otp/transition";
@@ -44,7 +45,7 @@ test("a link that comes before the answer settles the message and is kept", () =
   const turn = account.tell(worker, { type: "working" });
   account.must({ type: "turn_linked", key, turn });
   account.answer(key, delivered);
-  assert.deepEqual(account.state.submissions.get("m"), { id: "m", status: "delivered", key, turn });
+  assert.partialDeepStrictEqual(account.state.submissions.get(key.message), { id: "m", status: "delivered", key, turn });
   account.run("agents_cancel", { agentId: worker, submissionId: "m" });
   assert.deepEqual(account.sent("stop"), [{ type: "stop", stop: { session: worker, turn } }]);
 });
@@ -84,7 +85,7 @@ test("an immediate turn never waits in the mailbox", () => {
   const { key } = account.delivery();
   assert.deepEqual(account.state.mailbox, []);
   account.busy(key, "working");
-  assert.deepEqual(account.state.submissions.get("now"), { id: "now", status: "busy", state: "working" });
+  assert.partialDeepStrictEqual(account.state.submissions.get(key.message), { id: "now", status: "busy", state: "working" });
   assert.deepEqual(account.state.inFlight, []);
   account.ready(worker);
   assert.deepEqual(account.sent("deliver"), []);
@@ -124,7 +125,7 @@ test("more messages than the mailbox holds reach an idle coordinator one at a ti
   const { coordinator } = account;
   const limited = input => {
     const n = account.events++;
-    const result = transition(account.state, input, { now: 1e6 + n, inputId: `limited${n}`, mailboxLimit: 1 });
+    const result = transition(account.state, prepare(input), { now: 1e6 + n, inputId: `limited${n}`, mailboxLimit: 1 });
     assert.ok(result.ok);
     account.state = result.value.state;
     account.effects = result.value.effects;

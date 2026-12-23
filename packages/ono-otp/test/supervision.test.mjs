@@ -176,20 +176,20 @@ const args = { idempotencyKey: "create-1", harness: "claude", workspace: "file:/
 test("agents_create registers supervision with the session, and repeats nothing", () => {
   const account = Account.team();
   account.run("agents_create", { ...args, projectId: account.projectId });
-  const session = account.state.creations.get("create-1");
+  const session = account.state.creations.get("create-1").session;
   assert.deepEqual(account.effects.map(({ type }) => type), ["assign", "host_command"]);
   assert.equal(supervisions(account.state, { worker: session }).length, 1);
   const before = account.state;
   account.run("agents_create", { ...args, projectId: account.projectId });
   assert.deepEqual([account.state, account.effects], [before, []]);
   account.run("agents_create", { ...args, idempotencyKey: "create-2", projectId: account.projectId, supervisor: null });
-  assert.equal(supervisions(account.state, { worker: account.state.creations.get("create-2") }).length, 0);
+  assert.equal(supervisions(account.state, { worker: account.state.creations.get("create-2").session }).length, 0);
 });
 
 test("a tab that never opened leaves nothing behind, and the same request can try again", () => {
   const account = Account.team();
   account.run("agents_create", { ...args, projectId: account.projectId });
-  const session = account.state.creations.get("create-1");
+  const session = account.state.creations.get("create-1").session;
   const [{ request }] = account.sent("host_command");
   account.prompt(session, "m");
   account.must({ type: "host_result", request, session, result: { type: "failed", reason: "no" } });
@@ -226,8 +226,7 @@ for (const order of ["ended first", "answer first"]) {
     const event = account.event(worker, "end", { type: "ended", reason: "normal", stranded: true, evidence: null });
     if (order === "answer first") answer();
     account.must({ type: "event", event });
-    // onod repeats its stored answer when asked again.
-    assert.deepEqual(account.sent("host_command").map(command => command.request), [request]);
+    assert.deepEqual(account.sent("host_command"), []);
     answer();
     assert.equal(account.state.sessions.has(worker), false);
     assert.equal(account.state.pendingHostCommands.size, 0);
@@ -260,5 +259,5 @@ test("moving the coordinator away vacates its project and changes who supervises
   assert.equal(account.state.mailbox.length, 1);
   assert.equal(account.state.sessions.get(coordinator).assignment.projectName, "Other");
   assert.deepEqual(supervisions(account.state, { worker: coordinator }).map(({ target }) => target), [{ coordinatorOf: other }]);
-  assert.equal(findProject(account.state, { name: "other" }).value.id, other);
+  assert.equal(findProject(account.state, { name: "other" }).value.project.id, other);
 });

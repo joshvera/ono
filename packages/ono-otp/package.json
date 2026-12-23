@@ -5,6 +5,7 @@
   "exports": {
     "./contract": "./src/contract.ts",
     "./transition": "./src/transition.ts",
+    "./request": "./src/request.ts",
     "./queries": "./src/queries.ts"
   },
   "imports": { "#otp/*": "./src/*.ts", "#drive/*": "./drive/*.ts" },

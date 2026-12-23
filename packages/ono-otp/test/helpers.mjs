@@ -44,6 +44,6 @@ export class Account extends World {
     const { text, ...key } = all[0].delivery;
     return { key, text };
   }
-  status(id) { return this.state.submissions.get(id)?.status; }
+  status(id) { return [...this.state.submissions.values()].find(s => s.id === id)?.status; }
   texts() { return this.state.mailbox.map(({ text }) => text.split("\n")[0]); }
 }

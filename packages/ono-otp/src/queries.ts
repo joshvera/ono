@@ -1,19 +1,36 @@
-import type { CancelResult, Project, Queries, Result, Session, State, Submission, Supervision } from "./contract";
-import { invalid, notFound, recipient } from "#otp/draft";
+import type { CancelResult, ProjectSnapshot, Queries, Result, Session, State, Submission, Supervision } from "./contract";
+import { submissionKey, invalid, notFound, recipient } from "#otp/draft";
 
 type Lookup<T> = Result<T>;
 
-export function project(state: State, by: { projectId: string } | { name: string }): Lookup<Project> {
+type Directory = Pick<State, "revision" | "sessions" | "projects">;
+
+export function projects(state: Directory, { includeArchived = true }: Queries["projects_list"]["args"]) {
+  const byProject = new Map<string, Session[]>();
+  for (const session of state.sessions.values()) {
+    const id = session.assignment.projectId;
+    if (id === null || session.archived) continue;
+    const members = byProject.get(id) ?? [];
+    members.push(session);
+    byProject.set(id, members);
+  }
+  const projects = [...state.projects.values()].filter(p => includeArchived || !p.archived)
+    .map(project => ({ project, members: byProject.get(project.id) ?? [] }));
+  return { revision: state.revision, projects };
+}
+
+export function project(state: Directory, by: { projectId: string } | { name: string }): Lookup<ProjectSnapshot> {
   const key = (name: string) => name.normalize("NFC").toLowerCase();
   const found = "projectId" in by ? state.projects.get(by.projectId)
     : [...state.projects.values()].find(({ name }) => key(name) === key(by.name));
-  return found ? { ok: true, value: found }
-    : { ok: false, error: notFound("project", "projectId" in by ? by.projectId : by.name) };
+  if (!found) return { ok: false, error: notFound("project", "projectId" in by ? by.projectId : by.name) };
+  const members = [...state.sessions.values()].filter(s => !s.archived && s.assignment.projectId === found.id);
+  return { ok: true, value: { revision: state.revision, project: found, members } };
 }
 
 export type SessionStatus = "starting" | "idle" | "working" | "input_required" | "unavailable" | "archived";
 
-/** The status that agents_list filters by. Keep it equal to what ono-mcp shows (wire.ts). */
+/** The status that agents_list filters by. */
 export function sessionStatus(session: Session): SessionStatus {
   if (session.archived) return "archived";
   if (session.ended) return "unavailable";
@@ -43,9 +60,11 @@ export function agents(state: State, by: Queries["agents_list"]["args"]): Lookup
   return { ok: true, value: { items, cursor: matching.length > limit ? items.at(-1)?.id ?? null : null } };
 }
 
-export function submission(state: State, id: string): Lookup<Submission> {
-  const value = state.submissions.get(id);
-  return value ? { ok: true, value } : { ok: false, error: notFound("submission", id) };
+export function submission(state: State, agentId: string, id: string): Lookup<Submission> {
+  const value = state.submissions.get(submissionKey(agentId, id));
+  if (!value) return { ok: false, error: notFound("submission", id) };
+  const { digest: _digest, ...item } = value;
+  return { ok: true, value: item };
 }
 
 /** A supervisor also matches the role it holds now. */
@@ -63,7 +82,7 @@ export function cancelled(state: State, agentId: string, submissionId?: string):
     const turn = state.sessions.get(agentId)?.activeTurn ?? null;
     return turn === null ? { ok: true, value: { status: "not_linked" } } : stopped(state, agentId, turn);
   }
-  const found = submission(state, submissionId);
+  const found = submission(state, agentId, submissionId);
   if (!found.ok) return found;
   switch (found.value.status) {
     // A refused turn was never typed.
@@ -73,8 +92,12 @@ export function cancelled(state: State, agentId: string, submissionId?: string):
     case "queued":
     case "unconfirmed": return { ok: true, value: { status: "unconfirmed" } };
     case "delivered": {
-      const { key, turn } = found.value;
-      return turn === null ? { ok: true, value: { status: "not_linked" } } : stopped(state, key.session, turn);
+      const { key, turn, outcome } = found.value;
+      if (turn === null) return { ok: true, value: { status: "not_linked" } };
+      if (outcome !== null) {
+        return { ok: true, value: { status: "stop", stop: { session: key.session, turn }, result: "already_over" } };
+      }
+      return stopped(state, key.session, turn);
     }
   }
 }

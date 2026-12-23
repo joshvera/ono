@@ -1,5 +1,6 @@
 import type { Event, Session, State } from "./contract";
-import { linkOf, notFound, without, type Draft, type Refusal } from "#otp/draft";
+import { notFound, without, type Draft, type Refusal } from "#otp/draft";
+import { finish } from "#otp/outcomes";
 import { eraseEnded } from "#otp/host";
 import { replaceBlocks } from "#otp/mailbox";
 import { end, signal } from "#otp/roles";
@@ -33,6 +34,7 @@ function apply(draft: Draft, session: Session, { id, event }: Event): void {
       draft.retries.add(worker);
       break;
     case "working":
+      if (session.activeTurn !== null && session.activeTurn !== id) finish(draft, worker, session.activeTurn, "unknown");
       draft.session(worker, { ready: false, activeTurn: id });
       break;
     case "blocked":
@@ -46,6 +48,12 @@ function apply(draft: Draft, session: Session, { id, event }: Event): void {
       draft.session(worker, { blocks: without(session.blocks, event.record) });
       break;
     case "turn_ended":
+      finish(draft, worker, event.turn, event.outcome);
+      // After a gap onod can close the main turn under an unpublished ID.
+      if (session.activeTurn !== null && session.activeTurn !== event.turn) {
+        finish(draft, worker, session.activeTurn, "unknown");
+        draft.next.stops = turnIsOver(draft.next, worker, session.activeTurn, draft.now);
+      }
       replaceBlocks(draft, worker, null);
       draft.session(worker, {
         ready: false,
@@ -79,7 +87,7 @@ function turnIsOver(state: State, session: string, turn: string, now: number): S
   const linked = [...state.submissions.values()].some(submission =>
     submission.status === "delivered" && submission.key.session === session && submission.turn === turn)
     || [...state.inFlight, ...state.unresolved].some(pending =>
-      pending.key.session === session && linkOf(pending) === turn);
+      pending.key.session === session && pending.turn === turn);
   if (!known && !linked) return state.stops;
   return [
     ...state.stops.filter(other => other !== known),

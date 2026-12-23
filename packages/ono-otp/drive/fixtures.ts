@@ -102,7 +102,7 @@ function mailbox(): Fixture {
       switch (action) {
         case "start_turn":
           if (now !== "Resting" || turn(s) > 1) return false;
-          hears(s, { type: "working" });
+          hears(s, { type: "working" }, `turn-${s}`);
           return true;
         case "block_on_person":
           if (now !== "Working" || log.has(name(s, "NeedsPerson"))) return false;
@@ -114,7 +114,7 @@ function mailbox(): Fixture {
           return true;
         case "finish_turn":
           if (now !== "Working") return false;
-          hears(s, completed("t"), name(s, "Completed"));
+          hears(s, completed(`turn-${s}`), name(s, "Completed"));
           return true;
         case "become_ready":
           if (now !== "Resting") return false;
@@ -127,7 +127,7 @@ function mailbox(): Fixture {
         case "arrive_early":
           if (now !== "Working") return false;
           // Not logged: the host sends it again in its turn.
-          send({ type: "event", event: world.event(sessions.id(s), name(s, "Completed"), completed("t"), 1) });
+          send({ type: "event", event: world.event(sessions.id(s), name(s, "Completed"), completed(`turn-${s}`), 1) });
           return true;
         case "work_after_the_end":
           if (now !== "Ended") return false;
@@ -203,9 +203,9 @@ function delivery(): Fixture {
   const number = ({ attempt }: { attempt: string }) => attempts.findIndex(key => key.attempt === attempt) + 1;
   const key = (value: Json | undefined): Unresolved | undefined => attempts[int(value) - 1];
   const flight = (message: Json | undefined) =>
-    world.state.inFlight.find(({ key: { message: id } }) => id === `prompt.${text(message)}`);
+    world.state.inFlight.find(({ mail }) => mail.source.type === "prompt" && mail.source.requestId === text(message));
   const unresolved = (message: Json | undefined) =>
-    world.state.unresolved.find(({ key: { message: id } }) => id === `prompt.${text(message)}`);
+    world.state.unresolved.find(({ mail }) => mail.source.type === "prompt" && mail.source.requestId === text(message));
   const holds = () => world.state.projects.get(project)?.coordinator;
   const isHere = () => {
     const holder = holds();
@@ -231,7 +231,7 @@ function delivery(): Fixture {
       switch (action) {
         case "prompt": {
           const requestId = text(args[0]);
-          if (world.state.submissions.has(requestId) || !room()) return false;
+          if ([...world.state.submissions.values()].some(s => s.id === requestId) || !room()) return false;
           send({ type: "command", command: {
             name: "agents_prompt", args: { agentId: isHere() ? here : elsewhere, requestId, text: requestId },
           } });
@@ -303,7 +303,7 @@ function delivery(): Fixture {
       const { state } = world;
       const typed = quiet ? [] : world.effects.flatMap(effect => effect.type === "deliver" ? [effect.delivery] : []);
       const mail = (message: string): Json => {
-        const submission = state.submissions.get(message);
+        const submission = [...state.submissions.values()].find(s => s.id === message);
         const open = flight(message);
         if (!submission) return "Unsent";
         if (submission.status === "delivered") return { Delivered: number(submission.key) };
@@ -313,8 +313,8 @@ function delivery(): Fixture {
       const shown = dirty();
       return {
         mail: ["m1", "m2"].map(m => [m, mail(m)]),
-        asked: [...state.submissions.keys()],
-        mailbox: state.mailbox.map(({ message }) => message.slice("prompt.".length)),
+        asked: [...state.submissions.values()].map(s => s.id),
+        mailbox: state.mailbox.map(({ source }) => source.type === "prompt" ? source.requestId : "signal"),
         here: isHere(),
         ready: state.sessions.get(here)?.ready ?? false,
         used: attempts.length,
@@ -340,6 +340,7 @@ const STOPS: Record<StopResult, string> = {
 };
 
 function cancel(): Fixture {
+  const outcome = (value?: string | null) => value === "completed" ? "Completed" : value === "unknown" ? "Unknown" : "Open";
   const world = new World();
   world.online();
   const session = world.open(null);
@@ -351,7 +352,7 @@ function cancel(): Fixture {
   let quiet = true;
   let answer: Json = "Nothing";
 
-  const status = () => world.state.submissions.get("m");
+  const status = () => world.state.submissions.values().next().value;
   const current = () => world.state.sessions.get(session)?.activeTurn ?? null;
   const key = (): Unresolved | undefined => {
     const now = status();
@@ -436,6 +437,8 @@ function cancel(): Fixture {
         turns,
         current: number(current()),
         message,
+        outcome: now?.status === "delivered" ? outcome(now.outcome) : "Open",
+        ended: [1, 2, 3].map(t => [t, outcome(world.state.endedTurns.get(session)?.get(`t${t}`))]),
         link: now?.status === "delivered" ? number(now.turn) : 0,
         stops: [1, 2, 3].map(turn => {
           const entry = stops(turn);

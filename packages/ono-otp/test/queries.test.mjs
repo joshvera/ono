@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { agents, sessionStatus } from "#otp/queries";
+import { agents, project, projects, sessionStatus } from "#otp/queries";
 import { Account, completed } from "./helpers.mjs";
 
 const list = (account, by = {}) => agents(account.state, by).value;
@@ -57,4 +57,37 @@ test("pages are full after filtering, and a cursor survives its session changing
   const rest = list(account, { projectId, status: ["starting"], limit: 2, cursor: first.cursor });
   assert.deepEqual([ids(rest), rest.cursor], [[last], null]);
   assert.equal(agents(account.state, { cursor: "gone" }).error.code, "invalid_argument");
+});
+
+test("project snapshots derive members and invalidate stale writes across the account", () => {
+  const account = Account.team();
+  const { projectId, coordinator, worker } = account;
+  const other = account.project("Other");
+  const read = () => project(account.state, { projectId }).value;
+  const check = (change, expected) => {
+    const before = read();
+    change();
+    const snapshot = read();
+    assert.equal(snapshot.revision, before.revision + 1);
+    assert.deepEqual(snapshot.members.map(s => s.id), expected());
+    assert.equal("members" in snapshot.project || "revision" in snapshot.project, false);
+    const list = projects(account.state, {});
+    assert.equal(list.revision, snapshot.revision);
+    assert.deepEqual(list.projects[0], { project: snapshot.project, members: snapshot.members });
+    assert.equal(account.run("projects_update", { projectId: other, revision: before.revision, pinned: true }), false);
+    assert.equal(account.refused, "revision_conflict");
+  };
+  let added;
+  check(() => { added = account.open(projectId); }, () => [coordinator, worker, added]);
+  account.end(added);
+  let wake;
+  check(() => {
+    account.run("agents_wake", { agentId: added });
+    [wake] = account.sent("host_command");
+  }, () => [coordinator, worker, added, wake.session]);
+  check(() => account.must({ type: "host_result", request: wake.request, session: wake.session,
+    result: { type: "failed", reason: "no tab" } }), () => [coordinator, worker, added]);
+  check(() => account.run("agents_delete", { agentId: added, mode: "erase" }), () => [coordinator, worker]);
+  check(() => account.run("projects_move", { sessions: [worker], projectId: other, revision: read().revision }),
+    () => [coordinator]);
 });
