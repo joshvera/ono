@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // Stands in for Claude Code. It runs the hooks that `ono hooks install` wrote,
 // reports to Rex as Claude Code does, and appends what the model would see to
-// `agent.jsonl`. Words in a prompt steer it:
+// `agent.jsonl`, or `started.txt` for what its first hook adds. Words in a prompt steer it:
 //   HOLD    the turn goes on until the file `finish` exists
 //   ASK     until then it keeps running its prompt hook, and notes how long each took
 //   LATE    the first prompt hook waits for the file `go`, once `got` says so
 //   (a file `swallow` makes it ignore the next Enter once; Ctrl+U empties the line)
 //   NESTED  the agent runs another copy of itself in a shell
+// `/compact` and `/clear` start the conversation again, the second one with a new ID.
 import { spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -16,7 +17,7 @@ const hooks = JSON.parse(readFileSync(settings, "utf8")).hooks;
 const print = process.argv.includes("--print");
 const at = process.argv.indexOf("--session-id");
 // Without the option a person has started it.
-const session = print ? "nested" : at < 0 ? `own-${process.pid}` : process.argv[at + 1];
+let session = print ? "nested" : at < 0 ? `own-${process.pid}` : process.argv[at + 1];
 
 function hook(event, fields) {
   const payload = { hook_event_name: event, session_id: session, ...fields };
@@ -59,6 +60,12 @@ async function turn(prompt) {
   state("done");
 }
 
+function startAgain(command) {
+  if (command === "/clear") session = `cleared-${process.pid}-${performance.now()}`;
+  const context = hook("SessionStart", { source: command.slice(1) });
+  appendFileSync("agent.jsonl", `${JSON.stringify({ prompt: command, context })}\n`);
+}
+
 if (print) {
   await turn("a prompt of the nested agent");
   process.exit(0);
@@ -66,7 +73,7 @@ if (print) {
 
 process.stdin.setRawMode(true);
 process.stdout.write("\x1b[?2004h");
-hook("SessionStart", { source: "startup" });
+appendFileSync("started.txt", hook("SessionStart", { source: "startup" }));
 state("idle");
 
 let typed = "";
@@ -86,7 +93,8 @@ for await (const chunk of process.stdin) {
     else if (typed) {
       const prompt = typed;
       typed = "";
-      await turn(prompt);
+      if (prompt === "/compact" || prompt === "/clear") startAgain(prompt);
+      else await turn(prompt);
     }
   }
 }

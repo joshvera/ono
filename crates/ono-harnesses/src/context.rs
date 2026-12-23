@@ -23,8 +23,8 @@ pub(crate) fn has_assignment(text: &str) -> bool {
     text.contains(OPEN)
 }
 
-/// The assignment as text for the agent. onod puts the same text into every
-/// prompt it types.
+/// The assignment as text for the agent. onod types the same text ahead of a
+/// prompt if the conversation may lack it.
 pub fn assignment_text(assignment: &Assignment) -> String {
     let role = match assignment.role {
         Role::Orchestrator => "orchestrator",

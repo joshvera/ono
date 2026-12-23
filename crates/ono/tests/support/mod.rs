@@ -3,6 +3,7 @@
 //! that runs here. Nothing reaches the default Rex server or anyone's settings.
 pub mod cloud;
 
+use ono_harnesses::Moment;
 use ono_harnesses::event::{
     Assignment, BusyState, Delivery, DeliveryResult, Event, Harness, HostReport, Lifecycle,
     Outcome, Role,
@@ -11,6 +12,7 @@ use onod::{
     daemon::Daemon,
     delivery::Session,
     engine::{Engine, HostCommand, Settings},
+    ipc,
     worker::link::Approvals,
 };
 use serde_json::{Value, json};
@@ -449,6 +451,16 @@ impl Rig {
         drop(self.daemon.take().unwrap());
     }
 
+    /// Meanwhile no hook can reach onod, which goes on and does not hear of it.
+    pub fn out_of_reach<T>(&self, f: impl FnOnce() -> T) -> T {
+        let socket = ipc::socket(&self.settings().state);
+        let away = socket.with_extension("away");
+        fs::rename(&socket, &away).unwrap();
+        let result = f();
+        fs::rename(&away, &socket).unwrap();
+        result
+    }
+
     /// Rex keeps its connections but answers nothing, until it gets `CONT`.
     pub fn signal_rex(&self, signal: &str) {
         let status = Command::new("/bin/kill")
@@ -573,6 +585,15 @@ impl Rig {
                 self.trust_hooks(id);
             }
             self.session(id, |s| s.gate_open()).then_some(())
+        });
+    }
+
+    /// A hook has its answer a moment before onod notes that. From then on a prompt
+    /// is typed without the assignment.
+    pub fn until_told(&self, id: &str) {
+        self.wait(id, "the assignment to be noted", || {
+            self.session(id, |s| s.context(&Moment::Prompt, false).is_none())
+                .then_some(())
         });
     }
 

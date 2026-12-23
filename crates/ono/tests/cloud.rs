@@ -140,14 +140,19 @@ fn agents_are_opened_prompted_supervised_stopped_and_deleted_over_mcp() {
     let worker = team.open("builder");
     // Both have been opened, and their `ready` is stored.
     team.until_acknowledged();
+    // The project was assigned before the tab existed, so its first hook brings it.
+    let started = fs::read_to_string(team.rig.file("started.txt")).unwrap();
+    assert_eq!(started.matches("Keep builds green.").count(), 2);
+    team.rig.until_told(session(&worker));
 
     team.prompt(&worker, "first", "build it");
     team.until_state(&worker, "first", "completed");
     team.until_given("[Supervision: completed] builder");
     team.until_acknowledged();
     assert_eq!(team.given("build it"), 1);
-    // The project was assigned before the tab existed.
-    assert_eq!(team.given("Keep builds green."), 2);
+    // Only the orchestrator has to be told again, with the signal, of its new role.
+    assert_eq!(team.given("Keep builds green."), 1);
+    assert_eq!(team.given("Role: orchestrator"), 1);
 
     // The orchestrator is at rest again before the next signal, or it would only queue.
     team.until_status(&boss, "idle");

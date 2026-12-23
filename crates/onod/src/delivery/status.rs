@@ -387,7 +387,7 @@ impl Session {
         self.sent = None;
         if matches!(outcome, Outcome::Interrupted | Outcome::Unknown) {
             // Esc kills a running hook, and its text with it.
-            self.injected = None;
+            self.forget_injected();
         }
         if !matches!(self.slot, Slot::Typing { .. } | Slot::Submitted { .. }) {
             self.pasted = None

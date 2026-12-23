@@ -3,7 +3,8 @@
 - Status: Draft
 - Date: 2026-12-22
 - Checklist: [RFD0001-implementation-checklist.md](RFD0001-implementation-checklist.md)
-- Models: [`specs/ono-otp.spock`](../../specs/ono-otp.spock), [`specs/placement.spock`](../../specs/placement.spock)
+- Models: [`specs/ono-otp.spock`](../../specs/ono-otp.spock), [`specs/placement.spock`](../../specs/placement.spock),
+  [`specs/assignment.spock`](../../specs/assignment.spock)
 - Replaces, once cut over: Axo RFD0101 (managed agents over MCP) and RFD0102 (Rex-owned sessions)
 
 References of the form `axo:path:line` are to the Axo repository at `8644886f` plus the uncommitted
@@ -677,13 +678,15 @@ new orchestrator learns its role with its first signal. `onod` stores the assign
 `last_injected_revision`.
 
 `onod` forgets `last_injected_revision` whenever it cannot be sure the conversation still holds the
-text: when `onod` starts, when the harness's conversation id changes, and at every start hook. After a
+text: when `onod` starts, when the harness's conversation id changes, at every start hook, and when a Codex
+conversation is resumed in another tab. It does so before it answers the hook, since the answer may never arrive. After a
 restart, `ono-worker` sends the assignments of the host's sessions before any delivery.
 
 | Moment | `onod` adds |
 |---|---|
 | The conversation starts, resumes, is cleared or is compacted | the assignment, always |
-| `onod` types a prompt | nothing; the text has it |
+| `onod` types a prompt, `last_injected_revision` is current | nothing, and the text does not have it either |
+| `onod` types a prompt, otherwise, or after nine confirmed prompts without it | nothing; the text has it |
 | A person submits a prompt, `last_injected_revision` is current | nothing |
 | A person submits a prompt, otherwise | the assignment, saying it replaces any earlier one |
 
@@ -691,20 +694,28 @@ restart, `ono-worker` sends the assignments of the host's sessions before any de
   provider has cached before it stays valid.
 - **Compaction and clearing count as a start**, because they can remove the text while the revision
   stays the same.
-- **Every prompt that `onod` types carries the assignment itself**, even if no hook was missed. The
-  cutoff is the paste: the prompt has the newest revision `onod` knew at that moment. A handover or
+- **A prompt that `onod` types has the assignment in it only if the conversation may lack it.** Each signal to an
+  orchestrator is such a prompt, so repeating it every time would fill the conversation with copies. Otherwise nothing of
+  the block is typed, not even its tag, which `agy`'s transcript check looks for.
+- **After nine confirmed prompts without it, the next one has it again.** Claude Code and Codex keep the
+  conversation's id when they compact it, so if `onod` never hears of that start hook, nothing else tells that the text is gone.
+  Up to nine typed prompts then run without it, and so do those a person types in between. The count starts again
+  only when a hook confirms a prompt that had it, not at the paste, which may never be taken. A person who rewinds the
+  conversation to before the assignment has the same effect. `specs/assignment.spock` checks these rules.
+- **The cutoff is the paste**: the prompt goes by the newest revision `onod` knew at that moment. A handover or
   update after it does not recall the prompt, which runs under the old assignment, and the next prompt
   brings the new one. For that one turn, a replaced orchestrator may still act like one. A prompt a
   person types relies on the hooks.
 - **Hooks keep to the same cutoff.** From the paste until the turn it starts has ended, hooks use the
   revision that was pasted, not a newer one. `onod` keeps that assignment until then, even if the
-  receipt is deleted sooner. The prompt hook adds nothing, since the text already has the assignment,
-  and `last_injected_revision` becomes the pasted one. A start hook in that time, for example after a
+  receipt is deleted sooner. If the text has the assignment, the prompt hook adds nothing,
+  and `last_injected_revision` becomes the pasted one. If not, the hook proves nothing about the assignment and works as for a person's
+  prompt: it adds the pasted one if that was lost after the paste. A start hook in that time, for example after a
   compaction, adds the pasted assignment again. If the prompt hook shows no marker, a
   person typed the prompt and it gets the newest assignment.
-- `last_injected_revision` is saved after the hook has its answer. A crash in between adds the text
-  twice, which is harmless. `onod` forgets it when a turn ends `interrupted` or `unknown`, because Esc kills a
-  running hook and its text with it.
+- `last_injected_revision` is set after the hook has its answer. A crash in between adds the text
+  twice, which is harmless. It is not set if `onod` had a reason to forget it in the meantime. `onod` forgets it when a turn ends `interrupted` or `unknown`, because Esc kills a
+  running hook and its text with it. It also does when a person clears a prompt that was taken but whose turn was never seen to start.
 - **Offline, nothing is added.** A turn a person starts while `onod` is down, including one right after
   a resume, runs with whatever the conversation still holds. The next prompt with `onod` up catches up.
 - A session that leaves its project is told so. One that never had a project gets nothing.
@@ -997,8 +1008,8 @@ RFD0102 and are not listed. `AxoDaemonManager` (1,802 lines, a separate package)
 
 ## 7. What the models check
 
-`node tools/spock/check.mjs` runs 162 models with Spock v0.18.0. Twenty-six of them belong to
-[RFD 0002](RFD0002-supervision-and-model-selection.md) and are described there. Of the other 136, fourteen are searched in full and hold:
+`node tools/spock/check.mjs` runs 178 models with Spock v0.18.0. Twenty-nine of them belong to
+[RFD 0002](RFD0002-supervision-and-model-selection.md) and are described there. Of the other 149, fifteen are searched in full and hold:
 
 | Model | States | Shows |
 |---|--:|---|
@@ -1015,9 +1026,10 @@ RFD0102 and are not listed. `AxoDaemonManager` (1,802 lines, a separate package)
 | `closing` | 787,999 | One tab with up to four turns that a person closes, brings back and moves between two Rex sessions, and whose program can end between turns, with late events, `onod` restarts and broken streams: an ended session has no open tab, except one that Rex keeps after its program exited; once `onod` has caught up, it knows where every open tab is and its current turn, and a resting one can take a prompt and has said `ready`; a turn that began in view and was cut off is stranded, and a tab at rest that was watched throughout is not; a program whose exit Rex sent since the last gap is not reported as a closed tab; and a tab that is gone is always noticed. A tab moves again only once `onod` has handled the last move, and what its agent reports during a move counts as lost until `onod` reads it, although Rex lost none. It takes for granted that `onod` waits longer than Rex keeps a tab or takes to move it, that a moving tab arrives within ten seconds in which Rex keeps answering, that it can tell when it has caught up, which is what `seq` is for, and that Rex's status events arrive in order with its others |
 | `open_without_answer` | 278,932 | One open whose answer can be lost, while a person renames, moves, closes and brings back its tab, another tab has its label, and `onod` and Rex restart: after `failed` its tab is not there, not even hidden, and none appears later; `onod` follows no other tab and no placeholder; and an outcome never changes. It does not open the second tab itself: `failed` stands for it. It takes for granted the three assumptions named in section 2, that a person who settles an open is right, that Rex names a tab's program correctly and never uses a block id twice, that no line in the file is lost, and that `onod` can tell when a block is gone for good |
 | `lost_answers_are_settled` | 6,094 | The same in time and without restarts: every lost answer is settled. That needs a repeated request to be answered at some point, each placeholder to write its id or go away, and `onod` to look at a tab while it is shown, even if a person keeps hiding it |
+| `assignment` | 172,943 | One conversation with two revisions of the assignment, compactions, clears, lost hooks, lost and late answers, failed attempts, Esc, use in another tab and `onod` restarts: at most nine confirmed prompts run after the conversation has lost the assignment, however many hooks are lost; none does unless `onod` never heard of a compaction or the prompt's own hook got no answer; and after a hook that got no answer the next prompt has it, unless there was a compaction before that `onod` never heard of. A rewind counts as such a compaction. It leaves out how `agy` finds the assignment in its transcript |
 | `placement` | 35 | Ownership and placement change independently; an explicit placement is honored, then the project's default, then its name |
 
-A hundred and five more each remove one rule, or one assumption about the agents or the person, and must fail in the stated way:
+A hundred and fifteen more each remove one rule, or one assumption about the agents or the person, and must fail in the stated way:
 
 | Rule removed | What breaks |
 |---|---|
@@ -1120,23 +1132,33 @@ A hundred and five more each remove one rule, or one assumption about the agents
 | A person who settles an open is right (assumed) | the same |
 | A label proves nothing | `onod` follows someone else's tab |
 | `onod` checks the program before it follows a tab | it follows a placeholder |
+| A prompt without the assignment does not count as one that had it | a prompt runs without the assignment, although no hook was lost |
+| Its hook adds the assignment if that was lost | the same |
+| Its hook shows that the conversation is another one | the same |
+| `onod` forgets at a start hook, before it answers | a prompt without the assignment follows a hook that got no answer |
+| An answer from before that proves nothing | the same |
+| `onod` forgets when the conversation is used in another tab | a prompt runs without the assignment, although no hook was lost |
+| It forgets when a turn is interrupted | the same |
+| After nine prompts without the assignment, one has it | more than nine in a row run without it |
+| Only a confirmed prompt starts the count again | the same |
+| Comparing revisions is not enough: most of the rules above at once | a prompt runs without the assignment, although no hook was lost |
 | Refiling leaves the tab alone | the tab moves |
 | Moving a tab leaves the project alone | the project changes |
 | Explicit placement wins | the request is ignored |
 | The project's default comes before its name | the default is ignored |
 
-The last seventeen are witnesses. Thirteen show that the case is reached at all: a request that Rex carries out after `failed` opens nothing, a trusted answer is used after the four minutes, a hidden tab is followed once it is back, a message is cancelled, a second hold is shown, a closed tab comes back, a moved one goes on, an Esc is sent, a notice names an
+The last nineteen are witnesses. Fourteen show that the case is reached at all: a prompt is typed without the assignment, a request that Rex carries out after `failed` opens nothing, a trusted answer is used after the four minutes, a hidden tab is followed once it is back, a message is cancelled, a second hold is shown, a closed tab comes back, a moved one goes on, an Esc is sent, a notice names an
 earlier turn while another runs, a tab `onod` emptied is
 prompted again, an orchestrator does end
 with mail waiting, a session spawned, readied and then promoted does receive it, and a message that
-was given up on and released is delivered after the role comes back. The other four show limits: one turn can
+was given up on and released is delivered after the role comes back. The other five show limits: nine prompts in a row can run without the assignment, one turn can
 get two Escs after a gap, and, as section 2 says, a turn can pass unseen while `onod` is down, an agent that has ended can be reported as `failed`,
 and an open can be left for a person to settle.
 
 **Not modeled:** in which order `onod` reads the sessions when it looks for a moved tab, how `onod` tells that a block is gone while it moves between sessions, a tab whose program fails at once, a hidden tab together with a delivery, whether Esc works, a stop together with a delivery, when a hook is answered, explicit supervisors, mailbox limits and ordering, launch prompts, more than one
 project or host, questions in Codex, subagents that start others, how a person's prompt hook lifts a hold, the hold together with the delivery states, a dialog that opens between the read and the key, a question in the middle of a managed turn and
 `blocked` as proof after a gap, a queue of more than two late status events, whether a stuck tab
-is ever freed, delivery and the mailbox in one model, which tab a hook belongs to, several status records in one tab, a question before the first turn, project context, repeated or faked reports and the extra
+is ever freed, delivery and the mailbox in one model, which tab a hook belongs to, several status records in one tab, a question before the first turn, repeated or faked reports and the extra
 signals they cause, failed and interrupted turns as separate outcomes, and time. The models replace a
 waiting `blocked` by worker, not by record, and have no `unblocked`.
 A turn that blocks twice counts as one event.

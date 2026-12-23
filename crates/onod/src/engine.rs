@@ -3,7 +3,7 @@ use crate::{
     caller::{self, Refusal, Roots},
     clock::SystemClock,
     config::Config,
-    delivery::{Clock, Conversation, Place, Session, Slot},
+    delivery::{Clock, Conversation, Injection, Place, Session, Slot},
     ipc::{self, DaemonStatus, OpenTab, Placement, SessionView, StrayTab},
     link::{self, Link, Listing, Opened, Purpose, Queue, Target, View},
     log::Log,
@@ -175,7 +175,7 @@ impl<A: HarnessAdapter<Error = HarnessError, Hook = Hook>> HarnessAdapterObject 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct HookAnswer {
     pub output: Option<String>,
-    injected: Option<(String, u32)>,
+    injected: Option<Injection>,
 }
 
 /// A look through Rex's tabs.
@@ -1386,9 +1386,11 @@ impl Engine {
             Moment::SubagentStarted { .. } | Moment::SubagentStopped { .. }
         );
         if is_own {
-            self.log.converse(&id, parsed.conversation, typed)?;
+            self.log
+                .converse(&id, parsed.conversation, &parsed.moment, typed)?;
         }
-        let Some(assignment) = self.log.session(&id)?.context(&parsed.moment, typed) else {
+        let session = self.log.session(&id)?;
+        let Some(assignment) = session.context(&parsed.moment, typed) else {
             return nothing;
         };
         let added = self
@@ -1396,11 +1398,11 @@ impl Engine {
             .get(harness)
             .context(&parsed.hook, assignment)
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-        let revision = assignment.revision;
+        let injection = session.injection(assignment);
         match added {
             Ok(output) => Ok(HookAnswer {
                 output: Some(output),
-                injected: Some((id, revision)),
+                injected: Some(injection),
             }),
             Err(error) => {
                 self.note(&format!("no assignment for session {id}: {error}"));
@@ -1454,10 +1456,10 @@ impl Engine {
         self.note(&format!("refused a {event} hook of {harness:?}: {reason}"));
     }
 
-    /// The harness has its answer, so the conversation holds this revision.
+    /// The harness has its answer, so the conversation holds what it added.
     pub fn answered(&mut self, answer: &HookAnswer) -> io::Result<()> {
         match &answer.injected {
-            Some((id, revision)) if self.known(id) => self.log.injected(id, *revision),
+            Some(added) if self.known(added.session()) => self.log.injected(added),
             _ => Ok(()),
         }
     }

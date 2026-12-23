@@ -28,15 +28,19 @@ fn rested_after(rig: &Rig, id: &str, prompt: &str) {
     });
 }
 
+fn clear(harness: Harness) -> &'static str {
+    if harness == Harness::Pi {
+        "/new"
+    } else {
+        "/clear"
+    }
+}
+
 fn context(harness: Harness) {
     let mut rig = Rig::start(harness);
     let id = rig.open();
     rig.until_ready(&id);
-    let clear = if harness == Harness::Pi {
-        "/new"
-    } else {
-        "/clear"
-    };
+    let clear = clear(harness);
 
     let first = rig.assign(&id, 1);
     ask(&rig, &id, "Prompt one.");
@@ -112,8 +116,74 @@ fn context(harness: Harness) {
         });
         rested_after(&rig, &id, text);
     }
-    // Once from the hook of prompt ten, and in each delivered text.
-    assert_eq!(rig.in_request_of("Delivery two.", &last), 3);
+    // From the hook of prompt ten. The delivered texts do not repeat it.
+    assert_eq!(rig.in_request_of("Delivery two.", &last), 1);
+}
+
+/// A whole turn of a delivery. Tells how often the model then has `assignment`.
+fn give(rig: &Rig, id: &str, attempt: &str, assignment: &str) -> usize {
+    let text = format!("Delivery {attempt}.");
+    let before = rig.outcomes(id).len();
+    rig.deliver(&mail(id, attempt, &text));
+    rig.wait(id, "the end of the turn", || {
+        (rig.outcomes(id).len() > before).then_some(())
+    });
+    rested_after(rig, id, &text);
+    rig.in_request_of(&text, assignment)
+}
+
+fn compact(rig: &Rig, id: &str) {
+    let before = rig.asked("");
+    rig.say(id, "/compact");
+    rig.wait_for_requests(before);
+}
+
+/// With nobody but `onod` typing prompts, and every hook answered.
+fn context_of_deliveries(harness: Harness) {
+    let rig = Rig::start(harness);
+    let id = rig.open();
+    rig.until_ready(&id);
+    let first = rig.assign(&id, 1);
+    // Codex and `agy` run their start hook with the first prompt, which has it too.
+    let once = give(&rig, &id, "a", &first);
+    assert!(once >= 1, "at the start");
+    assert_eq!(give(&rig, &id, "b", &first), once, "not repeated");
+
+    compact(&rig, &id);
+    std::thread::sleep(Duration::from_secs(1));
+    let after = give(&rig, &id, "c", &first);
+    assert!(after >= 1, "after a compaction");
+    assert_eq!(give(&rig, &id, "d", &first), after, "not repeated");
+
+    rig.say(&id, clear(harness));
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(give(&rig, &id, "e", &first), 1, "after a clear");
+    assert_eq!(give(&rig, &id, "f", &first), 1, "not repeated");
+
+    let second = rig.assign(&id, 2);
+    assert_eq!(give(&rig, &id, "g", &second), 1, "revised");
+    assert_eq!(give(&rig, &id, "h", &second), 1, "not repeated");
+}
+
+/// `onod` runs, but the hooks around a compaction do not reach it.
+fn context_after_a_lost_start_hook(harness: Harness) {
+    let rig = Rig::start(harness);
+    let id = rig.open();
+    rig.until_ready(&id);
+    let assignment = rig.assign(&id, 1);
+    let once = give(&rig, &id, "a", &assignment);
+    assert_eq!(give(&rig, &id, "b", &assignment), once);
+    rig.out_of_reach(|| {
+        compact(&rig, &id);
+        std::thread::sleep(Duration::from_secs(5));
+    });
+    let lacking = (0..9)
+        .take_while(|n| give(&rig, &id, &format!("c{n}"), &assignment) == 0)
+        .count();
+    // The others tell of it again with the next prompt. With "b", Claude Code has had
+    // nine without the assignment.
+    let expected = if harness == Harness::Claude { 8 } else { 0 };
+    assert_eq!(lacking, expected);
 }
 
 /// Harnesses treat a long paste differently, and must still give `onod` its marker.
@@ -546,4 +616,4 @@ macro_rules! for_each_harness {
         }
     )*};
 }
-for_each_harness! { context context_after_a_resume context_after_a_missed_compaction long_deliveries ends closed_and_brought_back }
+for_each_harness! { context context_of_deliveries context_after_a_lost_start_hook context_after_a_resume context_after_a_missed_compaction long_deliveries ends closed_and_brought_back }

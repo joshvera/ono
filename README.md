@@ -26,8 +26,8 @@ A tab is a session: close the tab and the session ends. A project's mail belongs
   [`specs/stop.spock`](specs/stop.spock), [`specs/composer.spock`](specs/composer.spock),
   [`specs/subagents.spock`](specs/subagents.spock), [`specs/closing.spock`](specs/closing.spock),
   [`specs/cancel.spock`](specs/cancel.spock), [`specs/holds.spock`](specs/holds.spock), [`specs/open.spock`](specs/open.spock),
-  [`specs/placement.spock`](specs/placement.spock), [`specs/supervision-v2.spock`](specs/supervision-v2.spock)
-  and [`specs/adoption-and-rename.spock`](specs/adoption-and-rename.spock)
+  [`specs/placement.spock`](specs/placement.spock), [`specs/assignment.spock`](specs/assignment.spock),
+  [`specs/supervision-v2.spock`](specs/supervision-v2.spock) and [`specs/adoption-and-rename.spock`](specs/adoption-and-rename.spock)
 
 ## Try `ono` beside Axo
 
