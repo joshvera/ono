@@ -16,18 +16,21 @@ fn dropping_a_server_only_removes_its_own_endpoint() {
 }
 
 use crate::{
-    Change, ExitReason, Launch, MuxDriver, MuxEvent, RecordId, RexDriver, RexEvents, Status, TabId,
-    TabRead, control::Control, wire::ids,
+    Change, ExitReason, Launch, MuxDriver, MuxEvent, OpenError, OpenedAs, RecordId, RexDriver,
+    RexEvents, Status, TabId, TabRead, Tabs, control::Control, wire::ids,
 };
 use serde_json::json;
-use std::{io, sync::mpsc, time::Duration};
+use std::{collections::BTreeMap, io, sync::mpsc, time::Duration};
 
 fn shell(script: &str) -> Launch {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Launch {
         program: "/bin/sh".into(),
         args: vec!["-c".into(), script.into()],
         cwd: "/tmp".into(),
         env: Default::default(),
+        key: format!("test {next}"),
     }
 }
 
@@ -285,7 +288,7 @@ fn reconnect_reads_current_records_and_detects_transport_loss() {
     let restart = RexDriver::new(&server.socket).with_known_tabs([tab.clone()]);
     let mut resumed = Stream::new(restart.events().unwrap());
     let snapshot = restart.reconcile().unwrap();
-    let TabRead::Found { seq, records } = restart.program_status_records(&tab).unwrap() else {
+    let TabRead::Found { seq, records, .. } = restart.program_status_records(&tab).unwrap() else {
         panic!("missing tab")
     };
     assert!(seq >= snapshot.seq && seq > 0);
@@ -346,10 +349,10 @@ fn window_and_split_undo_preserve_identity_and_require_a_fresh_read() {
     let server = Server::start();
     let driver = RexDriver::new(&server.socket);
     let mut events = Stream::new(driver.events().unwrap());
-    let launch = shell("exec sleep 60");
-    let anchor = driver.open("tabs", &launch).unwrap();
-    let tab = driver.open("tabs", &launch).unwrap();
-    let pane = driver.split(&anchor, &launch).unwrap();
+    let launch = || shell("exec sleep 60");
+    let anchor = driver.open("tabs", &launch()).unwrap();
+    let tab = driver.open("tabs", &launch()).unwrap();
+    let pane = driver.split(&anchor, &launch()).unwrap();
     let (session, _) = ids(&anchor).unwrap();
     let mut app = Control::connect(&server.socket).unwrap();
     let attached = app
@@ -376,7 +379,7 @@ fn window_and_split_undo_preserve_identity_and_require_a_fresh_read() {
         (
             &tab,
             "session.close_window",
-            json!({"session_id":session,"window_id":locations[&tab],"undoable":true}),
+            json!({"session_id":session,"window_id":locations[&tab].window,"undoable":true}),
         ),
         (
             &pane,
@@ -400,6 +403,43 @@ fn window_and_split_undo_preserve_identity_and_require_a_fresh_read() {
             driver.reconcile().unwrap().tabs[id].root_pid,
             before.tabs[id].root_pid
         );
+    }
+}
+
+/// Otherwise no wait for a missing tab would ever end in a session that is in use.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_missing_tab_is_not_reported_again_whenever_the_focus_changes() {
+    let server = Server::start();
+    let driver = RexDriver::new(&server.socket);
+    let mut events = Stream::new(driver.events().unwrap());
+    let launch = || shell("exec sleep 60");
+    let tabs = [(); 3].map(|()| driver.open("tabs", &launch()).unwrap());
+    let [hidden, others @ ..] = &tabs;
+    let mut app = person(&server, hidden);
+    let (session, block) = ids(hidden).unwrap();
+    let args = json!({"session_id":session,"block_id":block,"undoable":true});
+    app.call("block.close", args).unwrap();
+    events.until(hidden, |c| matches!(c, Change::Hidden));
+    // As after a restart of onod.
+    let restarted = RexDriver::new(&server.socket).with_known_tabs(tabs.iter().cloned());
+    let mut restarted_events = Stream::new(restarted.events().unwrap());
+    for (driver, events) in [(&driver, &mut events), (&restarted, &mut restarted_events)] {
+        // The rest of the close.
+        let mut end = driver.tabs().unwrap().seq;
+        while events.seq < end {
+            events.next().unwrap();
+        }
+        for other in others.iter().chain(others) {
+            driver.focus(other).unwrap();
+        }
+        end = driver.tabs().unwrap().seq;
+        assert!(end > events.seq, "the focus never changed");
+        while events.seq < end {
+            for (tab, change) in events.next().unwrap().changes {
+                assert!(tab != *hidden, "{change:?}");
+            }
+        }
     }
 }
 
@@ -482,4 +522,350 @@ fn focus_in_a_nonterminal_session_keeps_the_stream_contiguous() {
             assert!(events.next().unwrap().changes.is_empty());
         }
     }
+}
+
+/// What the proxy does with the first request for `method`. Either way, its
+/// client gets no answer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cut {
+    Before,
+    After,
+    /// Rex gets it only when the test says so.
+    Hold,
+}
+
+/// Passes one connection on to Rex, up to that request.
+fn cut_at(
+    server: &Server,
+    method: &'static str,
+    cut: Cut,
+) -> (std::path::PathBuf, mpsc::Sender<()>, mpsc::Receiver<String>) {
+    use tungstenite::{Message, client::IntoClientRequest, handshake::server as ws};
+    const HEADER: &str = "sec-websocket-protocol";
+    let path = server.socket.with_file_name("proxy.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let rex = server.socket.clone();
+    let (release, released) = mpsc::channel();
+    let (tell, late_answer) = mpsc::channel();
+    std::thread::spawn(move || {
+        let (client, _) = listener.accept().unwrap();
+        let mut client =
+            tungstenite::accept_hdr(client, |request: &ws::Request, mut reply: ws::Response| {
+                let protocol = request.headers()[HEADER].clone();
+                reply.headers_mut().insert(HEADER, protocol);
+                Ok(reply)
+            })
+            .unwrap();
+        let mut request = "ws://rex/api/control".into_client_request().unwrap();
+        let protocol = tungstenite::http::HeaderValue::from_static("rex.control.v1");
+        request.headers_mut().insert(HEADER, protocol);
+        let (mut rex, _) = tungstenite::client(request, UnixStream::connect(rex).unwrap()).unwrap();
+        let mut client = Some(&mut client);
+        while let Some(message) = client.as_mut().and_then(|c| c.read().ok()) {
+            let Message::Text(text) = &message else {
+                continue;
+            };
+            let asked: serde_json::Value = serde_json::from_str(text).unwrap();
+            let last = asked["method"] == method;
+            if last && cut == Cut::Before {
+                return;
+            }
+            if last && cut == Cut::Hold {
+                let client = client.take().unwrap();
+                client.get_ref().shutdown(std::net::Shutdown::Both).unwrap();
+                released.recv().unwrap();
+            }
+            rex.send(message).unwrap();
+            // Events come in between.
+            loop {
+                let answer = rex.read().unwrap();
+                let Message::Text(text) = &answer else {
+                    continue;
+                };
+                let value: serde_json::Value = serde_json::from_str(text).unwrap();
+                let is_event = value["type"] == "event";
+                if last && !is_event {
+                    let _ = tell.send(text.to_string());
+                    return;
+                }
+                if let Some(client) = &mut client {
+                    client.send(answer).unwrap();
+                }
+                if !is_event {
+                    break;
+                }
+            }
+        }
+    });
+    (path, release, late_answer)
+}
+
+fn keyed(key: &str) -> Launch {
+    let mut launch = shell("while :; do sleep 60; done");
+    launch.key = key.into();
+    launch
+}
+
+/// Every tab with its label, seen by another client. Placeholders have theirs.
+fn labels(server: &Server) -> BTreeMap<TabId, String> {
+    let driver = RexDriver::new(&server.socket);
+    let _events = driver.events().unwrap();
+    listed(&driver).labels
+}
+
+fn listed(driver: &RexDriver) -> Tabs {
+    loop {
+        match driver.tabs() {
+            Ok(tabs) => return tabs,
+            Err(e) => assert_eq!(e.kind(), io::ErrorKind::Interrupted, "{e}"),
+        }
+    }
+}
+
+const PLACEHOLDER: &str = "ono placeholder";
+
+fn agents(server: &Server) -> usize {
+    let labels = labels(server);
+    labels.values().filter(|l| *l != PLACEHOLDER).count()
+}
+
+/// Another client, attached to the tab's session.
+fn person(server: &Server, tab: &TabId) -> Control {
+    let mut app = Control::connect(&server.socket).unwrap();
+    let session = ids(tab).unwrap().0;
+    app.call("session.attach", json!({"session_id":session}))
+        .unwrap();
+    app
+}
+
+fn window_of(app: &mut Control, tab: &TabId) -> serde_json::Value {
+    let (session, block) = ids(tab).unwrap();
+    let args = json!({"session_id":session});
+    let reply = app.call("session.list_blocks", args).unwrap();
+    let blocks = reply.payload["blocks"].as_array().unwrap();
+    let found = blocks.iter().find(|b| b["block_id"] == block).unwrap();
+    found["window_id"].clone()
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn an_open_without_an_answer_is_told_apart_from_a_refused_one() {
+    for (method, cut, unanswered, opened) in [
+        ("session.create", Cut::Before, false, false),
+        ("session.create", Cut::After, false, false),
+        ("session.attach", Cut::After, false, false),
+        ("session.new_window", Cut::Before, true, false),
+        ("session.new_window", Cut::After, true, true),
+    ] {
+        let what = format!("{method}, cut {cut:?}");
+        let server = Server::start();
+        let (proxy, ..) = cut_at(&server, method, cut);
+        let driver = RexDriver::new(proxy);
+        let _events = driver.events().unwrap();
+        let error = driver.open("group", &keyed("k")).unwrap_err();
+        assert_eq!(
+            matches!(error, OpenError::Unanswered(_)),
+            unanswered,
+            "{what}: {error:?}"
+        );
+        // Nothing gets out over a connection that has failed.
+        let again = driver.open("group", &keyed("k")).unwrap_err();
+        assert!(matches!(again, OpenError::Refused(_)), "{what}: {again:?}");
+
+        let before = labels(&server);
+        assert_eq!(before.len(), usize::from(opened), "{what}");
+        let next = RexDriver::new(&server.socket);
+        let _events = next.events().unwrap();
+        let ask = || next.reopen("k", OpenedAs::Tab, &keyed("")).unwrap();
+        let block = ask();
+        let found = before.keys().any(|tab| tab.block() == block);
+        assert_eq!(found, opened, "{what}");
+        // Asking twice changes nothing.
+        assert_eq!(ask(), block, "{what}");
+        assert_eq!(labels(&server).len(), 1, "{what}");
+    }
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn an_open_that_reaches_rex_after_a_placeholder_opens_nothing() {
+    for opened_as in [OpenedAs::Tab, OpenedAs::Split] {
+        let server = Server::start();
+        let next = RexDriver::new(&server.socket);
+        let _events = next.events().unwrap();
+        let beside = next.open("group", &keyed("beside")).unwrap();
+        let method = match opened_as {
+            OpenedAs::Tab => "session.new_window",
+            OpenedAs::Split => "session.new_split",
+        };
+        let (proxy, release, late_answer) = cut_at(&server, method, Cut::Hold);
+        let driver = RexDriver::new(proxy);
+        let _held = driver.events().unwrap();
+        let error = match opened_as {
+            OpenedAs::Tab => driver.open("group", &keyed("k")).unwrap_err(),
+            OpenedAs::Split => driver.split(&beside, &keyed("k")).unwrap_err(),
+        };
+        assert!(matches!(error, OpenError::Unanswered(_)), "{error:?}");
+        let block = next.reopen("k", opened_as, &keyed("")).unwrap();
+        release.send(()).unwrap();
+        let answer = late_answer.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(answer.contains(&block), "{answer}");
+        assert_eq!(agents(&server), 1, "only the one beside: {opened_as:?}");
+    }
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_key_gives_its_tab_whatever_a_person_did_to_it() {
+    let server = Server::start();
+    let driver = RexDriver::new(&server.socket);
+    let _events = driver.events().unwrap();
+    let beside = driver.open("group", &keyed("beside")).unwrap();
+    let tab = driver.open("group", &keyed("k")).unwrap();
+    let pane = driver.split(&beside, &keyed("k")).unwrap();
+    let (session, block) = ids(&tab).unwrap();
+    let mut app = person(&server, &tab);
+    let ask = |opened_as| driver.reopen("k", opened_as, &keyed("")).unwrap();
+    let both = |what: &str| {
+        assert_eq!(ask(OpenedAs::Tab), tab.block(), "{what}");
+        assert_eq!(ask(OpenedAs::Split), pane.block(), "{what}");
+        let mut listed = listed(&driver).labels;
+        listed.retain(|tab, _| tab.block() == block);
+        listed.into_iter().next()
+    };
+
+    let args = json!({"session_id":session,"block_id":block,"label":PLACEHOLDER});
+    app.call("session.set_block_label", args).unwrap();
+    assert_eq!(both("renamed"), Some((tab.clone(), PLACEHOLDER.to_owned())));
+    let program = driver.program(&tab).unwrap().unwrap();
+    assert_ne!(program.name, "rex", "it has been there for a while");
+    assert_eq!(program.cwd.unwrap().file_name().unwrap(), "tmp");
+
+    let to = app.call("session.create", json!({"label":"elsewhere"}));
+    let to = to.unwrap().payload["session_id"].clone();
+    let window = window_of(&mut app, &tab);
+    let args = json!({"session_id":session,"window_id":window,"to_session_id":to});
+    app.call("session.transfer_window", args).unwrap();
+    let (moved, _) = both("moved").unwrap();
+    assert_ne!(moved, tab);
+    assert_eq!(ids(&moved).unwrap().0, to);
+    let read = driver.program_status_records(&tab).unwrap();
+    assert!(
+        matches!(&read, TabRead::Found { tab, .. } if *tab == moved),
+        "looked for where it was: {read:?}"
+    );
+
+    let mut app = person(&server, &moved);
+    let args = json!({"session_id":to,"block_id":block});
+    app.call("session.detach_block", args.clone()).unwrap();
+    assert_eq!(both("detached").unwrap().0, moved);
+    assert!(driver.program(&moved).unwrap().is_some());
+    let read = driver.program_status_records(&moved).unwrap();
+    assert!(matches!(read, TabRead::Found { .. }), "detached: {read:?}");
+    assert!(driver.reconcile().unwrap().tabs.contains_key(&moved));
+
+    let args = json!({"session_id":to,"block_id":block,"undoable":true});
+    app.call("block.close", args).unwrap();
+    assert_eq!(both("hidden"), None);
+    let read = driver.program_status_records(&moved).unwrap();
+    assert!(matches!(read, TabRead::NotFound { .. }), "hidden: {read:?}");
+}
+
+/// While it moves, a tab can be in no session. The events have to tell.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_list_that_lacks_a_moving_tab_is_followed_by_its_return() {
+    let server = Server::start();
+    let driver = RexDriver::new(&server.socket);
+    let mut events = Stream::new(driver.events().unwrap());
+    let tab = driver.open("one", &keyed("k")).unwrap();
+    let other = driver.open("two", &keyed("other")).unwrap();
+    let mut app = person(&server, &tab);
+    let homes = [&tab, &other].map(|t| ids(t).unwrap().0.to_owned());
+    app.call("session.attach", json!({"session_id":homes[1]}))
+        .unwrap();
+    let window = window_of(&mut app, &tab);
+    let (mut found, mut missing, mut again) = (0, 0, 0);
+    for round in 0..300 {
+        let (from, to) = (&homes[round % 2], &homes[(round + 1) % 2]);
+        let args = json!({"session_id":from,"window_id":window,"to_session_id":to});
+        let listed_during = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // Hits another moment of the list each time.
+                std::thread::sleep(Duration::from_micros(round as u64 * 37 % 1500));
+                app.call("session.transfer_window", args).unwrap();
+                while app.since(0).next().is_some() {
+                    app.poll().unwrap();
+                }
+            });
+            driver.tabs()
+        });
+        let lacking = match listed_during {
+            Ok(tabs) if tabs.labels.keys().any(|t| t.block() == tab.block()) => {
+                found += 1;
+                None
+            }
+            Ok(tabs) => {
+                missing += 1;
+                Some(tabs.seq)
+            }
+            Err(e) => {
+                assert_eq!(e.kind(), io::ErrorKind::Interrupted, "{e}");
+                again += 1;
+                None
+            }
+        };
+        let end = listed(&driver).seq;
+        let mut returned = 0;
+        while events.seq < end {
+            let event = events.next().unwrap();
+            let mut changes = event.changes.iter();
+            if changes.any(|(t, c)| t.block() == tab.block() && matches!(c, Change::Returned)) {
+                returned = event.seq;
+            }
+        }
+        assert!(lacking.is_none_or(|seq| returned > seq), "round {round}");
+    }
+    assert!(
+        found > 0 && missing + again > 0,
+        "{found} found, {missing} missing, {again} again"
+    );
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn another_instance_has_forgotten_the_keys_but_not_the_tabs() {
+    let mut server = Server::start_to_restore();
+    let connect = || {
+        let driver = RexDriver::new(&server.socket);
+        let events = driver.events().unwrap();
+        let instance = driver.instance().unwrap();
+        (driver, events, instance)
+    };
+    let (driver, _events, first) = connect();
+    let tab = driver.open("group", &keyed("k")).unwrap();
+    assert_eq!(connect().2, first);
+    server.restart();
+    let driver = RexDriver::new(&server.socket);
+    let _events = driver.events().unwrap();
+    assert_ne!(driver.instance().unwrap(), first);
+    assert!(listed(&driver).labels.contains_key(&tab));
+    let block = driver.reopen("k", OpenedAs::Tab, &keyed("")).unwrap();
+    assert_ne!(block, tab.block());
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_tab_that_rex_refuses_is_final() {
+    let server = Server::start();
+    let driver = RexDriver::new(&server.socket);
+    let _events = driver.events().unwrap();
+    let error = driver
+        .open("group", &keyed(&"too long".repeat(20)))
+        .unwrap_err();
+    assert!(matches!(error, OpenError::Refused(_)), "{error:?}");
+    assert!(labels(&server).is_empty());
+    // The session stays, and the next open uses it.
+    driver.open("group", &keyed("short")).unwrap();
+    assert_eq!(agents(&server), 1);
 }

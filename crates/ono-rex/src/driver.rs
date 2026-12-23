@@ -1,5 +1,6 @@
 use crate::{
-    Launch, MuxDriver, MuxEvent, Snapshot, TabId, TabRead, TabSnapshot,
+    Launch, MuxDriver, MuxEvent, OpenError, OpenedAs, Program, Snapshot, TabId, TabRead,
+    TabSnapshot, Tabs,
     control::{Control, Result, invalid},
     wire::{self, Locations, Session, field, ids, tab},
 };
@@ -19,8 +20,8 @@ use std::{
 /// iterator and build a new driver with updated `with_known_tabs` seeds.
 /// Opening tabs does not update the original seeds.
 ///
-/// Moving a window between sessions changes the tab ID. The old ID receives
-/// `BlockClosed` even if the program continues in the destination session.
+/// A tab can move to another session. Its block stays the same, and `TabId` says
+/// where it is now. A read finds it wherever it is.
 pub struct RexDriver {
     socket: PathBuf,
     seeds: Vec<TabId>,
@@ -31,13 +32,32 @@ pub struct RexEvents(Option<Arc<Mutex<Connection>>>);
 
 pub(crate) struct Connection {
     pub control: Control,
-    // Keep the last window while hidden. Startup seeds may lack a window.
-    pub known: BTreeMap<TabId, Option<String>>,
+    /// By block.
+    pub known: BTreeMap<String, Known>,
+}
+
+/// Where a tab was last, kept while it is hidden.
+pub(crate) struct Known {
+    pub session: String,
+    /// Startup seeds may lack a window.
+    pub window: Option<String>,
+    /// Whether the last view had it. Only a tab that was there can go missing.
+    pub shown: bool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
     m.lock()
         .map_err(|_| io::Error::other("Rex connection lock poisoned"))
+}
+
+/// The label of a tab that is only there to use up a key, and of its session.
+const PLACEHOLDER: &str = "ono placeholder";
+
+impl From<io::Error> for OpenError<io::Error> {
+    /// For whatever comes before the request that opens the tab.
+    fn from(error: io::Error) -> Self {
+        Self::Refused(error)
+    }
 }
 
 impl RexDriver {
@@ -97,11 +117,14 @@ impl Connection {
     }
 
     pub fn remember(&mut self, locations: &Locations) {
-        self.known.extend(
-            locations
-                .iter()
-                .map(|(id, w)| (id.clone(), Some(w.clone()))),
-        );
+        for (tab, at) in locations {
+            let known = Known {
+                session: tab.session().into(),
+                window: Some(at.window.clone()),
+                shown: true,
+            };
+            self.known.insert(tab.block().into(), known);
+        }
     }
 
     pub fn view(&mut self, session: &str) -> Result<(u64, Locations)> {
@@ -113,27 +136,59 @@ impl Connection {
         Ok((reply.seq, locations))
     }
 
-    fn read(&mut self, target: &TabId) -> Result<TabRead> {
-        let (session, block) = ids(target)?;
-        // A block can disappear between attach and program_status. Only
-        // a fresh attach that actually excludes it is an absence witness.
-        for _ in 0..2 {
-            let (seq, locations) = match self.view(session) {
+    /// Every tab of a session with its label. `view` leaves out the detached ones.
+    fn blocks(&mut self, session: &str) -> Result<(u64, BTreeMap<TabId, String>)> {
+        self.view(session)?;
+        let args = json!({"session_id":session});
+        let reply = self.control.call("session.list_blocks", args)?;
+        let blocks = reply.payload["blocks"].clone();
+        let blocks: Option<Vec<wire::Listed>> = serde_json::from_value(blocks)?;
+        let blocks = blocks.into_iter().flatten();
+        let tabs = blocks.filter(|b| b.creator_name == wire::TERMINAL);
+        let labels = tabs.map(|b| (tab(session, &b.block_id), b.label));
+        Ok((reply.seq, labels.collect()))
+    }
+
+    /// Where a tab is now, and the last event before that was known. The events up
+    /// to there may still say that it was on its way to another session.
+    fn find(&mut self, target: &TabId) -> Result<(u64, Option<TabId>)> {
+        // It rarely moves.
+        match self.blocks(target.session()) {
+            Ok((seq, tabs)) if tabs.contains_key(target) => return Ok((seq, Some(target.clone()))),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let (mut last, sessions) = self.sessions()?;
+        for session in sessions {
+            let (seq, tabs) = match self.blocks(&session.session_id) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    let (seq, list) = self.sessions()?;
-                    if list.iter().all(|s| s.session_id != session) {
-                        return Ok(TabRead::NotFound { seq });
-                    }
+                    // Its last tab may just have moved to a session listed before.
+                    last = last.max(self.sessions()?.0);
                     continue;
                 }
                 other => other?,
             };
-            if !locations.contains_key(target) {
-                return Ok(TabRead::NotFound { seq });
+            last = last.max(seq);
+            let mut tabs = tabs.into_keys();
+            if let Some(tab) = tabs.find(|tab| tab.block() == target.block()) {
+                return Ok((seq, Some(tab)));
             }
+        }
+        Ok((last, None))
+    }
+
+    fn read(&mut self, target: &TabId) -> Result<TabRead> {
+        ids(target)?;
+        // A block can disappear between being found and program_status. Only
+        // a fresh search that does not find it is an absence witness.
+        for _ in 0..2 {
+            let (seq, found) = self.find(target)?;
+            let Some(tab) = found else {
+                return Ok(TabRead::NotFound { seq });
+            };
             let response = self.control.call(
                 "com.superlogical.terminal.program_status",
-                json!({"session_id":session,"block_id":block,"args":{}}),
+                json!({"session_id":tab.session(),"block_id":tab.block(),"args":{}}),
             );
             match response {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -145,7 +200,7 @@ impl Connection {
                         .cloned()
                         .map(wire::report)
                         .collect::<Result<_>>()?;
-                    return Ok(TabRead::Found { seq, records });
+                    return Ok(TabRead::Found { tab, seq, records });
                 }
             }
         }
@@ -157,20 +212,26 @@ impl Connection {
         let mut tabs = BTreeMap::new();
         for session in sessions {
             let id = session.session_id;
-            let (_, locations) = self.view(&id)?;
-            for target in locations.into_keys() {
+            let (_, tabs_here) = self.blocks(&id)?;
+            for target in tabs_here.into_keys() {
                 let (_, block) = ids(&target)?;
-                let process = self.control.call(
-                    "com.superlogical.terminal.process",
-                    json!({"session_id":id,"block_id":block,"args":{}}),
-                )?;
+                let args = json!({"session_id":id,"block_id":block,"args":{}});
+                let process = "com.superlogical.terminal.process";
+                let process = match self.control.call(process, args) {
+                    // It has closed since it was listed.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    other => other?,
+                };
                 let root_pid = serde_json::from_value(process.payload["child"]["pid"].clone())?;
-                if let TabRead::Found { records, .. } = self.read(&target)? {
+                let exit = serde_json::from_value(process.payload["last_exit"].clone())?;
+                if let TabRead::Found { tab, seq, records } = self.read(&target)? {
                     tabs.insert(
-                        target,
+                        tab,
                         TabSnapshot {
                             group: session.label.clone(),
                             root_pid,
+                            exit,
+                            seq,
                             records,
                         },
                     );
@@ -180,12 +241,113 @@ impl Connection {
         Ok(Snapshot { seq, tabs })
     }
 
+    /// Finds or creates the session. An empty one is no tab yet. If the answer to
+    /// an earlier creation was lost, there can be two, and either will do.
+    fn group(&mut self, group: &str) -> Result<String> {
+        let (_, sessions) = self.sessions()?;
+        let mut sessions = sessions.into_iter();
+        let found = sessions.find(|s| s.session_id == group || s.label == group);
+        if let Some(session) = found {
+            return Ok(session.session_id);
+        }
+        let reply = self
+            .control
+            .call("session.create", json!({"label":group}))?;
+        Ok(field(&reply.payload, "session_id")?.into())
+    }
+
+    fn reopen(&mut self, key: &str, opened_as: OpenedAs, placeholder: Value) -> Result<String> {
+        let session = self.group(PLACEHOLDER)?;
+        self.view(&session)?;
+        let mut window = json!({"session_id":session,"layout":placeholder,"focus":false});
+        let reply = match opened_as {
+            OpenedAs::Tab => {
+                window["idempotency_key"] = json!(key);
+                self.control.call("session.new_window", window)?
+            }
+            OpenedAs::Split => {
+                // It needs a tab to stand beside. This one gets no key.
+                let beside = self.control.call("session.new_window", window)?;
+                let split = json!({"session_id":session,"anchor_id":beside.payload["block_ids"][0],
+                    "direction":"horizontal","side":"after","layout":placeholder,"focus":false,
+                    "idempotency_key":key});
+                self.control.call("session.new_split", split)?
+            }
+        };
+        let block = reply.payload["block_ids"][0].as_str();
+        Ok(block
+            .ok_or_else(|| invalid("missing launched block"))?
+            .into())
+    }
+
+    fn tabs(&mut self) -> Result<Tabs> {
+        let (began, sessions) = self.sessions()?;
+        let mut tabs = Tabs {
+            seq: began,
+            labels: BTreeMap::new(),
+        };
+        for session in sessions {
+            let id = session.session_id;
+            let (seq, blocks) = match self.blocks(&id) {
+                // The whole session has gone. What was moved out of it before shows
+                // in the events.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                other => other?,
+            };
+            tabs.seq = tabs.seq.max(seq);
+            tabs.labels.extend(blocks);
+        }
+        let appeared = |event: &Value| {
+            let kind = match &event["type"] {
+                kind if kind == "session_event" => &event["payload"]["event"]["type"],
+                kind => kind,
+            };
+            ["session_created", "window_created", "block_created"]
+                .iter()
+                .any(|created| kind == created)
+        };
+        if self.control.since(began).any(appeared) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "a tab appeared while Rex listed them",
+            ));
+        }
+        Ok(tabs)
+    }
+
+    /// Sends the one request that opens a tab.
+    fn launch(
+        &mut self,
+        session: &str,
+        method: &str,
+        args: Value,
+        window: impl FnOnce(&Value) -> Option<String>,
+    ) -> Result<TabId, OpenError<io::Error>> {
+        if self.control.broken {
+            return Err(OpenError::Refused(io::ErrorKind::NotConnected.into()));
+        }
+        let reply = match self.control.call(method, args) {
+            Ok(reply) => reply.payload,
+            // Rex opens all of a layout or nothing, so its refusal is final.
+            Err(e) if !self.control.broken => return Err(OpenError::Refused(e)),
+            Err(e) => return Err(OpenError::Unanswered(e)),
+        };
+        let window = window(&reply);
+        self.launched(session, &reply, window)
+            .map_err(OpenError::Unanswered)
+    }
+
     fn launched(&mut self, session: &str, result: &Value, window: Option<String>) -> Result<TabId> {
         let block = result["block_ids"][0]
             .as_str()
             .ok_or_else(|| invalid("missing launched block"))?;
         let target = tab(session, block);
-        self.known.insert(target.clone(), window);
+        let known = Known {
+            session: session.into(),
+            window,
+            shown: true,
+        };
+        self.known.insert(block.into(), known);
         Ok(target)
     }
 }
@@ -205,7 +367,12 @@ impl MuxDriver for RexDriver {
         };
         for seed in &self.seeds {
             ids(seed)?;
-            c.known.insert(seed.clone(), None);
+            let known = Known {
+                session: seed.session().into(),
+                window: None,
+                shown: false,
+            };
+            c.known.insert(seed.block().into(), known);
         }
         let (_, sessions) = c.sessions()?;
         for session in sessions {
@@ -223,51 +390,54 @@ impl MuxDriver for RexDriver {
         self.connected(Connection::snapshot)
     }
 
-    fn open(&self, group: &str, launch: &Launch) -> Result<TabId> {
-        let layout = wire::layout(launch)?;
+    fn open(&self, group: &str, launch: &Launch) -> Result<TabId, OpenError<io::Error>> {
+        let layout = wire::layout(launch, None)?;
         self.connected(|c| {
-            let (_, sessions) = c.sessions()?;
-            let mut matches = sessions
-                .iter()
-                .filter(|s| s.session_id == group || s.label == group);
-            let (id, window) = if let Some(session) = matches.next() {
-                if matches.next().is_some() {
-                    return Err(invalid("ambiguous Rex group"));
-                }
-                let id = &session.session_id;
-                let reply = c.control.call(
-                    "session.new_window",
-                    json!({"session_id":id,"layout":layout}),
-                )?;
-                (id.clone(), reply.payload)
-            } else {
-                let reply = c.control.call(
-                    "session.create",
-                    json!({"label":group,"initial_windows":[{"layout":layout}]}),
-                )?;
-                (
-                    field(&reply.payload, "session_id")?.into(),
-                    reply.payload["initial_windows"][0].clone(),
-                )
-            };
-            c.launched(&id, &window, Some(field(&window, "window_id")?.into()))
-        })
+            // Under load Rex sends nothing of a tab's first moments if the session
+            // was created together with it.
+            // If Rex refuses the window, a new session stays. Another client may
+            // already use it, and the next open in this group does.
+            let id = c.group(group)?;
+            c.view(&id)?;
+            let args = json!({"session_id":id,"layout":layout,"idempotency_key":launch.key});
+            Ok(c.launch(&id, "session.new_window", args, |reply| {
+                reply["window_id"].as_str().map(str::to_owned)
+            }))
+        })?
     }
 
-    fn split(&self, beside: &TabId, launch: &Launch) -> Result<TabId> {
+    fn split(&self, beside: &TabId, launch: &Launch) -> Result<TabId, OpenError<io::Error>> {
         let (session, block) = ids(beside)?;
-        let layout = wire::layout(launch)?;
+        let layout = wire::layout(launch, None)?;
         self.connected(|c| {
-            let reply = c.control.call(
-                "session.new_split",
-                json!({"session_id":session,"anchor_id":block,
-                "direction":"horizontal","side":"after","layout":layout,"focus":true}),
-            )?;
-            c.launched(
-                session,
-                &reply.payload,
-                c.known.get(beside).cloned().flatten(),
-            )
+            let window = c.known.get(block).and_then(|known| known.window.clone());
+            let args = json!({"session_id":session,"anchor_id":block,
+                "direction":"horizontal","side":"after","layout":layout,"focus":true,
+                "idempotency_key":launch.key});
+            Ok(c.launch(session, "session.new_split", args, |_| window))
+        })?
+    }
+
+    fn reopen(&self, key: &str, opened_as: OpenedAs, placeholder: &Launch) -> Result<String> {
+        let layout = wire::layout(placeholder, Some(PLACEHOLDER))?;
+        self.connected(|c| c.reopen(key, opened_as, layout))
+    }
+    fn instance(&self) -> Result<String> {
+        self.connected(|c| {
+            let status = c.control.call("server.status", json!({}))?;
+            Ok(field(&status.payload, "instance_id")?.into())
+        })
+    }
+    fn tabs(&self) -> Result<Tabs> {
+        self.connected(Connection::tabs)
+    }
+    fn program(&self, target: &TabId) -> Result<Option<Program>> {
+        let (session, block) = ids(target)?;
+        let args = json!({"session_id":session,"block_id":block,"args":{}});
+        self.connected(|c| {
+            c.view(session)?;
+            let process = c.control.call("com.superlogical.terminal.process", args)?;
+            Ok(serde_json::from_value(process.payload["child"].clone())?)
         })
     }
 

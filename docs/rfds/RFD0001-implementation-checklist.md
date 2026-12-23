@@ -150,6 +150,7 @@ it runs long, ship Claude Code and Codex and let the other two follow.
 
 - [x] `onod`: event log, delivery, reconcile on start, caller checks.
 - [x] `ono`: `daemon`, `hooks`, `open`, `ls`, `watch`, `doctor`, `hook`.
+- [x] `ono settle <session> --no-tab`, for an open whose key `onod` can no longer trust, and such opens in `ono ls`.
 - [ ] End to end on the second Rex server, with real harnesses:
   - [x] For each harness, a paste sent on the first `idle` is received and answered `Delivered`.
     This needs both P1-rex
@@ -269,18 +270,38 @@ it runs long, ship Claude Code and Codex and let the other two follow.
   - [ ] Close, crash and `kill -9` a tab. Each reports its reason.
   - [ ] Close a tab in the app during a turn, with a delivery waiting. It answers `Busy { closing }`, and `ended`, stranded, comes when
     Rex lets go. Repeat with Undo after the turn has finished unseen: its outcome arrives, the session goes on and the delivery is typed.
-  - [ ] Restart `onod` while a tab is hidden, then undo. The session was never `ended`. Without the undo, it ends when `block_closed`
-    arrives, which can be sooner than two minutes. With Rex not answering at all, nothing ends.
+  - [ ] Restart `onod` while a tab is hidden, then undo. The session was never `ended`. Without the undo, it ends ten seconds after `block_closed`
+    has come, which can be sooner than two minutes. With Rex not answering at all, nothing ends.
   - [ ] Close a tab, let its turn finish hidden and undo, all while `onod` is slow to read Rex's list. The outcome and a `ready` still arrive,
     and the next prompt is typed. Do the same with one pane of a split.
   - [ ] Break the event stream while a tab is hidden, and reconnect only after Rex has let go of it, so that `block_closed` is lost. It ends two
     minutes after the reconnect.
   - [ ] Break the stream while a tab is hidden, and reconnect while Rex still keeps it. Undo, then close it again. The wait starts again at the second close, and
-    `block_closed` ends the tab if it arrives first.
+    `block_closed` ends the tab after ten seconds if it arrives first.
   - [ ] The same with a whole session, and with the event stream stalled after the reconnect while reads still answer. Nothing ends until the stream
     has caught up. A tab that comes back meanwhile is open again.
   - [ ] Retry a taken attempt while its tab is closing. The answer is `Delivered`.
   - [ ] Reboot the machine once, by hand, with a turn open.
+  - [ ] Lose the answer to an open ("An open without an answer"): for the first tab of a new group, for another tab, and for a split. Each case ends with one agent running, or none and `failed`:
+    - [ ] Rex carries it out before `onod` asks again, and only after `onod` has said `failed`.
+    - [ ] Rename the tab, also to the placeholder's name. Give another tab its label. Move it to another session, also while `onod` is listing, and detach it. `ok` each time.
+    - [ ] Close it with Undo. No answer until Undo brings it back (`ok`) or Rex lets go of it (`failed`).
+    - [ ] Kill the placeholder before it writes its file, and rename it while it runs. It is never followed.
+    - [ ] Move it, then close it with Undo. `block_closed` came, but nothing is settled until it is back or freed.
+    - [ ] Stop `onod` after the placeholder has opened and before the outcome is stored, then start it. Restart it while the tab is hidden, too.
+    - [ ] Stop `onod` for five minutes with the tab gone. `onod` does not say `failed`, and `ono settle --no-tab` does.
+    - [ ] Restart Rex so that the tab is restored. The open stays unanswered while the tab is there, `ono settle --no-tab` lists it, and it is settled only after the
+      tab has been closed for good. Do the same with the tab detached, and hidden for Undo.
+  - [ ] Move an agent's tab to another session, in a turn and at rest, and back. The session goes on, `turn_ended` and `ready` arrive, and a prompt is typed into the
+    tab in its new place. A stop sent while it moves works or says why not.
+    - [ ] The same while `onod` is stopped, while its event stream is broken, and moved twice in quick succession.
+    - [ ] Move it, then close it: with Undo and undone (it goes on), with Undo and left (it ends), and for good (it ends after ten seconds).
+    - [ ] Move it, let the agent exit with 7 right after, and hold back every event after the first `block_closed` for longer than ten seconds. The reason is `crashed`.
+    - [ ] Restart `onod`, let the agent exit with 7 and its tab close, and hold back those events until the two minutes are over. The reason is `crashed`.
+    - [ ] Let a program fail at once so that Rex keeps its tab, with `onod` stopped. Start `onod` and move the tab at the same time. The reason is still `crashed`.
+    - [ ] Stop Rex for 20 seconds in the middle of a move. The session goes on.
+    - [ ] Detach a tab from its window. The session goes on.
+  - [ ] Refuse an open, and break the connection before it is sent. `failed` at once, and a retry opens a tab.
 
 ## Phase 3: the worker
 

@@ -6,19 +6,34 @@ use std::{io, time::SystemTime};
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemClock;
 
+fn read(clock: libc::clockid_t) -> u64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is writable, and the callers name clocks that their system has.
+    unsafe { libc::clock_gettime(clock, &mut now) };
+    now.tv_sec.unsigned_abs() * 1000 + now.tv_nsec.unsigned_abs() / 1_000_000
+}
+
+impl SystemClock {
+    /// The time since the machine started, asleep or not.
+    pub fn since_boot_ms(&self) -> u64 {
+        #[cfg(target_vendor = "apple")]
+        const ALWAYS: libc::clockid_t = libc::CLOCK_MONOTONIC_RAW;
+        #[cfg(not(target_vendor = "apple"))]
+        const ALWAYS: libc::clockid_t = libc::CLOCK_BOOTTIME;
+        read(ALWAYS)
+    }
+}
+
 impl Clock for SystemClock {
     fn awake_ms(&self) -> u64 {
         #[cfg(target_vendor = "apple")]
         const AWAKE: libc::clockid_t = libc::CLOCK_UPTIME_RAW;
         #[cfg(not(target_vendor = "apple"))]
         const AWAKE: libc::clockid_t = libc::CLOCK_MONOTONIC;
-        let mut now = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: `now` is writable, and both systems define this clock.
-        unsafe { libc::clock_gettime(AWAKE, &mut now) };
-        now.tv_sec.unsigned_abs() * 1000 + now.tv_nsec.unsigned_abs() / 1_000_000
+        read(AWAKE)
     }
     fn unix_ms(&self) -> u64 {
         SystemTime::now()
@@ -68,5 +83,7 @@ mod tests {
         let before = SystemClock.awake_ms();
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert!(SystemClock.awake_ms() >= before + 15);
+        // It has slept since it started, or not.
+        assert!(SystemClock.since_boot_ms() + 1 >= SystemClock.awake_ms());
     }
 }

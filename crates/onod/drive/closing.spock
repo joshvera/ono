@@ -1,48 +1,102 @@
-struct Tab {
-    closing: Bool, waiting: Bool, ended: Bool, ready: Bool, stranded: Bool, answer: 0..=12, working: Bool,
+// One tab that a person closes, brings back or moves between two Rex sessions (specs/closing.spock).
+// `late`: an event on its way. 1 that the tab has arrived, 2 that it has and its program failed, 3 one about another tab.
+// `heard`: `block_closed` was the last event. `quiet`: how many answered reads in a row, a second apart, have found no tab since.
+// `reason`: 1 closed, 2 missing after a gap, 3 the program's exit. `waiting` also means not read since the gap.
+struct Closing {
+    there: Bool, moving: Bool, home: 0..=1, known_home: 0..=1, late: 0..=3, working: Bool,
+    closing: Bool, waiting: Bool, heard: Bool, quiet: 0..=10,
+    ended: Bool, reason: 0..=3, ready: Bool, stranded: Bool, answer: 0..=12,
 }
-impl Tab {
-    action init() -> Tab {
-        Tab { closing: false, waiting: false, ended: false, ready: true, stranded: false, answer: 0, working: false }
+impl Closing {
+    action init() -> Closing {
+        Closing {
+            there: true, moving: false, home: 0, known_home: 0, late: 0, working: false,
+            closing: false, waiting: false, heard: false, quiet: 0,
+            ended: false, reason: 0, ready: true, stranded: false, answer: 0,
+        }
     }
-    action turn_starts(self) -> Tab {
-        require !self.ended && !self.working && !self.closing;
-        Self { ..self, ready: false, working: true }
+    fn at_rest(self) -> Bool { self.there && !self.closing && !self.ended && self.late == 0 }
+    fn away(self) -> Bool { self.closing && !self.there && self.late == 0 }
+    fn gap(self) -> Closing { Self { ..self, closing: true, ready: false, heard: false, quiet: 0 } }
+    fn found(self) -> Closing {
+        Self { ..self, closing: false, waiting: false, heard: false, quiet: 0, known_home: self.home, ready: !self.working }
     }
-    action handle_window_event(self) -> Tab {
-        require !self.ended && !self.closing;
-        Self { ..self, closing: true, ready: false }
+    fn end_session(self, reason: 0..=3) -> Closing {
+        Self {
+            ..self, ended: true, reason, stranded: self.working || self.waiting, there: false, late: 0,
+            closing: false, waiting: false, heard: false, quiet: 0, working: false, ready: false,
+        }
     }
-    action read_finds_the_tab(self) -> Tab {
-        require self.closing;
-        Self { ..self, closing: false, waiting: false, ready: !self.working }
+    action turn_starts(self) -> Closing { require self.at_rest() && !self.working; Self { ..self, ready: false, working: true } }
+    action turn_ends(self) -> Closing { require self.at_rest() && self.working; Self { ..self, ready: true, working: false } }
+    action program_exits(self) -> Closing { require self.at_rest(); self.end_session(3) }
+    // Closed and brought back before `onod` handled the first event.
+    action handle_window_event(self) -> Closing { require self.at_rest(); self.gap() }
+    action read_finds_the_tab(self) -> Closing { require self.closing && self.there; self.found() }
+    action return_working(self) -> Closing {
+        require self.closing && self.there && self.late == 0 && !self.working;
+        Self { ..self, working: true }.found()
     }
-    action reconnect(self) -> Tab {
+    action person_undoes(self) -> Closing { require self.away() && self.waiting && !self.heard; Self { ..self, there: true } }
+    action handle_block_closed(self) -> Closing {
+        require !self.ended && !self.moving && !self.heard && self.late == 0 && !(self.waiting && self.there);
+        Self { ..self.gap(), there: false, heard: true }
+    }
+    // The same event.
+    action person_moves(self) -> Closing {
+        require self.there && !self.ended && !self.waiting && self.late == 0;
+        Self { ..self.gap(), there: false, heard: true, moving: true }
+    }
+    action tab_arrives(self) -> Closing { require self.moving; Self { ..self, moving: false, there: true, home: 1 - self.home, late: 1 } }
+    action hear_arrival(self) -> Closing { require self.late == 1; Self { ..self.gap(), late: 0 } }
+    action fails_out_of_sight(self) -> Closing {
+        require self.away() && (self.moving || self.waiting && !self.heard);
+        Self { ..self, moving: false, late: 2 }
+    }
+    action hear_exit(self) -> Closing { require self.late == 2; self.end_session(3) }
+    // One read a second. A tab arrives sooner than in ten.
+    action second(self) -> Closing {
+        require self.away() && self.heard && !(self.moving && self.quiet == 10);
+        if self.quiet == 10 { self.end_session(1) } else { Self { ..self, quiet: self.quiet + 1 } }
+    }
+    action nine_seconds(self) -> Closing { require self.away() && self.heard && self.quiet == 1; Self { ..self, quiet: 10 } }
+    action second_behind_the_stream(self) -> Closing { require self.late == 2 && self.heard; Self { ..self, quiet: 0 } }
+    action second_without_an_answer(self) -> Closing { require self.away() && self.quiet != 0; Self { ..self, quiet: 0 } }
+    action skip_a_second(self) -> Closing { require self.away() && self.quiet != 0; Self { ..self, quiet: 1 } }
+    action second_answered_late(self) -> Closing { require self.away() && self.quiet != 0; Self { ..self, quiet: 1 } }
+    action reconnect(self) -> Closing {
         require !self.ended;
-        Self { ..self, closing: true, ready: false, waiting: true }
+        Self { ..self.gap(), there: false, moving: false, late: 0, waiting: true }
     }
-    action break_stream(self) -> Tab { require self.waiting; self }
-    action behind(self) -> Tab { require self.waiting; self }
-    fn end_session(self) -> Tab {
-        Self { ..self, ended: true, closing: false, waiting: false, working: false, ready: false,
-               stranded: self.working || self.waiting }
-    }
-    action wait_runs_out(self) -> Tab { require self.waiting; self.end_session() }
-    action handle_block_closed(self) -> Tab { require !self.ended; self.end_session() }
-    action delivery(self) -> Tab {
+    action reconnect_after_a_move(self) -> Closing { require self.at_rest(); Self { ..self, home: 1 - self.home }.found() }
+    action break_stream(self) -> Closing { require self.away() && self.waiting && !self.heard; self }
+    action behind(self) -> Closing { require self.away() && self.waiting && !self.heard; Self { ..self, late: 3 } }
+    action catch_up(self) -> Closing { require self.late == 3; self.end_session(2) }
+    action wait_runs_out(self) -> Closing { require self.away() && self.waiting; self.end_session(2) }
+    action delivery(self) -> Closing {
         require self.closing || self.ended;
         Self { ..self, answer: if self.ended { 12 } else { 6 } }
     }
-    action return_working(self) -> Tab {
-        require self.closing && !self.working;
-        Self { ..self, closing: false, waiting: false, working: true }
+    action ten_seconds(self) -> Closing {
+        any {
+            self.handle_block_closed(), self.person_moves(), self.second(), self.nine_seconds(), self.second_behind_the_stream(),
+            self.second_without_an_answer(), self.skip_a_second(), self.second_answered_late(), self.tab_arrives(), self.hear_arrival(), self.read_finds_the_tab(),
+            self.fails_out_of_sight(), self.hear_exit(),
+        }
     }
-    action next(self) -> Tab {
-        any { self.turn_starts(), self.handle_window_event(), self.read_finds_the_tab(), self.reconnect(),
-              self.behind(), self.wait_runs_out(), self.handle_block_closed(), self.delivery(), self.return_working(), self.break_stream() }
+    action next(self) -> Closing {
+        any {
+            self.turn_starts(), self.turn_ends(), self.program_exits(), self.handle_window_event(), self.read_finds_the_tab(),
+            self.return_working(), self.person_undoes(), self.handle_block_closed(), self.person_moves(), self.tab_arrives(),
+            self.hear_arrival(), self.fails_out_of_sight(), self.hear_exit(), self.second(), self.nine_seconds(),
+            self.second_behind_the_stream(), self.second_without_an_answer(), self.skip_a_second(), self.second_answered_late(), self.reconnect(),
+            self.reconnect_after_a_move(), self.break_stream(), self.behind(), self.catch_up(), self.wait_runs_out(), self.delivery(),
+        }
     }
 }
-model closing { init = Tab::init; next = Tab::next; }
+model closing { init = Closing::init; next = Closing::next; }
+// What can interrupt the ten seconds, often enough to be reached.
+model ten_seconds { ..closing; next = Closing::ten_seconds; deadlock = false; }
 test closing_drive {
     model = closing;
     mode = drive;
@@ -51,8 +105,21 @@ test closing_drive {
     args = ["run", "-q", "--locked", "-p", "onod", "--example", "drive", "--", "closing"];
     coverage = strict;
     disabled_every = 4;
-    seeds = 32;
-    steps = 20;
+    seeds = 64;
+    steps = 24;
+    expect = ok;
+}
+
+test ten_seconds_drive {
+    model = ten_seconds;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "drive", "--", "closing"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
     expect = ok;
 }
 
@@ -64,8 +131,8 @@ test hidden_counts_as_ended {
     args = ["closing", "hidden_counts_as_ended"];
     coverage = strict;
     disabled_every = 4;
-    seeds = 32;
-    steps = 20;
+    seeds = 64;
+    steps = 24;
     expect = diverges;
 }
 
@@ -77,8 +144,8 @@ test start_does_not_wait {
     args = ["closing", "start_does_not_wait"];
     coverage = strict;
     disabled_every = 4;
-    seeds = 32;
-    steps = 20;
+    seeds = 64;
+    steps = 24;
     expect = diverges;
 }
 
@@ -90,8 +157,8 @@ test returned_tab_is_not_read {
     args = ["closing", "returned_tab_is_not_read"];
     coverage = strict;
     disabled_every = 4;
-    seeds = 32;
-    steps = 20;
+    seeds = 64;
+    steps = 24;
     expect = diverges;
 }
 
@@ -103,8 +170,8 @@ test closed_turn_is_not_stranded {
     args = ["closing", "closed_turn_is_not_stranded"];
     coverage = strict;
     disabled_every = 4;
-    seeds = 32;
-    steps = 20;
+    seeds = 64;
+    steps = 24;
     expect = diverges;
 }
 
@@ -116,8 +183,8 @@ test reconnect_does_not_wait {
     args = ["closing", "reconnect_does_not_wait"];
     coverage = strict;
     disabled_every = 4;
-    seeds = 32;
-    steps = 20;
+    seeds = 64;
+    steps = 24;
     expect = diverges;
 }
 
@@ -129,8 +196,8 @@ test wait_goes_on_after_a_return {
     args = ["closing", "wait_goes_on_after_a_return"];
     coverage = strict;
     disabled_every = 4;
-    seeds = 32;
-    steps = 20;
+    seeds = 64;
+    steps = 24;
     expect = diverges;
 }
 
@@ -142,8 +209,8 @@ test wait_ends_behind_the_stream {
     args = ["closing", "wait_ends_behind_the_stream"];
     coverage = strict;
     disabled_every = 4;
-    seeds = 32;
-    steps = 20;
+    seeds = 64;
+    steps = 24;
     expect = diverges;
 }
 
@@ -155,8 +222,8 @@ test missing_after_a_gap_is_not_stranded {
     args = ["closing", "missing_after_a_gap_is_not_stranded"];
     coverage = strict;
     disabled_every = 4;
-    seeds = 32;
-    steps = 20;
+    seeds = 64;
+    steps = 24;
     expect = diverges;
 }
 
@@ -168,8 +235,8 @@ test wait_goes_on_after_a_gap {
     args = ["closing", "wait_goes_on_after_a_gap"];
     coverage = strict;
     disabled_every = 4;
-    seeds = 32;
-    steps = 20;
+    seeds = 64;
+    steps = 24;
     expect = diverges;
 }
 
@@ -181,8 +248,8 @@ test unchanged_tab_is_not_ready_again {
     args = ["closing", "unchanged_tab_is_not_ready_again"];
     coverage = strict;
     disabled_every = 4;
-    seeds = 32;
-    steps = 20;
+    seeds = 64;
+    steps = 24;
     expect = diverges;
 }
 
@@ -194,8 +261,8 @@ test undo_before_the_event_is_handled {
     args = ["closing", "undo_before_the_event_is_handled"];
     coverage = strict;
     disabled_every = 4;
-    seeds = 32;
-    steps = 20;
+    seeds = 64;
+    steps = 24;
     expect = diverges;
 }
 
@@ -207,7 +274,124 @@ test hidden_report_blocks_typing {
     args = ["closing", "hidden_report_blocks_typing"];
     coverage = strict;
     disabled_every = 4;
-    seeds = 32;
-    steps = 20;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test block_closed_ends_the_session {
+    model = closing;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["closing", "block_closed_ends_the_session"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test missing_after_block_closed_is_gone {
+    model = ten_seconds;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["closing", "missing_after_block_closed_is_gone"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test moved_tab_is_looked_for_where_it_was {
+    model = closing;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["closing", "moved_tab_is_looked_for_where_it_was"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test short_wait_goes_on_after_a_move {
+    model = ten_seconds;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["closing", "short_wait_goes_on_after_a_move"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test short_wait_ends_behind_the_stream {
+    model = ten_seconds;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["closing", "short_wait_ends_behind_the_stream"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test unanswered_second_counts {
+    model = ten_seconds;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["closing", "unanswered_second_counts"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test late_second_counts {
+    model = ten_seconds;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["closing", "late_second_counts"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test skipped_second_counts {
+    model = ten_seconds;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["closing", "skipped_second_counts"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test answer_counts_when_the_next_is_due {
+    model = ten_seconds;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["closing", "answer_counts_when_the_next_is_due"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
     expect = diverges;
 }

@@ -4,12 +4,78 @@ use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TabId(pub String);
 
+impl TabId {
+    /// Rex's own name for the tab, which it keeps when it is moved to another
+    /// session. The rest of the id changes then.
+    pub fn block(&self) -> &str {
+        self.0.rsplit('/').next().unwrap_or_default()
+    }
+    /// The Rex session that the tab is in, or was when this was learned.
+    pub fn session(&self) -> &str {
+        self.0.split('/').next().unwrap_or_default()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Launch {
     pub program: OsString,
     pub args: Vec<OsString>,
     pub cwd: PathBuf,
     pub env: BTreeMap<OsString, OsString>,
+    /// Unique to this open: Rex's `idempotency_key`. At most 128 bytes.
+    pub key: String,
+}
+
+/// Which of the two calls an open was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenedAs {
+    Tab,
+    Split,
+}
+
+/// Every tab of every session, detached ones too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tabs {
+    /// The last event before the list was complete.
+    pub seq: u64,
+    /// With the label of each, which a person can change.
+    pub labels: BTreeMap<TabId, String>,
+}
+
+/// What a tab was started with. Rex names itself for a tab's first moments.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct Program {
+    pub name: String,
+    pub cwd: Option<PathBuf>,
+}
+
+/// Why there is no tab to give back.
+#[derive(Debug)]
+pub enum OpenError<E> {
+    /// No tab was opened, and none will be.
+    Refused(E),
+    /// The request may have reached the server, or still reach it. Only `reopen`
+    /// tells which tab it got.
+    Unanswered(E),
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for OpenError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(e) => write!(f, "{e}"),
+            Self::Unanswered(e) => write!(f, "no answer: {e}"),
+        }
+    }
+}
+
+impl<E: std::error::Error> std::error::Error for OpenError<E> {}
+
+/// How a tab's program ended, as in `Change::ChildExited`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct Exit {
+    pub exit_code: i32,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -53,10 +119,10 @@ pub enum Change {
     /// A window/session close is a gap even if Undo already restored the tab.
     /// On a view change alone, emit Hidden only for a missing tab.
     Hidden,
-    /// Window/session creation or block_owner_changed with reason take.
+    /// Block/window/session creation or block_owner_changed with reason take.
     /// Both Hidden and Returned require a fresh read before accepting input.
     Returned,
-    /// Definitive close, distinct from a tab hidden during the Undo interval.
+    /// The tab has left its session. It is gone, or arrives in another one.
     BlockClosed,
 }
 
@@ -68,18 +134,30 @@ pub struct MuxEvent {
     pub changes: Vec<(TabId, Change)>,
 }
 
-/// The sequence belongs to this connection's attach (or attach_all for a
-/// missing session). It is not a timestamp for individual program records.
+/// The sequence belongs to this connection's answers. NotFound means that no
+/// session listed the tab, which may be on its way from one to another. It is not a timestamp for individual program records.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TabRead {
-    Found { seq: u64, records: Records },
-    NotFound { seq: u64 },
+    Found {
+        /// Where the tab is now.
+        tab: TabId,
+        seq: u64,
+        records: Records,
+    },
+    NotFound {
+        seq: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
 pub struct TabSnapshot {
     pub group: String,
     pub root_pid: Option<u32>,
+    /// Set if the program has ended and the tab is still there. Rex keeps a tab
+    /// only if its program failed almost at once.
+    pub exit: Option<Exit>,
+    /// Every event about `exit` and `records` is at or before this one.
+    pub seq: u64,
     pub records: Records,
 }
 
@@ -101,8 +179,25 @@ pub trait MuxDriver {
     type Error: std::error::Error + Send + Sync + 'static;
     type Events: Iterator<Item = Result<MuxEvent, Self::Error>> + Send + 'static;
 
-    fn open(&self, group: &str, launch: &Launch) -> Result<TabId, Self::Error>;
-    fn split(&self, beside: &TabId, launch: &Launch) -> Result<TabId, Self::Error>;
+    /// The stream has every report of the new tab, from its first one on.
+    fn open(&self, group: &str, launch: &Launch) -> Result<TabId, OpenError<Self::Error>>;
+    fn split(&self, beside: &TabId, launch: &Launch) -> Result<TabId, OpenError<Self::Error>>;
+    /// The tab that has this key, by its block. If no request has used the key yet,
+    /// the placeholder gets it, and a late one gets the placeholder. Each way to
+    /// open a tab has keys of its own. Rex forgets them after a while.
+    fn reopen(
+        &self,
+        key: &str,
+        opened_as: OpenedAs,
+        placeholder: &Launch,
+    ) -> Result<String, Self::Error>;
+    /// Changes whenever the server starts, which forgets all keys.
+    fn instance(&self) -> Result<String, Self::Error>;
+    /// An error if a tab appeared meanwhile: it may have moved into a session that
+    /// had been listed already.
+    fn tabs(&self) -> Result<Tabs, Self::Error>;
+    /// None if the program has ended.
+    fn program(&self, tab: &TabId) -> Result<Option<Program>, Self::Error>;
     fn close(&self, tab: &TabId) -> Result<(), Self::Error>;
     fn focus(&self, tab: &TabId) -> Result<(), Self::Error>;
     fn paste(&self, tab: &TabId, text: &str) -> Result<(), Self::Error>;
@@ -142,7 +237,8 @@ pub enum ExitReason {
 
 impl ExitReason {
     /// Use the first terminal event. BlockClosed after ChildExited cannot
-    /// override an observed crash.
+    /// override an observed crash, and alone it counts only once the tab has not
+    /// arrived in another session.
     pub fn observed(change: &Change) -> Option<Self> {
         match change {
             Change::BlockClosed

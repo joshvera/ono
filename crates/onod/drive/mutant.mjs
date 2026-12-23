@@ -9,6 +9,7 @@ const files = {
   mod: "crates/onod/src/delivery/mod.rs",
   status: "crates/onod/src/delivery/status.rs",
   log: "crates/onod/src/log/mod.rs",
+  opens: "crates/onod/src/opens.rs",
   // The status table that onod asks about turns and the gate.
   table: "crates/ono-harnesses/src/status.rs",
 };
@@ -19,7 +20,7 @@ const rules = {
   a_later_stop_wipes_held_text: ["input", "if s.hold.is_none() {", "if true {"],
   undo_before_the_event_is_handled: ["status", "Change::Hidden | Change::Returned => self.hide()", "Change::Hidden | Change::Returned => Ok(())"],
   unchanged_tab_is_not_ready_again: ["status", "s.reopen(records)", "if s.records==records{s.closing=false;s.read_since_connect=true;Ok(())}else{s.reopen(records)}"],
-  wait_goes_on_after_a_gap: ["status", "self.absence = None;\n        self.retry_at", "self.retry_at"],
+  wait_goes_on_after_a_gap: ["status", "self.absence = None;\n        self.closed = None;\n        self.missing = None;\n        self.retry_at", "self.closed = None;\n        self.missing = None;\n        self.retry_at"],
   wiping_after_a_later_turn_began: ["input", "let wiped = s.wipe == Some(at)\n                && read\n                    == Some(Report {\n                        status: Status::Idle,\n                        updated_at: at,\n                    })", "let wiped = read.is_some()"],
   any_turn_lifts_the_hold: ["input", "if self.session(id)?.ended\n            || matches!", "if matches!(moment,Moment::AgentPrompt){self.update(id,|s|{s.hold=None;s.refresh()})?;} if self.session(id)?.ended || matches!"],
   wiping_on_old_reports: ["input", "if s.records == records", "if true"],
@@ -57,17 +58,44 @@ const rules = {
   uncertain_escape_allows_a_wipe: ["input", "if !tab.escape()", "if !tab.escape() && false"],
   wipe_survives_a_gap: ["status", "self.sent = None;\n        self.wipe = None;", "self.sent=self.stops.iter().find(|(_,r)|**r==StopResult::Sent).map(|(id,_)|id.clone());"],
   hidden_counts_as_ended: ["status", "Change::Returned => self.hide()", "Change::Returned => self.end(EndReason::Normal,false,None)"],
-  start_does_not_wait: ["status", "now.saturating_sub(start) >= 120_000", "true"],
+  start_does_not_wait: ["status", "asked_ms.saturating_sub(since_ms) >= UNDO_MS", "true"],
   returned_tab_is_not_read: ["status", "s.reopen(records)", "{s.closing=false;s.read_since_connect=true;Ok(())}"],
   closed_turn_is_not_stranded: ["table", "!matches!(state.turn, Turn::Closed) || !was_read(state.tab)", "!was_read(state.tab)"],
-  reconnect_does_not_wait: ["status", "!s.read_since_connect && tab.processed_seq() >= seq", "false"],
+  reconnect_does_not_wait: ["status", "if !self.read_since_connect {\n            if self.boot", "if false {\n            if self.boot"],
   wait_goes_on_after_a_return: ["status", "s.absence = None;", "();"],
-  wait_ends_behind_the_stream: ["status", "tab.processed_seq() >= seq", "true"],
+  wait_ends_behind_the_stream: ["status", "if processed < seq {", "if processed < seq && self.closed.is_some() {"],
+  block_closed_ends_the_session: ["status", "self.closed = Some(Closed::default());\n                Ok(())", "self.observe(Observation::Live(Change::BlockClosed))"],
+  missing_after_block_closed_is_gone: ["status", "asked_ms.saturating_sub(since_ms) >= MOVE_MS", "true"],
+  moved_tab_is_looked_for_where_it_was: ["status", "place.tab = tab.0;", "drop((place, tab));"],
+  short_wait_goes_on_after_a_move: ["status", "self.closed = None;\n        self.missing = None;\n        self.retry_at", "self.missing = None;\n        self.retry_at"],
+  short_wait_ends_behind_the_stream: ["status", "if processed < seq {", "if processed < seq && self.closed.is_none() {"],
+  unanswered_second_counts: ["status", "(read.is_none() || s.missing.take().is_some())", "s.missing.take().is_some()"],
+  late_second_counts: ["status", "(read.is_none() || s.missing.take().is_some())", "read.is_none()"],
+  answer_counts_when_the_next_is_due: ["status", "< 2 * POLL_MS", "<= 2 * POLL_MS"],
+  skipped_second_counts: ["status", "closed.quiet.filter(in_time)", "closed.quiet.filter(|q| in_time(q) || true)"],
   missing_after_a_gap_is_not_stranded: ["table", "!matches!(state.turn, Turn::Closed) || !was_read(state.tab)", "!matches!(state.turn, Turn::Closed)"],
+  a_lost_answer_counts_as_failed: ["opens", "OpenError::Refused(error) =>", "OpenError::Refused(error) | OpenError::Unanswered(error) =>"],
+  open_is_not_written_down: ["opens", "self.requests.start(request, session, plan)", "Ok(drop((request, session, plan)))"],
+  placeholder_opens_another_way: ["opens", "rex.reopen(&self.key, self.opened_as,", "rex.reopen(&self.key, if self.opened_as == OpenedAs::Tab { OpenedAs::Split } else { OpenedAs::Tab },"],
+  missing_counts_as_gone: ["opens", "asked_ms.saturating_sub(absence.since_ms) >= ABSENCE_MS", "true"],
+  moved_counts_as_gone: ["opens", "if now.handled < seq {", "if now.news.is_some() { return Verdict::NoTab; } if now.handled < seq {"],
+  placeholder_is_followed: ["opens", "program.is_some_and(|name| ![", "program.is_some_and(|name| true || !["],
+  starting_program_is_followed: ["opens", '!["rex", "ono",', '!["ono",'],
+  any_file_is_trusted: ["opens", "placeholder::has_signed(&file, &answer.block)", "fs::read(&file).is_ok_and(|ids| !ids.is_empty())"],
+  old_key_is_trusted: ["opens", "age.is_some_and(|age| age < TRUST_MS)", "age.is_some()"],
+  key_is_trusted_after_rex_restarts: ["opens", "&& self.instance == instance", "&& (true || self.instance == instance)"],
+  gone_behind_the_stream: ["opens", "if now.handled < seq {", "if false {"],
+  return_does_not_restart_the_wait: ["opens", "Some(absence) if absence.news == now.news =>", "Some(absence) =>"],
+  gap_does_not_restart_the_wait: ["opens", "for waiting in self.waiting.values_mut() {\n            waiting.absence = None;", "for waiting in self.waiting.values_mut() {"],
+  old_reply_ends_the_wait: ["opens", "asked_ms.saturating_sub(absence.since_ms)", "now.awake_ms.saturating_sub(absence.since_ms)"],
+  person_settles_too_early: ["opens", "plan.can_be_trusted(now_ms, instance)\n            .then_some(", "false.then_some("],
 };
 
 process.chdir(resolve(import.meta.dirname, "../../.."));
 const [model, fault] = process.argv.slice(2);
+// A second rule with the same name would replace the first unseen.
+const named = readFileSync(import.meta.filename, "utf8").split("\n  " + fault + ": [").length - 1;
+if (named !== 1) throw new Error(named + " rules are called " + fault);
 const [moduleName, before, after] = rules[fault];
 // Cargo fingerprints workspace members by relative path. Give each
 // mutation its own package and executable even when the build cache is warm.
@@ -106,7 +134,7 @@ if (moduleName === "table") {
 }
 put("crates/onod/Cargo.toml", manifest + '\n[lib]\nname = "onod"\n');
 tree("crates/onod/src").forEach(path => copy(path));
-copy("crates/onod/examples/drive.rs", "crates/onod/examples/" + example + ".rs");
+copy("crates/onod/examples/" + (model === "open" ? "open" : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
 copy("crates/onod/tests/common/mod.rs");
 const build = spawnSync("cargo", ["run", "-q", "--offline", "--manifest-path", root + "/Cargo.toml",
   "--target-dir", resolve("target/onod-drive/build"), "-p", pkg, "--example", example, "--", model],

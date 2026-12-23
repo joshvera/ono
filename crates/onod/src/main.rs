@@ -1,5 +1,9 @@
 //! `onod --rex SOCKET [--state DIR]`. `ono daemon install` starts it at login.
-use onod::{daemon, engine::Settings, ipc};
+use onod::{
+    daemon,
+    engine::{Settings, own_placeholder},
+    ipc, placeholder,
+};
 use std::{path::PathBuf, process::ExitCode};
 
 fn settings(home: &std::path::Path) -> Result<Settings, String> {
@@ -18,10 +22,21 @@ fn settings(home: &std::path::Path) -> Result<Settings, String> {
         }
     }
     let rex = rex.ok_or("usage: onod --rex SOCKET [--state DIR]")?;
-    Ok(Settings { state, rex })
+    let placeholder = own_placeholder().map_err(|e| e.to_string())?;
+    Ok(Settings {
+        state,
+        rex,
+        placeholder,
+    })
 }
 
 fn main() -> ExitCode {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == "placeholder")
+    {
+        return placeholder::run();
+    }
     let Some(home) = std::env::home_dir() else {
         eprintln!("onod: there is no home directory");
         return ExitCode::FAILURE;

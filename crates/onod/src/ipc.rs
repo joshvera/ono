@@ -1,9 +1,9 @@
 //! What `ono` and onod say to each other: one JSON line per message over a Unix
 //! socket that only its owner can open.
 //!
-//! There is no request to deliver, settle, clear, stop or approve. Those come from
-//! the worker, which knows the person. An agent can run `ono` too (RFD 0001,
-//! section 6).
+//! There is no request to deliver, clear, stop or approve, or to settle a message.
+//! Those come from the worker, which knows the person. An agent can run `ono` too
+//! (RFD 0001, section 6).
 use ono_harnesses::event::{BusyState, Event, Harness, HostResult};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -35,6 +35,15 @@ pub enum Request {
         session: String,
     },
     List,
+    /// The tabs of no session, for a person who settles this session's open.
+    Strays {
+        session: String,
+    },
+    /// The person says that the open has no tab, having been shown these.
+    NoTab {
+        session: String,
+        shown: Vec<StrayTab>,
+    },
     /// Events as they are logged, after the ones that nobody has acknowledged if
     /// `all` is set. The connection stays open.
     Watch {
@@ -58,6 +67,9 @@ pub enum Response {
     Done,
     Sessions {
         sessions: Vec<SessionView>,
+    },
+    Strays {
+        tabs: Vec<StrayTab>,
     },
     Event {
         event: Event,
@@ -107,6 +119,18 @@ pub struct SessionView {
     /// Why nothing can be typed now. None if the session is ready or has ended.
     pub waiting_for: Option<BusyState>,
     pub ended: bool,
+    /// Rex never said whether its tab opened.
+    pub unanswered: bool,
+}
+
+/// A tab in Rex that belongs to no session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrayTab {
+    pub tab: String,
+    pub label: String,
+    /// None if it has ended.
+    pub program: Option<String>,
+    pub cwd: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,0 +1,6 @@
+{
+  // The root config covers the .ts files too, but not JSX.
+  "extends": "../../tsconfig.json",
+  "compilerOptions": { "jsx": "react-jsx", "lib": ["ES2023", "DOM", "DOM.Iterable"], "types": ["react", "react-dom"] },
+  "include": ["src"]
+}
