@@ -1,7 +1,7 @@
 // ono-otp's State in the Durable Object's SQLite database, one row per entry of each collection.
 // A value is limited to 2 MB, and seenEvents and submissions only grow, so one row for all would fail in the end.
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
-import type { State } from "ono-otp/contract";
+import type { Session, State } from "ono-otp/contract";
 import { empty } from "ono-otp/transition";
 
 // ─── Values ──────────────────────────────────────────────────────────────────
@@ -58,6 +58,10 @@ function keepsOrder(before: Rows, next: Rows): boolean {
   return true;
 }
 
+/** A session from before `requested` was stored. Nobody knows what it was opened with. */
+const current = (session: Session): Session =>
+  session.requested ? session : { ...session, requested: { model: null, effort: null } };
+
 // ─── The database ────────────────────────────────────────────────────────────
 
 const ALARM = "alarm";
@@ -87,8 +91,9 @@ export class Store {
       found.set(field, entries.set(key, decode(value)));
     }
     // Only commit writes these rows, from a State. A field added to State later starts at its initial value.
-    return Object.fromEntries(Object.entries(empty).map(([field, initial]) =>
+    const state = Object.fromEntries(Object.entries(empty).map(([field, initial]) =>
       [field, fieldOf(initial, found.get(field) ?? new Map())])) as State;
+    return { ...state, sessions: new Map([...state.sessions].map(([id, session]) => [id, current(session)])) };
   }
 
   /**

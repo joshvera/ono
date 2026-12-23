@@ -1203,6 +1203,7 @@ impl Engine {
             cwd: &open.cwd,
             prompt: open.prompt.as_deref(),
             model: open.model.as_deref(),
+            effort: open.effort,
             conversation_id: chosen.as_deref(),
             config_dir: &open.config_dir,
         };
@@ -1634,6 +1635,7 @@ mod tests {
             placement: Placement::Group("tests".into()),
             prompt: None,
             model: None,
+            effort: None,
             resumed_from: None,
             // It takes any arguments, and stays.
             program: Some(state.join("agent")),

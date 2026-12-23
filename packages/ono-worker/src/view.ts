@@ -9,7 +9,7 @@ import type { Question } from "#worker/questions";
 export type View = {
   /** The revision that projects_* tools take, to refuse a change based on an old view. */
   revision: number;
-  hosts: readonly Host[];
+  hosts: readonly Pick<Host, "id" | "online">[];
   projects: readonly ProjectView[];
   /** Without archived ones. Oldest first. */
   sessions: readonly SessionView[];
@@ -108,7 +108,7 @@ export function view(state: State, questions: readonly Question[]): View {
   const sessions = [...state.sessions.values()].filter(({ archived }) => !archived);
   return {
     revision: state.revision,
-    hosts: [...state.hosts.values()],
+    hosts: [...state.hosts.values()].map(({ id, online }) => ({ id, online })),
     projects: [...state.projects.values()].map(({ coordinator, ...project }) => ({
       ...project,
       coordinator: coordinator === "vacant" ? null : coordinator.session,

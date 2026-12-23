@@ -26,6 +26,7 @@ fn main() {
         Assignment::decl(&cfg),
         Role::decl(&cfg),
         Harness::decl(&cfg),
+        Effort::decl(&cfg),
         HostReport::decl(&cfg),
         ActiveHold::decl(&cfg),
         ClearState::decl(&cfg),

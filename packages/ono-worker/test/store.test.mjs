@@ -139,6 +139,17 @@ test("every field of a busy account is read back as it was, after every input", 
   assert.deepEqual(Object.keys(empty).filter(field => !seen.has(field)), [], "fields this test never filled");
 });
 
+test("a session stored before it had a request reads as one that asked for nothing", () => {
+  const account = Account.team();
+  const storage = persisted(account);
+  const old = structuredClone(account.state.sessions.get(account.worker));
+  delete old.requested;
+  storage.db.prepare("UPDATE entries SET value = ? WHERE field = 'sessions' AND key = ?").run(encode(old), account.worker);
+  const loaded = new Store(storage).load();
+  assert.deepEqual(loaded.sessions.get(account.worker), { ...old, requested: { model: null, effort: null } });
+  same([...loaded.sessions.keys()], [...account.state.sessions.keys()]);
+});
+
 test("lists shrink from the front and maps keep their order", () => {
   const account = Account.team();
   persisted(account);

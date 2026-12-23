@@ -18,7 +18,7 @@ pub use hook::{HarnessError, Hook};
 pub use pi::Pi;
 pub use status::sets_hold;
 
-use crate::event::{Assignment, Harness, Lifecycle, Subagents};
+use crate::event::{Assignment, Effort, Harness, Lifecycle, Subagents};
 use ono_rex::{Change, Launch, Records};
 use std::path::{Path, PathBuf};
 
@@ -37,6 +37,8 @@ pub struct LaunchRequest<'a> {
     pub cwd: &'a Path,
     pub prompt: Option<&'a str>,
     pub model: Option<&'a str>,
+    /// The model may not have this level. The harness then falls back to its default.
+    pub effort: Option<Effort>,
     /// Preallocated for a fresh launch (e.g. Claude --session-id).
     /// On resume the existing Conversation supplies the ID instead.
     pub conversation_id: Option<&'a str>,

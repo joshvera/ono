@@ -61,6 +61,7 @@ test("hosts_list keeps Axo's names for what ono-otp knows", async () => {
 test("an agent has Axo's shape, address, harness name and workspace URI", async () => {
   assert.deepEqual(await ok(account(), "agents_get", { agentId: "mac:boss" }), { agent: {
     id: "mac:boss", sessionId: "mac:boss", createdAt: 1, name: "boss", emoji: "🧭", harness: "claude-code", status: "idle", workspace: "file://mac/work",
+    requested: { model: null, effort: null },
   } });
 });
 
@@ -120,6 +121,8 @@ test("bad arguments are refused before anything changes", async () => {
     ["agents_create", { ...create, workspace: "file:///work" }, "unsupported"],
     ["agents_create", { ...create, workspace: "file://nowhere/work" }, "agentUnavailable"],
     ["agents_create", { ...create, prompt: "" }, "unsupported"],
+    ...["ultra", "off", "none", "minimal", "persistent", "High", "", null, 3]
+      .map((effort) => ["agents_create", { ...create, effort }, "unsupported"]),
     ["agents_prompt", { ...prompt, text: "" }, "unsupported"], ["agents_prompt", { ...prompt, text: "x".repeat(100_001) }, "limitExceeded"],
     ["agents_prompt", { ...prompt, delivery: "now" }, "unsupported"],
     ["agents_delete", { agentId: "mac:w1" }, "unsupported"], ["agents_delete", { agentId: "mac:w1", mode: "drop" }, "unsupported"],
@@ -162,12 +165,32 @@ test("agents_create passes prompt and placement on, and reports the role's super
   const args = { idempotencyKey: "create-01", harness: "claude-code", projectId: "p1", name: "lane", workspace: "file://mac:/work/x", prompt: "Review", placement: { splitWith: "mac:boss" } };
   const created = await ok(otp, "agents_create", args);
   assert.deepEqual(created, {
-    created: true, agent: { createdAt: 1, id: "mac:new-1", sessionId: "mac:new-1", name: "lane", harness: "claude-code", status: "starting", workspace: "file://mac/work/x" },
+    created: true, agent: { createdAt: 1, id: "mac:new-1", sessionId: "mac:new-1", name: "lane", harness: "claude-code", status: "starting", workspace: "file://mac/work/x", requested: { model: null, effort: null } },
     supervision: { createdAt: 1, updatedAt: 1, id: "sup-new-1", supervisor: "mac:boss", worker: "mac:new-1", on: ["completed", "blocked", "failed"], delivery: "followUp", once: false },
     projectId: "p1", projectFiled: true,
   });
   assert.deepEqual(last(otp, "agents_create"), await withDigest({ ...args, harness: "claude", workspace: "file://mac/work/x", placement: { splitWith: "boss" } }));
   assert.equal((await ok(otp, "agents_create", args)).agent.id, "mac:new-1");
+});
+
+test("agents_create passes an effort on, and agents_get and agents_list show what was requested", async () => {
+  const otp = account();
+  for (const [n, effort] of ["low", "medium", "high", "xhigh", "max"].entries()) {
+    const args = { idempotencyKey: `create-0${n}`, harness: "pi", model: "fake/one", effort };
+    const { agent } = await ok(otp, "agents_create", args);
+    assert.deepEqual(last(otp, "agents_create"), await withDigest(args));
+    const requested = { model: "fake/one", effort };
+    assert.deepEqual((await ok(otp, "agents_get", { agentId: agent.id })).agent.requested, requested);
+    assert.deepEqual((await ok(otp, "agents_list")).agents.find(({ id }) => id === agent.id).requested, requested);
+  }
+});
+
+test("the descriptions say that a model may lack a level and that Codex forgets a lone effort on a wake", () => {
+  const tool = (name) => toolDefinitions.find((one) => one.name === name);
+  const { effort } = tool("agents_create").inputSchema.properties;
+  assert.deepEqual(effort.enum, ["low", "medium", "high", "xhigh", "max"]);
+  assert.match(effort.description, /may not have every level/);
+  for (const text of [effort.description, tool("agents_wake").description]) assert.match(text, /except for a Codex agent/);
 });
 
 test("agents_create resolves an explicit supervisor, an opt-out and a resumed session", async () => {

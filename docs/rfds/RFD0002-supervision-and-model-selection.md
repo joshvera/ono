@@ -181,10 +181,13 @@ not what runs: the agent can fall back, and a person can switch in the tab. `nul
 `Opening::AgentsWake { model, effort }` carries it. If only an effort was requested, a Codex wake passes neither, and `requested.effort`
 becomes `null`, so that the session does not claim more than was asked of the agent. The descriptions of `effort` and of `agents_wake` name this exception: give Codex a model as well to keep the effort.
 
+`agents_create` with a `sessionId` goes on with an old conversation too. There somebody asks for the effort right now, so instead of dropping it, Codex with an effort and no model is `invalid_argument`.
+
 **Not included.** `agents_configure` stays refused, since `onod` cannot change an open agent. Its `thinkingLevel` keeps its name. Defaults per project can follow if coordinators keep repeating themselves.
 
 **Old daemons.** `onod` ignores fields it does not know, so one from before this change would open the agent without the effort and say nothing. `onod` therefore says when it connects that it knows `effort`, and
-without that `ono-worker` answers `unsupported`.
+without that `ono-worker` answers `unsupported`, for a create and for a wake that has an effort to pass. It says so in a header of the handshake, `ono-features: effort`, because the worker repeats its open commands before
+`onod` has said anything.
 
 ## 4. What the model checks
 

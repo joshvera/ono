@@ -20,6 +20,7 @@ export type Clear = AttemptKey | HoldKey | { session: string, attempt: string, h
 export type Assignment = { role: Role, projectId: string | null, projectName: string | null, instructions: string, revision: number, };
 export type Role = "coordinator" | "worker";
 export type Harness = "claude" | "codex" | "agy" | "pi";
+export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
 export type HostReport = { "type": "received", session: string, record: string, } | { "type": "settled", key: Unresolved, gateOpen: boolean, } | { "type": "cleared", key: Clear, gateOpen: boolean, } | { "type": "confirmed", key: Unresolved, gateOpen: boolean, } | { "type": "turn_linked", key: Unresolved, turn: string, } | { "type": "stop_result", stop: Stop, result: StopResult, } | { "type": "tab_holds", host: string, holds: Array<ActiveHold>, } | { "type": "tab_hold", } & ({ "state": "freed", key: Clear, } | ActiveHold) | { "type": "host_result", request: string, session: string, result: HostResult, };
 export type ActiveHold = { "state": "dirty", key: AttemptKey, } | { "state": "submitted", key: AttemptKey, } | { "state": "held", key: HoldKey, };
 export type ClearState = { "state": "freed", key: Clear, } | ActiveHold;

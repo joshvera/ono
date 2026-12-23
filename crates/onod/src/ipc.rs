@@ -5,7 +5,7 @@
 //! Those come from the worker, which knows the person. An agent can run `ono` too
 //! (RFD 0001, section 6).
 use crate::worker::WorkerStatus;
-use ono_harnesses::event::{BusyState, Event, Harness, HostResult};
+use ono_harnesses::event::{BusyState, Effort, Event, Harness, HostResult};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::BTreeMap,
@@ -91,6 +91,7 @@ pub struct OpenTab {
     pub placement: Placement,
     pub prompt: Option<String>,
     pub model: Option<String>,
+    pub effort: Option<Effort>,
     /// An ended session whose conversation goes on in the new one.
     pub resumed_from: Option<String>,
     /// The harness's program, where Rex's own PATH does not lead to it.

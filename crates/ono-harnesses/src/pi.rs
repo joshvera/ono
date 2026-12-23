@@ -48,7 +48,8 @@ impl Pi {
             // It wins over HOME, so an inherited one would lead back to the
             // default directory.
             .env("PI_CODING_AGENT_DIR", &request.config_dir.join(".pi/agent"))
-            .option("--model", request.model))
+            .option("--model", request.model)
+            .effort("--thinking", request.effort))
     }
 }
 

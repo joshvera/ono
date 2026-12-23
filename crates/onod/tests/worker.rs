@@ -165,6 +165,8 @@ impl Machine {
         let check = |request: &Request, response: Response| {
             assert_eq!(request.uri(), "/api/hosts/mac/ws");
             assert_eq!(request.headers()["authorization"], expected);
+            // Without it the worker refuses to open an agent with an effort.
+            assert_eq!(request.headers()["ono-features"], "effort");
             Ok(response)
         };
         Worker(tungstenite::accept_hdr(self.knock(), check).unwrap())

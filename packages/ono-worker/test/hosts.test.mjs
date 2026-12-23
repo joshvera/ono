@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseHostMessage } from "../src/protocol.ts";
+import { Onod } from "./support/onod.ts";
 import { acknowledged, eventually, got, quiet, team, Worker } from "./support/worker.mjs";
 
 const create = (cloud, key = "create-one") => cloud.rpc("tools/call", { name: "agents_create", arguments: {
@@ -152,6 +153,56 @@ test("waking an ended session opens a new one on the same conversation", async t
   assert.equal(again.agent.id, agent.id);
   const session = (await cloud.view()).sessions.find(({ agentId }) => agentId === agent.id);
   assert.equal(session.resumedFrom, worker.session);
+});
+
+const opened = onod => onod.heard.filter(({ type }) => type === "host_command").at(-1).command.args;
+
+test("an effort reaches the host with an open and again with a wake", async t => {
+  const cloud = await Worker.start(t);
+  const onod = await cloud.host();
+  const requested = { model: "m", effort: "xhigh" };
+  const { agent } = await cloud.tool("agents_create", {
+    idempotencyKey: "create-one", harness: "agy", workspace: "file://mac/w", ...requested,
+  });
+  assert.deepEqual([opened(onod).model, opened(onod).effort], ["m", "xhigh"]);
+  assert.deepEqual(agent.requested, requested);
+  onod.tab(agent.id.slice("mac:".length)).end("normal", false);
+  await acknowledged(onod);
+  const woken = await cloud.tool("agents_wake", { agentId: agent.id });
+  assert.deepEqual(opened(onod), { agentId: agent.id.slice("mac:".length), ...requested });
+  assert.deepEqual(woken.agent.requested, requested);
+});
+
+test("a level that is not one of the five opens nothing", async t => {
+  const cloud = await Worker.start(t);
+  const onod = await cloud.host();
+  assert.equal(await cloud.refused("agents_create", {
+    idempotencyKey: "create-one", harness: "codex", workspace: "file://mac/w", model: "m", effort: "ultra",
+  }), "unsupported");
+  await quiet();
+  assert.equal(onod.tabs.size, 0);
+  assert.deepEqual((await cloud.view()).sessions, []);
+});
+
+test("a host that does not say it knows effort is asked for none, until it has been updated", async t => {
+  const cloud = await Worker.start(t);
+  const onod = new Onod("mac");
+  const args = { idempotencyKey: "create-one", harness: "codex", workspace: "file://mac/w", model: "m", effort: "high" };
+  for (const features of [null, "", "later"]) {
+    onod.features = features;
+    await cloud.connect(onod);
+    const { error } = (await cloud.rpc("tools/call", { name: "agents_create", arguments: args })).result.structuredContent;
+    assert.equal(error.code, "unsupported");
+    assert.match(error.message, /too old to set an effort/);
+  }
+  assert.equal(onod.tabs.size, 0);
+  assert.deepEqual((await cloud.view()).sessions, []);
+  assert.equal((await create(cloud, "without-effort")).created, true);
+
+  onod.features = "later, effort";
+  await cloud.connect(onod);
+  await cloud.hibernate();
+  assert.equal((await cloud.tool("agents_create", args)).created, true);
 });
 
 test("a reconnect replaces every hold the worker had, even with none", async t => {

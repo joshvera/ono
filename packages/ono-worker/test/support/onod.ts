@@ -170,6 +170,8 @@ export class Tab {
 
 export class Onod {
   readonly host: string;
+  /** What it says in the handshake that it knows. null is an onod from before there was anything to say. */
+  features: string | null = "effort";
   readonly tabs = new Map<string, Tab>();
   readonly receipts = new Map<string, "typed" | "taken" | "unconfirmed">();
   readonly links: { key: Unresolved; turn: string }[] = [];

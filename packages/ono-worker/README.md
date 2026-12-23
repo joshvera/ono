@@ -49,7 +49,8 @@ Types: `import type { View } from "ono-worker/view"`. Each field says there what
 Types and the parser are in [`src/protocol.ts`](src/protocol.ts). Each text message is one JSON object, `ono-otp`'s own `HostReport`, `Event`
 and `Effect` wherever there is one.
 
-1. Connect. `ono-worker` at once sends every assignment, then whatever has no answer yet.
+1. Connect, with the header `ono-features: effort`. It lists by comma what this `onod` knows and an older one would ignore without a word. A create or a wake with an
+   effort is `unsupported` without it. `ono-worker` at once sends every assignment, then whatever has no answer yet.
 2. Send `tab_holds`, always, also when empty. Then every event without an acknowledgement in order, every `unresolved` attempt, and every
    known `turn_linked`.
 3. Send the text `ping` every 30 seconds and expect `pong`. A host silent for 90 seconds counts as
@@ -67,7 +68,7 @@ and `Effect` wherever there is one.
   sends, and the platform holds every message until the write is on disk.
 - **Sending is allowed to fail.** The state keeps each request until its answer arrives, and every connection starts by sending them again.
 - **State is stored by entry**, not as one value, because a value may have at most 2 MB and `seenEvents` only grows. The fields come from
-  `ono-otp`'s `empty`, so a new one needs no change here.
+  `ono-otp`'s `empty`, so a new one needs no change here. A new field of a session does: `src/store.ts` fills in what older ones lack.
 - **After a crash or a deploy every host is offline** until it connects again. After hibernation the connections are still there.
 - **A tool call waits for the host**: 30 seconds for an open, a delete or a new configuration, 15 for a `turn`, 10 for a stop. After that it answers with what is
   known: the session as `starting`, the submission as queued, the stop as `uncertain`. The request itself stays in force.

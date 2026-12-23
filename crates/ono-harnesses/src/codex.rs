@@ -68,6 +68,12 @@ impl Codex {
     }
 }
 
+/// It has no flag of its own for it. The value is TOML.
+fn effort(request: &LaunchRequest<'_>) -> Option<String> {
+    let effort = request.effort?.as_str();
+    Some(format!("model_reasoning_effort=\"{effort}\""))
+}
+
 impl HarnessAdapter for Codex {
     type Error = HarnessError;
     type Hook = Hook;
@@ -81,6 +87,7 @@ impl HarnessAdapter for Codex {
         Ok(self
             .command(&request)?
             .option("--model", request.model)
+            .option("-c", effort(&request).as_deref())
             .prompt(request.prompt)
             .finish())
     }
@@ -95,6 +102,7 @@ impl HarnessAdapter for Codex {
             .command(&request)?
             .arg("resume")
             .option("--model", request.model)
+            .option("-c", effort(&request).as_deref())
             .arg(id)
             .prompt(request.prompt)
             .finish())

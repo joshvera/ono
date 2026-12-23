@@ -103,6 +103,7 @@ fn resume(adapter: &Agy, conversation: &str) {
         cwd: Path::new("/work"),
         prompt: None,
         model: None,
+        effort: None,
         conversation_id: None,
         config_dir: Path::new("/config"),
     };

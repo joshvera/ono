@@ -136,13 +136,15 @@ export class Worker {
     return result.structuredContent.error.code;
   }
 
-  async socket(host, token = tokenOf("vera", "host", host)) {
-    const response = await this.fetch(`/api/hosts/${host}/ws`, { token, headers: { upgrade: "websocket" } });
+  async socket(host, token = tokenOf("vera", "host", host), features = null) {
+    const response = await this.fetch(`/api/hosts/${host}/ws`, { token, headers: {
+      upgrade: "websocket", ...(features === null ? {} : { "ono-features": features }),
+    } });
     return { status: response.status, socket: response.webSocket };
   }
 
   async connect(onod, account = "vera") {
-    const { status, socket } = await this.socket(onod.host, tokenOf(account, "host", onod.host));
+    const { status, socket } = await this.socket(onod.host, tokenOf(account, "host", onod.host), onod.features);
     assert.equal(status, 101);
     socket.accept();
     onod.connected(socket);

@@ -1,8 +1,8 @@
 // What onod and ono-worker say to each other on the host connection, one JSON object per text message.
 // Everything but the three elicitation messages and `refused` is ono-otp's own Input and Effect.
 import type {
-  ActiveHold, AttemptKey, BusyState, Clear, Commands, ContractError, DeliveryResult, Effect, Event, HoldKey, HostReport,
-  HostResult, Lifecycle, StopResult, Unresolved,
+  ActiveHold, AttemptKey, BusyState, Clear, Commands, ContractError, DeliveryResult, Effect, Event, HoldKey, HostFeature,
+  HostReport, HostResult, Lifecycle, StopResult, Unresolved,
 } from "ono-otp/contract";
 import { count, flag, integer, isRecord, json, list, Malformed, nullable, object, oneOf, record, text } from "#worker/parse";
 import type { Parse } from "#worker/parse";
@@ -42,6 +42,16 @@ export const CLOSE = {
 /** onod sends the text "ping" at least every PING_MS and gets "pong". It costs the worker nothing. */
 export const PING_MS = 30_000;
 export const SILENCE_MS = 90_000;
+
+/** The header of the handshake in which onod lists what it knows, by comma. Without it, nothing. */
+export const FEATURES_HEADER = "ono-features";
+const FEATURES: readonly HostFeature[] = ["effort"];
+
+/** Names from a newer onod are ignored. */
+export function featuresOf(header: string | null): readonly HostFeature[] {
+  const named = (header ?? "").split(",").map(name => name.trim());
+  return FEATURES.filter(feature => named.includes(feature));
+}
 
 // ─── Parsing ─────────────────────────────────────────────────────────────────
 

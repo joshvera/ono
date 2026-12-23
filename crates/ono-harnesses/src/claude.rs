@@ -94,6 +94,7 @@ impl HarnessAdapter for Claude {
             .command(&request)?
             .option("--session-id", id)
             .option("--model", request.model)
+            .effort("--effort", request.effort)
             .prompt(request.prompt)
             .finish())
     }
@@ -107,6 +108,7 @@ impl HarnessAdapter for Claude {
             .command(&request)?
             .option("--resume", Some(launch::resumed(conversation)?))
             .option("--model", request.model)
+            .effort("--effort", request.effort)
             .prompt(request.prompt)
             .finish())
     }

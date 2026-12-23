@@ -1,7 +1,7 @@
 // Account-local domain interface. MCP owns external schemas and result formatting.
 import type {
-  ActiveHold, Assignment, AttemptKey, BusyState, Clear, Delivery, DeliveryResult, EndReason, Event, Harness,
-  HostReport, Lifecycle, Outcome, Settle, Stop, StopResult, Unresolved,
+  ActiveHold, Assignment, AttemptKey, BusyState, Clear, Delivery, DeliveryResult, Effort, EndReason, Event,
+  Harness, HostReport, Lifecycle, Outcome, Settle, Stop, StopResult, Unresolved,
 } from "./generated/event";
 
 export type * from "./generated/event";
@@ -10,7 +10,9 @@ export type Placement =
   | { group: string; splitWith?: never }
   | { splitWith: string; group?: never };
 
-export type Host = { id: string; online: boolean };
+// What an onod says that it knows when it connects. An older one ignores the fields silently.
+export type HostFeature = "effort";
+export type Host = { id: string; online: boolean; features?: readonly HostFeature[] };
 export type Project = {
   id: string;
   name: string;
@@ -27,6 +29,10 @@ export type Project = {
 export type ProjectMembers = { project: Project; members: readonly Session[] };
 export type ProjectSnapshot = ProjectMembers & { revision: number };
 
+// What was asked for, not what runs: the agent can fall back, and a person can switch in the tab.
+// null leaves it to the agent's own configuration.
+export type Requested = { model: string | null; effort: Effort | null };
+
 export type Session = {
   createdAt: number;
   id: string;
@@ -36,6 +42,7 @@ export type Session = {
   harness: Harness;
   workspace: string;
   resumedFrom: string | null;
+  requested: Requested;
   assignment: Assignment;
   placement: Placement | null;
   sequence: number;
@@ -185,6 +192,7 @@ export type Commands = {
     projectId?: string;
     sessionId?: string;
     model?: string;
+    effort?: Effort;
     instructions?: string;
     placement?: Placement;
     prompt?: string;
@@ -218,6 +226,12 @@ export type Command = {
   [K in keyof Commands]: { name: K; args: Commands[K]["args"] }
 }[keyof Commands];
 
+// A wake repeats what the ended session was opened with, since not every harness remembers it.
+// A stored one from before that has neither field.
+export type Opening =
+  | Extract<Command, { name: "agents_create" }>
+  | { name: "agents_wake"; args: Agent & Partial<Requested> };
+
 // Retry with the same request ID. onod deduplicates by request and replays
 // the stored host_result so a lost reply cannot open a second tab.
 // session is the newly allocated ID on open, including wake. An existing log
@@ -229,7 +243,7 @@ export type HostCommand = {
   session: string;
 } & (
   | {
-      command: Extract<Command, { name: "agents_create" | "agents_wake" }>;
+      command: Opening;
       harness: Harness;
       workspace: string;
       placement: Placement | null;

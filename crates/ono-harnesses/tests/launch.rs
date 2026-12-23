@@ -1,5 +1,6 @@
 use ono_harnesses::{
     Agy, Claude, Codex, Conversation, HarnessAdapter, HarnessError, LaunchRequest, Pi,
+    event::Effort,
 };
 use ono_rex::Launch;
 use std::path::Path;
@@ -9,6 +10,7 @@ fn request(prompt: Option<&str>) -> LaunchRequest<'_> {
         cwd: Path::new("/work"),
         prompt,
         model: Some("m"),
+        effort: None,
         conversation_id: None,
         config_dir: Path::new("/config"),
     }
@@ -113,6 +115,66 @@ fn pi_resumes_the_file_and_reads_no_prompt_as_one() {
     };
     let launch = adapter.resume(request(None), &unsaved).unwrap();
     assert_eq!(args(&launch), ["--model", "m", "--session", "c1"]);
+}
+
+/// The arguments of a start and of a resume, both with a prompt.
+fn both<A: HarnessAdapter>(
+    adapter: &A,
+    model: Option<&str>,
+    effort: Option<Effort>,
+) -> [String; 2] {
+    let request = || LaunchRequest {
+        model,
+        effort,
+        ..request(Some("hi"))
+    };
+    let start = adapter.launch(request()).unwrap();
+    let resume = adapter.resume(request(), &conversation()).unwrap();
+    [args(&start).join(" "), args(&resume).join(" ")]
+}
+
+#[test]
+fn an_effort_follows_the_model_on_a_start_and_a_resume() {
+    for (effort, word) in [
+        (Effort::Low, "low"),
+        (Effort::Medium, "medium"),
+        (Effort::High, "high"),
+        (Effort::Xhigh, "xhigh"),
+        (Effort::Max, "max"),
+    ] {
+        assert_eq!(serde_json::to_value(effort).unwrap(), word);
+        let codex = format!(r#"-c model_reasoning_effort="{word}""#);
+        for (model, flag) in [(Some("m"), "--model m "), (None, "")] {
+            assert_eq!(
+                both(&Claude::default(), model, Some(effort)),
+                [
+                    format!("{flag}--effort {word} -- hi"),
+                    format!("--resume c1 {flag}--effort {word} -- hi"),
+                ]
+            );
+            assert_eq!(
+                both(&Codex::default(), model, Some(effort)),
+                [
+                    format!("--no-daemon {flag}{codex} -- hi"),
+                    format!("--no-daemon resume {flag}{codex} c1 -- hi"),
+                ]
+            );
+            assert_eq!(
+                both(&Agy::default(), model, Some(effort)),
+                [
+                    format!("{flag}--effort {word} --prompt-interactive hi"),
+                    format!("{flag}--effort {word} --conversation c1 --prompt-interactive hi"),
+                ]
+            );
+            assert_eq!(
+                both(&Pi::default(), model, Some(effort)),
+                [
+                    format!("{flag}--thinking {word} -- hi"),
+                    format!("{flag}--thinking {word} --session /t/c1.jsonl -- hi"),
+                ]
+            );
+        }
+    }
 }
 
 #[test]
