@@ -54,12 +54,16 @@ impl Connection {
 
     fn visibility(&mut self, session: &str, window: Option<&str>, kind: &str) -> Result<Changes> {
         let close = matches!(kind, "session_destroyed" | "window_closed");
+        let mut empty = false;
         let view_only = kind == "session_view_changed";
         let current = if close {
             Default::default()
         } else {
             match self.view(session) {
-                Ok((_, locations)) => locations,
+                Ok((_, locations)) => {
+                    empty = window.is_none() && locations.is_empty();
+                    locations
+                }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Default::default(),
                 Err(e) => return Err(e),
             }
@@ -89,7 +93,8 @@ impl Connection {
         }
         // Focus also changes the view. Only creation can hide an unresolved
         // return here. A restored split pane has its own owner "take" event.
-        if !close && !view_only && !resolved {
+        // A new session is empty at first. Its first window has its own event.
+        if !close && !view_only && !resolved && !empty {
             return Err(invalid(format!("unresolved Rex {kind} for {session}")));
         }
         Ok(affected)

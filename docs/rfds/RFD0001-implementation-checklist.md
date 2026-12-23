@@ -150,7 +150,7 @@ it runs long, ship Claude Code and Codex and let the other two follow.
 
 - [x] `onod`: event log, delivery, reconcile on start, caller checks.
 - [x] `ono`: `daemon`, `hooks`, `open`, `ls`, `watch`, `doctor`, `hook`.
-- [ ] `ono settle <session> --no-tab`, for an open whose key `onod` can no longer trust, and such opens in `ono ls`.
+- [x] `ono settle <session> --no-tab`, for an open whose key `onod` can no longer trust, and such opens in `ono ls`.
 - [ ] End to end on the second Rex server, with real harnesses:
   - [x] For each harness, a paste sent on the first `idle` is received and answered `Delivered`.
     This needs both P1-rex

@@ -272,6 +272,7 @@ impl Rig {
         Settings {
             state: self.root.0.join("state"),
             rex: self.rex.clone(),
+            placeholder: vec![ONO.into(), "placeholder".into()],
         }
     }
 
@@ -294,7 +295,8 @@ impl Rig {
     }
 
     pub fn command_from_worker(&self, command: &HostCommand) -> HostReport {
-        self.daemon.as_ref().unwrap().command(command).unwrap()
+        let report = self.daemon.as_ref().unwrap().command(command).unwrap();
+        report.expect("Rex answers")
     }
 
     /// A file in the folder that the agent works in.
@@ -360,7 +362,7 @@ impl Rig {
         log.lines().filter(|line| line.contains(text)).count()
     }
 
-    fn rex(&self, args: &[&str]) -> Output {
+    pub fn rex(&self, args: &[&str]) -> Output {
         Command::new("rex")
             .env_clear()
             .env("PATH", &self.path)

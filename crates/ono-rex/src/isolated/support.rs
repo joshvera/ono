@@ -15,6 +15,16 @@ pub struct Server {
 
 impl Server {
     pub fn start() -> Self {
+        Self::start_with("--restore=false")
+    }
+
+    /// One whose tabs come back with `restart`.
+    #[allow(dead_code)]
+    pub fn start_to_restore() -> Self {
+        Self::start_with("--restore=true")
+    }
+
+    fn start_with(restore: &str) -> Self {
         let home = (0..)
             .map(|n| PathBuf::from(format!("/tmp/ono-rex-{}-{n}", std::process::id())))
             .find(|dir| match DirBuilder::new().mode(0o700).create(dir) {
@@ -28,6 +38,19 @@ impl Server {
             home,
             child: None,
         };
+        server.run(restore);
+        server
+    }
+
+    /// Another instance, which brings the tabs back.
+    #[allow(dead_code)]
+    pub fn restart(&mut self) {
+        self.stop();
+        self.run("--restore=true");
+    }
+
+    fn run(&mut self, restore: &str) {
+        let server = self;
         let mut cmd = Command::new("rex");
         let child = cmd
             .env_clear()
@@ -38,7 +61,7 @@ impl Server {
             .args([
                 "server",
                 "run",
-                "--restore=false",
+                restore,
                 "--config",
                 "/dev/null",
                 "--state-dir",
@@ -62,12 +85,9 @@ impl Server {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
-        server
     }
-}
 
-impl Drop for Server {
-    fn drop(&mut self) {
+    fn stop(&mut self) {
         if let Some(child) = &mut self.child {
             if matches!(child.try_wait(), Ok(None)) {
                 let _ = Command::new("/bin/kill")
@@ -82,6 +102,13 @@ impl Drop for Server {
             }
             let _ = child.wait();
         }
+        self.child = None;
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop();
         let _ = fs::remove_dir_all(&self.home);
     }
 }

@@ -24,7 +24,9 @@ pub(crate) fn ids(tab: &TabId) -> Result<(&str, &str)> {
         .ok_or_else(|| invalid("expected session:<id>/block:<id>"))
 }
 
-pub(crate) fn layout(launch: &Launch) -> Result<Value> {
+pub(crate) const TERMINAL: &str = "com.superlogical.terminal";
+
+pub(crate) fn layout(launch: &Launch, label: Option<&str>) -> Result<Value> {
     fn text(value: &OsStr) -> Result<&str> {
         value
             .to_str()
@@ -40,11 +42,13 @@ pub(crate) fn layout(launch: &Launch) -> Result<Value> {
         .iter()
         .map(|(k, v)| Ok((text(k)?, text(v)?)))
         .collect::<Result<BTreeMap<_, _>>>()?;
-    Ok(
-        json!({"block":{"flavor":"com.superlogical.terminal.shell","options":{
-            "command":command,"env":env,"cwd":text(launch.cwd.as_os_str())?,"shell":"none","login":false
-        }}}),
-    )
+    let mut block = json!({"flavor":"com.superlogical.terminal.shell","options":{
+        "command":command,"env":env,"cwd":text(launch.cwd.as_os_str())?,"shell":"none","login":false
+    }});
+    if let Some(label) = label {
+        block["label"] = json!(label);
+    }
+    Ok(json!({ "block": block }))
 }
 
 #[derive(Deserialize)]
@@ -70,13 +74,24 @@ struct Window {
 struct Layer {
     blocks: Vec<Block>,
 }
+/// From `session.list_blocks`.
+#[derive(Deserialize)]
+pub(crate) struct Listed {
+    pub block_id: String,
+    pub creator_name: String,
+    #[serde(default)]
+    pub label: String,
+}
 #[derive(Deserialize)]
 struct Block {
     block_id: String,
     creator_name: String,
 }
 
-pub(crate) type Locations = BTreeMap<TabId, String>;
+pub(crate) struct Location {
+    pub window: String,
+}
+pub(crate) type Locations = BTreeMap<TabId, Location>;
 pub(crate) fn locations(session: &str, view: Value) -> Result<Locations> {
     let view: View = serde_json::from_value(view)?;
     if view.session_id != session {
@@ -85,8 +100,11 @@ pub(crate) fn locations(session: &str, view: Value) -> Result<Locations> {
     let mut tabs = Locations::new();
     for window in view.windows.into_iter().flatten() {
         for block in window.layers.into_iter().flat_map(|layer| layer.blocks) {
-            if block.creator_name == "com.superlogical.terminal" {
-                tabs.insert(tab(session, &block.block_id), window.window_id.clone());
+            if block.creator_name == TERMINAL {
+                let location = Location {
+                    window: window.window_id.clone(),
+                };
+                tabs.insert(tab(session, &block.block_id), location);
             }
         }
     }

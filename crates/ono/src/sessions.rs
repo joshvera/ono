@@ -120,6 +120,9 @@ fn find(state: &State, id: &str) -> Result<SessionView, String> {
 const LS: &str = "\
 usage: ono ls [--all] [--json]
 
+A session is `unanswered` if Rex never said whether its tab opened. onod finds
+out by itself, usually within minutes. Otherwise see `ono settle --help`.
+
   --all    also sessions that have ended
   --json   one JSON object per line";
 
@@ -154,6 +157,7 @@ pub fn list(mut args: Args) -> Outcome {
 fn state_of(session: &SessionView) -> &'static str {
     match session.waiting_for {
         _ if session.ended => "ended",
+        _ if session.unanswered => "unanswered",
         None => "ready",
         Some(BusyState::RexUnavailable) => "rex unavailable",
         Some(BusyState::Closing) => "closing",

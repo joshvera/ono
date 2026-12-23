@@ -4,7 +4,8 @@
 //! They outlive their session. The worker repeats an `erase` when the session has
 //! ended, which can be after onod has already forgotten it.
 use crate::log::{Log, replace};
-use ono_harnesses::event::HostResult;
+use ono_harnesses::event::{Harness, HostResult};
+use ono_rex::OpenedAs;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -13,11 +14,36 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// What the session needs to know once its tab is there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Plan {
+    pub harness: Harness,
+    pub cwd: PathBuf,
+    pub config_dir: PathBuf,
+    pub resumed_from: Option<String>,
+    // The rest tells what became of the open if Rex does not answer.
+    /// Rex's `idempotency_key`.
+    pub key: String,
+    pub opened_as: OpenedAs,
+    /// When it was sent, on a clock that goes on while the machine sleeps.
+    pub sent_ms: u64,
+    /// The Rex server that it was sent to.
+    pub instance: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum State {
+    /// Written down before Rex is asked. If the answer is lost, or onod stops,
+    /// a tab may be there. `opens` finds out.
+    Opening(Plan),
+    Answered(HostResult),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Request {
     session: String,
-    /// None while the tab opens. Only an open is written down before it is done.
-    result: Option<HostResult>,
+    state: State,
 }
 
 pub struct Requests {
@@ -40,22 +66,15 @@ impl Requests {
             file,
             known,
         };
-        // onod stopped while it opened these. A session is stored right after its tab
-        // opens. Without one, a tab may have opened, but nothing would follow it.
-        let interrupted: Vec<_> = requests
-            .known
-            .iter()
-            .filter(|(_, r)| r.result.is_none())
-            .map(|(id, r)| (id.clone(), r.session.clone()))
+        // onod stopped after it had stored the session, which it does once the tab
+        // is there.
+        let stored: Vec<_> = requests
+            .opening()
+            .filter(|(_, session)| log.session(session).is_ok())
+            .map(|(request, session)| (request.to_owned(), session.to_owned()))
             .collect();
-        for (request, session) in interrupted {
-            let result = match log.session(&session) {
-                Ok(_) => HostResult::Ok,
-                Err(_) => HostResult::Failed {
-                    reason: "onod stopped while it opened the tab".into(),
-                },
-            };
-            requests.finish(&request, &session, &result)?;
+        for (request, session) in stored {
+            requests.finish(&request, &session, &HostResult::Ok)?;
         }
         Ok(requests)
     }
@@ -63,21 +82,40 @@ impl Requests {
     /// The stored answer, with the session that the first request named.
     pub fn answer(&self, request: &str) -> Option<(String, HostResult)> {
         let known = self.known.get(request)?;
-        Some((known.session.clone(), known.result.clone()?))
+        match &known.state {
+            State::Opening(_) => None,
+            State::Answered(result) => Some((known.session.clone(), result.clone())),
+        }
+    }
+
+    /// The opens without an answer, and the session that each is for.
+    pub fn opening(&self) -> impl Iterator<Item = (&str, &str)> {
+        let known = self.known.iter();
+        known.filter_map(|(request, r)| match r.state {
+            State::Opening(_) => Some((request.as_str(), r.session.as_str())),
+            State::Answered(_) => None,
+        })
+    }
+
+    pub fn plan(&self, request: &str) -> Option<&Plan> {
+        match &self.known.get(request)?.state {
+            State::Opening(plan) => Some(plan),
+            State::Answered(_) => None,
+        }
     }
 
     /// Writes an open down before anything happens for it.
-    pub fn start(&mut self, request: &str, session: &str) -> io::Result<()> {
-        self.store(request, session, None)
+    pub fn start(&mut self, request: &str, session: &str, plan: Plan) -> io::Result<()> {
+        self.store(request, session, State::Opening(plan))
     }
 
     pub fn finish(&mut self, request: &str, session: &str, result: &HostResult) -> io::Result<()> {
-        self.store(request, session, Some(result.clone()))
+        self.store(request, session, State::Answered(result.clone()))
     }
 
-    fn store(&mut self, id: &str, session: &str, result: Option<HostResult>) -> io::Result<()> {
+    fn store(&mut self, id: &str, session: &str, state: State) -> io::Result<()> {
         let session = session.to_owned();
-        self.known.insert(id.into(), Request { session, result });
+        self.known.insert(id.into(), Request { session, state });
         replace(
             &self.directory,
             &self.file,
@@ -89,17 +127,26 @@ impl Requests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ono_harnesses::event::Harness;
 
     #[test]
-    fn an_interrupted_open_succeeded_if_its_session_was_stored() {
+    fn an_interrupted_open_has_an_answer_only_if_its_session_was_stored() {
         let state = std::env::temp_dir().join(format!("onod-requests-{}", std::process::id()));
         let sessions = state.join("sessions");
         fs::create_dir_all(&sessions).unwrap();
         let mut log = Log::open(&sessions).unwrap();
         let mut requests = Requests::open(&state, &log).unwrap();
-        requests.start("stored", "s").unwrap();
-        requests.start("lost", "t").unwrap();
+        let plan = Plan {
+            harness: Harness::Pi,
+            cwd: state.clone(),
+            config_dir: state.clone(),
+            resumed_from: Some("other".into()),
+            key: "key".into(),
+            opened_as: OpenedAs::Split,
+            sent_ms: 1,
+            instance: "rex".into(),
+        };
+        requests.start("stored", "s", plan.clone()).unwrap();
+        requests.start("lost", "t", plan.clone()).unwrap();
         assert_eq!(requests.answer("stored"), None);
         log.register("s", Harness::Pi, "boot").unwrap();
 
@@ -109,11 +156,9 @@ mod tests {
                 requests.answer("stored"),
                 Some(("s".into(), HostResult::Ok))
             );
-            let lost = requests.answer("lost");
-            assert!(
-                matches!(lost, Some((_, HostResult::Failed { .. }))),
-                "{lost:?}"
-            );
+            assert_eq!(requests.answer("lost"), None);
+            assert_eq!(requests.opening().collect::<Vec<_>>(), [("lost", "t")]);
+            assert_eq!(requests.plan("lost"), Some(&plan));
         }
         fs::remove_dir_all(state).unwrap();
     }
