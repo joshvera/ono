@@ -1,0 +1,491 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { callTool, toolDefinitions } from "../src/index.ts";
+import { Stub } from "./stub.ts";
+
+async function raw(otp, name, args = {}) {
+  const outcome = await callTool(otp, { name, arguments: args });
+  assert.equal(outcome.ok, true, JSON.stringify(outcome));
+  assert.equal(outcome.result.content[0].text, JSON.stringify(outcome.result.structuredContent));
+  return outcome.result;
+}
+async function ok(otp, name, args) {
+  const result = await raw(otp, name, args);
+  assert.equal(result.isError, undefined, JSON.stringify(result.structuredContent));
+  return result.structuredContent;
+}
+async function refused(otp, name, args) {
+  const result = await raw(otp, name, args);
+  assert.equal(result.isError, true, `${name} accepted ${JSON.stringify(args)}`);
+  const { code, retry } = result.structuredContent.error;
+  return [code, retry];
+}
+const mutations = (otp) => otp.calls.filter(({ name }) => !/_(list|get|usage|history|models|submission|supervisions)$/.test(name));
+const last = (otp, name) => otp.calls.findLast((call) => call.name === name)?.args;
+
+function account() {
+  const otp = new Stub();
+  otp.project({ id: "p1", name: "Ono", icon: "orbit", instructions: "Keep builds green.", pinned: true, coordinator: { session: "boss" } });
+  otp.add({ id: "boss", emoji: "🧭" }, "p1");
+  otp.add({ id: "w1", harness: "codex", workspace: "file://mac/work" }, "p1");
+  otp.add({ id: "loose" });
+  return otp;
+}
+const ref = (id) => ({ id: `mac:${id}`, host: "mac", hostId: "mac", sessionId: id });
+
+test("serves exactly the tools the RFD keeps", () => {
+  assert.deepEqual(toolDefinitions.map(({ name }) => name).sort(), [
+    "agents_cancel", "agents_configure", "agents_create", "agents_delete", "agents_get", "agents_history", "agents_list",
+    "agents_models", "agents_prompt", "agents_submission", "agents_supervise", "agents_supervisions", "agents_unsupervise",
+    "agents_update", "agents_wake", "elicitation_create", "hosts_list", "projects_coordinate", "projects_create",
+    "projects_get", "projects_list", "projects_move", "projects_update", "projects_usage",
+  ]);
+});
+
+test("malformed calls are JSON-RPC errors, not tool results", async () => {
+  for (const params of [null, {}, { name: 1 }, { name: "timers_list" }, { name: "agents_list", arguments: [] }]) {
+    const outcome = await callTool(new Stub(), params);
+    assert.equal(outcome.ok, false);
+    assert.equal(outcome.error.code, -32602);
+  }
+});
+
+test("hosts_list keeps Axo's names for what ono-otp knows", async () => {
+  assert.deepEqual(await ok(new Stub(), "hosts_list"), { hosts: [
+    { name: "mac", hostId: "mac", online: true, workspacePrefix: "file://mac/" },
+    { name: "linux", hostId: "linux", online: false, workspacePrefix: "file://linux/" },
+  ] });
+});
+
+test("an agent has Axo's shape, address, harness name and workspace URI", async () => {
+  assert.deepEqual(await ok(account(), "agents_get", { agentId: "mac:boss" }), { agent: {
+    id: "mac:boss", sessionId: "mac:boss", name: "boss", emoji: "🧭", harness: "claude-code", status: "idle", workspace: "file://mac/work",
+  } });
+});
+
+test("status follows the lifecycle state", async () => {
+  const ended = { type: "ended", reason: "normal", stranded: false, evidence: null };
+  const cases = [
+    [{ sequence: 0, ready: false }, "starting"],
+    [{ ready: false, activeTurn: "t" }, "working"],
+    [{ ready: true, activeTurn: "stale" }, "idle"],
+    [{ ready: false }, "idle"],
+    [{ ready: false, activeTurn: "t", blocks: new Map([[null, { on: "permission", eventId: "e" }]]) }, "input_required"],
+    [{ ready: false, ended }, "unavailable"],
+    [{ ended, archived: true }, "archived"],
+  ];
+  for (const [fields, status] of cases) {
+    const otp = new Stub();
+    otp.add({ id: "s", ...fields });
+    assert.equal((await ok(otp, "agents_get", { agentId: "mac:s" })).agent.status, status);
+  }
+});
+
+test("an address naming the wrong host never reaches the session", async () => {
+  const otp = account();
+  for (const agentId of ["linux:w1", "w1", "mac:", "mac:nobody", 7, "a b:c"]) {
+    assert.deepEqual(await refused(otp, "agents_prompt", { agentId, requestId: "request-1", text: "x" }), ["unknownAgent", "never"]);
+  }
+  assert.deepEqual(await refused(otp, "agents_get", {}), ["unknownAgent", "never"]);
+  assert.deepEqual(mutations(otp), []);
+});
+
+test("agents_list hides archived agents unless asked, and passes the cursor on", async () => {
+  const otp = account();
+  otp.add({ id: "old", archived: true });
+  assert.deepEqual((await ok(otp, "agents_list")).agents.map(({ id }) => id), ["mac:boss", "mac:w1", "mac:loose"]);
+  assert.equal((await ok(otp, "agents_list", { status: ["archived"] })).agents.some(({ id }) => id === "mac:old"), true);
+  const page = await ok(otp, "agents_list", { projectId: "p1", limit: 1 });
+  assert.equal(page.agents.length, 1);
+  assert.deepEqual((await ok(otp, "agents_list", { projectId: "p1", limit: 1, cursor: page.nextCursor })),
+    { agents: [(await ok(otp, "agents_get", { agentId: "mac:w1" })).agent] });
+});
+
+test("bad arguments are refused before anything changes", async () => {
+  const otp = account();
+  const create = { idempotencyKey: "create-01", harness: "pi" };
+  const prompt = { agentId: "mac:w1", requestId: "request-1", text: "x" };
+  const cases = [
+    ["agents_list", { limit: 0 }, "limitExceeded"], ["agents_list", { limit: 101 }, "limitExceeded"],
+    ["agents_list", { limit: 1.5 }, "unsupported"], ["agents_list", { status: [] }, "unsupported"],
+    ["agents_list", { status: ["busy"] }, "unsupported"], ["agents_list", { extra: 1 }, "unsupported"],
+    ["agents_create", { harness: "pi" }, "unsupported"], ["agents_create", { ...create, idempotencyKey: "short" }, "unsupported"],
+    ["agents_create", { ...create, harness: "opencode" }, "unsupported"], ["agents_create", { idempotencyKey: "create-01" }, "unsupported"],
+    ["agents_create", { ...create, rexSession: "x" }, "unsupported"], ["agents_create", { ...create, superviseOnce: false }, "unsupported"],
+    ["agents_create", { ...create, supervisor: null, superviseOn: ["failed"] }, "unsupported"],
+    ["agents_create", { ...create, placement: {} }, "unsupported"],
+    ["agents_create", { ...create, placement: { group: "g", splitWith: "mac:w1" } }, "unsupported"],
+    ["agents_create", { ...create, placement: { splitWith: "mac:nobody" } }, "unknownAgent"],
+    ["agents_create", { ...create, workspace: "file:///work" }, "unsupported"],
+    ["agents_create", { ...create, workspace: "file://nowhere/work" }, "agentUnavailable"],
+    ["agents_create", { ...create, prompt: "" }, "unsupported"],
+    ["agents_prompt", { ...prompt, text: "" }, "unsupported"], ["agents_prompt", { ...prompt, text: "x".repeat(100_001) }, "limitExceeded"],
+    ["agents_prompt", { ...prompt, delivery: "now" }, "unsupported"],
+    ["agents_delete", { agentId: "mac:w1" }, "unsupported"], ["agents_delete", { agentId: "mac:w1", mode: "drop" }, "unsupported"],
+    ["agents_supervise", { supervisor: "mac:w1", worker: "mac:w1" }, "unsupported"],
+    ["agents_unsupervise", { supervisor: "mac:boss" }, "unsupported"],
+    ["agents_history", { agentId: "mac:w1", format: "raw" }, "unsupported"],
+    ["agents_update", { agentId: "mac:w1" }, "invalid_argument"], ["agents_update", { agentId: "mac:w1", icon: "x" }, "unsupported"],
+    ["agents_configure", { agentId: "mac:w1", modelId: "opus" }, "invalid_argument"], ["agents_configure", { agentId: "mac:w1" }, "invalid_argument"],
+    ["projects_get", {}, "invalid_argument"], ["projects_create", { name: " " }, "invalid_argument"],
+    ["projects_create", { name: "x", icon: "star" }, "invalid_argument"], ["projects_create", { name: "x", placement: { group: "g" } }, "invalid_argument"],
+    ["projects_update", { projectId: "p1", revision: 0 }, "invalid_argument"], ["projects_update", { projectId: "p1", pinned: "yes" }, "invalid_argument"],
+    ["projects_move", { projectId: "p1", sessions: [] }, "invalid_argument"], ["projects_move", { sessions: ["mac:w1"] }, "invalid_argument"],
+    ["projects_move", { projectId: "p1", sessions: ["w1"] }, "invalid_argument"], ["projects_move", { projectId: "p1", sessions: ["mac:w1", "mac/w1"] }, "invalid_argument"],
+    ["projects_move", { projectId: "p1", sessions: ["nowhere:w1"] }, "invalid_argument"], ["projects_move", { projectId: "p1", sessions: ["linux:w1"] }, "not_found"],
+    ["projects_move", { projectId: "p1", sessions: ["mac:w1"], revision: -1 }, "invalid_argument"],
+    ["projects_usage", { projectId: "p1", sessions: Array(9).fill("mac:w1") }, "invalid_argument"],
+    ["elicitation_create", { message: " " }, "invalid_argument"], ["elicitation_create", { message: "m", extra: 1 }, "invalid_argument"],
+    ["elicitation_create", { message: "m", mode: "url" }, "invalid_argument"], ["elicitation_create", { message: "m", timeoutMs: 999 }, "invalid_argument"],
+    ["elicitation_create", { message: "m", mode: "form", url: "https://a.example" }, "invalid_argument"],
+    ["elicitation_create", { message: "m", url: "https://a.example", requestedSchema: {} }, "invalid_argument"],
+    ...["http://a.example", "https:a.example", "https://u:p@a.example", "https://a.example/\nx", "javascript:alert(1)"]
+      .map((url) => ["elicitation_create", { message: "m", url }, "invalid_argument"]),
+  ];
+  for (const [name, args, code] of cases) {
+    assert.deepEqual(await refused(otp, name, args), [code, "never"], `${name} ${JSON.stringify(args).slice(0, 120)}`);
+  }
+  assert.deepEqual(mutations(otp), []);
+});
+
+test("an unknown argument is named together with the allowed ones", async () => {
+  const { structuredContent } = await raw(new Stub(), "projects_list", { archived: true });
+  assert.deepEqual(structuredContent, { error: {
+    code: "invalid_argument", retry: "never",
+    message: "Unknown argument(s) for projects_list: archived. Allowed arguments: includeArchived.",
+  } });
+});
+
+test("agents_create passes prompt and placement on, and reports the role's supervision", async () => {
+  const otp = account();
+  const args = { idempotencyKey: "create-01", harness: "claude-code", projectId: "p1", name: "lane", workspace: "file://mac:/work/x", prompt: "Review", placement: { splitWith: "mac:boss" } };
+  const created = await ok(otp, "agents_create", args);
+  assert.deepEqual(created, {
+    agent: { id: "mac:new-1", sessionId: "mac:new-1", name: "lane", harness: "claude-code", status: "starting", workspace: "file://mac/work/x" },
+    supervision: { id: "sup-new-1", supervisor: "mac:boss", worker: "mac:new-1", on: ["completed", "blocked", "failed"], delivery: "followUp", once: false },
+    projectId: "p1", projectFiled: true,
+  });
+  assert.deepEqual(last(otp, "agents_create"), { ...args, harness: "claude", workspace: "file://mac/work/x", placement: { splitWith: "boss" } });
+  assert.equal((await ok(otp, "agents_create", args)).agent.id, "mac:new-1");
+});
+
+test("agents_create resolves an explicit supervisor, an opt-out and a resumed session", async () => {
+  const otp = account();
+  const base = { idempotencyKey: "create-01", harness: "pi" };
+  const explicit = await ok(otp, "agents_create", { ...base, supervisor: "mac:loose", superviseOn: ["failed"], placement: { group: " lanes " } });
+  assert.equal(explicit.supervision.supervisor, "mac:loose");
+  assert.deepEqual(explicit.supervision.on, ["failed"]);
+  assert.deepEqual(last(otp, "agents_create").placement, { group: "lanes" });
+  const alone = await ok(otp, "agents_create", { ...base, idempotencyKey: "create-02", projectId: "p1", supervisor: null, sessionId: "mac:w1" });
+  assert.equal("supervision" in alone, false);
+  assert.equal(last(otp, "agents_create").supervisor, null);
+  assert.equal(last(otp, "agents_create").sessionId, "w1");
+});
+
+test("workspace accepts Axo's spellings", async () => {
+  const spellings = { "file://mac/a b": "file://mac/a b", "file://mac:/a": "file://mac/a", "file://mac": "file://mac", "mac:/a": "file://mac/a", mac: "file://mac", "/a": "/a" };
+  for (const [given, sent] of Object.entries(spellings)) {
+    const otp = new Stub();
+    await ok(otp, "agents_create", { idempotencyKey: "create-01", harness: "pi", workspace: given });
+    assert.equal(last(otp, "agents_create").workspace, sent);
+  }
+});
+
+test("a failed read after agents_create does not hide the new agent", async () => {
+  const otp = account();
+  otp.intercept = (name) => { if (name === "agents_supervisions") throw new Error("connection lost"); return null; };
+  const created = await ok(otp, "agents_create", { idempotencyKey: "create-01", projectId: "p1" });
+  assert.equal(created.agent.id, "mac:new-1");
+  assert.equal(typeof created.supervisionError, "string");
+});
+
+test("agents_prompt defaults to followUp and reports a queued submission", async () => {
+  const otp = account();
+  const { submission } = await ok(otp, "agents_prompt", { agentId: "mac:w1", requestId: "request-1", text: "go" });
+  assert.deepEqual(submission, { id: "mac:request-1", agentId: "mac:w1", requestId: "request-1", delivery: "followUp", state: "queued" });
+  assert.deepEqual(last(otp, "agents_prompt"), { agentId: "w1", requestId: "request-1", text: "go", delivery: "followUp" });
+});
+
+test("a refused turn and a full mailbox are busy and safe to retry", async () => {
+  const otp = account();
+  otp.add({ id: "w1", ready: false });
+  const prompt = { agentId: "mac:w1", requestId: "request-1", text: "go" };
+  const { structuredContent } = await raw(otp, "agents_prompt", { ...prompt, delivery: "turn" });
+  assert.deepEqual(structuredContent.error.data, { state: "working" });
+  assert.equal(structuredContent.error.code, "busy");
+  otp.mailboxLimit = 0;
+  assert.deepEqual(await refused(otp, "agents_prompt", prompt), ["busy", "safe"]);
+});
+
+test("each submission status maps to an Axo state, and unconfirmed says so", async () => {
+  const key = { message: "m", session: "w1", attempt: "a" };
+  const cases = [
+    [{ status: "queued" }, "queued"], [{ status: "cancelled" }, "cancelled"], [{ status: "delivered", key, turn: null }, "running"],
+    [{ status: "busy", state: "held" }, "failed", "busy"], [{ status: "unconfirmed", key }, "running", "unconfirmed"],
+  ];
+  for (const [fields, state, error] of cases) {
+    const otp = account();
+    otp.submissions.set("m", { id: "m", ...fields });
+    for (const submissionId of ["mac:m", "m"]) {
+      const { submission } = await ok(otp, "agents_submission", { agentId: "mac:w1", submissionId });
+      assert.equal(submission.id, "mac:m");
+      assert.equal(submission.state, state);
+      assert.equal(submission.error?.code, error);
+    }
+    assert.deepEqual(await refused(otp, "agents_submission", { agentId: "mac:w1", submissionId: "linux:m" }), ["unknownSubmission", "never"]);
+  }
+});
+
+test("agents_cancel reports stopped only for removed mail or a confirmed stop", async () => {
+  const key = { message: "m", session: "w1", attempt: "a" };
+  const cases = [
+    [{ status: "queued" }, true, "cancelled"], [{ status: "unconfirmed", key }, false, "unconfirmed"],
+    [{ status: "delivered", key, turn: null }, false, "not_linked"], [{ status: "delivered", key, turn: "t" }, true, "sent"],
+  ];
+  for (const [fields, stopped, status] of cases) {
+    const otp = account();
+    otp.submissions.set("m", { id: "m", ...fields });
+    const result = await ok(otp, "agents_cancel", { agentId: "mac:w1", submissionId: "mac:m" });
+    assert.deepEqual([result.stopped, result.status, result.submission.id], [stopped, status, "mac:m"]);
+  }
+  assert.deepEqual(await ok(account(), "agents_cancel", { agentId: "mac:w1" }), { stopped: false, status: "already_over" });
+});
+
+test("agents_history rewrites submission IDs and refuses malformed items", async () => {
+  const otp = account();
+  otp.history = [{ id: "1", kind: "user", text: "hi", submissionId: "m" }, { id: "2", kind: "assistant", text: "yo" }];
+  assert.deepEqual(await ok(otp, "agents_history", { agentId: "mac:w1" }), {
+    items: [{ id: "1", kind: "user", text: "hi", submissionId: "mac:m" }, { id: "2", kind: "assistant", text: "yo" }], nextCursor: "older",
+  });
+  otp.history = ["text"];
+  assert.deepEqual(await refused(otp, "agents_history", { agentId: "mac:w1" }), ["internal", "unknown"]);
+});
+
+test("agents_delete protects the coordinator, then archives or erases others", async () => {
+  const otp = account();
+  assert.deepEqual(await refused(otp, "agents_delete", { agentId: "mac:boss", mode: "archive" }), ["forbidden", "never"]);
+  assert.equal((await ok(otp, "agents_delete", { agentId: "mac:w1", mode: "archive", projectId: "p1" })).agent.status, "archived");
+  assert.equal(last(otp, "agents_delete").projectId, "p1");
+  assert.deepEqual(await ok(otp, "agents_delete", { agentId: "mac:loose", mode: "erase" }), {});
+});
+
+test("supervision links round-trip, and unknown agents match nothing", async () => {
+  const otp = account();
+  const { supervision } = await ok(otp, "agents_supervise", { supervisor: "mac:boss", worker: "mac:w1", once: true });
+  assert.deepEqual(supervision, { id: "sup-1", supervisor: "mac:boss", worker: "mac:w1", on: ["completed", "blocked", "failed"], delivery: "followUp", once: true });
+  assert.deepEqual(await ok(otp, "agents_supervisions", { supervisor: "mac:boss" }), { supervisions: [supervision] });
+  assert.deepEqual(await ok(otp, "agents_supervisions", { worker: "mac:nobody" }), { supervisions: [] });
+  assert.deepEqual(await ok(otp, "agents_unsupervise", { supervisor: "mac:nobody", worker: "mac:w1" }), { removed: false });
+  assert.deepEqual(await ok(otp, "agents_unsupervise", { supervisionId: "sup-1" }), { removed: true, supervisionId: "sup-1" });
+  assert.deepEqual(await ok(otp, "agents_unsupervise", { supervisor: "mac:boss", worker: "mac:w1" }), { removed: false });
+});
+
+test("a link to a vacant role names no session", async () => {
+  const otp = account();
+  otp.project({ id: "empty" });
+  otp.supervisions.set("s", { id: "s", worker: "w1", target: { coordinatorOf: "empty" } });
+  assert.equal((await ok(otp, "agents_supervisions")).supervisions[0].supervisor, "vacant");
+});
+
+test("a project has Axo's shape, with a vacant role spelled out", async () => {
+  const otp = account();
+  otp.project({ id: "p2", archived: true });
+  otp.pageSize = 1;
+  const ono = { id: "p1", name: "Ono", icon: "orbit", instructions: "Keep builds green.", pinned: true, archived: false, coordinator: ref("boss"), sessions: [ref("boss"), ref("w1")] };
+  const empty = { id: "p2", name: "p2", icon: "folder", instructions: "", pinned: false, archived: true, coordinator: "vacant", sessions: [] };
+  assert.deepEqual(await ok(otp, "projects_list"), { projects: [ono, empty] });
+  assert.deepEqual(await ok(otp, "projects_list", { includeArchived: false }), { projects: [ono] });
+  assert.deepEqual(await ok(otp, "projects_get", { name: " ono " }), { project: ono });
+  assert.deepEqual(await ok(otp, "projects_get", { projectId: "p1", name: "ONO" }), { project: ono });
+  assert.deepEqual(await refused(otp, "projects_get", { projectId: "p1", name: "other" }), ["not_found", "never"]);
+});
+
+test("projects_create, move, coordinate and update resolve every selector form", async () => {
+  const otp = account();
+  const { project } = await ok(otp, "projects_create", { name: "New", sessions: ["mac/loose"] });
+  assert.deepEqual([project.icon, project.pinned, project.coordinator, project.sessions], ["folder", false, "vacant", [ref("loose")]]);
+  const moved = await ok(otp, "projects_move", { projectId: project.id, sessions: [{ hostId: "mac", sessionId: "w1" }] });
+  assert.deepEqual(moved.moved, [ref("w1")]);
+  assert.deepEqual(moved.project.sessions, [ref("w1"), ref("loose")]);
+  const led = await ok(otp, "projects_coordinate", { projectId: project.id, session: "mac:w1" });
+  assert.deepEqual(led.project.coordinator, ref("w1"));
+  assert.equal((await ok(otp, "projects_update", { projectId: project.id, archived: true })).project.archived, true);
+  assert.deepEqual(await ok(otp, "projects_move", { projectId: null, sessions: ["mac:loose"] }), { project: null, moved: [ref("loose")] });
+});
+
+test("a stale revision is a conflict that names the current one", async () => {
+  const otp = account();
+  otp.revision = 4;
+  const { structuredContent } = await raw(otp, "projects_update", { projectId: "p1", pinned: false, revision: 3 });
+  const { message: _message, ...error } = structuredContent.error;
+  assert.deepEqual(error, { code: "conflict", retry: "safe", details: { currentRevision: 4 } });
+});
+
+test("projects_usage totals the rows it returns", async () => {
+  const otp = account();
+  otp.usage.set("boss", 100).set("w1", 65);
+  assert.deepEqual(await ok(otp, "projects_usage", { projectId: "p1" }), {
+    projectId: "p1", rows: [{ ...ref("boss"), usage: { totalTokens: 100 } }, { ...ref("w1"), usage: { totalTokens: 65 } }],
+    totals: { sessions: 2, totalTokens: 165 },
+  });
+  assert.equal((await ok(otp, "projects_usage", { projectId: "p1", sessions: ["mac:w1"] })).totals.totalTokens, 65);
+});
+
+test("extension tools keep Axo's results", async () => {
+  const otp = account();
+  assert.equal((await ok(otp, "agents_update", { agentId: "mac:w1", name: "renamed" })).agent.name, "renamed");
+  assert.equal((await ok(otp, "agents_wake", { agentId: "mac:w1" })).agent.id, "mac:new-1");
+  assert.deepEqual(await ok(otp, "agents_models", { agentId: "mac:w1" }), { harness: "codex", models: [{ id: "opus", provider: "anthropic" }] });
+  assert.equal((await ok(otp, "agents_models")).harness, "pi");
+  assert.deepEqual(last(otp, "agents_models"), { host: "mac", harness: "pi" });
+  const applied = { provider: "anthropic", modelId: "opus", thinkingLevel: "high" };
+  assert.deepEqual((await ok(otp, "agents_configure", { agentId: "mac:w1", ...applied })).applied, applied);
+});
+
+test("elicitation_create asks on the session's machine, or the only one online", async () => {
+  const otp = account();
+  assert.deepEqual(await ok(otp, "elicitation_create", { message: "ok?", timeoutMs: 0, sessionId: "mac:w1" }), { action: "accept", content: { yes: true } });
+  assert.deepEqual(last(otp, "elicitation_create"), { message: "ok?", timeoutMs: 0, mode: "form", host: "mac", sessionId: "w1" });
+  assert.deepEqual(await ok(otp, "elicitation_create", { message: "go", url: "https://a.example/x" }), { action: "decline" });
+  assert.deepEqual(await refused(otp, "elicitation_create", { message: "m", host: "linux" }), ["target_unavailable", "afterBackoff"]);
+  otp.hosts = [{ id: "mac", online: true }, { id: "linux", online: true }];
+  assert.deepEqual(await refused(otp, "elicitation_create", { message: "m" }), ["invalid_argument", "never"]);
+});
+
+test("every ono-otp error has a code and retry hint in each tool family", async () => {
+  const key = { session: "w1", attempt: "a" };
+  const errors = [
+    [{ code: "not_found", resource: "host", id: "h" }, ["agentUnavailable", "never"], ["invalid_argument", "never"], ["invalid_argument", "never"]],
+    [{ code: "not_found", resource: "project", id: "p" }, ["unsupported", "never"], ["not_found", "never"], ["invalid_argument", "never"]],
+    [{ code: "not_found", resource: "session", id: "s" }, ["unknownAgent", "never"], ["not_found", "never"], ["unknownAgent", "never"]],
+    [{ code: "not_found", resource: "submission", id: "s" }, ["unknownSubmission", "never"], ["unknownSubmission", "never"], ["unknownSubmission", "never"]],
+    [{ code: "not_found", resource: "supervision", id: "s" }, ["unsupported", "never"], ["invalid_argument", "never"], ["invalid_argument", "never"]],
+    [{ code: "coordinator_protected", session: "s" }, ["forbidden", "never"], ["forbidden", "never"], ["forbidden", "never"]],
+    [{ code: "session_ended", session: "s" }, ["agentUnavailable", "never"], ["unavailable", "never"], ["agentUnavailable", "never"]],
+    [{ code: "host_offline", session: "s" }, ["agentUnavailable", "safe"], ["unavailable", "safe"], ["unknownAgent", "never"]],
+    [{ code: "mailbox_full", target: { session: "s" } }, ["busy", "safe"], ["unavailable", "safe"], ["agentUnavailable", "afterBackoff"]],
+    [{ code: "revision_conflict", current: 1 }, ["busy", "safe"], ["conflict", "safe"], ["agentUnavailable", "afterBackoff"]],
+    [{ code: "busy", state: "held" }, ["busy", "safe"], ["unavailable", "safe"], ["agentUnavailable", "afterBackoff"]],
+    [{ code: "invalid_argument", field: "f", reason: "r" }, ["unsupported", "never"], ["invalid_argument", "never"], ["invalid_argument", "never"]],
+    [{ code: "unsupported", reason: "r" }, ["unsupported", "never"], ["invalid_argument", "never"], ["invalid_argument", "never"]],
+    [{ code: "unavailable", reason: "r" }, ["agentUnavailable", "safe"], ["unavailable", "safe"], ["agentUnavailable", "afterBackoff"]],
+    [{ code: "sequence_gap", session: "s", expected: 1 }, ...Array(3).fill(["internal", "unknown"])],
+    [{ code: "stale_attempt", key }, ...Array(3).fill(["internal", "unknown"])],
+    [{ code: "stale_clear", key }, ...Array(3).fill(["internal", "unknown"])],
+  ];
+  const calls = [
+    ["agents_delete", { agentId: "mac:w1", mode: "archive" }], ["projects_update", { projectId: "p1", pinned: true }],
+    ["agents_update", { agentId: "mac:w1", name: "n" }],
+  ];
+  for (const [error, ...expected] of errors) {
+    for (const [index, [name, args]] of calls.entries()) {
+      const otp = account();
+      otp.intercept = (called) => (called === name ? error : null);
+      assert.deepEqual(await refused(otp, name, args), expected[index], `${name} ${JSON.stringify(error)}`);
+    }
+  }
+});
+
+test("a lost command is unknown, a lost query is safe, and a lost read-back is not a refusal", async () => {
+  const losing = (lost) => {
+    const otp = account();
+    otp.intercept = (name) => { if (name === lost) throw new Error("connection lost"); return null; };
+    return otp;
+  };
+  const prompt = { agentId: "mac:w1", requestId: "request-1", text: "x" };
+  assert.deepEqual(await refused(losing("agents_prompt"), "agents_prompt", prompt), ["internal", "unknown"]);
+  assert.deepEqual(await refused(losing("agents_get"), "agents_prompt", prompt), ["agentUnavailable", "safe"]);
+  assert.deepEqual(await refused(losing("agents_list"), "projects_update", { projectId: "p1", pinned: true }), ["internal", "unknown"]);
+});
+
+test("a fault in ono-mcp is not reported as a tool error", async () => {
+  const otp = account();
+  otp.sessions.set("bad", { id: "bad", host: "mac" });
+  await assert.rejects(callTool(otp, { name: "agents_get", arguments: { agentId: "mac:bad" } }), TypeError);
+});
+
+test("pagination that never advances fails instead of looping", async () => {
+  const otp = account();
+  otp.query = async () => ({ ok: true, value: { items: [], cursor: "same" } });
+  assert.deepEqual(await refused(otp, "projects_move", { projectId: null, sessions: ["mac:w1"] }), ["internal", "unknown"]);
+});
+
+test("agents_create reports only the link it asked for, even when replayed", async () => {
+  const args = { idempotencyKey: "create-01", harness: "pi", supervisor: "mac:boss" };
+  const otp = account();
+  const first = await ok(otp, "agents_create", args);
+  const worker = first.agent.id;
+  const { supervision: other } = await ok(otp, "agents_supervise", { supervisor: "mac:loose", worker });
+  assert.deepEqual((await ok(otp, "agents_create", args)).supervision, first.supervision);
+  await ok(otp, "agents_unsupervise", { supervisionId: first.supervision.id });
+  const replay = await ok(otp, "agents_create", args);
+  assert.equal(JSON.stringify(replay).includes(other.id), false);
+  assert.equal(typeof replay.supervisionError, "string");
+
+  const byRole = { idempotencyKey: "create-02", projectId: "p1" };
+  const filed = await ok(otp, "agents_create", byRole);
+  await ok(otp, "agents_supervise", { supervisor: "mac:loose", worker: filed.agent.id });
+  await ok(otp, "agents_unsupervise", { supervisionId: filed.supervision.id });
+  assert.equal(typeof (await ok(otp, "agents_create", byRole)).supervisionError, "string");
+});
+
+test("agents_supervisions falls back to a bare ID only for an erased session", async () => {
+  const otp = account();
+  otp.supervisions.set("s", { id: "s", worker: "gone", target: { session: "boss" } });
+  assert.equal((await ok(otp, "agents_supervisions")).supervisions[0].worker, "gone");
+  otp.intercept = (name) => (name === "agents_get" ? { code: "unavailable", reason: "restarting" } : null);
+  assert.deepEqual(await refused(otp, "agents_supervisions"), ["agentUnavailable", "safe"]);
+  otp.intercept = (name) => { if (name === "agents_get") throw new Error("connection lost"); return null; };
+  assert.deepEqual(await refused(otp, "agents_supervisions"), ["agentUnavailable", "safe"]);
+});
+
+test("a form must be flat before anyone is asked", async () => {
+  const form = (properties, rest = {}) => ({ type: "object", properties, ...rest });
+  const text = { type: "string" };
+  const many = (count) => Object.fromEntries(Array.from({ length: count }, (_, index) => [`f${index}`, text]));
+  const good = [
+    form(many(1)), form(many(16)),
+    form({
+      env: { type: "string", enum: ["staging", "prod"] }, mail: { type: "string", format: "email" },
+      pick: { type: "string", oneOf: [{ const: "a", title: "A" }] }, n: { type: "number" }, i: { type: "integer", minimum: 1 },
+      b: { type: "boolean" }, many: { type: "array", items: { type: "string", enum: ["us", "eu"] } },
+      titled: { type: "array", items: { anyOf: [{ const: "x", title: "X" }] } },
+    }, { required: ["env", "i"] }),
+  ];
+  const bad = [
+    {}, { type: "object" }, { type: "string", properties: { a: text } }, form([]), form({}), form(many(17)),
+    form({ nested: form({ a: text }) }), form({ a: "string" }), form({ a: {} }), form({ a: { type: ["string"] } }), form({ a: { type: "null" } }),
+    form({ a: { ...text, $ref: "#/x" } }), form({ a: { $ref: "#/x" } }), form({ "": text }), form({ ["k".repeat(65)]: text }), form({ "a\n": text }),
+    form({ a: { ...text, enum: [] } }), form({ a: { ...text, enum: [1] } }), form({ a: { ...text, enum: "x" } }),
+    form({ a: { ...text, oneOf: [] } }), form({ a: { ...text, oneOf: [{ title: "x" }] } }), form({ a: { ...text, format: "hostname" } }), form({ a: { ...text, format: 1 } }),
+    form({ a: { type: "array" } }), form({ a: { type: "array", items: text } }), form({ a: { type: "array", items: { enum: [] } } }),
+    form({ a: { type: "array", items: { anyOf: [{ type: "string" }] } } }),
+    form({ a: text }, { required: "a" }), form({ a: text }, { required: [1] }), form({ a: text }, { required: ["b"] }), form({ a: text }, { required: ["toString"] }),
+  ];
+  for (const requestedSchema of good) {
+    const otp = account();
+    await ok(otp, "elicitation_create", { message: "m", requestedSchema });
+    assert.deepEqual(last(otp, "elicitation_create").requestedSchema, requestedSchema);
+  }
+  const otp = account();
+  for (const requestedSchema of bad) {
+    assert.deepEqual(await refused(otp, "elicitation_create", { message: "m", requestedSchema }), ["invalid_argument", "never"], JSON.stringify(requestedSchema));
+  }
+  assert.deepEqual(mutations(otp), []);
+});
+
+test("an offline machine is a target when chosen, and hides the agent when addressed", async () => {
+  const otp = account();
+  assert.deepEqual(await refused(otp, "agents_models", { host: "linux" }), ["target_unavailable", "afterBackoff"]);
+  const lost = { code: "unavailable", reason: "relay lost" };
+  otp.intercept = (name) => (name === "agents_models" ? lost : null);
+  assert.deepEqual(await refused(otp, "agents_models", { host: "mac" }), ["agentUnavailable", "afterBackoff"]);
+  // It went offline between the choice and the call. No agent was named.
+  otp.intercept = (name) => (name === "agents_models" ? { code: "host_offline", session: "" } : null);
+  assert.deepEqual(await refused(otp, "agents_models", { host: "mac" }), ["target_unavailable", "afterBackoff"]);
+  assert.deepEqual(await refused(otp, "agents_models", { agentId: "mac:w1" }), ["unknownAgent", "never"]);
+  otp.intercept = () => null;
+  otp.hosts = [{ id: "mac", online: false }];
+  assert.deepEqual(await refused(otp, "agents_models"), ["target_unavailable", "afterBackoff"]);
+  assert.deepEqual(await refused(otp, "elicitation_create", { message: "m", sessionId: "mac:w1" }), ["target_unavailable", "afterBackoff"]);
+});
