@@ -1,8 +1,8 @@
 //! Installs ono's hooks beside whatever else is configured.
 //!
-//! Until cutover Axo owns the default directories, so they are refused. Only
-//! ono's own entries are ever changed, and a file that cannot be understood is
-//! left alone.
+//! Until cutover Axo owns the default directories, so they are refused unless
+//! `allow_default(true)` is set. Only ono's own entries are ever changed, and a
+//! file that cannot be understood is left alone.
 use crate::{codex, event::Harness};
 use serde_json::{Map, Value, json};
 use std::{

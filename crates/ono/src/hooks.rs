@@ -57,8 +57,10 @@ pub fn run(mut args: Args) -> Outcome {
                 .harnesses
                 .get(name)
                 .ok_or_else(|| format!("ono's hooks are not installed for {name}"))?;
+            let allow_default =
+                entry.config_dir == Installer::default_config_dir(harness, &config::home()?);
             let hooks = installer()?
-                .allow_default(true)
+                .allow_default(allow_default)
                 .uninstall(harness, &entry.config_dir)
                 .map_err(|e| e.to_string())?;
             println!("removed ono's hooks from {}", hooks.display());

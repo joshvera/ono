@@ -418,24 +418,23 @@ fn gone(mut stream: &UnixStream) -> bool {
     }
 }
 
-/// The default Rex server socket for `home`.
-pub fn default_rex(home: &Path) -> PathBuf {
-    let dir = if cfg!(target_vendor = "apple") {
+fn default_rex_dir(home: &Path) -> PathBuf {
+    if cfg!(target_vendor = "apple") {
         home.join("Library/Application Support/rex")
     } else {
         home.join(".local/state/rex")
-    };
-    dir.join("server.sock")
+    }
+}
+
+/// The default Rex server socket for `home`.
+pub fn default_rex(home: &Path) -> PathBuf {
+    default_rex_dir(home).join("server.sock")
 }
 
 /// Refuses the server that people and Axo use. Until cutover onod may only work
 /// on one of its own (RFD 0001's checklist, "Rules while both exist").
 pub fn allowed_rex(socket: &Path, home: &Path) -> Result<(), String> {
-    let default = if cfg!(target_vendor = "apple") {
-        home.join("Library/Application Support/rex")
-    } else {
-        home.join(".local/state/rex")
-    };
+    let default = default_rex_dir(home);
     if !socket.is_absolute() {
         return Err(format!("{} is not an absolute path", socket.display()));
     }
