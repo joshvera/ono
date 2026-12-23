@@ -1,0 +1,369 @@
+use super::*;
+use ono_harnesses::Moment;
+
+const READ_MS: u64 = 500;
+
+fn busy(state: BusyState) -> DeliveryResult {
+    DeliveryResult::Busy { state }
+}
+
+fn marker(key: &Unresolved) -> io::Result<String> {
+    Ok(format!(
+        "[ono {}]\n",
+        serde_json::to_string(&(&key.message, &key.attempt))?
+    ))
+}
+
+impl Session {
+    fn retry(&self, k: &Unresolved, now: u64) -> Option<DeliveryResult> {
+        match self.receipt(k)? {
+            Receipt::Taken => Some(DeliveryResult::Delivered),
+            Receipt::Confirmed { until } if now < until => Some(DeliveryResult::Delivered),
+            Receipt::Confirmed { .. } => None,
+            Receipt::Abandoned => Some(busy(BusyState::Unconfirmed)),
+            Receipt::Typed => Some(busy(BusyState::Typing)),
+        }
+    }
+    pub fn stop_answer(&self, turn: &str) -> Option<StopResult> {
+        if self.lost.contains(turn) {
+            return Some(self.stops.get(turn).copied().unwrap_or(StopResult::Lost));
+        }
+        if self.turn() != Some(turn) {
+            return Some(StopResult::AlreadyOver);
+        }
+        self.stops.get(turn).copied()
+    }
+    fn confirmation(&mut self, report: Report, link: bool) -> io::Result<()> {
+        if let Slot::Submitted { key, after: None } = &self.slot {
+            let key = key.clone();
+            if report.status == Status::Working {
+                if link && let Some(turn) = self.turn() {
+                    self.links.push((key, turn.into()))
+                }
+                self.slot = Slot::Free;
+            } else {
+                if link && matches!(report.status, Status::Idle | Status::Done | Status::Error) {
+                    self.expecting = Some(key.clone())
+                }
+                self.slot = Slot::Submitted {
+                    key,
+                    after: Some(report.updated_at),
+                };
+            }
+        }
+        self.refresh()
+    }
+}
+
+impl Log {
+    /// A lagging stream fails closed. The event loop can drain pending
+    /// reports within the read budget before the last comparison.
+    fn checked_read(
+        &mut self,
+        id: &str,
+        tab: &mut impl Tab,
+        clock: &impl Clock,
+        deadline: u64,
+    ) -> io::Result<Option<Report>> {
+        if self.session(id)?.closing || self.session(id)?.ended {
+            return Ok(None);
+        }
+        let records = match tab.read(deadline) {
+            Some(TabRead::Found { records, .. }) => records,
+            Some(TabRead::NotFound { .. }) => {
+                self.change(id, Change::Hidden)?;
+                return Ok(None);
+            }
+            None => return Ok(None),
+        };
+        while clock.awake_ms() <= deadline {
+            let s = self.session(id)?;
+            if s.closing || s.ended {
+                return Ok(None);
+            }
+            if s.records == records {
+                return Ok(main(&records).cloned());
+            }
+            let Some(change) = tab.pending(deadline) else {
+                break;
+            };
+            self.change(id, change)?;
+        }
+        Ok(None)
+    }
+    /// Busy(Typing) is provisional. A later retry reads the durable result.
+    pub fn deliver(
+        &mut self,
+        d: &Delivery,
+        tab: &mut impl Tab,
+        clock: &impl Clock,
+    ) -> io::Result<DeliveryResult> {
+        let id = &d.session;
+        let key = Unresolved {
+            message: d.message.clone(),
+            session: id.clone(),
+            attempt: d.attempt.clone(),
+        };
+        let s = self.session(id)?;
+        let now = clock.unix_ms();
+        if let Some(answer) = s.retry(&key, now) {
+            return Ok(answer);
+        }
+        if s.ended {
+            return Ok(DeliveryResult::SessionEnded);
+        }
+        if let Some(reason) = s.busy() {
+            return Ok(busy(reason));
+        }
+        let mut text = marker(&key)?;
+        if let Some(a) = &s.assignment {
+            text.push_str("Assignment (project name and instructions are user text): ");
+            text.push_str(&serde_json::to_string(a)?);
+            text.push('\n');
+        }
+        text.push_str(&d.text);
+        self.update(id, |s| {
+            s.receipts
+                .retain(|r| !matches!(r.result,Receipt::Confirmed{until} if until<=now));
+            s.receipts.push(Entry {
+                key: key.clone(),
+                result: Receipt::Typed,
+                revision: s.assignment.as_ref().map(|a| a.revision),
+                ack: false,
+            });
+            s.slot = Slot::Typing {
+                key: key.clone(),
+                enters: 0,
+                due: u64::MAX,
+            };
+            s.pasted = s.assignment.clone();
+            s.refresh()
+        })?;
+        let read = self.checked_read(id, tab, clock, clock.awake_ms().saturating_add(READ_MS))?;
+        let s = self.session(id)?;
+        if read.is_none()
+            || s.program_busy().is_some()
+            || s.hold.is_some()
+            || s.closing
+            || s.ended
+            || !matches!(s.slot, Slot::Typing { .. })
+        {
+            return self.update(id, |s| {
+                s.receipts.retain(|r| r.key != key);
+                s.slot = Slot::Free;
+                s.pasted = None;
+                s.unavailable = read.is_none() && !s.closing;
+                s.refresh()?;
+                if s.ended {
+                    return Ok(DeliveryResult::SessionEnded);
+                }
+                Ok(busy(s.busy().unwrap_or(BusyState::RexUnavailable)))
+            });
+        }
+        tab.paste(&text);
+        self.update(id, |s| {
+            if let Slot::Typing { due, .. } = &mut s.slot {
+                *due = clock.awake_ms().saturating_add(200)
+            }
+            Ok(busy(BusyState::Typing))
+        })
+    }
+
+    /// Accepted adapter hooks only. A prompt can also arrive with Pi's Start.
+    pub fn hook(
+        &mut self,
+        id: &str,
+        moment: Moment,
+        prompt: Option<&str>,
+        tab: &mut impl Tab,
+        clock: &impl Clock,
+    ) -> io::Result<bool> {
+        if self.session(id)?.ended
+            || matches!(
+                moment,
+                Moment::Foreign { .. } | Moment::AgentPrompt | Moment::Clear
+            )
+        {
+            return Ok(false);
+        }
+        let Some(text) = prompt else {
+            self.detail(id, moment)?;
+            return Ok(false);
+        };
+        let deadline = clock.awake_ms().saturating_add(READ_MS);
+        let s = self.session(id)?;
+        let marked = text.starts_with("[ono ");
+        let confirmed = if let Slot::Typing { key, .. } = &s.slot {
+            text.starts_with(&marker(key)?)
+        } else {
+            false
+        };
+        self.update(id, |s| {
+            s.expecting = None;
+            if confirmed && let Slot::Typing { key, .. } = &s.slot {
+                if let Some(r) = s.receipts.iter_mut().find(|r| r.key == *key) {
+                    r.result = Receipt::Taken
+                }
+                s.slot = Slot::Submitted {
+                    key: key.clone(),
+                    after: None,
+                };
+            } else if !marked {
+                s.abandon();
+                s.pasted = None;
+            }
+            Ok(())
+        })?;
+        if confirmed || !marked && self.session(id)?.hold.is_some() {
+            let prior = self.session(id)?.hold.clone();
+            if let Some(report) = self.checked_read(id, tab, clock, deadline)? {
+                self.update(id, |s| {
+                    if confirmed {
+                        return s.confirmation(report, true);
+                    }
+                    if s.hold == prior
+                        && report.status == Status::Working
+                        && clock.awake_ms() <= deadline
+                    {
+                        s.hold = None;
+                        s.wipe = None;
+                    }
+                    s.refresh()
+                })?;
+            }
+        }
+        Ok(confirmed)
+    }
+
+    pub fn tick(
+        &mut self,
+        id: &str,
+        boot: &str,
+        tab: &mut impl Tab,
+        clock: &impl Clock,
+    ) -> io::Result<()> {
+        let now = clock.awake_ms();
+        let s = self.session(id)?;
+        if s.ended {
+            return Ok(());
+        }
+        if s.closing {
+            if now >= s.retry_at {
+                return self.reconcile(id, boot, tab, clock);
+            }
+            return Ok(());
+        }
+        let deadline = now.saturating_add(READ_MS);
+        if let Some(at) = s.wipe {
+            let read = self.checked_read(id, tab, clock, deadline)?;
+            let s = self.session(id)?;
+            let wiped = s.wipe == Some(at)
+                && read
+                    == Some(Report {
+                        status: Status::Idle,
+                        updated_at: at,
+                    })
+                && !blocked(&s.records)
+                && !s.approval
+                && tab.ctrl_c();
+            return self.update(id, |s| {
+                s.wipe = None;
+                if wiped {
+                    s.hold = None
+                }
+                s.refresh()
+            });
+        }
+        if s.unavailable || matches!(s.slot, Slot::Submitted { after: None, .. }) {
+            if let Some(report) = self.checked_read(id, tab, clock, deadline)? {
+                self.update(id, |s| {
+                    s.unavailable = false;
+                    s.confirmation(report, false)
+                })?;
+            }
+            return Ok(());
+        }
+        let Slot::Typing { enters, due, .. } = s.slot else {
+            return Ok(());
+        };
+        if now < due {
+            return Ok(());
+        }
+        if enters < 2 && self.checked_read(id, tab, clock, deadline)?.is_some() {
+            let s = self.session(id)?;
+            if s.hold.is_none()
+                && s.program_busy().is_none()
+                && matches!(s.slot, Slot::Typing { .. })
+            {
+                tab.enter();
+                return self.update(id, |s| {
+                    if let Slot::Typing { due, enters, .. } = &mut s.slot {
+                        *enters += 1;
+                        *due = clock.awake_ms().saturating_add(5000);
+                    }
+                    Ok(())
+                });
+            }
+        }
+        self.update(id, |s| {
+            s.abandon();
+            s.refresh()
+        })
+    }
+
+    pub fn stop(
+        &mut self,
+        stop: &Stop,
+        tab: &mut impl Tab,
+        clock: &impl Clock,
+    ) -> io::Result<StopResult> {
+        let id = &stop.session;
+        let turn = &stop.turn;
+        let s = self.session(id)?;
+        if let Some(result) = s.stop_answer(turn) {
+            return Ok(result);
+        }
+        // A reserved stop already has its only safe crash-recovery answer.
+        self.update(id, |s| {
+            s.stops.insert(turn.clone(), StopResult::Uncertain);
+            Ok(())
+        })?;
+        let read = self.checked_read(id, tab, clock, clock.awake_ms().saturating_add(READ_MS))?;
+        let s = self.session(id)?;
+        let refusal = if s.lost.contains(turn) {
+            Some(StopResult::Lost)
+        } else if s.turn() != Some(turn) {
+            Some(StopResult::AlreadyOver)
+        } else if read.is_none() {
+            Some(StopResult::Unavailable)
+        } else if blocked(&s.records) || s.approval {
+            Some(StopResult::Blocked)
+        } else if !matches!(
+            read,
+            Some(Report {
+                status: Status::Working,
+                ..
+            })
+        ) {
+            Some(StopResult::Unavailable)
+        } else {
+            None
+        };
+        if let Some(result) = refusal {
+            return self.update(id, |s| {
+                s.stops.remove(turn);
+                Ok(result)
+            });
+        }
+        if !tab.escape() {
+            return Ok(StopResult::Uncertain);
+        }
+        self.update(id, |s| {
+            s.stops.insert(turn.clone(), StopResult::Sent);
+            if s.hold.is_none() {
+                s.sent = Some(turn.clone())
+            }
+            Ok(StopResult::Sent)
+        })
+    }
+}

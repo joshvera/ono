@@ -1,0 +1,176 @@
+// Observe live deltas and replacement snapshots directly. No worker-side state.
+// answer: 0 none, 1 set, 2 freed, 3 snapshot held, 4 snapshot empty, 7 busy held.
+struct Holds {
+    held: Bool, ready: Bool, answer: 0..=12, pasted: Bool, working: Bool, fresh: Bool, allowed: Bool,
+}
+impl Holds {
+    action init() -> Holds {
+        Holds { held: false, ready: true, answer: 0, pasted: false, working: false, fresh: false, allowed: false }
+    }
+    action onod_pastes(self) -> Holds {
+        require self.ready;
+        Self { ..self, ready: false, held: true, answer: 7, fresh: true }
+    }
+    action boot_interrupted(self) -> Holds {
+        require !self.working;
+        Self { ..self, ready: false, held: true, answer: 1, fresh: true }
+    }
+    action hold_is_lifted(self) -> Holds {
+        require self.held;
+        Self { ..self, held: false, ready: !self.working, answer: 2, fresh: false }
+    }
+    action person_prompts(self) -> Holds {
+        require self.held && !self.working;
+        Self { ..self, held: false, ready: false, working: true, answer: 2, fresh: false }
+    }
+    action turn_is_interrupted(self) -> Holds {
+        require self.working;
+        Self { ..self, working: false, held: true, answer: 1, fresh: true }
+    }
+    action reconnect(self) -> Holds {
+        Self { ..self, answer: if self.held { 3 } else { 4 } }
+    }
+    action clear_hook(self) -> Holds { require self.held; self }
+    action agent_works(self) -> Holds {
+        require !self.working && self.held;
+        Self { ..self, working: true }
+    }
+    action later_stop(self) -> Holds {
+        require self.working && self.held;
+        Self { ..self, answer: 1 }
+    }
+    action next(self) -> Holds {
+        any { self.onod_pastes(), self.boot_interrupted(), self.hold_is_lifted(), self.person_prompts(),
+              self.turn_is_interrupted(), self.reconnect(), self.clear_hook(), self.agent_works(), self.later_stop() }
+    }
+}
+model holds { init = Holds::init; next = Holds::next; }
+test holds_drive {
+    model = holds;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "drive", "--", "holds"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = ok;
+}
+
+test hold_is_told_only_to_mail {
+    model = holds;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["holds", "hold_is_told_only_to_mail"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test lifting_is_not_told {
+    model = holds;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["holds", "lifting_is_not_told"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test reconnect_tells_nothing {
+    model = holds;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["holds", "reconnect_tells_nothing"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test restart_forgets_the_text {
+    model = holds;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["holds", "restart_forgets_the_text"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test pasting_on_old_reports {
+    model = holds;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["holds", "pasting_on_old_reports"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test old_clear_after_an_unseen_turn {
+    model = holds;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["holds", "old_clear_after_an_unseen_turn"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test clear_hook_excuses_the_next_turn {
+    model = holds;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["holds", "clear_hook_excuses_the_next_turn"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test hold_waits_for_the_paste {
+    model = holds;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["holds", "hold_waits_for_the_paste"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test a_later_stop_wipes_held_text {
+    model = holds;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["holds", "a_later_stop_wipes_held_text"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}

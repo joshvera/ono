@@ -1,0 +1,397 @@
+//! One serialized event loop per tab. Deadlines use awake milliseconds.
+//! The worker owns prompt text. Only identity and the pasted assignment survive.
+mod input;
+mod status;
+
+use crate::log::Log;
+use ono_harnesses::event::*;
+use ono_rex::{Change, RecordId, Records, Report, Status, TabRead};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    io,
+};
+
+pub trait Clock {
+    fn awake_ms(&self) -> u64;
+    fn unix_ms(&self) -> u64;
+}
+/// The connection owner routes batches in order, including empty batches, and
+/// advances processed_seq only after completing every change in each batch.
+/// Return None on timeout or a broken stream. Never use a cached read.
+pub trait Tab {
+    fn read(&mut self, deadline_ms: u64) -> Option<TabRead>;
+    fn pending(&mut self, _deadline_ms: u64) -> Option<Change> {
+        None
+    }
+    fn processed_seq(&self) -> u64;
+    fn paste(&mut self, text: &str);
+    fn enter(&mut self);
+    fn escape(&mut self) -> bool;
+    fn ctrl_c(&mut self) -> bool;
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Slot {
+    Free,
+    Typing {
+        key: Unresolved,
+        enters: u8,
+        due: u64,
+    },
+    Submitted {
+        key: Unresolved,
+        after: Option<u64>,
+    },
+    Unconfirmed(Unresolved),
+    Dirty(Unresolved),
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Receipt {
+    Typed,
+    Taken,
+    Abandoned,
+    Confirmed { until: u64 },
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Entry {
+    key: Unresolved,
+    result: Receipt,
+    revision: Option<u32>,
+    ack: bool,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Turn {
+    id: String,
+    published: bool,
+    possible: bool,
+    unknown: bool,
+    asked: bool,
+    agents: BTreeSet<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Session {
+    id: String,
+    harness: Harness,
+    boot: String,
+    sequence: u32,
+    next_id: u64,
+    events: VecDeque<Event>,
+    #[serde(with = "status::records")]
+    records: Records,
+    turn: Option<Turn>,
+    owed: BTreeMap<String, BTreeSet<String>>,
+    ended: bool,
+    closing: bool,
+    read_since_connect: bool,
+    gate: bool,
+    approval: bool,
+    unavailable: bool,
+    slot: Slot,
+    hold: Option<String>,
+    receipts: Vec<Entry>,
+    links: Vec<(Unresolved, String)>,
+    assignment: Option<Assignment>,
+    pasted: Option<Assignment>,
+    stops: BTreeMap<String, StopResult>,
+    lost: BTreeSet<String>,
+    #[serde(skip)]
+    absence: Option<u64>,
+    #[serde(skip)]
+    retry_at: u64,
+    #[serde(skip)]
+    expecting: Option<Unresolved>,
+    #[serde(skip)]
+    sent: Option<String>,
+    #[serde(skip)]
+    wipe: Option<u64>,
+}
+impl Session {
+    pub(crate) fn new(id: &str, harness: Harness, boot: &str) -> Self {
+        Self {
+            id: id.into(),
+            harness,
+            boot: boot.into(),
+            sequence: 0,
+            next_id: 0,
+            events: VecDeque::new(),
+            records: Records::new(),
+            turn: None,
+            owed: BTreeMap::new(),
+            ended: false,
+            closing: false,
+            read_since_connect: true,
+            gate: false,
+            approval: false,
+            unavailable: false,
+            slot: Slot::Free,
+            hold: None,
+            receipts: vec![],
+            links: vec![],
+            assignment: None,
+            pasted: None,
+            stops: BTreeMap::new(),
+            lost: BTreeSet::new(),
+            absence: None,
+            retry_at: 0,
+            expecting: None,
+            sent: None,
+            wipe: None,
+        }
+    }
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    pub fn ended(&self) -> bool {
+        self.ended
+    }
+    pub fn absence_since(&self) -> Option<u64> {
+        self.absence
+    }
+    pub fn awaiting_link(&self) -> bool {
+        self.expecting.is_some()
+    }
+    pub fn may_wipe(&self) -> bool {
+        self.sent.is_some() || self.wipe.is_some()
+    }
+    pub fn closing(&self) -> bool {
+        self.closing
+    }
+    pub fn gate_open(&self) -> bool {
+        self.gate
+    }
+    pub fn records(&self) -> &Records {
+        &self.records
+    }
+    pub fn slot(&self) -> &Slot {
+        &self.slot
+    }
+    pub fn hold(&self) -> Option<&str> {
+        self.hold.as_deref()
+    }
+    pub fn turn(&self) -> Option<&str> {
+        self.turn
+            .as_ref()
+            .filter(|t| t.published)
+            .map(|t| t.id.as_str())
+    }
+    pub fn events(&self) -> &VecDeque<Event> {
+        &self.events
+    }
+    pub fn pasted_assignment(&self) -> Option<&Assignment> {
+        self.pasted.as_ref()
+    }
+    pub fn revision(&self, key: &Unresolved) -> Option<u32> {
+        self.receipts.iter().find(|r| r.key == *key)?.revision
+    }
+    pub fn receipt(&self, key: &Unresolved) -> Option<Receipt> {
+        self.receipts
+            .iter()
+            .find(|r| r.key == *key)
+            .map(|r| r.result)
+    }
+    pub fn unresolved(&self) -> impl Iterator<Item = &Unresolved> {
+        self.receipts
+            .iter()
+            .filter(|r| r.result == Receipt::Abandoned && !r.ack)
+            .map(|r| &r.key)
+    }
+    pub fn links(&self) -> impl Iterator<Item = HostReport> + '_ {
+        self.links.iter().map(|(key, turn)| HostReport::TurnLinked {
+            key: key.clone(),
+            turn: turn.clone(),
+        })
+    }
+    pub(crate) fn ack(&mut self, id: &str) -> bool {
+        self.events.pop_front_if(|e| e.id == id).is_some()
+    }
+    pub(crate) fn holds(&self) -> Vec<ActiveHold> {
+        let mut out = vec![];
+        let attempt = |k: &Unresolved| AttemptKey {
+            session: self.id.clone(),
+            attempt: k.attempt.clone(),
+        };
+        match &self.slot {
+            Slot::Dirty(k) => out.push(ActiveHold::Dirty { key: attempt(k) }),
+            Slot::Submitted { key, .. } => out.push(ActiveHold::Submitted { key: attempt(key) }),
+            _ => {}
+        }
+        if let Some(hold) = &self.hold {
+            out.push(ActiveHold::Held {
+                key: HoldKey {
+                    session: self.id.clone(),
+                    hold: hold.clone(),
+                },
+            })
+        }
+        out
+    }
+    pub(crate) fn changes_since(&self, old: &Self) -> Vec<HostReport> {
+        let before = old.holds();
+        let after = self.holds();
+        let mut out = vec![];
+        for h in before.iter().filter(|h| !after.contains(h)) {
+            let key = match h {
+                ActiveHold::Held { key } => Clear::Hold(key.clone()),
+                ActiveHold::Dirty { key } | ActiveHold::Submitted { key } => {
+                    Clear::Attempt(key.clone())
+                }
+            };
+            out.push(HostReport::TabHold {
+                change: ClearState::Freed { key },
+            });
+        }
+        for h in after.into_iter().filter(|h| !before.contains(h)) {
+            out.push(HostReport::TabHold {
+                change: ClearState::Active(h),
+            });
+        }
+        out.extend(self.links().skip(old.links.len()));
+        out
+    }
+    fn abandon(&mut self) {
+        if let Slot::Typing { key, .. } = &self.slot {
+            if let Some(r) = self.receipts.iter_mut().find(|r| r.key == *key) {
+                r.result = Receipt::Abandoned
+            }
+            self.slot = Slot::Unconfirmed(key.clone());
+        }
+    }
+    fn busy(&self) -> Option<BusyState> {
+        if self.closing {
+            return Some(BusyState::Closing);
+        }
+        if self.unavailable {
+            return Some(BusyState::RexUnavailable);
+        }
+        if self.hold.is_some() {
+            return Some(BusyState::Held);
+        }
+        match self.slot {
+            Slot::Typing { .. } => Some(BusyState::Typing),
+            Slot::Submitted { .. } => Some(BusyState::Submitted),
+            Slot::Dirty(_) | Slot::Unconfirmed(_) => Some(BusyState::Dirty),
+            Slot::Free => self.program_busy(),
+        }
+    }
+    fn program_busy(&self) -> Option<BusyState> {
+        if self.approval || blocked(&self.records) {
+            return Some(BusyState::Blocked);
+        }
+        match main(&self.records).map(|r| &r.status) {
+            None => Some(BusyState::Starting),
+            Some(Status::Working) => Some(BusyState::Working),
+            _ => None,
+        }
+    }
+    fn refresh(&mut self) -> io::Result<()> {
+        let open = !self.ended && self.busy().is_none();
+        if open && !self.gate {
+            self.emit(Lifecycle::Ready)?;
+        }
+        self.gate = open;
+        Ok(())
+    }
+}
+fn main(records: &Records) -> Option<&Report> {
+    records.get(&RecordId::Main)
+}
+fn blocked(records: &Records) -> bool {
+    records
+        .values()
+        .any(|r| matches!(r.status, Status::Blocked { .. }))
+}
+
+impl Log {
+    pub fn assign(&mut self, id: &str, assignment: Assignment) -> io::Result<()> {
+        self.update(id, |s| {
+            s.assignment = Some(assignment);
+            Ok(())
+        })
+    }
+    pub fn approval(&mut self, id: &str, pending: bool) -> io::Result<()> {
+        self.update(id, |s| {
+            s.approval = pending;
+            s.refresh()
+        })
+    }
+    pub fn acknowledge_unresolved(&mut self, key: &Unresolved) -> io::Result<bool> {
+        self.update(&key.session, |s| {
+            let Some(r) = s
+                .receipts
+                .iter_mut()
+                .find(|r| r.key == *key && r.result == Receipt::Abandoned)
+            else {
+                return Ok(false);
+            };
+            r.ack = true;
+            Ok(true)
+        })
+    }
+    pub fn confirm(&mut self, key: Unresolved, clock: &impl Clock) -> io::Result<HostReport> {
+        self.update(&key.session.clone(), |s| {
+            if let Some(r) = s
+                .receipts
+                .iter_mut()
+                .find(|r| r.key == key && r.result == Receipt::Taken)
+            {
+                r.result = Receipt::Confirmed {
+                    until: clock.unix_ms().saturating_add(604_800_000),
+                };
+                r.revision = None;
+            }
+            Ok(HostReport::Confirmed {
+                key,
+                gate_open: s.gate,
+            })
+        })
+    }
+    pub fn settle(&mut self, settle: Settle) -> io::Result<HostReport> {
+        let key = Unresolved {
+            message: settle.message,
+            session: settle.session,
+            attempt: settle.attempt,
+        };
+        self.update(&key.session.clone(), |s| {
+            if s.slot == Slot::Unconfirmed(key.clone()) {
+                s.slot = Slot::Dirty(key.clone())
+            }
+            if let Some(r) = s
+                .receipts
+                .iter_mut()
+                .find(|r| r.key == key && r.result == Receipt::Abandoned)
+            {
+                r.ack = true;
+            }
+            s.refresh()?;
+            Ok(HostReport::Settled {
+                key,
+                gate_open: s.gate,
+            })
+        })
+    }
+    pub fn clear(&mut self, key: Clear) -> io::Result<HostReport> {
+        let (id, a, h) = match &key {
+            Clear::Attempt(k) => (&k.session, Some(&k.attempt), None),
+            Clear::Hold(k) => (&k.session, None, Some(&k.hold)),
+            Clear::Both(k) => (&k.session, Some(&k.attempt), Some(&k.hold)),
+        };
+        self.update(id, |s| {
+            if matches!(&s.slot,Slot::Submitted{key,..}|Slot::Dirty(key) if Some(&key.attempt)==a) {
+                s.slot = Slot::Free;
+                s.expecting = None;
+                s.pasted = None;
+            }
+            if h.is_some() && h == s.hold.as_ref() {
+                s.hold = None;
+                s.wipe = None;
+            }
+            s.refresh()?;
+            Ok(HostReport::Cleared {
+                key: key.clone(),
+                gate_open: s.gate,
+            })
+        })
+    }
+}

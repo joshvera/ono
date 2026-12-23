@@ -1,0 +1,110 @@
+// A prompt is in flight at reset. Only the confirming read can authorize a link.
+struct Link {
+    submitted: Bool, typing: Bool, working: Bool, waiting: Bool, linked: Bool, known: Bool,
+}
+impl Link {
+    action init() -> Link {
+        Link { submitted: false, typing: true, working: false, waiting: false, linked: false, known: false }
+    }
+    action our_hook(self) -> Link {
+        require self.typing;
+        Self { ..self, submitted: true, typing: false, waiting: true, known: true }
+    }
+    action timeout(self) -> Link {
+        require self.typing;
+        Self { ..self, submitted: true, typing: false }
+    }
+    action late_read(self) -> Link {
+        require self.submitted && !self.known;
+        Self { ..self, submitted: !self.working, known: !self.working }
+    }
+    action other_hook(self) -> Link {
+        require self.waiting;
+        Self { ..self, waiting: false }
+    }
+    action lose_and_regain_sight(self) -> Link {
+        require self.submitted;
+        Self { ..self, waiting: false }
+    }
+    action new_idle(self) -> Link {
+        require self.submitted && self.known;
+        Self { ..self, waiting: false }
+    }
+    action hear_report(self) -> Link {
+        require self.submitted && !self.working;
+        Self { ..self, working: true, linked: self.waiting, submitted: !self.known, known: false, waiting: false }
+    }
+    action reconnect(self) -> Link {
+        require self.working && !self.submitted;
+        self
+    }
+    action next(self) -> Link {
+        any { self.our_hook(), self.timeout(), self.late_read(), self.other_hook(), self.lose_and_regain_sight(),
+              self.new_idle(), self.hear_report(), self.reconnect() }
+    }
+}
+model links { init = Link::init; next = Link::next; }
+test links_drive {
+    model = links;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "drive", "--", "links"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = ok;
+}
+
+test new_idle_proves_the_turn {
+    model = links;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["links", "new_idle_proves_the_turn"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test link_survives_another_prompt {
+    model = links;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["links", "link_survives_another_prompt"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test link_survives_a_gap {
+    model = links;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["links", "link_survives_a_gap"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test link_from_a_late_read {
+    model = links;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["links", "link_from_a_late_read"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
