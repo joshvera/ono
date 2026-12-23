@@ -1,5 +1,21 @@
 //! Harness launch and hooks. Rex reports drive turns, hooks supply turn details.
+mod agy;
+mod claude;
+mod codex;
+mod context;
 pub mod event;
+mod hook;
+mod launch;
+mod pi;
+mod status;
+
+pub use agy::Agy;
+pub use claude::Claude;
+pub use codex::Codex;
+pub use context::assignment_text;
+pub use hook::{HarnessError, Hook};
+pub use pi::Pi;
+pub use status::sets_hold;
 
 use crate::event::{Assignment, Harness, Lifecycle, Subagents};
 use ono_rex::{Change, Launch, Records};
@@ -15,12 +31,13 @@ pub struct LaunchRequest<'a> {
     pub config_dir: &'a Path,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Conversation {
     pub id: String,
     pub transcript: Option<PathBuf>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Moment {
     /// Includes resume and compaction. Reinject even at the same revision.
     /// Pi's first before_agent_start after session_start or session_compact
@@ -48,16 +65,19 @@ pub enum Moment {
     Other,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Approval {
     pub tool: String,
     pub description: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
     Allow,
     Deny,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Turn {
     Closed,
     Open {
@@ -71,6 +91,7 @@ pub enum Turn {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusState {
     pub records: Records,
     pub turn: Turn,
@@ -88,6 +109,7 @@ pub enum TabState {
 }
 
 /// Gate inputs are recomputed even if no program report changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GateInputs {
     pub approval_pending: bool,
     pub delivery_free: bool,
@@ -97,6 +119,7 @@ pub struct GateInputs {
 
 /// Supplied by onod for the turn being observed. Count only subagents
 /// started in that turn. After a gap, use Unknown instead of zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnInputs {
     /// Reserved for a new opening or an ending with no published opening.
     pub fresh_id: String,
@@ -104,6 +127,7 @@ pub struct TurnInputs {
     pub asked: bool,
 }
 
+#[derive(Debug, Clone)]
 pub enum Observation {
     Live(Change),
     /// Enter Closing with read_since_connect false before processing any
