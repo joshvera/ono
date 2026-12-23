@@ -231,8 +231,8 @@ impl Connection {
     /// none, the key is spent on a placeholder, and the open can only get that
     /// placeholder as its answer if Rex should still come to it.
     ///
-    /// Rex does not say how long it knows a key. It was still known after 330
-    /// seconds.
+    /// Rex does not say how long it knows a key. Measured, it did after
+    /// 330 seconds but not after 620.
     fn spend(&mut self, mark: &str, opened_as: OpenedAs) -> Result<Settled> {
         // It closes by itself.
         let layout = wire::layout(&Launch {

@@ -534,7 +534,7 @@ one. Then `onod` sends no `host_result` yet: to `ono-otp`, `failed` means that n
   placeholder, the first request can only get the placeholder as its answer, and `onod` answers `failed`.
 - Until then, a repeated request opens nothing, and a delete of that session waits as well. If several tabs have the label, or the
   tab already belongs to a session, `onod` never guesses, and the request stays open.
-- One limit: Rex promises to remember a key only for "a short time". It still knew one after 330 seconds, the longest measured.
+- One limit: Rex promises to remember a key only for "a short time". Measured, it knew one after 330 seconds but not after 620.
   If it has forgotten the key, a tab that a person has renamed counts as one that never opened, and a request that Rex carries
   out only then opens a tab after all.
 
