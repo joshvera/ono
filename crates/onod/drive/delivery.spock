@@ -44,6 +44,11 @@ impl Tab {
         require self.slot == 1 && self.composer == 1;
         Self { ..self, enters: 1, composer: 0 }
     }
+    // The text is still there after the second Enter. There is no third.
+    action second_enter_is_swallowed(self) -> Tab {
+        require self.slot == 1 && self.composer == 1;
+        Self { ..self, slot: 3, receipt: 3, enters: 1 }
+    }
     // One look fails, and the next is good.
     action check_fails(self) -> Tab {
         require self.slot == 1 && self.composer == 1;
@@ -137,7 +142,8 @@ impl Tab {
     }
     action next(self) -> Tab {
         any { self.paste(), self.paste_unsent(), self.draft_refuses(), self.draft_is_deleted(), self.retry(),
-              self.busy(), self.press_enter(), self.check_fails(), self.dialog_before_enter(),
+              self.busy(), self.press_enter(), self.second_enter_is_swallowed(), self.check_fails(),
+              self.dialog_before_enter(),
               self.person_changes_the_text(), self.give_up(), self.quoted_marker(), self.hook_arrives(),
               self.hook_after_the_tab_is_free(), self.confirm_working(), self.unmarked_hook_arrives(),
               self.boot_onod(), self.boot_onod_later(), self.hear_report(), self.own_turn(),

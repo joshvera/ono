@@ -509,6 +509,12 @@ impl Driver {
             "retry" if receipt.is_some() => self.answer = answer(h.send("a")),
             "busy" if !free => self.answer = answer(h.send("b")),
             "press_enter" if unsent => h.tick(5000),
+            "second_enter_is_swallowed" if unsent => {
+                h.tab.deaf = true;
+                h.tick(5000);
+                h.tick(5000);
+                h.tab.deaf = false;
+            }
             "check_fails" if unsent => {
                 h.tab.blind = true;
                 h.tick(5000);

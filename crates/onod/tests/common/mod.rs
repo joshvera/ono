@@ -78,6 +78,8 @@ pub struct Rex {
     pub menu: bool,
     /// The agent takes the Enter behind a paste for a part of it.
     pub swallows: bool,
+    /// The agent does nothing on an Enter alone.
+    pub deaf: bool,
     /// Rex does not say what is on the screen.
     pub blind: bool,
     /// How many of the next deletions do nothing.
@@ -142,7 +144,9 @@ impl Tab for Rex {
     }
     fn enter(&mut self) {
         self.enters += 1;
-        self.composer.clear()
+        if !self.deaf {
+            self.composer.clear()
+        }
     }
     fn delete_text(&mut self) {
         self.deletions += 1;
