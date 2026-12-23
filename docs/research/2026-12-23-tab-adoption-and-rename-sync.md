@@ -51,13 +51,13 @@ One client renamed a window as fast as it could, among five labels, while four o
 | | Listening and writing on one connection, API 64 | On two connections, API 31 |
 |---|--:|--:|
 | Own renames | 3,000 | 3,000 |
-| Renames by the others | 11,801 | 12,033 |
+| Requests by the others, some for the label it had already | 11,801 | 12,033 |
 | The answer's `revision` is that of an event with our label | 2,912 | 3,000 |
 | No event, since the label was that already | 88 | not counted apart |
 | The `revision` named somebody else's event | 0 | 0 |
 | The answer came before its event | 133 | 1,108 |
 
-- In the first run each `window_label_changed` was followed at once by the `session_view_changed` with its revision, 11,877 times. So the pair gives each rename a revision.
+- In the first run each `window_label_changed` was followed at once by the `session_view_changed` with its revision, 11,877 times: 2,912 of our own and 8,965 of the others. So the pair gives each rename a revision.
 - **The text is not enough.** In 458 of the 3,000 an event of somebody else with the same label came in between.
 - The answer's `seq` is not enough either. It was that of the event in 321 of 3,000 in the first run and in none in the second.
 - 200 renames in a burst gave 200 events. The label at the end was that of the last one.

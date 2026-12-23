@@ -209,7 +209,7 @@ impl World {
         && !(a in self.over)
         && self.adoptions[a] < 2;
         require !(SECOND_ADOPTION_CHANGES_NOTHING && a in self.managed);
-        // A project that has a coordinator refuses the whole adoption.
+        // A project that has an orchestrator refuses the whole adoption.
         require leads ==> self.holder == None;
         World {
             ..self,
@@ -484,7 +484,7 @@ impl World {
         }
     }
 
-    // Nobody sees an adopted coordinator as a plain worker first.
+    // Nobody sees an adopted orchestrator as a plain worker first.
     fn the_role_comes_at_once(self) -> Bool {
         all a in self.asked_to_lead - self.over {
             self.holder == Some(a)
@@ -540,6 +540,7 @@ model adoption {
     const THE_LABEL_OF_AN_OPEN_IS_KNOWN = true;
     const A_REPEATED_OPEN_KEEPS_ITS_LABEL = true;
     const A_NAMED_TAB_KEEPS_ITS_NAME = true;
+    const THE_FIRST_READ_IS_NO_RENAME = true;
     init = World::init;
     next = World::next;
     invariants = [
@@ -686,6 +687,7 @@ const NEW_TABS_GET_THE_NAME: Bool;
 const THE_LABEL_OF_AN_OPEN_IS_KNOWN: Bool;
 const A_REPEATED_OPEN_KEEPS_ITS_LABEL: Bool;
 const A_NAMED_TAB_KEEPS_ITS_NAME: Bool;
+const THE_FIRST_READ_IS_NO_RENAME: Bool;
 
 type Side =
     InRex
@@ -760,8 +762,10 @@ struct Tab {
     lost: Set<Name>,
     renames: Count,
     untaken: Bool,
-    // False if the file is from an `onod` that did not keep `renames`.
+    // False if the file is from an `onod` that kept neither `renames` nor `agreed`. The first name from `ono-worker` brings the one, and the first
+    // read of the tab the other, in either order. Before both are there nothing is written or reported.
     counted: Bool,
+    read: Bool,
     // The connection to `ono-worker`.
     worker: Bool,
     up: Seq<Rename>,
@@ -806,6 +810,7 @@ impl Tab {
             renames: 0,
             untaken: false,
             counted: true,
+            read: true,
             worker: true,
             up: [],
             down: [],
@@ -893,13 +898,15 @@ impl Tab {
         name in {Default, X} {
             let is_named_in_rex_only = name == Default && label != Default;
             Tab {
-                ..Tab::named(label, label, name),
+                ..Tab::named(label, if A_LOST_COUNT_IS_LEARNED { Default } else { label }, name),
                 rex: false,
                 worker: false,
                 acts: if is_named_in_rex_only { 2 } else { 1 },
                 taken: 1,
                 counted: !A_LOST_COUNT_IS_LEARNED,
+                read: !A_LOST_COUNT_IS_LEARNED || !THE_FIRST_READ_IS_NO_RENAME,
                 alone: Some(if is_named_in_rex_only { label } else { name }),
+                side: Some(if name == Default { InRex } else { InOno }),
             }
         }
     }
@@ -916,6 +923,7 @@ impl Tab {
         && self.lost == {}
         && !self.untaken
         && self.counted
+        && self.read
         && self.up == []
         && self.down == []
         && self.agreed == self.wanted
@@ -1166,6 +1174,7 @@ impl Tab {
         && self.holds
         && !self.untaken
         && self.counted
+        && self.read
         && !self.waits
         && self.wanted != self.agreed;
         let w = Write { group: self.known_group, window: self.known_window, name: self.wanted };
@@ -1213,11 +1222,11 @@ impl Tab {
                 counted: true,
                 wanted: t.name,
             };
-            // The agent has no name and its tab has one.
-            if t.name == Default && self.agreed != Default && A_NAMED_TAB_KEEPS_ITS_NAME {
-                learned.report(self.agreed)
-            } else {
+            if !self.read {
                 learned
+            } else {
+                // The tab may have been renamed since the first read, so it is read again.
+                if self.rex { learned.compare().first_name() } else { learned.first_name() }
             }
         } else {
             if t.taken < self.renames && OLD_NAMES_ARE_SKIPPED {
@@ -1262,21 +1271,16 @@ impl Tab {
         }
     }
 
-    // `onod` reads the window and its label, with their revision.
-    action rex_is_back(self) -> Tab {
-        require !self.rex && self.counted;
-        let back = Tab {
-            ..self,
-            rex: true,
-            known_group: self.group,
-            seen: self.revision,
-            waits: false,
-        };
+    // What a read of the window and its label, with their revision, tells after a gap.
+    fn compare(self) -> Tab {
         let is_renamed = self.window == self.known_window
         && self.label != self.agreed
         && !(self.label in self.lost);
         let now = Tab {
-            ..back,
+            ..self,
+            known_group: self.group,
+            seen: self.revision,
+            waits: false,
             brought: if is_renamed { Some(self.label) } else { self.brought },
         };
         if self.window != self.known_window {
@@ -1293,7 +1297,40 @@ impl Tab {
         }
     }
 
-    // After two minutes. That Rex does not get to a request later than that is assumed.
+    // The first name and the first read are both there. If the agent has no name and its tab has one, the agent gets that.
+    fn first_name(self) -> Tab {
+        if !self.untaken
+        && self.wanted == Default
+        && self.agreed != Default
+        && A_NAMED_TAB_KEEPS_ITS_NAME {
+            self.report(self.agreed)
+        } else {
+            self
+        }
+    }
+
+    action rex_is_back(self) -> Tab {
+        require !self.rex;
+        let back = Tab {
+            ..self,
+            rex: true,
+        };
+        if !self.read {
+            let known = Tab {
+                ..back,
+                known_group: self.group,
+                seen: self.revision,
+                read: true,
+                agreed: self.label,
+            };
+            if self.counted { known.first_name() } else { known }
+        } else {
+            // Without a count there is nothing to report with. The first name makes up for it.
+            if self.counted { back.compare() } else { back }
+        }
+    }
+
+    // After four minutes. That Rex does not get to a request later than that is assumed.
     action lost_writes_are_forgotten(self) -> Tab {
         require self.lost != {} && self.stray == {} && self.rex && self.events == [];
         Tab {
@@ -1422,6 +1459,7 @@ impl Tab {
         && self.lost == {}
         && !self.untaken
         && self.counted
+        && self.read
         && !self.waits
         && self.up == []
         && self.down == []
@@ -1468,6 +1506,14 @@ impl Tab {
             self.stray != {} && next.stray == {} && self.label == Z && self.name == Z
             && next.label == Y
         )
+    }
+
+    fn no_read_before_the_first_name(self, next: Tab) -> Bool {
+        !(self.read && !self.counted && next.counted && next.untaken)
+    }
+
+    fn no_first_name_before_a_read(self, next: Tab) -> Bool {
+        !(self.counted && !self.read && next.read && next.untaken)
     }
 
     fn no_cleared_name(self) -> Bool {
@@ -1647,6 +1693,14 @@ model a_repeated_open_brings_a_new_label {
     expect = invariant(Tab::an_act_alone_stands);
 }
 
+// `ono-worker` is there before Rex.
+model the_first_read_looks_like_a_rename {
+    ..named_after_an_upgrade;
+    const THE_FIRST_READ_IS_NO_RENAME = false;
+    invariants = [Tab::an_act_alone_stands];
+    expect = invariant(Tab::an_act_alone_stands);
+}
+
 model an_agent_without_a_name_clears_its_tab {
     ..named_after_an_upgrade;
     const A_NAMED_TAB_KEEPS_ITS_NAME = false;
@@ -1655,6 +1709,20 @@ model an_agent_without_a_name_clears_its_tab {
 }
 
 // ─── Witnesses ───────────────────────────────────────────────────────────────
+
+model rex_is_there_before_the_first_name {
+    ..named_after_an_upgrade;
+    invariants = [];
+    step_properties = [Tab::no_read_before_the_first_name];
+    expect = step_property(Tab::no_read_before_the_first_name);
+}
+
+model the_first_name_is_there_before_rex {
+    ..named_after_an_upgrade;
+    invariants = [];
+    step_properties = [Tab::no_first_name_before_a_read];
+    expect = step_property(Tab::no_first_name_before_a_read);
+}
 
 model both_rename_across_a_gap {
     ..rename_sync;
