@@ -5,6 +5,7 @@
   "compatibility_date": "2026-12-01",
   "durable_objects": { "bindings": [{ "name": "ACCOUNTS", "class_name": "Account" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Account"] }],
-  // ONO_ACCESS is a secret. Set WEB_ORIGIN here once ono-web has an address of its own.
-  "vars": {}
+  // Keep ONO_ACCESS in Wrangler secrets.
+  "vars": { "WEB_ORIGIN": "https://ono.joshvera.dev" },
+  "routes": [{ "pattern": "ono-api.joshvera.dev", "custom_domain": true }]
 }

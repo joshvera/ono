@@ -1,5 +1,5 @@
 // Bundles ono-web into static files. `--serve` rebuilds on every change and serves them on this machine.
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
@@ -37,6 +37,7 @@ export async function build(outdir) {
   await rm(outdir, { recursive: true, force: true });
   await mkdir(outdir, { recursive: true });
   const { metafile } = await esbuild.build(options(outdir, false));
+  await copyFile(join(here, "public/_headers"), join(outdir, "_headers"));
   return Object.entries(metafile.outputs).map(([path, { bytes }]) => ({ file: basename(path), bytes }));
 }
 
