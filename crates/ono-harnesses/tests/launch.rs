@@ -279,6 +279,13 @@ fn codex_with_only_an_effort_goes_on_with_the_last_model_of_the_conversation() {
     for (lines, expected) in [
         (vec![turn("a"), said("hi")], Some("a")),
         (vec![turn("a"), turn("b")], Some("b")),
+        (
+            vec![
+                turn("a"),
+                r#"{"type":"turn_context","payload":{"thread_id":"c1","model":"b"}}"#.into(),
+            ],
+            Some("b"),
+        ),
         // Changed after the last turn.
         (vec![turn("a"), settings("c1", "b")], Some("b")),
         (vec![settings("c1", "b"), turn("a")], Some("a")),
@@ -313,20 +320,38 @@ fn a_damaged_or_strange_line_after_the_last_model_leaves_it_unknown() {
         r#"{"type":"event_msg"}"#.into(),
         turn(""),
         turn(" "),
+        // An array is no record, though its fields could be read by their position.
+        r#"["turn_context",{"model":"b"}]"#.into(),
+        r#"{"type":"","payload":{"model":"b"}}"#.into(),
+        r#"{"type":" ","payload":{"model":"b"}}"#.into(),
+        r#"{"type":" turn_context","payload":{"model":"b"}}"#.into(),
     ];
     strange.extend(
         [
             "{}",
             "null",
+            r#"["b"]"#,
             r#"{"model":null}"#,
             r#"{"model":{"name":"b"}}"#,
+            // A turn of another conversation has no place here.
+            r#"{"thread_id":"c2","model":"b"}"#,
+            r#"{"thread_id":" ","model":"b"}"#,
+            r#"{"thread_id":7,"model":"b"}"#,
         ]
         .map(context),
     );
     strange.extend(
         [
             "{}",
+            r#"["thread_settings_applied","c1",{"model":"b"}]"#,
             r#"{"type":["thread_settings_applied"]}"#,
+            r#"{"type":" ","thread_id":"c1","thread_settings":{"model":"b"}}"#,
+            r#"{"type":"thread_settings_applied","thread_id":"","thread_settings":{"model":"b"}}"#,
+            r#"{"type":"thread_settings_applied","thread_id":" ","thread_settings":{"model":"b"}}"#,
+            r#"{"type":"thread_settings_applied","thread_id":"c1","thread_settings":["b"]}"#,
+            // Not even another conversation's are passed over if they are damaged.
+            r#"{"type":"thread_settings_applied","thread_id":"c2","thread_settings":["b"]}"#,
+            r#"{"type":"thread_settings_applied","thread_id":"c2"}"#,
             r#"{"type":"thread_settings_applied"}"#,
             r#"{"type":"thread_settings_applied","thread_settings":{"model":"b"}}"#,
             r#"{"type":"thread_settings_applied","thread_id":"c1"}"#,
@@ -339,17 +364,21 @@ fn a_damaged_or_strange_line_after_the_last_model_leaves_it_unknown() {
     let long = said(&"x".repeat(1024 * 1024));
     let lines = [turn("a"), turn("b")[..40].to_owned(), long];
     assert_eq!(Transcript::of(&lines).model(), None);
+    let mut taken = vec![];
     for line in strange {
         for lines in [
             vec![turn("a"), line.clone()],
             vec![turn("a"), line.clone(), said("hi")],
         ] {
-            assert_eq!(Transcript::of(&lines).model(), None, "{line}");
+            if let Some(model) = Transcript::of(&lines).model() {
+                taken.push(format!("{model} despite {line}"));
+            }
         }
         // The next turn settles it.
         let lines = [turn("a"), line, turn("c")];
         assert_eq!(Transcript::of(&lines).model().as_deref(), Some("c"));
     }
+    assert!(taken.is_empty(), "{taken:#?}");
     // Codex ends each line. This one may have been cut off where it still parses.
     let unfinished = [about("c1"), turn("a"), turn("b")].join("\n");
     assert_eq!(Transcript::new(&unfinished).model(), None);
@@ -363,6 +392,8 @@ fn a_transcript_of_another_conversation_or_home_does_not_tell_the_model() {
         // A subagent's names the one that started it as well.
         r#"{"type":"session_meta","payload":{"id":"c2","parent_thread_id":"c1"}}"#.into(),
         r#"{"type":"session_meta","payload":{}}"#.into(),
+        r#"{"type":"session_meta","payload":["c1"]}"#.into(),
+        r#"["session_meta",{"id":"c1"}]"#.into(),
         r#"{"type":"session_meta"}"#.into(),
         r#"{"type":"response_item","payload":{"id":"c1"}}"#.into(),
         about("c1")[..40].into(),

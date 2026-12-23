@@ -9,7 +9,7 @@ use crate::{
     status,
 };
 use ono_rex::Launch;
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::{
     ffi::OsString,
@@ -79,33 +79,6 @@ fn effort(request: &LaunchRequest<'_>) -> Option<String> {
     Some(format!("model_reasoning_effort=\"{effort}\""))
 }
 
-/// A line of the transcript. Its payload is looked at only if the kind can name a model.
-#[derive(Deserialize)]
-struct Line {
-    #[serde(rename = "type")]
-    kind: String,
-    payload: Option<Value>,
-}
-#[derive(Deserialize)]
-struct SessionMeta {
-    id: String,
-}
-#[derive(Deserialize)]
-struct Event {
-    #[serde(rename = "type")]
-    kind: String,
-}
-#[derive(Deserialize)]
-struct SettingsApplied {
-    thread_id: String,
-    thread_settings: Settings,
-}
-/// Also what matters of a `turn_context`.
-#[derive(Deserialize)]
-struct Settings {
-    model: String,
-}
-
 /// How much of the transcript's end is read at first, and at most.
 const TAIL: u64 = 1024 * 1024;
 const MAX_TAIL: u64 = 64 * TAIL;
@@ -119,8 +92,8 @@ fn model_of(conversation: &str, transcript: &Path, home: &Path) -> io::Result<St
     let mut file = File::open(inside(home, transcript)?)?;
     let mut first = Vec::new();
     BufReader::new((&file).take(MAX_FIRST_LINE)).read_until(b'\n', &mut first)?;
-    let first: Line = serde_json::from_slice(&first)?;
-    if first.kind != "session_meta" || details::<SessionMeta>(first)?.id != conversation {
+    let first = Record::parse(&first)?;
+    if first.kind != "session_meta" || text(first.payload()?, "id")? != conversation {
         return Err(unexpected("the transcript of another conversation"));
     }
 
@@ -164,33 +137,62 @@ fn inside(home: &Path, transcript: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+/// A line of the transcript. Read by hand, since a derived struct could also be read from
+/// an array.
+struct Record {
+    kind: String,
+    fields: Map<String, Value>,
+}
+impl Record {
+    fn parse(line: &[u8]) -> io::Result<Self> {
+        let fields = serde_json::from_slice(line)?;
+        Ok(Self {
+            kind: text(&fields, "type")?.to_owned(),
+            fields,
+        })
+    }
+    fn payload(&self) -> io::Result<&Map<String, Value>> {
+        object(&self.fields, "payload")
+    }
+}
+
 /// None if this line is about something else. There is one for each turn, and one for
 /// each change of the settings.
 fn named(conversation: &str, line: &[u8]) -> io::Result<Option<String>> {
-    let line: Line = serde_json::from_slice(line)?;
-    let model = match line.kind.as_str() {
-        "turn_context" => details::<Settings>(line)?.model,
-        "event_msg" => {
-            let payload = line.payload.unwrap_or_default();
-            if Event::deserialize(&payload)?.kind != "thread_settings_applied" {
-                return Ok(None);
+    let record = Record::parse(line)?;
+    match record.kind.as_str() {
+        "turn_context" => {
+            let turn = record.payload()?;
+            if turn.contains_key("thread_id") && text(turn, "thread_id")? != conversation {
+                return Err(unexpected("a turn of another conversation"));
             }
-            let applied = SettingsApplied::deserialize(payload)?;
-            if applied.thread_id != conversation {
-                return Ok(None);
-            }
-            applied.thread_settings.model
+            Ok(Some(text(turn, "model")?.to_owned()))
         }
-        _ => return Ok(None),
-    };
-    if model.trim().is_empty() {
-        return Err(unexpected("a model without a name"));
+        "event_msg" => {
+            let event = record.payload()?;
+            if text(event, "type")? != "thread_settings_applied" {
+                return Ok(None);
+            }
+            let id = text(event, "thread_id")?;
+            let model = text(object(event, "thread_settings")?, "model")?;
+            // A subagent's settings can be here as well.
+            Ok((id == conversation).then(|| model.to_owned()))
+        }
+        _ => Ok(None),
     }
-    Ok(Some(model))
 }
 
-fn details<T: DeserializeOwned>(line: Line) -> io::Result<T> {
-    Ok(T::deserialize(line.payload.unwrap_or_default())?)
+fn object<'a>(fields: &'a Map<String, Value>, name: &str) -> io::Result<&'a Map<String, Value>> {
+    let value = fields.get(name).and_then(Value::as_object);
+    value.ok_or_else(|| unexpected("a field that is no object"))
+}
+
+/// Codex pads none of its names. One that is blank or padded is damaged.
+fn text<'a>(fields: &'a Map<String, Value>, name: &str) -> io::Result<&'a str> {
+    let value = fields.get(name).and_then(Value::as_str);
+    value
+        .filter(|text| !text.is_empty() && text.trim() == *text)
+        .ok_or_else(|| unexpected("a field that is no name"))
 }
 
 fn unexpected(what: &str) -> io::Error {
