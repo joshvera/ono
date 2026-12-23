@@ -541,6 +541,35 @@ fn window_and_split_undo_preserve_identity_and_require_a_fresh_read() {
     }
 }
 
+/// A client that comes while a tab is in no window hears when it gets one.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_tab_that_was_in_no_window_at_first_is_reported_once_it_gets_one() {
+    let server = Server::start();
+    let driver = RexDriver::new(&server.socket);
+    let mut events = Stream::new(driver.events().unwrap());
+    let launch = || shell("exec sleep 60");
+    let tabs = [(); 2].map(|()| driver.open("tabs", None, &launch()).unwrap());
+    let [detached, other] = &tabs;
+    let mut app = person(&server, detached);
+    let (session, block) = ids(detached).unwrap();
+    let args = json!({"session_id":session,"block_id":block});
+    app.call("session.detach_block", args).unwrap();
+    events.until(detached, |c| matches!(c, Change::Hidden));
+
+    let later = RexDriver::new(&server.socket).with_known_tabs(tabs.iter().cloned());
+    let mut later_events = Stream::new(later.events().unwrap());
+    assert_eq!(later.window(detached).unwrap(), None);
+    let args = json!({"session_id":session,"block_id":block,"anchor_block_id":other.block()});
+    app.call("session.move_block", args).unwrap();
+    let end = later.tabs().unwrap().seq;
+    let mut moved = Vec::new();
+    while later_events.seq < end {
+        moved.extend(later_events.next().unwrap().windows);
+    }
+    assert_eq!(moved, [WindowChange::Moved(detached.clone())]);
+}
+
 /// Otherwise no wait for a missing tab would ever end in a session that is in use.
 #[test]
 #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]

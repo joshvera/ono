@@ -47,6 +47,8 @@ pub(crate) struct Known {
     pub window: Option<String>,
     /// Whether the last view had it. Only a tab that was there can go missing.
     pub shown: bool,
+    /// Whether it has only just come into the session, which was told already.
+    pub new: bool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
@@ -126,12 +128,14 @@ impl Connection {
                 session: tab.session().into(),
                 window: Some(at.window.clone()),
                 shown: true,
+                new: false,
             };
             let old = self.known.insert(tab.block().into(), known);
             // Rex tells of a tab that comes into a session, but not of one that changes
-            // its window there, or gets one again.
-            let is_new = |old: Known| old.window.is_some_and(|w| !old.shown || w != at.window);
-            if old.is_some_and(is_new) {
+            // its window there, or gets one again. It may have had none all along.
+            let has_moved =
+                |old: Known| !old.new && (!old.shown || old.window.is_some_and(|w| w != at.window));
+            if old.is_some_and(has_moved) {
                 self.windows.push(WindowChange::Moved(tab.clone()));
             }
         }
@@ -403,6 +407,7 @@ impl Connection {
             session: session.into(),
             window,
             shown: true,
+            new: false,
         };
         self.known.insert(block.into(), known);
         Ok(target)
@@ -430,6 +435,7 @@ impl MuxDriver for RexDriver {
                 session: seed.session().into(),
                 window: None,
                 shown: false,
+                new: false,
             };
             c.known.insert(seed.block().into(), known);
         }
@@ -437,6 +443,8 @@ impl MuxDriver for RexDriver {
         for session in sessions {
             c.view(&session.session_id)?;
         }
+        // That is where the tabs are, and no news.
+        c.windows.clear();
         let connection = Arc::new(Mutex::new(c));
         *active = Arc::downgrade(&connection);
         Ok(RexEvents(Some(connection)))

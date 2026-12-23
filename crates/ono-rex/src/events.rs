@@ -73,6 +73,7 @@ impl Connection {
                     session: session.into(),
                     window: None,
                     shown: false,
+                    new: true,
                 };
                 self.known.insert(id.block().into(), known);
                 Ok(vec![(id, Change::Returned)])
