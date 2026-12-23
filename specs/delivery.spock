@@ -4,22 +4,28 @@
 // `onod` has on disk. `mail` is what `ono-worker` has. Each negative control flips one rule (a
 // `const`) and names the invariant it must break.
 //
-// Hooks here carry the marker, as in all four agents. An interrupted prompt that comes back is in
-// `composer.spock`. Time is not modeled: a deadline may pass at any moment, which allows more than the
-// real one does. A gap in Rex's event stream behaves like a stopped `onod`. A question that comes up
-// during a turn is not modeled either, only one that comes up while the agent rests.
+// A prompt hook carries the prompt, and `onod` looks in it for each text it typed, between its two markers. An
+// interrupted prompt that comes back is in `composer.spock`. Time is not modeled: a deadline may pass at any
+// moment, which allows more than the real one does. Only `pasted_text_is_taken` counts failed checks. A gap in
+// Rex's event stream behaves like a stopped `onod`. A question that comes up during a turn is not modeled
+// either, only one that comes up while the agent rests.
 //
 // Hooks and Rex's events travel separately, so `reports` can lag behind both. `view` is the last
 // report `onod` has handled. A real queue has no bound; here the agent waits while it holds `QUEUE`.
 //
-// `overlapped`, `answered_dialog` and `taken` are history. `person_clears` reads what the person
-// sees in the tab, which `onod` cannot check.
+// `overlapped`, `answered_dialog`, `repeated`, `sent_a_draft`, `heard` and `taken` are history. `person_clears`
+// reads what the person sees in the tab, which `onod` cannot check.
+//
+// Reading the tab and its composer and pressing a key are one step, a gap the RFD states as a limit. What the
+// harnesses do is measured in docs/research/2026-12-23-delivery-recovery-and-composer-wipe.md.
 
 const LAST: Int;
 const TAB_WAITS_FOR_TURN: Bool;
 const CONFIRMING_READS_REX: Bool;
 const SETTLE_LEAVES_TAB_DIRTY: Bool;
 const CLEAR_NAMES_ATTEMPT: Bool;
+// A clear given for a `dirty` tab does not free it once a late prompt has made it `submitted`.
+const CLEAR_NAMES_STATE: Bool;
 const HOOK_NAMES_ATTEMPT: Bool;
 const NEW_ATTEMPT_AFTER_ANSWER: Bool;
 const RESTART_ABANDONS: Bool;
@@ -28,6 +34,29 @@ const READ_BEFORE_TYPING: Bool;
 const IDLE_PROVES_A_TURN: Bool;
 // What the design asks of the person: clear a tab only if nothing of ours is about to start there.
 const PERSON_LOOKS_FIRST: Bool;
+// A prompt taken before a clear shows as `working` by the time the composer has been emptied and checked.
+const A_START_SHOWS_IN_TIME: Bool;
+// A text of ours counts wherever it is in the prompt, and each one counts.
+const FIND_TEXT_ANYWHERE: Bool;
+// An opening marker alone is a quote. The text counts only with the closing marker behind it.
+const MARKER_NEEDS_ITS_TEXT: Bool;
+// The prompt of an attempt that was given up on still counts.
+const LATE_PROMPT_COUNTS: Bool;
+// Neither of these types a message again that the agent turns out to have.
+const PASTE_LOOKS_BACK: Bool;
+const LATE_PROMPT_STOPS_A_RESEND: Bool;
+const CLEAR_EMPTIES_THE_COMPOSER: Bool;
+const CLEAR_CHECKS_THE_COMPOSER: Bool;
+const ENTER_NEEDS_A_GOOD_CHECK: Bool;
+const ENTER_NEEDS_OUR_TEXT: Bool;
+// Whether the person types drafts and quotes our markers. Without that there are fewer states.
+const DRAFTS: Bool;
+// Only for `pasted_text_is_taken`: failed checks are counted, `FAILS` can come in a row, and `onod` gives up
+// after `PATIENCE`. Otherwise it may give up at any moment.
+const COUNT_CHECKS: Bool;
+const FAILS: Int;
+const PATIENCE: Int;
+const WAIT_OUT_A_TURN: Bool;
 const QUEUE: Int;
 
 type Message;
@@ -55,6 +84,19 @@ type Agent =
     | Starting(Option<Attempt>)
     | Working(Option<Attempt>)
 
+// What a prompt hook hands to `onod`: which of our texts are in the prompt, which of our markers is only
+// quoted in it, and whether something of the person's comes first.
+struct Prompt {
+    ours: Set<Attempt>,
+    quotes: Option<Attempt>,
+    after_a_draft: Bool,
+}
+
+struct Clear {
+    attempt: Attempt,
+    was_dirty: Bool,
+}
+
 type Report =
     | Rests
     | Works
@@ -73,26 +115,34 @@ struct Tab {
     open: Bool,
     onod_up: Bool,
     composer: Set<Attempt>,
+    // The person's own text is in the composer, in front of ours if there is any.
+    draft: Bool,
     agent: Agent,
     // Rex's record proves a turn: `working` since the paste, or a rest since the confirmation.
     turn_on_record: Bool,
     reports: Seq<Report>,
     view: Report,
     // Prompt hooks on their way to `onod`.
-    hooks: Set<Attempt>,
-    unmarked_hook: Bool,
+    hooks: Set<Prompt>,
     slot: Slot,
     enters: 0..=2,
+    // Checks before an Enter that failed in a row.
+    misses: 0..=PATIENCE,
     result: Map<Attempt, Result>,
     of: Map<Attempt, Option<Message>>,
     mail: Map<Message, Mail>,
     settles: Set<Attempt>,
     // Clears stay here after they arrive, so an old copy can arrive again.
-    clears: Set<Attempt>,
+    clears: Set<Clear>,
     // History, only to state properties.
     taken: Map<Attempt, 0..=2>,
     overlapped: Bool,
     answered_dialog: Bool,
+    // `onod` typed or entered a message although it knew that the agent has it, or might still take it.
+    repeated: Bool,
+    sent_a_draft: Bool,
+    // Attempts whose text was in a prompt that `onod` was handed.
+    heard: Set<Attempt>,
 }
 
 impl Tab {
@@ -101,14 +151,15 @@ impl Tab {
             open: true,
             onod_up: true,
             composer: {},
+            draft: false,
             agent: Resting,
             turn_on_record: false,
             reports: [],
             view: Rests,
             hooks: {},
-            unmarked_hook: false,
             slot: Free,
             enters: 0,
+            misses: 0,
             result: {a -> Untyped for a: Attempt},
             of: {a -> None for a: Attempt},
             mail: {m -> Waiting for m: Message},
@@ -117,6 +168,9 @@ impl Tab {
             taken: {a -> 0 for a: Attempt},
             overlapped: false,
             answered_dialog: false,
+            repeated: false,
+            sent_a_draft: false,
+            heard: {},
         }
     }
 
@@ -152,20 +206,32 @@ impl Tab {
 
     // ─── The tab and the person at it ────────────────────────────────────────
 
-    // Enter sends whatever the composer holds. A marker is reported for each attempt in it.
+    // Enter sends whatever the composer holds, in one prompt.
     fn send_composer(self) -> Tab {
         Tab {
             ..self,
             composer: {},
+            draft: false,
             agent:
                 Starting(
-                    Some(
-                        choose a in self.composer {
-                            true
-                        }
-                    )
+                    if self.composer == {} {
+                        None
+                    } else {
+                        Some(
+                            choose a in self.composer {
+                                true
+                            }
+                        )
+                    }
                 ),
-            hooks: self.hooks | self.composer,
+            hooks:
+                self.hooks | {
+                    Prompt {
+                        ours: self.composer,
+                        quotes: None,
+                        after_a_draft: self.draft && self.composer != {},
+                    },
+                },
             taken:
                 {
                     a -> if a in self.composer && self.taken[a] < 2 {
@@ -177,9 +243,36 @@ impl Tab {
         }
     }
 
+    fn between_turns(self) -> Bool {
+        match self.agent {
+            Resting => true,
+            Starting(_) => true,
+            _ => false,
+        }
+    }
+
     action person_presses_enter(self) -> Tab {
-        require self.open && self.agent == Resting && self.composer != {};
+        require self.open && self.between_turns() && (self.composer != {} || self.draft);
         self.send_composer()
+    }
+
+    // Enter during a turn hands the text to that turn. An agent that keeps it for the next turn instead does
+    // what `person_presses_enter` does later, and so does Enter while a turn is starting.
+    action person_sends_into_a_turn(self) -> Tab {
+        require self.open && self.composer != {};
+        require match self.agent {
+            Working(_) => true,
+            _ => false,
+        };
+        let sent = self.send_composer();
+        Self {
+            ..sent,
+            agent:
+                match sent.agent {
+                    Starting(by) => Working(by),
+                    _ => sent.agent,
+                },
+        }
     }
 
     // The person replaces what is in the composer, if anything, with a prompt of their own.
@@ -188,8 +281,40 @@ impl Tab {
         Self {
             ..self,
             composer: {},
+            draft: false,
             agent: Starting(None),
-            unmarked_hook: true,
+            hooks: self.hooks | {Prompt { ours: {}, quotes: None, after_a_draft: false }},
+        }
+    }
+
+    // The same, with one of our markers in it, for example to ask why that message is stuck.
+    action person_quotes(self, a: Attempt) -> Tab {
+        require DRAFTS && self.open && self.agent == Resting && self.of[a] != None;
+        Self {
+            ..self,
+            composer: {},
+            draft: false,
+            agent: Starting(None),
+            hooks: self.hooks | {Prompt { ours: {}, quotes: Some(a), after_a_draft: false }},
+        }
+    }
+
+    // The person deletes or rewrites our text and has not sent theirs yet.
+    action person_edits_our_text(self) -> Tab {
+        require DRAFTS && self.open && self.composer != {} && self.agent != Asking;
+        Self {
+            ..self,
+            composer: {},
+            draft: true,
+        }
+    }
+
+    // For example when a background task ends. It leaves the composer alone, and its hook says whose it is.
+    action agent_prompts_itself(self) -> Tab {
+        require self.open && self.agent == Resting;
+        Self {
+            ..self,
+            agent: Starting(None),
         }
     }
 
@@ -242,6 +367,7 @@ impl Tab {
         Self {
             ..self,
             turn_on_record: IDLE_PROVES_A_TURN,
+            draft: self.draft || (DRAFTS && self.composer == {}),
         }
     }
 
@@ -263,6 +389,7 @@ impl Tab {
             ..self,
             open: false,
             composer: {},
+            draft: false,
             agent: Resting,
             turn_on_record: false,
             reports: [],
@@ -308,11 +435,27 @@ impl Tab {
         if READ_BEFORE_TYPING { self.report() == Rests } else { self.view == Rests }
     }
 
+    fn took(self, m: Message) -> Bool {
+        exists a: Attempt {
+            self.of[a] == Some(m) && self.result[a] == Took
+        }
+    }
+
+    // Another attempt at the same message was taken as far as `onod` knows, or still can be entered by it.
+    fn would_repeat(self, a: Attempt) -> Bool {
+        exists b: Attempt {
+            a != b
+            && self.of[b] == self.of[a]
+            && (self.result[b] == Took || self.result[b] == Typed)
+        }
+    }
+
     action paste(self, m: Message) -> Tab {
         require self.open && self.onod_up && self.slot == Free && self.may_type();
         let ready = {
             a for a: Attempt if self.mail[m] == Out(a)
             && (self.result[a] == Untyped || (self.result[a] == Took && !KEEP_RECEIPT))
+            && !(PASTE_LOOKS_BACK && self.would_repeat(a))
         };
         require ready != {};
         let a = choose a in ready {
@@ -329,9 +472,19 @@ impl Tab {
             turn_on_record: false,
             slot: Typing(a),
             enters: 0,
+            misses: 0,
             result: self.result.update(a, Typed),
+            repeated: self.repeated || self.would_repeat(a),
             overlapped: self.overlapped || ours_running,
             answered_dialog: self.answered_dialog || self.agent == Asking,
+        }
+    }
+
+    // Whether the composer still holds what was pasted. `onod` compares the row with the cursor.
+    fn holds_our_text(self) -> Bool {
+        match self.slot {
+            Typing(a) => a in self.composer,
+            _ => false,
         }
     }
 
@@ -342,58 +495,113 @@ impl Tab {
             Typing(_) => true,
             _ => false,
         };
-        require self.may_type();
+        require self.may_type() || !ENTER_NEEDS_A_GOOD_CHECK;
+        require self.holds_our_text() || !ENTER_NEEDS_OUR_TEXT;
+        let sends = self.between_turns() && (self.composer != {} || self.draft) && !swallowed;
         let pressed = Tab {
             ..self,
             enters: self.enters + 1,
+            misses: 0,
             answered_dialog: self.answered_dialog || self.agent == Asking,
+            sent_a_draft: self.sent_a_draft || (sends && self.composer == {}),
+            repeated:
+                self.repeated
+                || (
+                    sends
+                    && exists a: Attempt {
+                        self.slot == Typing(a) && a in self.composer && self.would_repeat(a)
+                    }
+                ),
         };
-        if self.agent == Resting && self.composer != {} && !swallowed {
-            pressed.send_composer()
-        } else {
-            pressed
+        if sends { pressed.send_composer() } else { pressed }
+    }
+
+    // Rex did not answer, or its events did not catch up with the answer.
+    action check_fails(self) -> Tab {
+        require COUNT_CHECKS && self.onod_up && self.enters < 2;
+        require self.misses < FAILS && self.misses < PATIENCE;
+        require match self.slot {
+            Typing(_) => true,
+            _ => false,
+        };
+        Self {
+            ..self,
+            misses: self.misses + 1,
         }
     }
 
-    // The deadline passed, or a check before an Enter failed.
+    // The deadline passed.
     action give_up(self, a: Attempt) -> Tab {
         require self.onod_up && self.slot == Typing(a);
+        require !COUNT_CHECKS
+        || self.enters == 2
+        || self.misses == PATIENCE
+        || (!WAIT_OUT_A_TURN && self.report() != Rests);
         self.abandon(a)
     }
 
-    action hook_arrives(self, a: Attempt) -> Tab {
-        require self.onod_up && a in self.hooks;
-        let now = Tab {
-            ..self,
-            hooks: self.hooks - {a},
-        };
-        let confirmed = {
-            b for b: Attempt if self.slot == Typing(b) && (b == a || !HOOK_NAMES_ATTEMPT)
-        };
-        if confirmed == {} {
-            now
+    // The attempts `onod` finds in a prompt.
+    fn finds(self, p: Prompt) -> Set<Attempt> {
+        let texts = if FIND_TEXT_ANYWHERE {
+            p.ours
         } else {
-            let b = choose b in confirmed {
-                true
-            };
-            let read = if CONFIRMING_READS_REX { now.read_rex() } else { now };
-            Tab {
-                ..read,
-                slot: if read.view == Works || !TAB_WAITS_FOR_TURN { Free } else { Submitted(b) },
-                result: self.result.update(b, Took),
-                turn_on_record: self.report() == Works,
+            {
+                a for a: Attempt if a in p.ours
+                && !p.after_a_draft
+                && all b: Attempt {
+                    b in p.ours ==> a <= b
+                }
             }
+        };
+        if MARKER_NEEDS_ITS_TEXT {
+            texts
+        } else {
+            texts | {a for a: Attempt if p.quotes == Some(a)}
         }
     }
 
-    action unmarked_hook_arrives(self) -> Tab {
-        require self.onod_up && self.unmarked_hook;
+    fn confirm(self, a: Attempt) -> Tab {
+        let read = if CONFIRMING_READS_REX { self.read_rex() } else { self };
+        Tab {
+            ..read,
+            slot: if read.view == Works || !TAB_WAITS_FOR_TURN { Free } else { Submitted(a) },
+            result: self.result.update(a, Took),
+            turn_on_record: self.report() == Works,
+        }
+    }
+
+    action hook_arrives(self, p: Prompt) -> Tab {
+        require self.onod_up && p in self.hooks;
+        let found = self.finds(p);
+        let credited = {
+            a for a: Attempt if a in found
+            && (self.slot == Typing(a) || (LATE_PROMPT_COUNTS && self.result[a] == Abandoned))
+        };
         let now = Tab {
             ..self,
-            unmarked_hook: false,
+            hooks: self.hooks - {p},
+            heard: self.heard | p.ours,
+            result: {a -> if a in credited { Took } else { self.result[a] } for a: Attempt},
         };
         match self.slot {
-            Typing(a) => now.abandon(a),
+            Typing(b) => if b in credited || (!HOOK_NAMES_ATTEMPT && p.ours != {}) {
+                now.confirm(b)
+            } else {
+                // Not ours, so the person typed something else. Or it is the earlier attempt at this message.
+                if found == {}
+                || (
+                    LATE_PROMPT_STOPS_A_RESEND
+                    && exists a: Attempt {
+                        a in credited && self.of[a] == self.of[b]
+                    }
+                ) {
+                    now.abandon(b)
+                } else {
+                    now
+                }
+            },
+            Unconfirmed(b) => if b in credited { now.confirm(b) } else { now },
+            Dirty(b) => if b in credited { now.confirm(b) } else { now },
             _ => now,
         }
     }
@@ -408,11 +616,11 @@ impl Tab {
         }
     }
 
-    action hook_is_lost(self, a: Attempt) -> Tab {
-        require !self.onod_up && a in self.hooks;
+    action hook_is_lost(self, p: Prompt) -> Tab {
+        require !self.onod_up && p in self.hooks;
         Self {
             ..self,
-            hooks: self.hooks - {a},
+            hooks: self.hooks - {p},
         }
     }
 
@@ -459,25 +667,52 @@ impl Tab {
         }
     }
 
-    action clear_arrives(self, a: Attempt) -> Tab {
-        require self.onod_up && a in self.clears;
-        require match self.slot {
-            Submitted(b) => a == b || !CLEAR_NAMES_ATTEMPT,
-            Dirty(b) => a == b || !CLEAR_NAMES_ATTEMPT,
-            _ => false,
+    // Nothing of ours is left in the composer of a `submitted` tab. In a `dirty` one `onod` presses keys that
+    // only delete, and then looks whether the composer is empty. They may not work, and then it stays `dirty`.
+    action clear_arrives(self, c: Clear, works: Bool) -> Tab {
+        require self.onod_up && c in self.clears;
+        let named = {b for b: Attempt if b == c.attempt || !CLEAR_NAMES_ATTEMPT};
+        let submitted = {
+            b for b: Attempt if b in named
+            && self.slot == Submitted(b)
+            && !(c.was_dirty && CLEAR_NAMES_STATE)
         };
-        Self {
-            ..self,
-            slot: Free,
+        let dirty = {b for b: Attempt if b in named && self.slot == Dirty(b)};
+        if submitted != {} {
+            Self {
+                ..self,
+                slot: Free,
+            }
+        } else {
+            require dirty != {} && self.report() == Rests;
+            require match self.agent {
+                Starting(_) => !A_START_SHOWS_IN_TIME,
+                _ => true,
+            };
+            let emptied = CLEAR_EMPTIES_THE_COMPOSER && works;
+            let composer = if emptied { {} } else { self.composer };
+            let draft = self.draft && !emptied;
+            Self {
+                ..self,
+                composer: composer,
+                draft: draft,
+                slot:
+                    if (composer == {} && !draft) || !CLEAR_CHECKS_THE_COMPOSER {
+                        Free
+                    } else {
+                        self.slot
+                    },
+            }
         }
     }
 
     // ─── The person in `ono-web` ─────────────────────────────────────────────
 
-    // The person says that the composer is empty and nothing of ours is about to start. `onod` takes
-    // their word for it, because a starting agent looks the same to it as a resting one.
+    // The person gives up whatever is in the composer, and says that nothing of ours is about to start.
+    // `onod` takes their word for the second, because a starting agent looks the same to it as a resting one.
     action person_clears(self, a: Attempt) -> Tab {
-        require self.open && !(a in self.clears);
+        let clear = Clear { attempt: a, was_dirty: self.slot == Dirty(a) };
+        require self.open && !(clear in self.clears);
         require self.slot == Submitted(a) || self.slot == Dirty(a);
         require match self.agent {
             Starting(_) => !PERSON_LOOKS_FIRST,
@@ -485,8 +720,7 @@ impl Tab {
         };
         Self {
             ..self,
-            composer: {},
-            clears: self.clears | {a},
+            clears: self.clears | {clear},
         }
     }
 
@@ -513,13 +747,42 @@ impl Tab {
     }
 
     // The answer to a delivery or a retry of it. Not taking this step is a lost reply.
-    action learn_result(self, m: Message, a: Attempt) -> Tab {
-        require self.onod_up && self.mail[m] == Out(a);
-        require self.result[a] == Took || self.result[a] == Abandoned;
+    action learn_abandoned(self, m: Message, a: Attempt) -> Tab {
+        require self.onod_up
+        && self.mail[m] == Out(a)
+        && self.result[a] == Abandoned
+        && !self.took(m);
         Self {
             ..self,
-            mail:
-                self.mail.update(m, if self.result[a] == Took { Delivered } else { Unresolved(a) }),
+            mail: self.mail.update(m, Unresolved(a)),
+        }
+    }
+
+    // The same, or `onod` reports a prompt that came late. It does so until `ono-worker` confirms, so this
+    // also reaches a message that a person has already decided to send again.
+    action learn_taken(self, m: Message) -> Tab {
+        require self.onod_up && self.took(m);
+        require match self.mail[m] {
+            Waiting => true,
+            Out(_) => true,
+            Unresolved(_) => true,
+            _ => false,
+        };
+        Self {
+            ..self,
+            mail: self.mail.update(m, Delivered),
+        }
+    }
+
+    // An attempt that was given up on and has no message to decide about. `ono-worker` settles it by itself.
+    action settle_leftover(self, a: Attempt) -> Tab {
+        require self.onod_up && self.slot == Unconfirmed(a) && !(a in self.settles);
+        require all m: Message {
+            self.of[a] == Some(m) ==> self.mail[m] != Out(a) && self.mail[m] != Unresolved(a)
+        };
+        Self {
+            ..self,
+            settles: self.settles | {a},
         }
     }
 
@@ -541,11 +804,14 @@ impl Tab {
         }
     }
 
-    // Everything but `resend`.
-    action next_without_resend(self) -> Tab {
+    // `onod` keeps running, and no message gets a second attempt.
+    action next_without_restarts(self) -> Tab {
         any {
             self.person_presses_enter(),
+            self.person_sends_into_a_turn(),
             self.person_prompts(),
+            self.person_edits_our_text(),
+            self.agent_prompts_itself(),
             self.dialog_opens(),
             self.person_answers(),
             self.turn_starts(None),
@@ -556,27 +822,82 @@ impl Tab {
             self.hear_report(),
             self.press_enter(true),
             self.press_enter(false),
-            self.unmarked_hook_arrives(),
-            self.stop_onod(),
             self.boot_onod(),
+            any p in self.hooks { self.hook_arrives(p), self.hook_is_lost(p) },
+            any c in self.clears { self.clear_arrives(c, true), self.clear_arrives(c, false) },
             any a: Attempt {
+                self.person_quotes(a),
                 self.turn_starts(Some(a)),
                 self.give_up(a),
-                self.hook_arrives(a),
-                self.hook_is_lost(a),
                 self.settle_arrives(a),
-                self.clear_arrives(a),
+                self.settle_leftover(a),
                 self.person_clears(a),
             },
             any m: Message {
                 self.paste(m),
                 self.role_returns(m),
+                self.learn_taken(m),
                 any a: Attempt {
                     self.choose_attempt(m, a),
-                    self.learn_result(m, a),
+                    self.learn_abandoned(m, a),
                     self.settle(m, a, Gone),
-                    self.settle(m, a, Elsewhere),
                 },
+            },
+        }
+    }
+
+    action next_once(self) -> Tab {
+        any { self.next_without_restarts(), self.stop_onod() }
+    }
+
+    // Everything but `resend`.
+    action next_without_resend(self) -> Tab {
+        any {
+            self.next_once(),
+            any m: Message {
+                any a: Attempt {
+                    self.settle(m, a, Elsewhere)
+                }
+            },
+        }
+    }
+
+    // Nobody else acts, `onod` keeps running and the agent swallows one Enter at most. The agent may start turns
+    // of its own and ask questions, and checks may fail.
+    action next_undisturbed(self) -> Tab {
+        any {
+            self.agent_prompts_itself(),
+            self.dialog_opens(),
+            self.person_answers(),
+            self.turn_starts(None),
+            self.turn_ends(false),
+            self.hear_report(),
+            self.check_fails(),
+            self.press_enter(false),
+            {
+                require self.enters == 0;
+                self.press_enter(true)
+            },
+            any p in self.hooks {
+                self.hook_arrives(p)
+            },
+            any a: Attempt { self.turn_starts(Some(a)), self.give_up(a) },
+            any m: Message {
+                self.paste(m),
+                self.learn_taken(m),
+                any a: Attempt { self.choose_attempt(m, a), self.learn_abandoned(m, a) },
+            },
+        }
+    }
+
+    // Everything but `release`.
+    action next_without_release(self) -> Tab {
+        any {
+            self.next_once(),
+            any m: Message {
+                any a: Attempt {
+                    self.settle(m, a, Waiting)
+                }
             },
         }
     }
@@ -621,22 +942,79 @@ impl Tab {
         }
     }
 
-    // An attempt is taken once at most. A message is taken again only if every earlier attempt at
-    // it was given up on, which is what makes a person or a handover decide.
+    // An attempt is taken once at most. `onod` types or enters a message again only if it gave up on every earlier
+    // attempt and has not heard since that one was taken. A new attempt then exists because a person or a
+    // handover decided so. If the late prompt comes after the second Enter, the message is there twice, and
+    // both are reported.
     fn no_silent_repeat(self) -> Bool {
-        all a: Attempt {
+        !self.repeated
+        && all a: Attempt {
             self.taken[a] <= 1
-            && all b: Attempt {
-                a < b
-                && self.taken[a] > 0
-                && self.taken[b] > 0
-                && self.of[a] == self.of[b]
-                ==> self.result[a] == Abandoned
+        }
+    }
+
+    // What the agent took and `onod` was told about is never left as `unconfirmed`.
+    fn heard_means_taken(self) -> Bool {
+        all a: Attempt {
+            a in self.heard ==> self.result[a] == Took
+        }
+    }
+
+    // `onod`'s Enter never sends a text that is only the person's.
+    fn a_draft_is_the_persons_to_send(self) -> Bool {
+        !self.sent_a_draft
+    }
+
+    // ─── In time ─────────────────────────────────────────────────────────────
+
+    fn pasted_text_is_taken() -> Temporal {
+        leads_to(fn(t: Tab) { t.slot == Typing(1) }, fn(t: Tab) { t.taken[1] > 0 })
+    }
+
+    fn a_clear_frees_the_tab() -> Temporal {
+        leads_to(
+            fn(t: Tab) {
+                t.slot == Dirty(1) && Clear { attempt: 1, was_dirty: true } in t.clears
+            },
+            fn(t: Tab) {
+                t.slot != Dirty(1)
+            }
+        )
+    }
+
+    // ─── Witnesses ───────────────────────────────────────────────────────────
+
+    // The late prompt settles a message that waits for a person.
+    fn no_unresolved_message_is_settled_by_its_prompt(self, after: Tab) -> Bool {
+        all m: Message {
+            all a: Attempt {
+                !(self.mail[m] == Unresolved(a) && after.mail[m] == Delivered)
             }
         }
     }
 
-    // Witness: a message given up on, then released, comes back and is delivered.
+    // The person chose `resend`, and the message is not typed again because the late prompt came first.
+    fn no_resend_is_withdrawn(self, after: Tab) -> Bool {
+        all m: Message {
+            all a: Attempt {
+                !(self.mail[m] == Out(a) && self.result[a] == Untyped && after.mail[m] == Delivered)
+            }
+        }
+    }
+
+    // What is left: the late prompt comes after the new attempt was entered.
+    fn no_message_is_taken_twice(self) -> Bool {
+        all a: Attempt {
+            all b: Attempt {
+                a < b
+                && self.of[a] == self.of[b]
+                && self.of[a] != None
+                ==> self.taken[a] == 0 || self.taken[b] == 0
+            }
+        }
+    }
+
+    // A message given up on, then released, comes back and is delivered.
     fn no_second_attempt_is_delivered(self) -> Bool {
         !exists m: Message {
             self.mail[m] == Delivered
@@ -647,6 +1025,8 @@ impl Tab {
     }
 }
 
+// Up to three attempts, so that a message can be sent again around another one. The model is as large as CI can
+// check, so a release and events that lag further behind are in the two models with two attempts.
 model delivery {
     type Message = {m1, m2};
     const LAST = 3;
@@ -654,6 +1034,7 @@ model delivery {
     const CONFIRMING_READS_REX = true;
     const SETTLE_LEAVES_TAB_DIRTY = true;
     const CLEAR_NAMES_ATTEMPT = true;
+    const CLEAR_NAMES_STATE = true;
     const HOOK_NAMES_ATTEMPT = true;
     const NEW_ATTEMPT_AFTER_ANSWER = true;
     const RESTART_ABANDONS = true;
@@ -661,17 +1042,110 @@ model delivery {
     const READ_BEFORE_TYPING = true;
     const IDLE_PROVES_A_TURN = false;
     const PERSON_LOOKS_FIRST = true;
-    const QUEUE = 2;
+    const A_START_SHOWS_IN_TIME = true;
+    const FIND_TEXT_ANYWHERE = true;
+    const MARKER_NEEDS_ITS_TEXT = true;
+    const LATE_PROMPT_COUNTS = true;
+    const PASTE_LOOKS_BACK = true;
+    const LATE_PROMPT_STOPS_A_RESEND = true;
+    const CLEAR_EMPTIES_THE_COMPOSER = true;
+    const CLEAR_CHECKS_THE_COMPOSER = true;
+    const ENTER_NEEDS_A_GOOD_CHECK = true;
+    const ENTER_NEEDS_OUR_TEXT = true;
+    const DRAFTS = false;
+    const COUNT_CHECKS = false;
+    const FAILS = 0;
+    const PATIENCE = 0;
+    const WAIT_OUT_A_TURN = true;
+    const QUEUE = 1;
+    symmetry = [Message];
     init = Tab::init;
-    next = Tab::next;
+    next = Tab::next_without_release;
     invariants = [
         Tab::one_text_in_the_composer,
         Tab::prompts_do_not_overlap,
         Tab::typing_never_answers_a_dialog,
         Tab::delivered_means_taken,
         Tab::no_silent_repeat,
+        Tab::heard_means_taken,
+        Tab::a_draft_is_the_persons_to_send,
     ];
     deadlock = false;
+}
+
+// `onod` lags further behind the agent, and the role can leave and return.
+model delivery_behind_events {
+    ..delivery;
+    next = Tab::next;
+    const LAST = 2;
+    const QUEUE = 2;
+}
+
+// A third message instead of second attempts.
+model delivery_of_three {
+    ..delivery;
+    type Message = {m1, m2, m3};
+    next = Tab::next_once;
+}
+
+// One message, and a person who also types drafts, rewrites our text and quotes our markers.
+model delivery_among_drafts {
+    ..delivery;
+    type Message = {m1};
+    next = Tab::next;
+    const LAST = 2;
+    const DRAFTS = true;
+    const QUEUE = 2;
+}
+
+// Two texts can still end up in one composer if emptying it goes wrong unnoticed. Then both count.
+model stacked_texts_all_count {
+    ..delivery_behind_events;
+    const CLEAR_EMPTIES_THE_COMPOSER = false;
+    const CLEAR_CHECKS_THE_COMPOSER = false;
+    invariants = [
+        Tab::heard_means_taken,
+        Tab::delivered_means_taken,
+        Tab::no_silent_repeat,
+    ];
+}
+
+// Two checks in a row may fail before each Enter, and the agent may start turns of its own.
+model pasted_text_is_taken {
+    ..delivery;
+    type Message = {m1};
+    symmetry = [];
+    const LAST = 1;
+    const COUNT_CHECKS = true;
+    const FAILS = 2;
+    const PATIENCE = 3;
+    next = Tab::next_undisturbed;
+    properties = [Tab::pasted_text_is_taken];
+    fairness = [
+        strongly_fair(fn(t: Tab) { t.press_enter(false) }),
+        weakly_fair(fn(t: Tab) { t.hear_report() }),
+        weakly_fair(fn(t: Tab) { t.person_answers() }),
+        weakly_fair(fn(t: Tab) { t.turn_starts(None) }),
+        weakly_fair(fn(t: Tab) { t.turn_starts(Some(1)) }),
+        weakly_fair(fn(t: Tab) { t.turn_ends(false) }),
+    ];
+}
+
+// If the keys work in the end, turns end, questions are answered and `onod` keeps running.
+model a_clear_frees_the_tab {
+    ..delivery_among_drafts;
+    next = Tab::next_without_restarts;
+    symmetry = [];
+    const LAST = 1;
+    properties = [Tab::a_clear_frees_the_tab];
+    fairness = [
+        strongly_fair(fn(t: Tab) { t.clear_arrives(Clear { attempt: 1, was_dirty: true }, true) }),
+        weakly_fair(fn(t: Tab) { t.hear_report() }),
+        weakly_fair(fn(t: Tab) { t.person_answers() }),
+        weakly_fair(fn(t: Tab) { t.turn_starts(None) }),
+        weakly_fair(fn(t: Tab) { t.turn_starts(Some(1)) }),
+        weakly_fair(fn(t: Tab) { t.turn_ends(false) }),
+    ];
 }
 
 model tab_is_free_once_taken {
@@ -704,8 +1178,9 @@ model settling_frees_the_tab {
     expect = invariant(Tab::one_text_in_the_composer);
 }
 
+// A late prompt settles its own message, so it takes a third one to be typed into the wrong moment.
 model any_clear_frees_the_tab {
-    ..delivery;
+    ..delivery_of_three;
     const CLEAR_NAMES_ATTEMPT = false;
     expect = invariant(Tab::prompts_do_not_overlap);
 }
@@ -719,18 +1194,21 @@ model any_hook_confirms {
 model attempt_id_is_reused {
     ..delivery;
     const NEW_ATTEMPT_AFTER_ANSWER = false;
+    invariants = [Tab::no_silent_repeat];
     expect = invariant(Tab::no_silent_repeat);
 }
 
 model restart_types_again {
     ..delivery;
     const RESTART_ABANDONS = false;
+    invariants = [Tab::prompts_do_not_overlap];
     expect = invariant(Tab::prompts_do_not_overlap);
 }
 
 model taken_prompt_is_forgotten {
     ..delivery;
     const KEEP_RECEIPT = false;
+    invariants = [Tab::no_silent_repeat];
     expect = invariant(Tab::no_silent_repeat);
 }
 
@@ -744,6 +1222,129 @@ model old_done_passes_for_the_turn {
     ..delivery;
     next = Tab::next_if_old_done_is_repeated;
     expect = invariant(Tab::prompts_do_not_overlap);
+}
+
+// RC1 to RC4 of the research note, one rule at a time.
+model one_failed_check_gives_up {
+    ..pasted_text_is_taken;
+    const PATIENCE = 1;
+    expect = property(Tab::pasted_text_is_taken);
+}
+
+model own_turn_gives_up {
+    ..pasted_text_is_taken;
+    const WAIT_OUT_A_TURN = false;
+    expect = property(Tab::pasted_text_is_taken);
+}
+
+model clear_only_looks {
+    ..a_clear_frees_the_tab;
+    const CLEAR_EMPTIES_THE_COMPOSER = false;
+    expect = property(Tab::a_clear_frees_the_tab);
+}
+
+model only_the_first_text_counts {
+    ..stacked_texts_all_count;
+    const FIND_TEXT_ANYWHERE = false;
+    invariants = [Tab::heard_means_taken];
+    expect = invariant(Tab::heard_means_taken);
+}
+
+model late_prompt_changes_nothing {
+    ..delivery_among_drafts;
+    const LATE_PROMPT_COUNTS = false;
+    invariants = [Tab::heard_means_taken];
+    expect = invariant(Tab::heard_means_taken);
+}
+
+model resend_ignores_a_late_prompt {
+    ..delivery_among_drafts;
+    const PASTE_LOOKS_BACK = false;
+    invariants = [Tab::no_silent_repeat];
+    expect = invariant(Tab::no_silent_repeat);
+}
+
+model late_prompt_lets_the_resend_go_on {
+    ..delivery_among_drafts;
+    const LATE_PROMPT_STOPS_A_RESEND = false;
+    invariants = [Tab::no_silent_repeat];
+    expect = invariant(Tab::no_silent_repeat);
+}
+
+model text_must_come_first {
+    ..delivery_among_drafts;
+    const FIND_TEXT_ANYWHERE = false;
+    invariants = [Tab::heard_means_taken];
+    expect = invariant(Tab::heard_means_taken);
+}
+
+model quoted_marker_confirms {
+    ..delivery_among_drafts;
+    const MARKER_NEEDS_ITS_TEXT = false;
+    invariants = [Tab::delivered_means_taken];
+    expect = invariant(Tab::delivered_means_taken);
+}
+
+model clear_trusts_the_person {
+    ..delivery_among_drafts;
+    const CLEAR_EMPTIES_THE_COMPOSER = false;
+    const CLEAR_CHECKS_THE_COMPOSER = false;
+    invariants = [Tab::one_text_in_the_composer];
+    expect = invariant(Tab::one_text_in_the_composer);
+}
+
+model old_clear_frees_a_late_turn {
+    ..delivery;
+    const CLEAR_NAMES_STATE = false;
+    expect = invariant(Tab::prompts_do_not_overlap);
+}
+
+model emptying_is_not_checked {
+    ..delivery_among_drafts;
+    const CLEAR_CHECKS_THE_COMPOSER = false;
+    invariants = [Tab::one_text_in_the_composer];
+    expect = invariant(Tab::one_text_in_the_composer);
+}
+
+model enter_without_a_good_check {
+    ..delivery_among_drafts;
+    const ENTER_NEEDS_A_GOOD_CHECK = false;
+    invariants = [Tab::typing_never_answers_a_dialog];
+    expect = invariant(Tab::typing_never_answers_a_dialog);
+}
+
+model enter_sends_whatever_is_there {
+    ..delivery_among_drafts;
+    const ENTER_NEEDS_OUR_TEXT = false;
+    invariants = [Tab::a_draft_is_the_persons_to_send];
+    expect = invariant(Tab::a_draft_is_the_persons_to_send);
+}
+
+model start_outlasts_the_check {
+    ..delivery_among_drafts;
+    const A_START_SHOWS_IN_TIME = false;
+    invariants = [Tab::prompts_do_not_overlap];
+    expect = invariant(Tab::prompts_do_not_overlap);
+}
+
+model a_late_prompt_settles_its_message {
+    ..delivery_among_drafts;
+    invariants = [];
+    step_properties = [Tab::no_unresolved_message_is_settled_by_its_prompt];
+    expect = step_property(Tab::no_unresolved_message_is_settled_by_its_prompt);
+}
+
+model a_late_prompt_withdraws_the_resend {
+    ..delivery_among_drafts;
+    invariants = [];
+    step_properties = [Tab::no_resend_is_withdrawn];
+    expect = step_property(Tab::no_resend_is_withdrawn);
+}
+
+model a_very_late_prompt_makes_two {
+    ..delivery_among_drafts;
+    invariants = [Tab::no_message_is_taken_twice];
+    expect = invariant(Tab::no_message_is_taken_twice);
 }
 
 // Without `resend`, the only way to a second attempt is a release and the role coming back.
@@ -765,47 +1366,83 @@ struct BusyRetry {
     old_typed: Bool,
     new_typed: Bool,
 }
+
 impl BusyRetry {
     action init() -> BusyRetry {
-        BusyRetry { old_copies: 0, busy_reply: false, closed: false,
-                    free: false, old_typed: false, new_typed: false }
+        BusyRetry {
+            old_copies: 0,
+            busy_reply: false,
+            closed: false,
+            free: false,
+            old_typed: false,
+            new_typed: false,
+        }
     }
+
     action next(self) -> BusyRetry {
         any {
             {
                 require !self.closed && self.old_copies < 2;
-                Self { ..self, old_copies: self.old_copies + 1 }
+                Self {
+                    ..self,
+                    old_copies: self.old_copies + 1,
+                }
             },
             {
                 require self.old_copies > 0 && !self.free;
-                Self { ..self, old_copies: self.old_copies - 1, busy_reply: true }
+                Self {
+                    ..self,
+                    old_copies: self.old_copies - 1,
+                    busy_reply: true,
+                }
             },
             {
                 require self.busy_reply;
-                Self { ..self, busy_reply: false }
+                Self {
+                    ..self,
+                    busy_reply: false,
+                }
             },
             {
                 require self.busy_reply;
-                Self { ..self, busy_reply: false, closed: true }
+                Self {
+                    ..self,
+                    busy_reply: false,
+                    closed: true,
+                }
             },
             {
                 require !self.free;
-                Self { ..self, free: true }
+                Self {
+                    ..self,
+                    free: true,
+                }
             },
             {
                 require self.free && self.old_copies > 0 && !self.old_typed;
-                Self { ..self, old_copies: self.old_copies - 1, old_typed: true, free: false }
+                Self {
+                    ..self,
+                    old_copies: self.old_copies - 1,
+                    old_typed: true,
+                    free: false,
+                }
             },
             {
                 require self.free && self.closed && !self.new_typed;
-                Self { ..self, new_typed: true, free: false }
+                Self {
+                    ..self,
+                    new_typed: true,
+                    free: false,
+                }
             },
         }
     }
+
     fn no_double_type(self) -> Bool {
         !(self.old_typed && self.new_typed)
     }
 }
+
 model busy_closes_without_a_receipt {
     ..delivery;
     init = BusyRetry::init;
