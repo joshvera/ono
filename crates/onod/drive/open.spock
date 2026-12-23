@@ -1,0 +1,358 @@
+// RFD 0001, "An open without an answer", driven against `onod::opens`. The design and its proofs are in specs/open.spock.
+// Here Rex, the person and the clocks are simulated by examples/open.rs, and what `onod` writes down and decides is real.
+//
+// `tab`: 0 not there yet, 1 shown, 2 just hidden for Undo, 3 hidden for a minute, 4 gone.
+// Blocks (`key`, `answer`): 0 none, 1 the tab, 2 and 3 the first and the second placeholder.
+// `report`: 0 none yet, 1 failed, 2 the tab is followed, 3 something else is.
+struct Open {
+    sent: Bool, over: Bool, line: Bool, tab: 0..=4, up: Bool, moved: Bool, key: 0..=3, opened: 0..=2,
+    first: Bool, second: Bool, first_signed: Bool, second_signed: Bool,
+    age: 0..=4, same_rex: Bool,
+    answer: 0..=3, trusted: Bool, waiting: Bool, waited: 0..=2, news: Bool, report: 0..=3,
+}
+impl Open {
+    fn first_state() -> Open {
+        Open {
+            sent: false, over: false, line: true, tab: 0, up: false, moved: false, key: 0, opened: 0,
+            first: false, second: false, first_signed: false, second_signed: false, age: 0, same_rex: true,
+            answer: 0, trusted: false, waiting: false, waited: 0, news: false, report: 0,
+        }
+    }
+    action init() -> Open { Open::first_state() }
+    fn goes_on(self) -> Bool { self.sent && self.report == 0 }
+    fn settles(self) -> Bool { self.goes_on() && !self.line }
+    fn may_trust(self) -> Bool { self.age < 4 && self.same_rex }
+    // An outcome is stored, and nothing else is kept.
+    fn done(self, report: 0..=3) -> Open {
+        Self { ..self, line: false, answer: 0, trusted: false, waiting: false, waited: 0, news: false, report }
+    }
+    // An event about the tab. It matters only while the tab counts as missing.
+    fn event(self) -> Open { Self { ..self, news: self.waiting && self.answer == 1 || self.news } }
+    fn listed(self) -> Bool {
+        self.answer == 1 && self.tab == 1 || self.answer == 2 && self.first || self.answer == 3 && self.second
+    }
+    fn signed(self) -> Bool { self.answer == 2 && self.first_signed || self.answer == 3 && self.second_signed }
+    fn placeholder(self) -> Open {
+        if self.opened == 0 { Self { ..self, opened: 1, first: true } } else { Self { ..self, opened: 2, second: true } }
+    }
+    fn spent(self) -> Open {
+        if self.key == 0 { let next = self.placeholder(); Self { ..next, key: next.opened + 1 } } else { self }
+    }
+    fn found(self) -> Bool { self.listed() && self.answer == 1 && self.up }
+    fn looked(self, behind: Bool) -> Open {
+        if self.found() { self.done(2) }
+        else if !self.trusted { self }
+        else if self.signed() { self.done(1) }
+        else if self.listed() { Self { ..self, waiting: false, waited: 0, news: false } }
+        else if behind { self }
+        else if self.waiting && !self.news { if self.waited == 2 { self.done(1) } else { self } }
+        else { Self { ..self, waiting: true, waited: 0, news: false } }
+    }
+
+    action send(self) -> Open { require !self.sent; Self { ..self, sent: true } }
+    action another_open(self) -> Open { require self.report != 0; Open::first_state() }
+    action rex_carries_it_out(self) -> Open {
+        require self.goes_on() && !self.over && self.age < 4;
+        let next = Self { ..self, over: true, tab: if self.key == 0 { 1 } else { self.tab }, key: if self.key == 0 { 1 } else { self.key } };
+        if self.line { next.done(2) } else { next }
+    }
+    action rex_refuses(self) -> Open {
+        require self.goes_on() && !self.over && self.key == 0;
+        let next = Self { ..self, over: true };
+        if self.line { next.done(1) } else { next }
+    }
+    action connection_breaks(self) -> Open { require self.goes_on() && self.line; Self { ..self, line: false } }
+    action agent_starts(self) -> Open { require self.goes_on() && self.tab == 1 && !self.up; Self { ..self, up: true } }
+
+    action ask_for_the_key(self) -> Open {
+        require self.settles() && self.answer == 0 && (self.key != 0 || self.opened < 2);
+        let next = self.spent();
+        Self { ..next, answer: next.key, trusted: self.may_trust() }
+    }
+    action its_answer_is_lost(self) -> Open {
+        require self.settles() && self.answer == 0 && (self.key != 0 || self.opened < 2);
+        self.spent()
+    }
+    action placeholder_fails_late(self) -> Open {
+        require self.settles() && self.answer == 0 && self.key == 0 && self.opened == 0;
+        self.placeholder()
+    }
+    action first_signs(self) -> Open { require self.settles() && self.first && !self.first_signed; Self { ..self, first_signed: true } }
+    action second_signs(self) -> Open { require self.settles() && self.second && !self.second_signed; Self { ..self, second_signed: true } }
+    action first_ends(self) -> Open { require self.settles() && self.first; Self { ..self, first: false } }
+    action second_ends(self) -> Open { require self.settles() && self.second; Self { ..self, second: false } }
+    action look(self) -> Open { require self.settles() && self.answer != 0; self.looked(false) }
+    action look_behind_the_stream(self) -> Open { require self.settles() && self.answer != 0; self.looked(true) }
+    action person_settles(self) -> Open {
+        require self.settles() && !self.may_trust() && (self.tab == 0 || self.tab == 4);
+        self.done(1)
+    }
+
+    action person_moves(self) -> Open { require self.goes_on() && self.tab == 1 && !self.moved; Self { ..self.event(), moved: true } }
+    action person_closes(self) -> Open { require self.goes_on() && self.tab == 1; Self { ..self.event(), tab: 2 } }
+    action person_undoes(self) -> Open { require self.goes_on() && (self.tab == 2 || self.tab == 3); Self { ..self.event(), tab: 1 } }
+    action undo_runs_out(self) -> Open { require self.goes_on() && self.tab == 3; Self { ..self.event(), tab: 4 } }
+    action tab_ends(self) -> Open { require self.goes_on() && self.tab == 1; Self { ..self.event(), tab: 4 } }
+
+    // Rex hides a tab for about a minute.
+    action a_minute_passes(self) -> Open {
+        require self.goes_on() && self.tab != 3;
+        Self {
+            ..self, tab: if self.tab == 2 { 3 } else { self.tab }, age: if self.age < 4 { self.age + 1 } else { 4 },
+            waited: if self.waiting && self.waited < 2 { self.waited + 1 } else { self.waited },
+        }
+    }
+    action machine_sleeps(self) -> Open { require self.goes_on() && self.age < 4; Self { ..self, age: 4 } }
+    action stream_breaks(self) -> Open { require self.settles(); Self { ..self, waiting: false, waited: 0, news: false } }
+    action onod_restarts(self) -> Open {
+        require self.sent;
+        Self { ..self, line: false, answer: 0, trusted: false, waiting: false, waited: 0, news: false }
+    }
+    fn other_rex(self) -> Open {
+        Self { ..self, over: true, line: false, same_rex: false, key: 0, waiting: false, waited: 0, news: false }
+    }
+    action rex_restores_the_tabs(self) -> Open {
+        require self.goes_on() && self.same_rex && self.tab != 2 && self.tab != 3;
+        self.other_rex()
+    }
+    action rex_restarts_empty(self) -> Open {
+        require self.goes_on() && self.same_rex && self.tab != 2 && self.tab != 3;
+        Self { ..self.other_rex(), tab: if self.tab == 0 { 0 } else { 4 }, first: false, second: false }
+    }
+    action rex_forgets_the_key(self) -> Open { require self.goes_on() && self.key != 0 && self.age == 4; Self { ..self, key: 0 } }
+
+    action next(self) -> Open {
+        any {
+            self.send(), self.another_open(), self.rex_carries_it_out(), self.rex_refuses(), self.connection_breaks(),
+            self.agent_starts(), self.ask_for_the_key(), self.its_answer_is_lost(), self.placeholder_fails_late(),
+            self.first_signs(), self.second_signs(), self.first_ends(), self.second_ends(), self.look(),
+            self.look_behind_the_stream(), self.person_settles(), self.person_moves(), self.person_closes(),
+            self.person_undoes(), self.undo_runs_out(), self.tab_ends(), self.a_minute_passes(), self.machine_sleeps(),
+            self.stream_breaks(), self.onod_restarts(), self.rex_restores_the_tabs(), self.rex_restarts_empty(),
+            self.rex_forgets_the_key(),
+        }
+    }
+
+    // One wait, during which the tab may come back and go again.
+    action comes_and_goes(self) -> Open {
+        any {
+            self.send(), self.another_open(), self.connection_breaks(), self.rex_carries_it_out(), self.ask_for_the_key(),
+            self.look(), self.person_closes(), self.person_undoes(), self.undo_runs_out(), self.a_minute_passes(),
+        }
+    }
+
+    fn failed_means_no_tab(self) -> Bool { self.report == 1 ==> self.tab == 0 || self.tab == 4 }
+    fn only_the_tab_is_followed(self) -> Bool { self.report != 3 }
+}
+model open {
+    init = Open::init; next = Open::next;
+    invariants = [Open::failed_means_no_tab, Open::only_the_tab_is_followed];
+}
+model coming_back { ..open; next = Open::comes_and_goes; }
+test open_drive {
+    model = open;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "open"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 60;
+    expect = ok;
+}
+
+test coming_back_drive {
+    model = coming_back;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "open"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 60;
+    expect = ok;
+}
+
+test a_lost_answer_counts_as_failed {
+    model = open;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["open", "a_lost_answer_counts_as_failed"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 60;
+    expect = diverges;
+}
+
+test open_is_not_written_down {
+    model = open;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["open", "open_is_not_written_down"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 60;
+    expect = diverges;
+}
+
+test placeholder_opens_another_way {
+    model = open;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["open", "placeholder_opens_another_way"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 60;
+    expect = diverges;
+}
+
+test missing_counts_as_gone {
+    model = open;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["open", "missing_counts_as_gone"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 60;
+    expect = diverges;
+}
+
+test moved_counts_as_gone {
+    model = open;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["open", "moved_counts_as_gone"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 60;
+    expect = diverges;
+}
+
+test placeholder_is_followed {
+    model = open;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["open", "placeholder_is_followed"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 60;
+    expect = diverges;
+}
+
+test starting_program_is_followed {
+    model = open;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["open", "starting_program_is_followed"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 60;
+    expect = diverges;
+}
+
+test any_file_is_trusted {
+    model = open;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["open", "any_file_is_trusted"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 60;
+    expect = diverges;
+}
+
+test old_key_is_trusted {
+    model = open;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["open", "old_key_is_trusted"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 60;
+    expect = diverges;
+}
+
+test key_is_trusted_after_rex_restarts {
+    model = open;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["open", "key_is_trusted_after_rex_restarts"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 60;
+    expect = diverges;
+}
+
+test gone_behind_the_stream {
+    model = open;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["open", "gone_behind_the_stream"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 60;
+    expect = diverges;
+}
+
+test return_does_not_restart_the_wait {
+    model = coming_back;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["open", "return_does_not_restart_the_wait"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 60;
+    expect = diverges;
+}
+
+test gap_does_not_restart_the_wait {
+    model = open;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["open", "gap_does_not_restart_the_wait"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 60;
+    expect = diverges;
+}
+
+test person_settles_too_early {
+    model = open;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["open", "person_settles_too_early"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 60;
+    expect = diverges;
+}

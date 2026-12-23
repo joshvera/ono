@@ -9,6 +9,7 @@ const files = {
   mod: "crates/onod/src/delivery/mod.rs",
   status: "crates/onod/src/delivery/status.rs",
   log: "crates/onod/src/log/mod.rs",
+  opens: "crates/onod/src/opens.rs",
   // The status table that onod asks about turns and the gate.
   table: "crates/ono-harnesses/src/status.rs",
 };
@@ -64,10 +65,27 @@ const rules = {
   wait_goes_on_after_a_return: ["status", "s.absence = None;", "();"],
   wait_ends_behind_the_stream: ["status", "tab.processed_seq() >= seq", "true"],
   missing_after_a_gap_is_not_stranded: ["table", "!matches!(state.turn, Turn::Closed) || !was_read(state.tab)", "!matches!(state.turn, Turn::Closed)"],
+  a_lost_answer_counts_as_failed: ["opens", "OpenError::Refused(error) =>", "OpenError::Refused(error) | OpenError::Unanswered(error) =>"],
+  open_is_not_written_down: ["opens", "self.requests.start(request, session, plan)", "Ok(drop((request, session, plan)))"],
+  placeholder_opens_another_way: ["opens", "rex.reopen(&self.key, self.opened_as,", "rex.reopen(&self.key, if self.opened_as == OpenedAs::Tab { OpenedAs::Split } else { OpenedAs::Tab },"],
+  missing_counts_as_gone: ["opens", ">= ABSENCE_MS", ">= 0"],
+  moved_counts_as_gone: ["opens", "if now.handled < seq {", "if now.news.is_some() { return Verdict::NoTab; } if now.handled < seq {"],
+  placeholder_is_followed: ["opens", "program.is_some_and(|name| ![", "program.is_some_and(|name| true || !["],
+  starting_program_is_followed: ["opens", '!["rex", "ono",', '!["ono",'],
+  any_file_is_trusted: ["opens", "placeholder::has_signed(&file, &answer.block)", "fs::read(&file).is_ok_and(|ids| !ids.is_empty())"],
+  old_key_is_trusted: ["opens", "age.is_some_and(|age| age < TRUST_MS)", "age.is_some()"],
+  key_is_trusted_after_rex_restarts: ["opens", "&& self.instance == instance", "&& (true || self.instance == instance)"],
+  gone_behind_the_stream: ["opens", "if now.handled < seq {", "if false {"],
+  return_does_not_restart_the_wait: ["opens", "Some(absence) if absence.news == now.news =>", "Some(absence) =>"],
+  gap_does_not_restart_the_wait: ["opens", "for waiting in self.waiting.values_mut() {\n            waiting.absence = None;", "for waiting in self.waiting.values_mut() {"],
+  person_settles_too_early: ["opens", "plan.can_be_trusted(now_ms, instance)\n            .then_some(", "false.then_some("],
 };
 
 process.chdir(resolve(import.meta.dirname, "../../.."));
 const [model, fault] = process.argv.slice(2);
+// A second rule with the same name would replace the first unseen.
+const named = readFileSync(import.meta.filename, "utf8").split("\n  " + fault + ": [").length - 1;
+if (named !== 1) throw new Error(named + " rules are called " + fault);
 const [moduleName, before, after] = rules[fault];
 // Cargo fingerprints workspace members by relative path. Give each
 // mutation its own package and executable even when the build cache is warm.
@@ -106,7 +124,7 @@ if (moduleName === "table") {
 }
 put("crates/onod/Cargo.toml", manifest + '\n[lib]\nname = "onod"\n');
 tree("crates/onod/src").forEach(path => copy(path));
-copy("crates/onod/examples/drive.rs", "crates/onod/examples/" + example + ".rs");
+copy("crates/onod/examples/" + (model === "open" ? "open" : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
 copy("crates/onod/tests/common/mod.rs");
 const build = spawnSync("cargo", ["run", "-q", "--offline", "--manifest-path", root + "/Cargo.toml",
   "--target-dir", resolve("target/onod-drive/build"), "-p", pkg, "--example", example, "--", model],
