@@ -3,12 +3,15 @@
 //
 // `tab`: 0 not there yet, 1 shown, 2 just hidden for Undo, 3 hidden for a minute, 4 gone.
 // Blocks (`key`, `answer`): 0 none, 1 the tab, 2 and 3 the first and the second placeholder.
+// `asked`: a reply about the tab that `onod` has not taken in yet. 0 none, 1 missing, 2 listed, 3 the agent. `asked_waited` and
+// `asked_news` are what `waited` and `news` were when `onod` asked. `later`: an event about the tab has come since.
 // `report`: 0 none yet, 1 failed, 2 the tab is followed, 3 something else is.
 struct Open {
     sent: Bool, over: Bool, line: Bool, tab: 0..=4, up: Bool, moved: Bool, key: 0..=3, opened: 0..=2,
     first: Bool, second: Bool, first_signed: Bool, second_signed: Bool,
     age: 0..=4, same_rex: Bool,
     answer: 0..=3, trusted: Bool, waiting: Bool, waited: 0..=2, news: Bool, report: 0..=3,
+    asked: 0..=3, asked_waited: 0..=2, asked_news: Bool, later: Bool,
 }
 impl Open {
     fn first_state() -> Open {
@@ -16,18 +19,22 @@ impl Open {
             sent: false, over: false, line: true, tab: 0, up: false, moved: false, key: 0, opened: 0,
             first: false, second: false, first_signed: false, second_signed: false, age: 0, same_rex: true,
             answer: 0, trusted: false, waiting: false, waited: 0, news: false, report: 0,
+            asked: 0, asked_waited: 0, asked_news: false, later: false,
         }
     }
     action init() -> Open { Open::first_state() }
     fn goes_on(self) -> Bool { self.sent && self.report == 0 }
     fn settles(self) -> Bool { self.goes_on() && !self.line }
     fn may_trust(self) -> Bool { self.age < 4 && self.same_rex }
+    fn no_reply(self) -> Open { Self { ..self, asked: 0, asked_waited: 0, asked_news: false, later: false } }
     // An outcome is stored, and nothing else is kept.
     fn done(self, report: 0..=3) -> Open {
-        Self { ..self, line: false, answer: 0, trusted: false, waiting: false, waited: 0, news: false, report }
+        Self { ..self, line: false, answer: 0, trusted: false, waiting: false, waited: 0, news: false, report }.no_reply()
     }
     // An event about the tab. It matters only while the tab counts as missing.
-    fn event(self) -> Open { Self { ..self, news: self.waiting && self.answer == 1 || self.news } }
+    fn event(self) -> Open {
+        Self { ..self, news: self.waiting && self.answer == 1 || self.news, later: self.asked != 0 && self.answer == 1 || self.later }
+    }
     fn listed(self) -> Bool {
         self.answer == 1 && self.tab == 1 || self.answer == 2 && self.first || self.answer == 3 && self.second
     }
@@ -81,8 +88,25 @@ impl Open {
     action second_signs(self) -> Open { require self.settles() && self.second && !self.second_signed; Self { ..self, second_signed: true } }
     action first_ends(self) -> Open { require self.settles() && self.first; Self { ..self, first: false } }
     action second_ends(self) -> Open { require self.settles() && self.second; Self { ..self, second: false } }
-    action look(self) -> Open { require self.settles() && self.answer != 0; self.looked(false) }
-    action look_behind_the_stream(self) -> Open { require self.settles() && self.answer != 0; self.looked(true) }
+    action look(self) -> Open { require self.settles() && self.answer != 0 && self.asked == 0; self.looked(false) }
+    action look_behind_the_stream(self) -> Open { require self.settles() && self.answer != 0 && self.asked == 0; self.looked(true) }
+    // `onod` takes the reply in later, and the event stream has stalled since it asked.
+    action ask_where_it_is(self) -> Open {
+        require self.settles() && self.answer != 0 && self.asked == 0;
+        Self {
+            ..self, asked: if self.found() { 3 } else if self.listed() { 2 } else { 1 },
+            asked_waited: self.waited, asked_news: self.news, later: false,
+        }
+    }
+    fn heard_late(self) -> Open {
+        if self.asked == 3 { self.done(2) }
+        else if !self.trusted { self }
+        else if self.signed() { self.done(1) }
+        else if self.asked == 2 { Self { ..self, waiting: false, waited: 0, news: false } }
+        else if self.waiting && !self.asked_news { if self.asked_waited == 2 { self.done(1) } else { self } }
+        else { Self { ..self, waiting: true, waited: 0, news: self.later } }
+    }
+    action hear_it_late(self) -> Open { require self.settles() && self.asked != 0; self.heard_late().no_reply() }
     action person_settles(self) -> Open {
         require self.settles() && !self.may_trust() && (self.tab == 0 || self.tab == 4);
         self.done(1)
@@ -103,13 +127,13 @@ impl Open {
         }
     }
     action machine_sleeps(self) -> Open { require self.goes_on() && self.age < 4; Self { ..self, age: 4 } }
-    action stream_breaks(self) -> Open { require self.settles(); Self { ..self, waiting: false, waited: 0, news: false } }
+    action stream_breaks(self) -> Open { require self.settles(); Self { ..self, waiting: false, waited: 0, news: false }.no_reply() }
     action onod_restarts(self) -> Open {
         require self.sent;
-        Self { ..self, line: false, answer: 0, trusted: false, waiting: false, waited: 0, news: false }
+        Self { ..self, line: false, answer: 0, trusted: false, waiting: false, waited: 0, news: false }.no_reply()
     }
     fn other_rex(self) -> Open {
-        Self { ..self, over: true, line: false, same_rex: false, key: 0, waiting: false, waited: 0, news: false }
+        Self { ..self, over: true, line: false, same_rex: false, key: 0, waiting: false, waited: 0, news: false }.no_reply()
     }
     action rex_restores_the_tabs(self) -> Open {
         require self.goes_on() && self.same_rex && self.tab != 2 && self.tab != 3;
@@ -133,11 +157,12 @@ impl Open {
         }
     }
 
+    action with_late_replies(self) -> Open { any { self.next(), self.ask_where_it_is(), self.hear_it_late(), } }
     // One wait, during which the tab may come back and go again.
     action comes_and_goes(self) -> Open {
         any {
             self.send(), self.another_open(), self.connection_breaks(), self.rex_carries_it_out(), self.ask_for_the_key(),
-            self.look(), self.person_closes(), self.person_undoes(), self.undo_runs_out(), self.a_minute_passes(),
+            self.look(), self.ask_where_it_is(), self.hear_it_late(), self.person_closes(), self.person_undoes(), self.undo_runs_out(), self.a_minute_passes(),
         }
     }
 
@@ -148,6 +173,8 @@ model open {
     init = Open::init; next = Open::next;
     invariants = [Open::failed_means_no_tab, Open::only_the_tab_is_followed];
 }
+// Too many actions for random walks to get anywhere, so it is only checked.
+model with_late_replies { ..open; next = Open::with_late_replies; }
 model coming_back { ..open; next = Open::comes_and_goes; }
 test open_drive {
     model = open;
@@ -350,6 +377,19 @@ test person_settles_too_early {
     runtime = node;
     entry = "drive/mutant.mjs";
     args = ["open", "person_settles_too_early"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 60;
+    expect = diverges;
+}
+
+test old_reply_ends_the_wait {
+    model = coming_back;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["open", "old_reply_ends_the_wait"];
     coverage = strict;
     disabled_every = 4;
     seeds = 64;

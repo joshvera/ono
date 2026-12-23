@@ -6,7 +6,7 @@ use crate::{
     ipc::{self, DaemonStatus, OpenTab, Placement, SessionView, StrayTab},
     link::{self, Link, Listing, Opened, Purpose, Queue, Target, View},
     log::Log,
-    opens::{Mux, Now, Opens, Reply, Verdict},
+    opens::{self, Mux, Now, Opens, Reply, Verdict},
     placeholder,
     process::ProcessIdentity,
     requests::Plan,
@@ -400,6 +400,8 @@ impl Engine {
             let link = self.link.as_ref();
             let current = link.is_some_and(|l| Arc::ptr_eq(l.driver(), &driver));
             if let Some(Found { replies, listing }) = found.filter(|_| current) {
+                // What has happened since may be about these tabs.
+                self.pump()?;
                 for (request, reply, opened) in replies {
                     self.hear(&request, reply, opened, &listing, &driver)?;
                 }
@@ -427,22 +429,29 @@ impl Engine {
             let mut replies = Vec::new();
             for question in questions {
                 // Whatever fails here is asked again, and holds up nothing else.
-                let Ok(reply) = question.ask(&asked, || SystemClock.since_boot_ms()) else {
-                    continue;
+                let now = || opens::Moment {
+                    awake_ms: SystemClock.awake_ms(),
+                    since_boot_ms: SystemClock.since_boot_ms(),
                 };
-                let opened = match &reply {
-                    Reply::Seen {
-                        tab: Some((tab, true)),
-                        ..
-                    } => match link::read(&asked.driver, tab.clone()) {
-                        Ok(opened) => Some(opened),
-                        Err(_) => continue,
-                    },
-                    _ => None,
-                };
-                replies.push((question.request, reply, opened));
+                if let Ok(reply) = question.ask(&asked, now) {
+                    replies.push((question.request, reply));
+                }
             }
-            let found = link::list(&asked.driver).map(|listing| Found { replies, listing });
+            let found = link::list(&asked.driver).map(|listing| {
+                // Last, so that little can happen before onod follows the tab.
+                let read = |(request, reply)| {
+                    let opened = match &reply {
+                        Reply::Seen {
+                            tab: Some((tab, true)),
+                            ..
+                        } => Some(link::read(&asked.driver, tab.clone()).ok()?),
+                        _ => None,
+                    };
+                    Some((request, reply, opened))
+                };
+                let replies = replies.into_iter().filter_map(read).collect();
+                Found { replies, listing }
+            });
             // The link may have broken meanwhile.
             let _ = done.send(found);
         });
@@ -469,6 +478,7 @@ impl Engine {
         let session = session.to_owned();
         drop(opening);
         let heard = matches!(reply, Reply::Heard { .. });
+        let found = opened.is_some();
         let block = self.opens.answer(request).map(|(block, _)| block);
         let now = Now {
             instance: link.instance(),
@@ -477,7 +487,7 @@ impl Engine {
             news: block.and_then(|block| link.news(block)),
         };
         let result = match (self.opens.take(request, reply, now), opened) {
-            (Verdict::Opened(_), Some(opened)) => {
+            (Verdict::Opened(_), Some(opened)) if link.stays(&opened) => {
                 let root = listing.get(&opened.tab).and_then(|l| l.root);
                 self.follow(request, &session, opened, root, driver)?;
                 HostResult::Ok
@@ -489,8 +499,8 @@ impl Engine {
                 }
             }
             _ => {
-                if heard {
-                    // The next question is another one, and as urgent.
+                if heard || found {
+                    // The next question is another one, or the tab has just moved.
                     self.look_wait = RETRY_MS;
                     self.look_at = 0;
                 }
@@ -1692,17 +1702,126 @@ mod tests {
         }
     }
 
+    /// An open that was carried out, whose block onod knows but has not found yet.
+    fn heard(engine: &mut Engine, state: &Path) -> TabId {
+        let mut finished = work(engine, &command("s", "r", sleeper(state))).run();
+        let Answer::Open(Ok((opened, _))) = &finished.answer else {
+            panic!("the tab did not open");
+        };
+        let tab = opened.tab.clone();
+        let error = OpenError::Unanswered(io::ErrorKind::TimedOut.into());
+        finished.answer = Answer::Open(Err(error));
+        engine.complete(finished).unwrap();
+        until(engine, "the block", |e| e.opens.answer("r").is_some());
+        tab
+    }
+
+    /// Lets onod ask where the tab is, and keeps the answer from it for now.
+    fn found_but_not_followed(engine: &mut Engine) {
+        engine.looking = None;
+        engine.look_at = 0;
+        until(engine, "a look", |e| e.looking.is_some());
+        // It takes a few milliseconds. If not, the test sees no race, but passes.
+        thread::sleep(Duration::from_millis(700));
+        assert!(engine.opens.outcome("r").is_none());
+    }
+
+    /// Nothing that comes later ends the session either.
+    fn followed_at(engine: &mut Engine, tab: &TabId, what: &str) {
+        until(engine, what, |e| e.opens.outcome("r").is_some());
+        let result = engine.opens.outcome("r").unwrap().1;
+        assert_eq!(result, HostResult::Ok, "{what}");
+        let later = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < later {
+            engine.step().unwrap();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            engine.tabs.get(tab).map(String::as_str),
+            Some("s"),
+            "{what}"
+        );
+        let session = engine.log.session("s").unwrap();
+        assert!(!session.ended() && !session.closing(), "{what}");
+    }
+
+    #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+    fn a_tab_that_moves_while_it_is_looked_for_does_not_end() {
+        for (found_first, back) in [(false, false), (false, true), (true, false), (true, true)] {
+            let what = format!("found first: {found_first}, moved back: {back}");
+            let (mut engine, server, state) = connected();
+            let tab = heard(&mut engine, &state);
+            if found_first {
+                found_but_not_followed(&mut engine);
+            } else {
+                // Forget a look that has begun.
+                engine.looking = None;
+            }
+            let (from, block) = tab.0.split_once('/').unwrap();
+            // Rex would drop the old session with its last tab.
+            let stays = Launch {
+                program: state.join("agent").into(),
+                args: vec![],
+                cwd: state.clone(),
+                env: BTreeMap::new(),
+                key: "stays".into(),
+            };
+            let driver = Arc::clone(engine.link.as_ref().unwrap().driver());
+            driver.open(from, &stays).unwrap();
+            let to = move_away(&server, from, block);
+            let mut at = TabId(format!("{to}/{block}"));
+            if back {
+                move_to(&server, &to, block, from);
+                at = tab;
+            }
+            followed_at(&mut engine, &at, &what);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+    fn an_agent_that_ends_right_after_it_was_found_has_ended_with_its_reason() {
+        let (mut engine, _server, state) = connected();
+        let script = format!(
+            "#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.05; done\nexit 7\n",
+            state.join("stop").display()
+        );
+        std::fs::write(state.join("agent"), script).unwrap();
+        heard(&mut engine, &state);
+        found_but_not_followed(&mut engine);
+        std::fs::write(state.join("stop"), "").unwrap();
+        thread::sleep(Duration::from_millis(500));
+        until(&mut engine, "the end", |e| {
+            e.log.session("s").is_ok_and(Session::ended)
+        });
+        let events = engine.log.session("s").unwrap().events();
+        let mut events = events.iter().map(|e| &e.event);
+        assert!(events.any(|e| matches!(
+            e,
+            Lifecycle::Ended {
+                reason: EndReason::Crashed,
+                ..
+            }
+        )));
+    }
+
     /// Moves the window of `block` to a new session, whose id it gives back.
     fn move_away(server: &Server, session: &str, block: &str) -> String {
+        let label = serde_json::json!({"label":"elsewhere"});
+        let to = person(server, "session.create", label);
+        let to = to["session_id"].as_str().unwrap().to_owned();
+        move_to(server, session, block, &to);
+        to
+    }
+
+    fn move_to(server: &Server, session: &str, block: &str, to: &str) {
         use serde_json::json;
-        let to = person(server, "session.create", json!({"label":"elsewhere"}));
         let blocks = person(server, "session.list_blocks", json!({"session_id":session}));
         let blocks = blocks["blocks"].as_array().unwrap();
         let ours = blocks.iter().find(|b| b["block_id"] == block).unwrap();
-        let to = to["session_id"].as_str().unwrap();
         let args = json!({"session_id":session,"window_id":ours["window_id"],"to_session_id":to});
         person(server, "session.transfer_window", args);
-        to.to_owned()
     }
 
     /// Rex lets go of a tab that Undo could bring back after one minute.

@@ -718,10 +718,15 @@ fn a_key_gives_its_tab_whatever_a_person_did_to_it() {
     app.call("session.detach_block", args.clone()).unwrap();
     assert_eq!(both("detached").unwrap().0, moved);
     assert!(driver.program(&moved).unwrap().is_some());
+    let read = driver.program_status_records(&moved).unwrap();
+    assert!(matches!(read, TabRead::Found { .. }), "detached: {read:?}");
+    assert!(driver.reconcile().unwrap().tabs.contains_key(&moved));
 
     let args = json!({"session_id":to,"block_id":block,"undoable":true});
     app.call("block.close", args).unwrap();
     assert_eq!(both("hidden"), None);
+    let read = driver.program_status_records(&moved).unwrap();
+    assert!(matches!(read, TabRead::NotFound { .. }), "hidden: {read:?}");
 }
 
 /// While it moves, a tab can be in no session. The events have to tell.

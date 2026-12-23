@@ -124,12 +124,25 @@ impl Connection {
         Ok((reply.seq, locations))
     }
 
+    /// Every tab of a session with its label. `view` leaves out the detached ones.
+    fn blocks(&mut self, session: &str) -> Result<(u64, BTreeMap<TabId, String>)> {
+        self.view(session)?;
+        let args = json!({"session_id":session});
+        let reply = self.control.call("session.list_blocks", args)?;
+        let blocks = reply.payload["blocks"].clone();
+        let blocks: Option<Vec<wire::Listed>> = serde_json::from_value(blocks)?;
+        let blocks = blocks.into_iter().flatten();
+        let tabs = blocks.filter(|b| b.creator_name == wire::TERMINAL);
+        let labels = tabs.map(|b| (tab(session, &b.block_id), b.label));
+        Ok((reply.seq, labels.collect()))
+    }
+
     fn read(&mut self, target: &TabId) -> Result<TabRead> {
         let (session, block) = ids(target)?;
         // A block can disappear between attach and program_status. Only
         // a fresh attach that actually excludes it is an absence witness.
         for _ in 0..2 {
-            let (seq, locations) = match self.view(session) {
+            let (seq, tabs) = match self.blocks(session) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     let (seq, list) = self.sessions()?;
                     if list.iter().all(|s| s.session_id != session) {
@@ -139,7 +152,7 @@ impl Connection {
                 }
                 other => other?,
             };
-            if !locations.contains_key(target) {
+            if !tabs.contains_key(target) {
                 return Ok(TabRead::NotFound { seq });
             }
             let response = self.control.call(
@@ -168,13 +181,16 @@ impl Connection {
         let mut tabs = BTreeMap::new();
         for session in sessions {
             let id = session.session_id;
-            let (_, locations) = self.view(&id)?;
-            for target in locations.into_keys() {
+            let (_, tabs_here) = self.blocks(&id)?;
+            for target in tabs_here.into_keys() {
                 let (_, block) = ids(&target)?;
-                let process = self.control.call(
-                    "com.superlogical.terminal.process",
-                    json!({"session_id":id,"block_id":block,"args":{}}),
-                )?;
+                let args = json!({"session_id":id,"block_id":block,"args":{}});
+                let process = "com.superlogical.terminal.process";
+                let process = match self.control.call(process, args) {
+                    // It has closed since it was listed.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    other => other?,
+                };
                 let root_pid = serde_json::from_value(process.payload["child"]["pid"].clone())?;
                 let exit = serde_json::from_value(process.payload["last_exit"].clone())?;
                 if let TabRead::Found { seq, records } = self.read(&target)? {
@@ -241,26 +257,14 @@ impl Connection {
         };
         for session in sessions {
             let id = session.session_id;
-            let listed = self.view(&id).and_then(|_| {
-                self.control
-                    .call("session.list_blocks", json!({"session_id":id}))
-            });
-            let reply = match listed {
+            let (seq, blocks) = match self.blocks(&id) {
                 // The whole session has gone. What was moved out of it before shows
                 // in the events.
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 other => other?,
             };
-            tabs.seq = tabs.seq.max(reply.seq);
-            let blocks = reply.payload["blocks"].clone();
-            let blocks: Option<Vec<wire::Listed>> = serde_json::from_value(blocks)?;
-            tabs.labels.extend(
-                blocks
-                    .into_iter()
-                    .flatten()
-                    .filter(|b| b.creator_name == wire::TERMINAL)
-                    .map(|b| (tab(&id, &b.block_id), b.label)),
-            );
+            tabs.seq = tabs.seq.max(seq);
+            tabs.labels.extend(blocks);
         }
         let appeared = |event: &Value| {
             let kind = match &event["type"] {

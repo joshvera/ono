@@ -138,8 +138,8 @@ pub struct Link {
     taken: u64,
     /// What a read after a gap already included. Older events only repeat it.
     included: BTreeMap<TabId, u64>,
-    /// Up to here, `Returned` only tells of onod's own opening of the tab.
-    opened: BTreeMap<TabId, u64>,
+    /// The first read of each tab. Some events up to there add nothing to it.
+    opened: BTreeMap<TabId, FirstRead>,
     /// Programs that a listing found ended, to be told once the events up to it
     /// have been handled. Rex sent the event itself before this connection.
     exited: Vec<(u64, TabId, Exit)>,
@@ -243,9 +243,8 @@ impl Link {
             Some(Ok(event)) => {
                 self.taken = event.seq;
                 for (tab, change) in event.changes {
-                    let own = only_opening(&change)
-                        && self.opened.get(&tab).is_some_and(|at| event.seq <= *at);
-                    if !own {
+                    let first = self.opened.get(&tab);
+                    if !first.is_some_and(|first| first.supersedes(event.seq, &change)) {
                         self.items.push_back(Item {
                             seq: event.seq,
                             tab,
@@ -297,9 +296,19 @@ impl Link {
     /// the agent's reports may only be in the read. They take their place among
     /// the events.
     pub fn adopt(&mut self, opened: Opened) {
-        let Opened { tab, seq, records } = opened;
+        let Opened {
+            tab,
+            first,
+            records,
+        } = opened;
+        let seq = first.seq;
+        // It may have been in another session in between, under another id.
+        let ours = |item: &Item| item.tab.block() == tab.block();
         self.items
-            .retain(|item| item.tab != tab || item.seq > seq || !only_opening(&item.change));
+            .retain(|item| !ours(item) || !first.supersedes(item.seq, &item.change));
+        for item in self.items.iter_mut().filter(|item| ours(item)) {
+            item.tab = tab.clone();
+        }
         let later = self.items.iter().position(|item| item.seq > seq);
         let at = later.unwrap_or(self.items.len());
         for (record, report) in records {
@@ -307,7 +316,18 @@ impl Link {
             let tab = tab.clone();
             self.items.insert(at, Item { seq, tab, change });
         }
-        self.opened.insert(tab, seq);
+        self.opened.insert(tab, first);
+    }
+
+    /// Whether a tab that was there at its first read is there still, as far as the
+    /// events tell that have come. If its program has ended, it may go.
+    pub fn stays(&self, opened: &Opened) -> bool {
+        let FirstRead { seq, found } = opened.first;
+        let about = self.items.iter();
+        let mut about = about.filter(|item| item.tab.block() == opened.tab.block());
+        let ended = |item: &Item| matches!(item.change, Change::ChildExited { .. });
+        let next = about.find(|item| ended(item) || item.seq > seq && is_about_place(&item.change));
+        found && self.taken >= seq && next.is_none_or(ended)
     }
 
     /// Whether every event that the last read after a gap included has been handled.
@@ -326,9 +346,30 @@ pub enum Target {
 
 pub struct Opened {
     pub tab: TabId,
-    /// What the first read of the tab found, and when.
-    seq: u64,
+    first: FirstRead,
+    /// What it found.
     records: Records,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FirstRead {
+    seq: u64,
+    /// Whether the tab was there.
+    found: bool,
+}
+impl FirstRead {
+    /// Whether the read already tells what came of this. An exit is never told by it.
+    fn supersedes(&self, seq: u64, change: &Change) -> bool {
+        seq <= self.seq && (only_opening(change) || self.found && is_about_place(change))
+    }
+}
+
+/// Such changes come when a tab is closed, brought back or moved.
+fn is_about_place(change: &Change) -> bool {
+    matches!(
+        change,
+        Change::Hidden | Change::Returned | Change::BlockClosed
+    )
 }
 
 /// Whether a change from before a new tab's first read adds nothing to it. A
@@ -388,18 +429,25 @@ pub fn open(
     // The tab is there, so it has to be followed even if the read fails.
     Ok(read(driver, tab.clone()).unwrap_or(Opened {
         tab,
-        seq: 0,
+        first: FirstRead {
+            seq: 0,
+            found: false,
+        },
         records: Records::new(),
     }))
 }
 
 /// Reads a tab that was opened before.
 pub fn read(driver: &RexDriver, tab: TabId) -> io::Result<Opened> {
-    let (seq, records) = match driver.program_status_records(&tab)? {
-        TabRead::Found { seq, records } => (seq, records),
-        TabRead::NotFound { seq } => (seq, Records::new()),
+    let (seq, found, records) = match driver.program_status_records(&tab)? {
+        TabRead::Found { seq, records } => (seq, true, records),
+        TabRead::NotFound { seq } => (seq, false, Records::new()),
     };
-    Ok(Opened { tab, seq, records })
+    Ok(Opened {
+        tab,
+        first: FirstRead { seq, found },
+        records,
+    })
 }
 
 /// What a read is for.
@@ -534,7 +582,7 @@ mod tests {
         let ours = [&first.tab, &second.tab];
         // The events can be there before the tab is known to be ours.
         let deadline = Instant::now() + Duration::from_secs(5);
-        while link.taken < second.seq {
+        while link.taken < second.first.seq {
             assert!(Instant::now() < deadline, "the events never arrived");
             assert!(link.next(|tab| ours.contains(&tab)).is_none());
             link.queue().wait(Duration::from_millis(20));
@@ -577,7 +625,10 @@ mod tests {
         }
         link.adopt(Opened {
             tab: tab.clone(),
-            seq: 4,
+            first: FirstRead {
+                seq: 4,
+                found: true,
+            },
             records: Records::from([(RecordId::Main, report(Status::Idle, 40))]),
         });
         let left: Vec<_> = link.items.drain(..).map(|i| (i.tab, i.change)).collect();
@@ -587,6 +638,67 @@ mod tests {
             (tab, reported(Status::Working, 50)),
         ];
         assert_eq!(format!("{left:?}"), format!("{expected:?}"));
+    }
+
+    #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+    fn a_first_read_that_found_the_tab_supersedes_moves_but_no_exit() {
+        let server = support::Server::start();
+        let mut link = Link::connect(&server.socket, &[]).unwrap();
+        let home = TabId("session:a/block:b".into());
+        let away = TabId("session:c/block:b".into());
+        let exit = || Change::ChildExited {
+            exit_code: 7,
+            error: None,
+        };
+        let read = |found| Opened {
+            tab: home.clone(),
+            first: FirstRead { seq: 5, found },
+            records: Records::new(),
+        };
+        let mut check = |changes: Vec<(u64, &TabId, Change)>, stays, left: &[Change]| {
+            link.items.clear();
+            link.taken = 9;
+            for (seq, tab, change) in changes {
+                let tab = tab.clone();
+                link.items.push_back(Item { seq, tab, change });
+            }
+            assert_eq!(link.stays(&read(true)), stays);
+            assert!(!link.stays(&read(false)), "nothing was found");
+            link.adopt(read(true));
+            assert!(link.items.iter().all(|item| item.tab == home));
+            let changes: Vec<_> = link.items.iter().map(|item| &item.change).collect();
+            assert_eq!(format!("{changes:?}"), format!("{left:?}"));
+        };
+        // Away and back before the read.
+        let moved = vec![
+            (1, &home, Change::Hidden),
+            (2, &home, Change::BlockClosed),
+            (3, &away, Change::Returned),
+            (4, &away, Change::BlockClosed),
+            (5, &home, Change::Returned),
+        ];
+        check(moved, true, &[]);
+        // Moved, hidden or closed after it.
+        for change in [Change::Hidden, Change::BlockClosed, Change::Returned] {
+            let later = vec![(6, &home, change.clone())];
+            check(later, false, &[change]);
+        }
+        // Its program ended, seen by the read or not, and then it closed.
+        for at in [3, 6] {
+            let ended = vec![(at, &away, exit()), (7, &home, Change::BlockClosed)];
+            check(ended, true, &[exit(), Change::BlockClosed]);
+        }
+        // Events up to the read are still on their way.
+        link.items.clear();
+        link.taken = 4;
+        assert!(!link.stays(&read(true)));
+        // One that found nothing leaves a close to be told.
+        let (seq, tab) = (2, home.clone());
+        let change = Change::BlockClosed;
+        link.items.push_back(Item { seq, tab, change });
+        link.adopt(read(false));
+        assert_eq!(link.items.len(), 1);
     }
 
     #[test]

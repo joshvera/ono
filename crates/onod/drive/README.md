@@ -36,11 +36,14 @@ shrunk trace. Build errors and missing coverage do not satisfy `diverges`.
 | open | An open without an answer from `specs/open.spock`: late requests, a key asked for again, placeholders, Undo, moves, the two-minute wait, a person settling, and restarts of onod and Rex |
 
 `open` has an adapter of its own, `examples/open.rs`. Rex, the person and the
-clocks are simulated there. The stored request, the placeholder's file and every
-decision are those of `src/opens.rs`. Three broken rules of the design have no
-fault here. `label_is_trusted`, `name_is_trusted` and `looks_for_the_label_only`
-cannot be written, because `opens::Mux` does not pass on any label. The driver
-in `ono-rex` and the engine are tested with a real Rex server instead.
+clocks are simulated there. The stored request, the placeholder's file and
+every decision are those of `src/opens.rs`. The `coming_back` model also takes
+a reply in late, after the tab may have come back. Three broken rules of the
+design have no fault here. `label_is_trusted`, `name_is_trusted` and
+`looks_for_the_label_only` cannot be written, because `opens::Mux` does not
+pass on any label. The driver in `ono-rex` and the engine are tested with a
+real Rex server instead. So are tabs that move between a read and its use,
+which is up to the engine and `link`.
 
 The worker owns attempt allocation, cancellation routing and applying
 replacement snapshots. These tests make no claims about a person's clear

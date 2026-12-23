@@ -6,7 +6,7 @@ use ono_harnesses::event::{Harness, HostResult};
 use ono_rex::{OpenError, OpenedAs, TabId};
 use onod::{
     log::Log,
-    opens::{Mux, Now, Opens, Reply, Verdict},
+    opens::{Moment, Mux, Now, Opens, Reply, Verdict},
     placeholder,
     requests::Plan,
 };
@@ -54,6 +54,10 @@ struct View {
     waited: u64,
     news: bool,
     report: u8,
+    asked: u8,
+    asked_waited: u64,
+    asked_news: bool,
+    later: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -179,7 +183,17 @@ impl Onod {
     }
 }
 
+/// A reply on its way, and how things stood when onod asked.
+struct Late {
+    reply: Reply,
+    waited: u64,
+    news_of_wait: bool,
+    seq: u64,
+    news: Option<u64>,
+}
+
 struct Driver {
+    late: Option<Late>,
     onod: Option<Onod>,
     rex: RefCell<Rex>,
     directory: Directory,
@@ -199,6 +213,7 @@ impl Driver {
     fn new() -> Self {
         let directory = Directory::create();
         Self {
+            late: None,
             onod: Some(Onod::start(&directory)),
             rex: RefCell::new(Rex::new()),
             directory,
@@ -238,6 +253,7 @@ impl Driver {
         let request = self.request();
         self.opens().finish(&request, SESSION, &result).unwrap();
         self.line = false;
+        self.late = None;
     }
     fn failed(&mut self, error: OpenError<io::Error>) {
         let request = self.request();
@@ -253,19 +269,31 @@ impl Driver {
     fn ask(&mut self) -> Option<Reply> {
         let questions = self.opens().questions().unwrap();
         let question = questions.iter().find(|q| q.request == self.request())?;
-        question.ask(&Wire(&self.rex), || self.always).ok()
+        let now = || Moment {
+            awake_ms: self.awake,
+            since_boot_ms: self.always,
+        };
+        question.ask(&Wire(&self.rex), now).ok()
     }
     fn hear(&mut self, reply: Reply, behind: bool) {
         let rex = self.rex.borrow();
-        let (instance, seq, tab_news) = (rex.instance(), rex.seq, rex.news);
+        let (seq, tab_news) = (rex.seq - u64::from(behind), rex.news);
         drop(rex);
+        self.take(reply, seq, tab_news);
+        if !behind {
+            self.seen = tab_news;
+        }
+    }
+    /// With every event up to `handled` taken in.
+    fn take(&mut self, reply: Reply, handled: u64, tab_news: Option<u64>) {
+        let instance = self.rex.borrow().instance();
         let request = self.request();
         let about_the_tab = |(block, _)| block == "block:1";
         let watched = self.known().answer(&request).is_some_and(about_the_tab);
         let now = Now {
             instance,
             awake_ms: self.awake,
-            handled: seq - u64::from(behind),
+            handled,
             news: tab_news.filter(|_| watched),
         };
         match self.opens().take(&request, reply, now) {
@@ -274,9 +302,6 @@ impl Driver {
                 reason: "no tab".into(),
             }),
             Verdict::Unknown => {}
-        }
-        if !behind {
-            self.seen = tab_news;
         }
     }
 
@@ -313,6 +338,19 @@ impl Driver {
             waited: since.map_or(0, |since| ((self.awake - since) / MINUTE).min(2)),
             news: since.is_some() && rex.news != self.seen,
             report: self.report(),
+            asked: self.late.as_ref().map_or(0, |late| match late.reply {
+                Reply::Seen { tab: None, .. } => 1,
+                Reply::Seen {
+                    tab: Some((_, agent)),
+                    ..
+                } => 2 + u8::from(agent),
+                Reply::Heard { .. } => 0,
+            }),
+            asked_waited: self.late.as_ref().map_or(0, |late| late.waited),
+            asked_news: self.late.as_ref().is_some_and(|late| late.news_of_wait),
+            later: self.late.as_ref().is_some_and(|l| {
+                answer.is_some_and(|(id, _)| block(id) == 1) && l.news != rex.news
+            }),
         }
     }
 
@@ -343,6 +381,7 @@ impl Driver {
         rex.news = None;
         drop(rex);
         self.seen = None;
+        self.late = None;
         self.opens().gap();
     }
 
@@ -417,7 +456,25 @@ impl Driver {
             "second_ends" if settles && v.second => {
                 self.rex.get_mut().placeholders[1].there = false;
             }
-            "look" | "look_behind_the_stream" if settles && v.answer != 0 => {
+            "ask_where_it_is" if settles && v.answer != 0 && v.asked == 0 => {
+                if let Some(reply) = self.ask() {
+                    let rex = self.rex.borrow();
+                    self.late = Some(Late {
+                        reply,
+                        waited: v.waited,
+                        news_of_wait: v.news,
+                        seq: rex.seq,
+                        news: rex.news,
+                    });
+                }
+            }
+            "hear_it_late" if settles && v.asked != 0 => {
+                if let Some(late) = self.late.take() {
+                    self.take(late.reply, late.seq, late.news);
+                    self.seen = late.news;
+                }
+            }
+            "look" | "look_behind_the_stream" if settles && v.answer != 0 && v.asked == 0 => {
                 if let Some(reply) = self.ask() {
                     self.hear(reply, action != "look");
                 }
@@ -457,6 +514,7 @@ impl Driver {
             "stream_breaks" if settles => self.gap(),
             "onod_restarts" if v.sent => {
                 self.onod = None;
+                self.late = None;
                 self.onod = Some(Onod::start(&self.directory));
                 self.line = false;
             }

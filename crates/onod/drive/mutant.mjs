@@ -68,7 +68,7 @@ const rules = {
   a_lost_answer_counts_as_failed: ["opens", "OpenError::Refused(error) =>", "OpenError::Refused(error) | OpenError::Unanswered(error) =>"],
   open_is_not_written_down: ["opens", "self.requests.start(request, session, plan)", "Ok(drop((request, session, plan)))"],
   placeholder_opens_another_way: ["opens", "rex.reopen(&self.key, self.opened_as,", "rex.reopen(&self.key, if self.opened_as == OpenedAs::Tab { OpenedAs::Split } else { OpenedAs::Tab },"],
-  missing_counts_as_gone: ["opens", ">= ABSENCE_MS", ">= 0"],
+  missing_counts_as_gone: ["opens", "asked_ms.saturating_sub(absence.since_ms) >= ABSENCE_MS", "true"],
   moved_counts_as_gone: ["opens", "if now.handled < seq {", "if now.news.is_some() { return Verdict::NoTab; } if now.handled < seq {"],
   placeholder_is_followed: ["opens", "program.is_some_and(|name| ![", "program.is_some_and(|name| true || !["],
   starting_program_is_followed: ["opens", '!["rex", "ono",', '!["ono",'],
@@ -78,6 +78,7 @@ const rules = {
   gone_behind_the_stream: ["opens", "if now.handled < seq {", "if false {"],
   return_does_not_restart_the_wait: ["opens", "Some(absence) if absence.news == now.news =>", "Some(absence) =>"],
   gap_does_not_restart_the_wait: ["opens", "for waiting in self.waiting.values_mut() {\n            waiting.absence = None;", "for waiting in self.waiting.values_mut() {"],
+  old_reply_ends_the_wait: ["opens", "asked_ms.saturating_sub(absence.since_ms)", "now.awake_ms.saturating_sub(absence.since_ms)"],
   person_settles_too_early: ["opens", "plan.can_be_trusted(now_ms, instance)\n            .then_some(", "false.then_some("],
 };
 

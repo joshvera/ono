@@ -35,6 +35,15 @@ pub trait Mux {
     fn program(&self, tab: &TabId) -> io::Result<Option<String>>;
 }
 
+/// Both clocks at one moment.
+#[derive(Debug, Clone, Copy)]
+pub struct Moment {
+    /// Stands still while the machine sleeps.
+    pub awake_ms: u64,
+    /// The clock of `Plan::sent_ms`.
+    pub since_boot_ms: u64,
+}
+
 /// What to find out about one open, without the engine's lock.
 pub struct Question {
     pub request: String,
@@ -54,6 +63,8 @@ pub enum Reply {
         at_ms: u64,
     },
     Seen {
+        /// When onod began to ask, on the awake clock.
+        asked_ms: u64,
         seq: u64,
         /// The block's tab, and whether an agent runs in it.
         tab: Option<(TabId, bool)>,
@@ -61,20 +72,26 @@ pub enum Reply {
 }
 
 impl Question {
-    pub fn ask(&self, rex: &impl Mux, now_ms: impl Fn() -> u64) -> io::Result<Reply> {
+    pub fn ask(&self, rex: &impl Mux, now: impl Fn() -> Moment) -> io::Result<Reply> {
         let Some(block) = &self.block else {
             let block = rex.reopen(&self.key, self.opened_as, &self.file)?;
             return Ok(Reply::Heard {
                 block,
-                at_ms: now_ms(),
+                at_ms: now().since_boot_ms,
             });
         };
+        let asked_ms = now().awake_ms;
         let (seq, tabs) = rex.tabs()?;
         let Some(tab) = tabs.into_iter().find(|tab| tab.block() == block) else {
-            return Ok(Reply::Seen { seq, tab: None });
+            return Ok(Reply::Seen {
+                asked_ms,
+                seq,
+                tab: None,
+            });
         };
         let agent = self.is_agent(rex.program(&tab)?.as_deref());
         Ok(Reply::Seen {
+            asked_ms,
             seq,
             tab: Some((tab, agent)),
         })
@@ -287,13 +304,13 @@ impl Opens {
         let Some(waiting) = self.waiting.get_mut(request) else {
             return Verdict::Unknown;
         };
-        let (seq, tab) = match reply {
+        let (asked_ms, seq, tab) = match reply {
             Reply::Heard { block, at_ms } => {
                 let trusted = plan.can_be_trusted(at_ms, now.instance);
                 waiting.answer = Some(Answer { block, trusted });
                 return Verdict::Unknown;
             }
-            Reply::Seen { seq, tab } => (seq, tab),
+            Reply::Seen { asked_ms, seq, tab } => (asked_ms, seq, tab),
         };
         let Some(answer) = &waiting.answer else {
             return Verdict::Unknown;
@@ -318,7 +335,8 @@ impl Opens {
         }
         match &waiting.absence {
             Some(absence) if absence.news == now.news => {
-                if now.awake_ms.saturating_sub(absence.since_ms) >= ABSENCE_MS {
+                // A reply can be old when it is taken in, and the tab back since.
+                if asked_ms.saturating_sub(absence.since_ms) >= ABSENCE_MS {
                     return Verdict::NoTab;
                 }
             }
@@ -352,5 +370,56 @@ impl Plan {
     fn can_be_trusted(&self, now_ms: u64, instance: &str) -> bool {
         let age = now_ms.checked_sub(self.sent_ms);
         age.is_some_and(|age| age < TRUST_MS) && self.instance == instance
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reply_from_before_the_end_of_the_wait_does_not_end_it() {
+        let name = format!("onod-opens-{}", std::process::id());
+        let state = std::env::temp_dir().join(name);
+        fs::create_dir_all(state.join("sessions")).unwrap();
+        let log = Log::open(state.join("sessions")).unwrap();
+        let mut opens = Opens::open(&state, "ono", &log).unwrap();
+        let plan = Plan {
+            harness: ono_harnesses::event::Harness::Claude,
+            cwd: state.clone(),
+            config_dir: state.clone(),
+            resumed_from: None,
+            key: "key".into(),
+            opened_as: OpenedAs::Tab,
+            sent_ms: 0,
+            instance: "rex".into(),
+        };
+        opens.start("r", "s", plan).unwrap();
+        let lost = OpenError::Unanswered(io::ErrorKind::TimedOut.into());
+        assert_eq!(opens.failed("r", "s", lost).unwrap(), None);
+        // The stream stalls, so nothing says that the tab came back meanwhile.
+        let mut take = |reply, awake_ms| {
+            let now = Now {
+                instance: "rex",
+                awake_ms,
+                handled: 21,
+                news: None,
+            };
+            opens.take("r", reply, now)
+        };
+        let block = "block:1".into();
+        take(Reply::Heard { block, at_ms: 0 }, 0);
+        let missing = |asked_ms| Reply::Seen {
+            asked_ms,
+            seq: 21,
+            tab: None,
+        };
+        assert_eq!(take(missing(0), 1), Verdict::Unknown);
+        assert_eq!(take(missing(2), 1 + ABSENCE_MS), Verdict::Unknown);
+        let after = 1 + ABSENCE_MS;
+        assert_eq!(take(missing(after - 1), after), Verdict::Unknown);
+        assert_eq!(take(missing(after), after), Verdict::NoTab);
+        drop(log);
+        fs::remove_dir_all(state).unwrap();
     }
 }
