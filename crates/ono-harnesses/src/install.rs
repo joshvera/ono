@@ -474,24 +474,20 @@ fn replace(path: &Path, before: Option<&str>, text: &str) -> Result<(), InstallE
         return Err(unexpected(path, "not a file path"));
     };
     fs::create_dir_all(directory).map_err(error)?;
-    let temporary = directory.join(format!(
-        ".{}.{}.ono-tmp",
-        name.to_string_lossy(),
-        std::process::id()
-    ));
-    let written = write_new(&temporary, path, text)
-        .map_err(error)
-        .and_then(|()| {
-            let now = match fs::read_to_string(path) {
-                Ok(text) => Some(text),
-                Err(source) if source.kind() == io::ErrorKind::NotFound => None,
-                Err(source) => return Err(error(source)),
-            };
-            if now.as_deref() != before {
-                return Err(InstallError::ChangedMeanwhile(path.to_owned()));
-            }
-            fs::rename(&temporary, path).map_err(error)
-        });
+    let (mut file, temporary) =
+        create_temporary(directory, &name.to_string_lossy()).map_err(error)?;
+    // From here on the file is ours to remove.
+    let written = fill(&mut file, path, text).map_err(error).and_then(|()| {
+        let now = match fs::read_to_string(path) {
+            Ok(text) => Some(text),
+            Err(source) if source.kind() == io::ErrorKind::NotFound => None,
+            Err(source) => return Err(error(source)),
+        };
+        if now.as_deref() != before {
+            return Err(InstallError::ChangedMeanwhile(path.to_owned()));
+        }
+        fs::rename(&temporary, path).map_err(error)
+    });
     if written.is_err() {
         // The first error is the one worth reporting.
         let _ = fs::remove_file(&temporary);
@@ -499,11 +495,27 @@ fn replace(path: &Path, before: Option<&str>, text: &str) -> Result<(), InstallE
     written
 }
 
-fn write_new(temporary: &Path, original: &Path, text: &str) -> io::Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(temporary)?;
+const TEMPORARY_NAMES: u32 = 100;
+
+/// A new file beside the original. A name that is taken belongs to another
+/// writer, perhaps in this process, so it is left alone and the next one tried.
+fn create_temporary(directory: &Path, name: &str) -> io::Result<(fs::File, PathBuf)> {
+    let process = std::process::id();
+    for attempt in 0..TEMPORARY_NAMES {
+        let path = directory.join(format!(".{name}.{process}-{attempt}.ono-tmp"));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((file, path)),
+            Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(source) => return Err(source),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "too many temporary files left beside it",
+    ))
+}
+
+fn fill(file: &mut fs::File, original: &Path, text: &str) -> io::Result<()> {
     // Settings can hold keys, so a private file stays private.
     if let Ok(metadata) = fs::metadata(original) {
         file.set_permissions(metadata.permissions())?;

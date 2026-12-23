@@ -362,6 +362,52 @@ fn a_private_linked_file_stays_both() {
 }
 
 #[test]
+fn another_writers_temporary_file_survives() {
+    let fixture = Fixture::new();
+    let theirs = fixture.write(
+        &format!(".settings.json.{}-0.ono-tmp", std::process::id()),
+        "theirs",
+    );
+    let installed = fixture
+        .installer()
+        .install(Harness::Claude, &fixture.config);
+    assert_eq!(fs::read_to_string(&theirs).unwrap(), "theirs");
+    assert!(read(&installed.unwrap())["hooks"]["SessionStart"].is_array());
+    assert_eq!(fs::read_dir(&fixture.config).unwrap().count(), 2);
+}
+
+#[test]
+fn installs_at_the_same_time_never_break_each_other() {
+    let fixture = Fixture::new();
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    fixture
+                        .installer()
+                        .install(Harness::Claude, &fixture.config)
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect()
+    });
+    // Losing to another writer is an answer. An I/O error would be a collision.
+    for result in &results {
+        assert!(
+            matches!(result, Ok(_) | Err(InstallError::ChangedMeanwhile(_))),
+            "{result:?}"
+        );
+    }
+    assert!(results.iter().any(Result::is_ok));
+    let groups = read(&fixture.config.join("settings.json"))["hooks"]["SessionStart"].clone();
+    assert_eq!(groups.as_array().unwrap().len(), 1);
+    assert_eq!(fs::read_dir(&fixture.config).unwrap().count(), 1);
+}
+
+#[test]
 fn uninstalling_where_nothing_is_installed_writes_nothing() {
     for harness in ALL {
         let fixture = Fixture::new();
