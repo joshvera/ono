@@ -1,13 +1,15 @@
 # Renaming the coordinator to orchestrator, and where its guidance lives
 
-2026-12-23, at `68b35a6`. Audit and recommendation only; no code has changed. Josh decides before the rename PR.
+2026-12-23, at `68b35a6`. Audit and recommendation only; no code has changed. Josh has chosen option A for the guidance; the open decisions are at the end.
 
 ## Recommendation
 
 1. **Rename everything in one PR, and deploy `onod` first, then `ono-worker`, then `ono-web`.** Two temporary pieces: a serde alias
    in `onod`, and a one-time rewrite of the stored rows in `ono-worker`, which keeps a copy of them. No alias for the MCP tool.
-2. **Put a short orchestrator contract in `<ono-assignment>` (option A).** Do not build `ono skill setup` now.
-3. **Merge PR #30 first.** The `onod` on `wintermute` already runs with its `allow_default_rex` setting. A build
+2. **Put a short orchestrator contract in `<ono-assignment>` (option A, decided).** `ono skill setup` waits.
+3. **Then stop repeating the assignment on every wakeup, but not with a one-line gate.** Skipping it whenever `injected` is current can lose it in all four harnesses.
+   It needs [four changes](#not-repeating-it-on-every-wakeup-pr-d), in a PR of its own.
+4. **Rebase on `main` before the rename PR.** It has #30 now. The `onod` on `wintermute` already runs with the `allow_default_rex` setting from it, and a build
    without #30 refuses the default Rex server and does not start.
 
 ## Part 1: the rename
@@ -87,13 +89,15 @@ their order, keeps user text that says "coordinator", keeps the copy, and does n
 
 | Step | What | Check |
 |---|---|---|
-| 0 | Merge #30. `feat/ono-trust` does not touch these lines, so its order does not matter. | |
+| 0 | Rebase on `main` (`abcf77f`, with #30). `feat/ono-trust` does not touch these lines, so its order does not matter. | |
 | 1 | **PR A: the rename**, all three layers, with the alias and the row rewrite. Independent review, since it migrates stored state. | `cargo test`, `pnpm test`, `pnpm typecheck`, `cargo test -p ono --test cloud`, Spock |
 | 2 | Before the deploy: note the time, keep the old `ono` and `onod` binaries, and note what `agents_supervisions` says for a worker that the role supervises, and the waiting, unresolved and retained messages in `ono-web`. | `hosts_list` shows only `wintermute`; any other host needs step 3 too |
 | 3 | Install `ono` and `onod`, then `ono daemon restart`. The old worker still says `coordinator`; the alias reads it. | `ono daemon status` is connected. The live checkpoint says `orchestrator`. `onod.log` has no new `cannot read a message of the worker`. |
 | 4 | Deploy `ono-worker`. Rows are rewritten when the object starts; `onod` reconnects and gets every assignment again (`packages/ono-worker/README.md:53`). | `projects_get` names the same session. The **old** worker's supervision still names it, and its next turn reaches it. The message counts match step 2. A new worker proves nothing about old rows. |
 | 5 | Deploy `ono-web` right after. Open pages show the version message until they are reloaded. | The project shows its orchestrator |
 | 6 | **PR B: remove the alias and the row rewrite**, once step 4 is verified for every account and no checkpoint has `"role":"coordinator"`. | Each account has its own object, rewritten when it next wakes. A restart does not rewrite an ended session's checkpoint: change such a file by hand with `onod` stopped. |
+
+After the rename: **PR C** adds the contract, **PR D** stops repeating the assignment. Both are described in part 2.
 
 Worker first would be wrong: `onod` would drop the orchestrator's assignment without telling anyone but its log.
 
@@ -118,15 +122,56 @@ Sizes are measured in characters. Tokens are estimated at four characters each.
 | Install | None. Changes with `onod`. | Per machine and harness, plus `status`, `remove` and conflict handling, as in `rex skill` |
 | Follows a handover | Yes: the next assignment has it or not | No. A replaced orchestrator still has the skill in its conversation. |
 | After compaction | Added again by the hooks | Depends on the harness |
-| Size | 1,040 characters, about 260 tokens, **in every prompt that `onod` types** | About 1,040 tokens once for today's skill, plus about 70 for its description in every session on the machine, workers too |
+| Size | 812 characters, about 205 tokens, **in every prompt that `onod` types** until PR D | About 1,040 tokens once for today's skill, plus about 70 for its description in every session on the machine, workers too |
 | Room for detail | Little | Plenty |
 
-The cost that matters for A is repetition, not the hook. `onod` puts the whole assignment into every prompt it types (`crates/onod/src/delivery/input.rs:143`), and
-each supervision signal is such a prompt. After about four wakes A has used more tokens than loading the skill once. That is
-still small: 100 wakes are about 26,000 tokens, spread over the conversation until it is compacted.
+The cost that matters for A is repetition, not the hook. After about six wakeups A has used more tokens than loading the skill once. PR D removes most of that.
 
-Do not save it by typing a shorter form. The hooks add nothing to a prompt that `onod` typed (`crates/onod/src/delivery/mod.rs:281`), because RFD 0001 relies on the
-text being complete (`docs/rfds/RFD0001-ono-sendai-architecture.md:694`). In `agy` and Pi, the contract would be missing after a compaction that such a prompt follows.
+### Not repeating it on every wakeup (PR D)
+
+`onod` puts the whole assignment into every prompt it types (`crates/onod/src/delivery/input.rs:143`), and each supervision signal is such a
+prompt. For an orchestrator of this project that is about 2,180 characters each time: 316 of frame, 812 of contract, about 1,050 of project
+instructions. So 100 wakeups add about 54,000 tokens to the conversation.
+
+**Skipping it when `injected` is current is not safe as a one-line change.** I tried it in a scratch copy, with the four real harnesses, a fake model server and `/compact`
+(`claude` 2.1.357, `codex` 0.180.0, `agy` 1.6.3, `pi` 1.10.0). Does the model still have the assignment?
+
+| | Today | One line | With changes 1 to 3 | With 1 to 4 |
+|---|---|---|---|---|
+| Second prompt, new revision | yes | yes | yes | yes |
+| After `/compact` | yes | **`pi`: no. `agy`: only a quote in the summary.** | yes | yes |
+| After `/clear` (`/new` in Pi) | yes | **`pi`: no** | yes | yes |
+| After `/compact`, with `onod` out of reach of its hook | yes | **`claude`, `pi`: no. `agy`: only a quote.** | **`claude`: no** | `claude`: from the next full prompt on |
+| The same, and out of reach for the next prompt of a person too | not run | not run | **`claude`, `codex`: no** | `claude`, `codex`: from the next full prompt on |
+
+The one line fails because the hooks trust the typed text. In Pi and `agy` the hook that reports a compaction is the same one that confirms the prompt, and for a
+typed prompt it adds nothing (`crates/onod/src/delivery/mod.rs:281`). The confirmation then records the revision as present, so later prompts skip it too.
+
+The gate needs these changes with it:
+
+1. **Remember whether the typed text had the assignment.** If it did not, its hook adds it like for a person's prompt, and the confirmation (`crates/onod/src/delivery/input.rs:252`) leaves
+   `injected` alone. `converse` (`crates/onod/src/delivery/mod.rs:471`) must then also notice a new conversation ID on a typed prompt. The flag needs no place on disk: after a restart, "it did not" costs one repetition at most.
+2. **Forget `injected` when a start or clear hook arrives, before answering it.** RFD 0001 already says so (`docs/rfds/RFD0001-ono-sendai-architecture.md:679`); the code does not. Forget it in `untie` too.
+   The hook's answer is recorded later, after the lock was free (`crates/onod/src/daemon.rs:248`), so it must not count if the conversation changed or a turn was interrupted meanwhile.
+3. **Leave the block out completely.** A short stub with the tag would make `agy`'s transcript check (`crates/ono-harnesses/src/agy.rs:183`) report an assignment that is not there.
+4. **Type it in full after nine prompts without it.** In Claude and Codex, a compaction keeps the conversation ID, and its start hook is the only sign of it: at once in Claude, with the next prompt in
+   Codex. A hook gives up after 3 seconds (`crates/ono/src/hook.rs:20`). If `onod` is stalled then, nothing else would bring the assignment back before a new revision, a restart or an interrupted turn.
+   The count starts again only when a hook confirms a prompt that had the block. If it starts again at the paste, a full prompt that was cancelled or never taken counts too, and 18 in a row went without.
+
+**What is given up:** RFD 0001's rule that every typed prompt has the assignment "even if no hook was missed". In Claude and Codex, up to nine wakeups can run without it after a lost start
+hook, and so can the prompts a person types in between, as today. The same goes for a person who rewinds the conversation to before the assignment. What is saved: about nine tenths of the 54,000 tokens. I think that is worth it, as its own PR.
+
+Already safe, since `injected` is forgotten or differs: a restart of `onod`, a handover, `projects_update`, and a turn that ended interrupted or unknown
+(`crates/onod/src/delivery/status.rs:390`).
+
+**Not tested:** an automatic compaction during a turn, a rewind, a Codex session started by hand and untied, and an assignment
+over Claude's limit. The one `agy` call right after an automatic compaction runs without the assignment today as well.
+
+**Order of work.** `specs/delivery.spock` does not model the assignment at all, so it neither allows nor forbids this. PR D starts with a small model of it: what the conversation holds, `injected`, and
+hooks that can be lost. It also needs attempts that fail. Invariants: at most nine confirmed prompts in a row lack the assignment, and none does if no hook was lost and nobody rewound. Removing change 1 or 4 must break one of them.
+Change 2 needs a property of its own, that the first typed prompt after an unanswered start hook is full; without change 2 none of the runs above came out differently. Then amend RFD 0001
+(`docs/rfds/RFD0001-ono-sendai-architecture.md:694`, and the table above it) and the checklist. Two tests assert today's rule and change with it: `crates/ono/tests/runtime.rs:117` and `crates/ono/tests/live.rs:114`. In
+the scratch copy the first failed on that assertion with changes 1 to 3, the second with 1 to 4, and the `onod` tests passed.
 
 ### Per harness
 
@@ -140,11 +185,11 @@ text being complete (`docs/rfds/RFD0001-ono-sendai-architecture.md:694`). In `ag
 The directories are those that `rex skill status` reports on `wintermute`.
 
 **Claude's limit needs one change.** The frame around this project's name and instructions is 316 characters, and those two may have
-9,000 (`packages/ono-otp/src/projects.ts:9`). That leaves 684, too little for the contract. Lower `ASSIGNMENT_LIMIT` to 8,000: 316 + 1,040 + 8,000 = 9,356. Escaping closing tags in the
+9,000 (`packages/ono-otp/src/projects.ts:9`). That leaves 684, too little for the contract. Lower `ASSIGNMENT_LIMIT` to 8,000: 316 + 812 + 8,000 = 9,128. Escaping closing tags in the
 instructions can add about 500, which still fits. Add a test for that worst case. The limit is only checked when a project is created or updated, so first look
-for longer ones, archived ones included: they would stay too long, and refuse every update. This project's instructions have 966 characters today.
+for longer ones, archived ones included: they would stay too long, and refuse every update. This project's instructions have about 1,050 characters today.
 
-### Recommendation: A, without B for now
+### Decided: A, without B for now
 
 The role is the one thing `onod` knows and a skill has to guess. A needs no installation and cannot be forgotten. It does
 stretch one line of RFD 0001, that `onod` decides nothing from the role (`docs/rfds/RFD0001-ono-sendai-architecture.md:714`): it would now choose a text by it. Amend that line in PR C.
@@ -157,13 +202,11 @@ something wrong that a longer text would fix.
 **PR C, after the rename.** In `context.rs`, only for `Role::Orchestrator` with a project, between the project line and the project's instructions:
 
 ```text
-Orchestrator contract, from ono:
-- Run this project through worker agents. Delegate edits, builds, long test runs and reviews. Keep this session for triage, planning, briefs and verification; short read-only checks are yours.
-- Start workers with agents_create and this projectId, so that their signals come to you. Give each writing worker its own checkout. Its first prompt must stand alone: goal, scope, checkout and branch, acceptance checks, where to report, and whether it may commit, push or open a PR.
-- Never poll or sleep. End your turn: [Supervision: completed|blocked|failed] wakes you. "completed" means that a turn ended, not that the task is done. Check the report, the diff and the checks.
-- On blocked or failed, read that worker once, then unblock, re-brief or replace it. Send prompts whose plain completion you do not need with quiet: true.
-- Have another agent review consequential changes before they merge, and write its findings to a file or a PR comment.
-Project instructions add to this, and win where they differ.
+Orchestrator contract, from ono (project instructions win where they differ):
+- Delegate edits, builds, long test runs and reviews to worker agents. Start each with agents_create and this projectId, in a checkout of its own, with a prompt that stands alone: goal, scope, checks, where to report, and whether to push.
+- Never poll. End your turn; [Supervision: completed|blocked|failed] wakes you. "completed" means that a turn ended, not that the task is done: check the report, the diff and the checks.
+- A blocked worker waits for a person: read it once and tell the user what it asks. Re-brief or replace a failed one. In agents_prompt, set quiet: true when you do not need the plain completion.
+- Have another agent review consequential changes before they merge, with its findings in a file or a PR comment.
 ```
 
 Deploy `ono-worker` with the lower limit first, then `onod`.
@@ -179,7 +222,7 @@ ones into the contract makes worker prompts shorter.
 Retire both on the same day, when all of this is true:
 
 1. PR C runs on `wintermute`, and `ono-worker` has the lower limit.
-2. In all four harnesses, an orchestrator has the contract at the start, after a compaction, and in a prompt that `onod` typed. A worker does not.
+2. In all four harnesses, an orchestrator has the contract at the start, after a compaction, and in turns that `onod` started. A worker does not.
 3. After a handover, the new orchestrator has it, and the old one's next assignment says `worker` without it.
 4. One real task went from brief to reviewed merge with the skill disabled, without polling and without edits by the orchestrator.
 
@@ -192,8 +235,13 @@ Then:
 
 ## Decisions for Josh
 
-1. Option A alone, with B deferred?
-2. `projects_orchestrate` with mode `assign` or `promote`, and no alias for the old tool?
-3. The contract text above?
+Decided: option A alone, with a contract of three to five lines.
 
-An independent critic reviewed this note before it was committed. Its findings on the rollout checks, recovery and the limit are included.
+Open:
+
+1. `projects_orchestrate` with mode `assign` or `promote`, and no alias for the old tool?
+2. The contract text above?
+3. PR D, accepting up to nine wakeups without the assignment after a lost start hook in Claude or Codex?
+
+An independent critic reviewed the first version of this note, and then PR D and the contract. It found the Codex case, the count that started again too early, and a contract line that told the
+orchestrator to unblock workers, which `ono` cannot do. All are corrected above, and the count was tested again; the critic has not seen the corrections.
