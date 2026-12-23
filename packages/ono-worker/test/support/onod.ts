@@ -34,11 +34,16 @@ export class Tab {
   hold: string | null = null;
   turn: string | null = null;
   ended = false;
+  /** What the tab is called in Rex. */
+  label: string | null;
+  #renames = 0;
+  #isTaken = true;
   readonly records = new Set<string | null>();
   #sequence = 0;
   #isIdle = false;
 
-  constructor(onod: Onod, session: string) {
+  constructor(onod: Onod, session: string, label: string | null) {
+    this.label = label;
     this.#onod = onod;
     this.session = session;
     this.agentId = `${onod.host}:${session}`;
@@ -113,7 +118,27 @@ export class Tab {
     return turn;
   }
 
+  /** Somebody gives the tab another name in Rex. */
+  rename(label: string | null): void {
+    this.label = label;
+    this.#renames += 1;
+    this.#isTaken = false;
+    this.report();
+  }
+
+  /** Waits for an ono-worker that has said it knows renames. */
+  report(): void {
+    if (this.#isTaken || !this.#onod.isGreeted) return;
+    this.#onod.say({ type: "renamed", session: this.session, count: this.#renames, label: this.label });
+  }
+
   // ─── The worker ────────────────────────────────────────────────────────────
+
+  name(label: string | null, taken: number): void {
+    if (taken < this.#renames) return;
+    this.label = label;
+    this.#isTaken = true;
+  }
 
   deliver({ text, ...key }: Delivery): DeliveryResult {
     const receipt = this.#onod.receipts.get(key.attempt);
@@ -171,7 +196,9 @@ export class Tab {
 export class Onod {
   readonly host: string;
   /** What it says in the handshake that it knows. null is an onod from before there was anything to say. */
-  features: string | null = "effort";
+  features: string | null = "effort,names";
+  /** Whether the worker of this connection has said hello. */
+  isGreeted = false;
   readonly tabs = new Map<string, Tab>();
   readonly receipts = new Map<string, "typed" | "taken" | "unconfirmed">();
   readonly links: { key: Unresolved; turn: string }[] = [];
@@ -220,6 +247,7 @@ export class Onod {
   /** What onod reports on every connection. */
   connected(socket: Socket): void {
     this.#socket = socket;
+    this.isGreeted = false;
     socket.addEventListener("message", ({ data }) => {
       if (this.#socket !== socket || typeof data !== "string" || data === "pong") return;
       const message: WorkerMessage = JSON.parse(data);
@@ -257,6 +285,11 @@ export class Onod {
 
   hear(message: WorkerMessage): void {
     switch (message.type) {
+      case "hello":
+        this.isGreeted = message.features.includes("names");
+        for (const tab of this.tabs.values()) tab.report();
+        return;
+      case "name": return this.tabs.get(message.session)?.name(message.label, message.taken);
       case "assign": {
         const tab = this.tabs.get(message.session);
         if (tab) tab.assignment = message.assignment;
@@ -308,7 +341,7 @@ export class Onod {
       answer = { type: "host_result", request, session, result: { type: "ok" } };
       if (command.name === "agents_create" || command.name === "agents_wake") {
         if (this.refusal === null) {
-          const tab = new Tab(this, session);
+          const tab = new Tab(this, session, ("label" in message ? message.label : null) ?? null);
           tab.assignment = this.#early.get(session) ?? null;
           this.tabs.set(session, tab);
         } else answer = { ...answer, result: { type: "failed", reason: this.refusal } };

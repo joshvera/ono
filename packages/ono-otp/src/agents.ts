@@ -1,6 +1,7 @@
 import type {
   Command, Commands, HostCommand, MonitorOptions, Opening, Placement, Project, Requested, Session,
 } from "./contract";
+import { labelOf } from "#otp/label";
 import { submissionKey, invalid, notFound, recipient, type Draft, type Mail, type Refusal, type Signal, type Target } from "#otp/draft";
 import { erase, requestStop, understands } from "#otp/host";
 import { deliver, forget, isFull, place } from "#otp/mailbox";
@@ -44,7 +45,7 @@ function open(draft: Draft, plan: Plan, project: Project | null, opening: Openin
   const id = draft.id("session");
   draft.next.sessions = new Map(draft.next.sessions).set(id, {
     ...plan, id, host, createdAt: draft.now, sequence: 0, ready: false, activeTurn: null, awaitingSubagents: new Map(),
-    blocks: new Map(), ended: null, archived: false,
+    blocks: new Map(), ended: null, archived: false, renamesTaken: 0,
     assignment: { role: "worker", projectId: null, projectName: null, instructions: "", revision: 0 },
   });
   draft.next.revision += 1;
@@ -53,6 +54,7 @@ function open(draft: Draft, plan: Plan, project: Project | null, opening: Openin
   command(draft, {
     type: "host_command", request: draft.id("request"), host, session: id, command: opening,
     harness: plan.harness, workspace: plan.workspace, placement: plan.placement, resumedFrom: plan.resumedFrom,
+    label: labelOf(plan),
   });
   return id;
 }
@@ -113,8 +115,11 @@ export function wake(draft: Draft, opening: Extract<Command, { name: "agents_wak
 }
 
 export function update(draft: Draft, { agentId, ...fields }: Args<"agents_update">): Refusal {
-  if (!draft.next.sessions.has(agentId)) return notFound("session", agentId);
+  const session = draft.next.sessions.get(agentId);
+  if (!session) return notFound("session", agentId);
   draft.session(agentId, fields);
+  // The tab of an agent that has ended keeps the label it had.
+  if (!session.ended) draft.name(agentId);
   return undefined;
 }
 

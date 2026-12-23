@@ -115,7 +115,7 @@ test("the connection drops before an open is answered: asked again, opened once"
   onod.answers = false;
   const opening = create(cloud);
   const command = await eventually(() => onod.heard.find(({ type }) => type === "host_command"));
-  assert.equal(onod.heard[0].type, "assign", "the assignment goes ahead of the tab");
+  assert.deepEqual(onod.heard.map(({ type }) => type), ["hello", "assign", "host_command"], "the assignment goes ahead of the tab");
   await cloud.disconnect(onod);
   onod.carryOut(command); // Its answer goes nowhere.
   onod.answers = true;
@@ -348,4 +348,75 @@ test("messages are read strictly, and fields from a newer onod are ignored", () 
     { type: "event", event: { id: "e", session: "s", sequence: 3, event: { type: "blocked", on: "x" } } },
     { type: "settled", key, gateOpen: "yes" },
   ]) assert.throws(() => read(message), JSON.stringify(message));
+});
+
+// ─── Names ───────────────────────────────────────────────────────────────────
+
+const agentOf = async (cloud, tab) => (await cloud.tool("agents_get", { agentId: tab.agentId })).agent;
+const openNamed = async (cloud, onod, key, fields) => {
+  const { agent } = await cloud.tool("agents_create", { idempotencyKey: key, harness: "codex", workspace: "file://mac/w", ...fields });
+  return onod.tab(agent.id.slice("mac:".length));
+};
+
+test("an agent and its tab have one name, whichever side gives it", async t => {
+  const cloud = await Worker.start(t);
+  const onod = await cloud.host();
+  const tab = await openNamed(cloud, onod, "create-one", { name: "Fix login", emoji: "🔥" });
+  assert.equal(tab.label, "🔥 Fix login");
+  await cloud.tool("agents_update", { agentId: tab.agentId, name: "Review" });
+  await eventually(() => tab.label === "🔥 Review", "the tab to have the new name");
+  tab.rename("✅ Theirs");
+  const agent = await eventually(async () => {
+    const found = await agentOf(cloud, tab);
+    return found.name === "Theirs" && found;
+  }, "the agent to have the tab's name");
+  assert.equal(agent.emoji, "✅");
+  assert.equal(tab.label, "✅ Theirs");
+});
+
+test("a rename while the connection is down arrives with the next one and wins, also after a restart of the worker", async t => {
+  const cloud = await Worker.start(t);
+  const onod = await cloud.host();
+  const tab = await openNamed(cloud, onod, "create-one", { name: "Fix login" });
+  await cloud.disconnect(onod);
+  tab.rename("Theirs");
+  await cloud.tool("agents_update", { agentId: tab.agentId, name: "Ours" });
+  await cloud.restart();
+  await cloud.connect(onod);
+  await eventually(async () => (await agentOf(cloud, tab)).name === "Theirs");
+  assert.equal(tab.label, "Theirs");
+  // It counts once, so a later name of ono's own is not undone.
+  await cloud.tool("agents_update", { agentId: tab.agentId, name: "Ours" });
+  await eventually(() => tab.label === "Ours");
+  await cloud.disconnect(onod);
+  await cloud.connect(onod);
+  await quiet();
+  assert.equal((await agentOf(cloud, tab)).name, "Ours");
+});
+
+test("hello comes first on each connection, and only to an onod that knows names", async t => {
+  const cloud = await Worker.start(t);
+  const onod = await cloud.host();
+  const tab = await openNamed(cloud, onod, "create-one", { name: "Fix login" });
+  await cloud.disconnect(onod);
+  const before = onod.heard.length;
+  await cloud.connect(onod);
+  await eventually(() => onod.heard.length >= before + 3);
+  assert.deepEqual(onod.heard.slice(before).map(({ type }) => type), ["hello", "assign", "name"]);
+  await cloud.disconnect(onod);
+  onod.features = "effort";
+  const older = onod.heard.length;
+  await cloud.connect(onod);
+  await cloud.tool("agents_update", { agentId: tab.agentId, name: "Ours" });
+  await quiet();
+  assert.deepEqual(onod.heard.slice(older).map(({ type }) => type), ["assign"]);
+});
+
+test("a host cannot rename the agent of another one", async t => {
+  const cloud = await Worker.start(t);
+  const tab = await openNamed(cloud, await cloud.host(), "create-one", { name: "Fix login" });
+  const linux = await cloud.host("linux");
+  linux.say({ type: "renamed", session: tab.session, count: 1, label: "Stolen" });
+  await eventually(() => linux.closes.includes(4403));
+  assert.equal((await agentOf(cloud, tab)).name, "Fix login");
 });

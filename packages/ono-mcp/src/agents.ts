@@ -234,7 +234,7 @@ function sameTarget(left: Supervision["target"], right: Supervision["target"]): 
 export const extensionTools = [
   define({
     name: "agents_update",
-    description: "Update a managed agent's title (name) and/or emoji (<host>:<agentId>).",
+    description: "Update a managed agent's title (name) and/or emoji (<host>:<agentId>). Its tab in Rex gets the same name.",
     family: "extension",
     effect: "write",
     input: object({ agentId }, { name, emoji }),
