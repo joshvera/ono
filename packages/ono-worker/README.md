@@ -70,6 +70,8 @@ and `Effect` wherever there is one.
 - **Sending is allowed to fail.** The state keeps each request until its answer arrives, and every connection starts by sending them again.
 - **State is stored by entry**, not as one value, because a value may have at most 2 MB and `seenEvents` only grows. The fields come from
   `ono-otp`'s `empty`, so a new one needs no change here. A new field of a session does: `src/store.ts` fills in what older ones lack.
+- **Rows from before the rename to orchestrator are rewritten once**, when the object starts (`src/orchestrator-rename.ts`). An older version of this Worker
+  cannot read them afterwards, so do not roll back past it. The old rows stay in the table `entries_before_rename` until that file is removed.
 - **After a crash or a deploy every host is offline** until it connects again. After hibernation the connections are still there.
 - **A tool call waits for the host**: 30 seconds for an open, a delete or a new configuration, 15 for a `turn`, 10 for a stop. After that it answers with what is
   known: the session as `starting`, the submission as queued, the stop as `uncertain`. The request itself stays in force.

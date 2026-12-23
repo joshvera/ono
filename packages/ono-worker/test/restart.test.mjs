@@ -87,3 +87,33 @@ test("the alarm asks again about a paste that nobody confirmed, also after hiber
   assert.equal(onod.heard.filter(({ type }) => type === "deliver").length, 2);
   assert.equal(boss.pasted.length, 1);
 });
+
+test("an account from before the rename keeps its orchestrator, its supervision and its waiting mail", async t => {
+  const { worker: cloud, onod, project, boss, crew: [worker], prompt, works } = await team(t);
+  await works(boss);
+  await prompt(boss, "for the role, whose coordinator is busy");
+  // What the version before stored. Nothing has the new names in its text.
+  for (const [from, to] of [['"orchestrator":', '"coordinator":'], ['"orchestratorOf":', '"coordinatorOf":'],
+    ['"role":"orchestrator"', '"role":"coordinator"']]) {
+    await cloud.sql("UPDATE entries SET value = replace(value, ?, ?)", from, to);
+  }
+  await cloud.sql("DROP TABLE entries_before_rename");
+  await cloud.sql("DELETE FROM meta WHERE key = 'orchestrator-rename'");
+  const old = JSON.stringify([await cloud.stored("projects"), await cloud.stored("sessions"), await cloud.stored("mailbox")]);
+  assert.match(old, /"coordinator":.*"role":"coordinator".*"coordinatorOf":/);
+  assert.doesNotMatch(old, /orchestrator/);
+
+  await cloud.restart();
+  const { projects: [shown] } = await cloud.view();
+  assert.deepEqual([shown.id, shown.orchestrator, shown.waiting], [project.id, boss.session, 1]);
+  await cloud.connect(onod);
+  boss.finish();
+  await got(boss, "for the role, whose coordinator is busy");
+  boss.finish();
+  worker.work();
+  worker.finish();
+  await got(boss, "for the role, whose coordinator is busy", "completed");
+
+  await cloud.restart();
+  assert.equal((await cloud.view()).projects[0].orchestrator, boss.session);
+});

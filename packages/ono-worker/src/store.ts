@@ -3,6 +3,7 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
 import type { Session, State } from "ono-otp/contract";
 import { empty } from "ono-otp/transition";
+import { renameCoordinator } from "#worker/orchestrator-rename";
 
 // ─── Values ──────────────────────────────────────────────────────────────────
 
@@ -78,6 +79,7 @@ export class Store {
       );
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     `);
+    renameCoordinator(storage);
     const [alarm] = storage.sql.exec<{ value: string }>("SELECT value FROM meta WHERE key = ?", ALARM).toArray();
     this.#alarm = alarm ? Number(alarm.value) : null;
   }
