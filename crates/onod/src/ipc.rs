@@ -30,7 +30,7 @@ pub enum Request {
     },
     Open {
         request: String,
-        open: OpenTab,
+        open: Box<OpenTab>,
     },
     Focus {
         session: String,
@@ -94,6 +94,8 @@ pub struct OpenTab {
     pub effort: Option<Effort>,
     /// An ended session whose conversation goes on in the new one.
     pub resumed_from: Option<String>,
+    /// What to call the tab.
+    pub label: Option<String>,
     /// The harness's program, where Rex's own PATH does not lead to it.
     pub program: Option<PathBuf>,
     pub env: BTreeMap<String, String>,

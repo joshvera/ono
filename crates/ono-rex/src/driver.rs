@@ -1,6 +1,6 @@
 use crate::{
-    Agent, Launch, MuxDriver, MuxEvent, OpenError, OpenedAs, Program, Records, Reporters, Snapshot,
-    TabId, TabRead, TabSnapshot, Tabs,
+    Agent, LabelError, Launch, MuxDriver, MuxEvent, OpenError, OpenedAs, Program, Records,
+    Reporters, Snapshot, TabId, TabRead, TabSnapshot, Tabs, WindowChange, WindowLabel,
     control::{Control, Result, invalid},
     wire::{self, Locations, Session, field, ids, tab},
 };
@@ -34,6 +34,10 @@ pub(crate) struct Connection {
     pub control: Control,
     /// By block.
     pub known: BTreeMap<String, Known>,
+    /// Labels whose revision comes with the next change of the view, by session.
+    pub labeled: BTreeMap<String, (String, String)>,
+    /// What a view has told of windows. The next event brings it along.
+    pub windows: Vec<WindowChange>,
 }
 
 /// Where a tab was last, kept while it is hidden.
@@ -75,7 +79,7 @@ impl RexDriver {
         self
     }
 
-    fn connected<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+    pub(crate) fn connected<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let active = lock(&self.active)?
             .upgrade()
             .ok_or(io::ErrorKind::NotConnected)?;
@@ -123,7 +127,13 @@ impl Connection {
                 window: Some(at.window.clone()),
                 shown: true,
             };
-            self.known.insert(tab.block().into(), known);
+            let old = self.known.insert(tab.block().into(), known);
+            // Rex tells of a tab that comes into a session, but not of one that changes
+            // its window there, or gets one again.
+            let is_new = |old: Known| old.window.is_some_and(|w| !old.shown || w != at.window);
+            if old.is_some_and(is_new) {
+                self.windows.push(WindowChange::Moved(tab.clone()));
+            }
         }
     }
 
@@ -175,6 +185,21 @@ impl Connection {
             }
         }
         Ok((last, None))
+    }
+
+    fn window(&mut self, target: &TabId) -> Result<Option<WindowLabel>> {
+        // It can move between being found and the view.
+        for _ in 0..2 {
+            let Some(tab) = self.find(target)?.1 else {
+                return Ok(None);
+            };
+            match self.view(tab.session()) {
+                Ok((_, mut locations)) => return Ok(locations.remove(&tab)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::other("Rex tab changed during read"))
     }
 
     fn read(&mut self, target: &TabId) -> Result<TabRead> {
@@ -396,6 +421,8 @@ impl MuxDriver for RexDriver {
         let mut c = Connection {
             control: Control::connect(&self.socket)?,
             known: BTreeMap::new(),
+            labeled: BTreeMap::new(),
+            windows: Vec::new(),
         };
         for seed in &self.seeds {
             ids(seed)?;
@@ -422,7 +449,12 @@ impl MuxDriver for RexDriver {
         self.connected(Connection::snapshot)
     }
 
-    fn open(&self, group: &str, launch: &Launch) -> Result<TabId, OpenError<io::Error>> {
+    fn open(
+        &self,
+        group: &str,
+        label: Option<&str>,
+        launch: &Launch,
+    ) -> Result<TabId, OpenError<io::Error>> {
         let layout = wire::layout(launch, None)?;
         self.connected(|c| {
             // Under load Rex sends nothing of a tab's first moments if the session
@@ -431,7 +463,11 @@ impl MuxDriver for RexDriver {
             // already use it, and the next open in this group does.
             let id = c.group(group)?;
             c.view(&id)?;
-            let args = json!({"session_id":id,"layout":layout,"idempotency_key":launch.key});
+            let mut args = json!({"session_id":id,"layout":layout,"idempotency_key":launch.key});
+            // Rex does not take null for none.
+            if let Some(label) = label {
+                args["window_label"] = json!(label);
+            }
             Ok(c.launch(&id, "session.new_window", args, |reply| {
                 reply["window_id"].as_str().map(str::to_owned)
             }))
@@ -476,6 +512,33 @@ impl MuxDriver for RexDriver {
                 process["foreground"]["pid"].clone(),
             )?)
         })
+    }
+
+    fn window(&self, target: &TabId) -> Result<Option<WindowLabel>> {
+        self.connected(|c| c.window(target))
+    }
+    fn label(
+        &self,
+        session: &str,
+        window: &str,
+        label: Option<&str>,
+    ) -> Result<u64, LabelError<io::Error>> {
+        // A blank one brings Rex's own back.
+        let args = json!({"session_id":session,"window_id":window,"label":label.unwrap_or("")});
+        self.connected(|c| {
+            let reply = match c.control.call("session.set_window_label", args) {
+                Ok(reply) => reply.payload,
+                Err(e) if c.control.broken => return Ok(Err(LabelError::Unanswered(e))),
+                Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                    return Ok(Err(LabelError::BadLabel(e)));
+                }
+                Err(e) => return Ok(Err(LabelError::Refused(e))),
+            };
+            let revision = reply["revision"].as_u64();
+            Ok(revision
+                .ok_or_else(|| LabelError::Unanswered(invalid("missing the label's revision"))))
+        })
+        .map_err(LabelError::Unanswered)?
     }
 
     fn close(&self, t: &TabId) -> Result<()> {

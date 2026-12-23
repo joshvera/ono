@@ -3,7 +3,7 @@ mod common;
 use common::*;
 use ono_harnesses::event::*;
 use ono_rex::*;
-use onod::{delivery::Place, process::ProcessIdentity};
+use onod::{delivery::Place, names::Names, process::ProcessIdentity};
 
 const AGENT: Reporter = Some(1);
 const NEXT: Reporter = Some(2);
@@ -146,7 +146,9 @@ fn a_marker_that_two_sessions_were_given_names_neither() {
         by_hand: agent(),
         ..h.s().place().unwrap().clone()
     };
-    h.log.place("t", Harness::Codex, "boot", place).unwrap();
+    h.log
+        .place("t", Harness::Codex, "boot", place, Names::default())
+        .unwrap();
     h.tab.stamp += 1;
     let report = h.tab.records[&RecordId::Main].clone();
     let change = Change::Reported {

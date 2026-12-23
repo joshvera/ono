@@ -16,8 +16,11 @@ fn dropping_a_server_only_removes_its_own_endpoint() {
 }
 
 use crate::{
-    Change, ExitReason, Launch, MuxDriver, MuxEvent, OpenError, OpenedAs, RecordId, RexDriver,
-    RexEvents, Status, TabId, TabRead, Tabs, control::Control, wire::ids,
+    Change, ExitReason, LabelError, Launch, MuxDriver, MuxEvent, OpenError, OpenedAs, RecordId,
+    RexDriver, RexEvents, Status, TabId, TabRead, Tabs, WindowChange, WindowLabel,
+    control::{Control, Reply},
+    is_label,
+    wire::ids,
 };
 use serde_json::json;
 use std::{collections::BTreeMap, io, sync::mpsc, time::Duration};
@@ -96,7 +99,7 @@ fn terminal_evidence_including_signal_and_explicit_close() {
         ("kill -INT $$", -1, Some("signal: interrupt"), Normal),
         ("kill -KILL $$", -1, Some("signal: killed"), Crashed),
     ] {
-        let tab = driver.open("exits", &shell(script)).unwrap();
+        let tab = driver.open("exits", None, &shell(script)).unwrap();
         let change = events.until(&tab, |c| ExitReason::observed(c).is_some());
         assert_eq!(ExitReason::observed(&change), Some(reason), "{script}");
         assert!(
@@ -104,7 +107,7 @@ fn terminal_evidence_including_signal_and_explicit_close() {
             "{script}: {change:?} {expected:?}"
         );
     }
-    let tab = driver.open("exits", &shell("exec sleep 60")).unwrap();
+    let tab = driver.open("exits", None, &shell("exec sleep 60")).unwrap();
     driver.close(&tab).unwrap();
     let change = events.until(&tab, |c| ExitReason::observed(c).is_some());
     assert!(matches!(change, Change::BlockClosed));
@@ -120,6 +123,7 @@ fn reports_and_removals_precede_exit() {
     let tab = driver
         .open(
             "reports",
+            None,
             &shell(
                 r#"
         for state in idle working working blocked:kind=permission:id=startup/hooks error done; do
@@ -192,7 +196,7 @@ fn rex_removes_the_status_of_a_killed_program_that_was_at_work() {
             "set -m\n/bin/sh -c 'printf \"\\033]7501;state={state}\\007\"; sleep 0.3; kill -9 $$'\n\
              sleep 1\nprintf '\\033]7501;state=done:id=last\\007'\nexec sleep 60"
         );
-        let tab = driver.open("killed", &shell(&script)).unwrap();
+        let tab = driver.open("killed", None, &shell(&script)).unwrap();
         let mut removals = vec![];
         loop {
             match events.until(&tab, |c| {
@@ -226,7 +230,7 @@ fn a_named_record_at_rest_outlasts_a_main_one_that_rex_removes() {
         let report = r"\033]7501;state=working\007\033]7501;state=done:id=other\007";
         let script =
             format!("set -m\n/bin/sh -c 'printf \"{report}\"; sleep 0.3; {then}'\nexec sleep 60");
-        let tab = driver.open("named", &shell(&script)).unwrap();
+        let tab = driver.open("named", None, &shell(&script)).unwrap();
         let removed = events.until(&tab, |c| matches!(c, Change::Removed { .. }));
         assert!(
             matches!(&removed, Change::Removed { record: RecordId::Main, why: w } if *w == why),
@@ -264,7 +268,7 @@ fn each_report_names_the_process_that_made_it() {
         "exec sleep 60".to_owned(),
     ]
     .concat();
-    let tab = driver.open("replaced", &shell(&script)).unwrap();
+    let tab = driver.open("replaced", None, &shell(&script)).unwrap();
     let mut seen = vec![];
     let mut reporters = vec![];
     while reporters.len() < 3 {
@@ -309,7 +313,9 @@ fn startup_undo_reclose_needs_membership_or_a_stream_break() {
     let server = Server::start();
     let launcher = RexDriver::new(&server.socket);
     let subscription = launcher.events().unwrap();
-    let tab = launcher.open("undo", &shell("exec sleep 60")).unwrap();
+    let tab = launcher
+        .open("undo", None, &shell("exec sleep 60"))
+        .unwrap();
     drop(subscription);
     let (session, _) = ids(&tab).unwrap();
     let mut app = Control::connect(&server.socket).unwrap();
@@ -366,6 +372,7 @@ fn reconnect_reads_current_records_and_detects_transport_loss() {
     let tab = driver
         .open(
             "snapshot",
+            None,
             &shell(
                 r#"
         printf '\033]7501;state=working\007\033]7501;state=blocked:kind=question:id=child\007'
@@ -437,7 +444,7 @@ fn split_focus_and_input_reach_the_selected_pty() {
     let server = Server::start();
     let driver = RexDriver::new(&server.socket);
     let mut events = Stream::new(driver.events().unwrap());
-    let parent = driver.open("input", &shell("exec sleep 60")).unwrap();
+    let parent = driver.open("input", None, &shell("exec sleep 60")).unwrap();
     let output = server.socket.with_extension("bytes");
     let text = "two words 'quoted' $HOME 🦀";
     let mut launch = shell(
@@ -478,8 +485,8 @@ fn window_and_split_undo_preserve_identity_and_require_a_fresh_read() {
     let driver = RexDriver::new(&server.socket);
     let mut events = Stream::new(driver.events().unwrap());
     let launch = || shell("exec sleep 60");
-    let anchor = driver.open("tabs", &launch()).unwrap();
-    let tab = driver.open("tabs", &launch()).unwrap();
+    let anchor = driver.open("tabs", None, &launch()).unwrap();
+    let tab = driver.open("tabs", None, &launch()).unwrap();
     let pane = driver.split(&anchor, &launch()).unwrap();
     let (session, _) = ids(&anchor).unwrap();
     let mut app = Control::connect(&server.socket).unwrap();
@@ -542,7 +549,7 @@ fn a_missing_tab_is_not_reported_again_whenever_the_focus_changes() {
     let driver = RexDriver::new(&server.socket);
     let mut events = Stream::new(driver.events().unwrap());
     let launch = || shell("exec sleep 60");
-    let tabs = [(); 3].map(|()| driver.open("tabs", &launch()).unwrap());
+    let tabs = [(); 3].map(|()| driver.open("tabs", None, &launch()).unwrap());
     let [hidden, others @ ..] = &tabs;
     let mut app = person(&server, hidden);
     let (session, block) = ids(hidden).unwrap();
@@ -577,7 +584,7 @@ fn close_during_disconnect_has_no_observed_exit_after_restart() {
     let server = Server::start();
     let driver = RexDriver::new(&server.socket);
     let subscription = driver.events().unwrap();
-    let tab = driver.open("lost", &shell("exec sleep 60")).unwrap();
+    let tab = driver.open("lost", None, &shell("exec sleep 60")).unwrap();
     let (session, block) = ids(&tab).unwrap();
     drop(subscription);
     let mut app = Control::connect(&server.socket).unwrap();
@@ -790,14 +797,14 @@ fn an_open_without_an_answer_is_told_apart_from_a_refused_one() {
         let (proxy, ..) = cut_at(&server, method, cut);
         let driver = RexDriver::new(proxy);
         let _events = driver.events().unwrap();
-        let error = driver.open("group", &keyed("k")).unwrap_err();
+        let error = driver.open("group", None, &keyed("k")).unwrap_err();
         assert_eq!(
             matches!(error, OpenError::Unanswered(_)),
             unanswered,
             "{what}: {error:?}"
         );
         // Nothing gets out over a connection that has failed.
-        let again = driver.open("group", &keyed("k")).unwrap_err();
+        let again = driver.open("group", None, &keyed("k")).unwrap_err();
         assert!(matches!(again, OpenError::Refused(_)), "{what}: {again:?}");
 
         let before = labels(&server);
@@ -821,7 +828,7 @@ fn an_open_that_reaches_rex_after_a_placeholder_opens_nothing() {
         let server = Server::start();
         let next = RexDriver::new(&server.socket);
         let _events = next.events().unwrap();
-        let beside = next.open("group", &keyed("beside")).unwrap();
+        let beside = next.open("group", None, &keyed("beside")).unwrap();
         let method = match opened_as {
             OpenedAs::Tab => "session.new_window",
             OpenedAs::Split => "session.new_split",
@@ -830,7 +837,7 @@ fn an_open_that_reaches_rex_after_a_placeholder_opens_nothing() {
         let driver = RexDriver::new(proxy);
         let _held = driver.events().unwrap();
         let error = match opened_as {
-            OpenedAs::Tab => driver.open("group", &keyed("k")).unwrap_err(),
+            OpenedAs::Tab => driver.open("group", None, &keyed("k")).unwrap_err(),
             OpenedAs::Split => driver.split(&beside, &keyed("k")).unwrap_err(),
         };
         assert!(matches!(error, OpenError::Unanswered(_)), "{error:?}");
@@ -848,8 +855,8 @@ fn a_key_gives_its_tab_whatever_a_person_did_to_it() {
     let server = Server::start();
     let driver = RexDriver::new(&server.socket);
     let _events = driver.events().unwrap();
-    let beside = driver.open("group", &keyed("beside")).unwrap();
-    let tab = driver.open("group", &keyed("k")).unwrap();
+    let beside = driver.open("group", None, &keyed("beside")).unwrap();
+    let tab = driver.open("group", None, &keyed("k")).unwrap();
     let pane = driver.split(&beside, &keyed("k")).unwrap();
     let (session, block) = ids(&tab).unwrap();
     let mut app = person(&server, &tab);
@@ -906,8 +913,8 @@ fn a_list_that_lacks_a_moving_tab_is_followed_by_its_return() {
     let server = Server::start();
     let driver = RexDriver::new(&server.socket);
     let mut events = Stream::new(driver.events().unwrap());
-    let tab = driver.open("one", &keyed("k")).unwrap();
-    let other = driver.open("two", &keyed("other")).unwrap();
+    let tab = driver.open("one", None, &keyed("k")).unwrap();
+    let other = driver.open("two", None, &keyed("other")).unwrap();
     let mut app = person(&server, &tab);
     let homes = [&tab, &other].map(|t| ids(t).unwrap().0.to_owned());
     app.call("session.attach", json!({"session_id":homes[1]}))
@@ -971,7 +978,7 @@ fn another_instance_has_forgotten_the_keys_but_not_the_tabs() {
         (driver, events, instance)
     };
     let (driver, _events, first) = connect();
-    let tab = driver.open("group", &keyed("k")).unwrap();
+    let tab = driver.open("group", None, &keyed("k")).unwrap();
     assert_eq!(connect().2, first);
     server.restart();
     let driver = RexDriver::new(&server.socket);
@@ -989,11 +996,262 @@ fn a_tab_that_rex_refuses_is_final() {
     let driver = RexDriver::new(&server.socket);
     let _events = driver.events().unwrap();
     let error = driver
-        .open("group", &keyed(&"too long".repeat(20)))
+        .open("group", None, &keyed(&"too long".repeat(20)))
         .unwrap_err();
     assert!(matches!(error, OpenError::Refused(_)), "{error:?}");
     assert!(labels(&server).is_empty());
     // The session stays, and the next open uses it.
-    driver.open("group", &keyed("short")).unwrap();
+    driver.open("group", None, &keyed("short")).unwrap();
     assert_eq!(agents(&server), 1);
+}
+
+// ─── What windows are called ─────────────────────────────────────────────────
+
+/// Sets a window's label as a person would, and returns its revision.
+fn rename(app: &mut Control, at: &WindowLabel, label: &str) -> u64 {
+    let args = json!({"session_id":at.session,"window_id":at.window,"label":label});
+    let reply = app.call("session.set_window_label", args).unwrap();
+    reply.payload["revision"].as_u64().unwrap()
+}
+
+/// What the events up to the one with this revision say of windows.
+fn told(events: &mut Stream, revision: u64) -> Vec<WindowChange> {
+    let mut all = Vec::new();
+    loop {
+        for change in events.next().unwrap().windows {
+            let last = matches!(&change, WindowChange::Labeled(at) if at.revision == revision);
+            all.push(change);
+            if last {
+                return all;
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_window_has_its_label_from_the_start_and_nobody_is_told_of_a_rename() {
+    let server = Server::start();
+    let driver = RexDriver::new(&server.socket);
+    let mut events = Stream::new(driver.events().unwrap());
+    let named = driver
+        .open("group", Some("🔥 Fix login"), &keyed("a"))
+        .unwrap();
+    let plain = driver.open("group", None, &keyed("b")).unwrap();
+    let pane = driver.split(&named, &keyed("c")).unwrap();
+    let of = |tab| driver.window(tab).unwrap().unwrap();
+    assert_eq!(of(&named).label.as_deref(), Some("🔥 Fix login"));
+    assert_eq!(of(&plain).label, None);
+    assert_eq!(of(&pane), of(&named), "a split is in the same window");
+    // The label of the block is another one, and stays as it was.
+    let blocks = listed(&driver).labels;
+    assert_eq!(blocks[&named], blocks[&plain]);
+    let end = listed(&driver).seq;
+    while events.seq < end {
+        assert_eq!(events.next().unwrap().windows, []);
+    }
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn an_answer_tells_its_own_label_from_everybody_elses() {
+    let server = Server::start();
+    let driver = RexDriver::new(&server.socket);
+    let mut events = Stream::new(driver.events().unwrap());
+    let tab = driver.open("group", None, &keyed("a")).unwrap();
+    let other = driver.open("other", None, &keyed("b")).unwrap();
+    let at = driver.window(&tab).unwrap().unwrap();
+    let mut app = person(&server, &tab);
+    let as_event = |label: Option<&str>, revision| {
+        WindowChange::Labeled(WindowLabel {
+            label: label.map(str::to_owned),
+            revision,
+            ..at.clone()
+        })
+    };
+    let theirs = rename(&mut app, &at, "Theirs");
+    assert_eq!(
+        told(&mut events, theirs),
+        [as_event(Some("Theirs"), theirs)]
+    );
+    let ours = driver.label(&at.session, &at.window, Some("Ours")).unwrap();
+    assert!(ours > theirs);
+    assert_eq!(told(&mut events, ours), [as_event(Some("Ours"), ours)]);
+    // The same again is no change, and no event.
+    assert_eq!(
+        driver.label(&at.session, &at.window, Some("Ours")).unwrap(),
+        ours
+    );
+    let cleared = driver.label(&at.session, &at.window, None).unwrap();
+    assert_eq!(told(&mut events, cleared), [as_event(None, cleared)]);
+    let read = driver.window(&tab).unwrap().unwrap();
+    assert_eq!((read.label, read.revision), (None, cleared));
+
+    // Whatever comes from blocks and other sessions in between, each has its own.
+    let there = driver.window(&other).unwrap().unwrap();
+    let mut app_there = person(&server, &other);
+    let mut expected = Vec::new();
+    for n in 0..20 {
+        let label = format!("n{n}");
+        let args = json!({"session_id":at.session,"block_id":ids(&tab).unwrap().1,"label":label});
+        app.call("session.set_block_label", args).unwrap();
+        rename(&mut app_there, &there, &label);
+        let revision = rename(&mut app, &at, &label);
+        expected.push(as_event(Some(&label), revision));
+    }
+    let WindowChange::Labeled(last) = &expected[19] else {
+        unreachable!()
+    };
+    let mut here = told(&mut events, last.revision);
+    here.retain(|c| matches!(c, WindowChange::Labeled(w) if w.session == at.session));
+    assert_eq!(here, expected);
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn labels_whose_revision_is_open_are_read_and_no_others() {
+    let server = Server::start();
+    let driver = RexDriver::new(&server.socket);
+    let _events = driver.events().unwrap();
+    let tab = driver.open("group", Some("now"), &keyed("a")).unwrap();
+    let at = driver.window(&tab).unwrap().unwrap();
+    let session_event = |kind: &str, payload: serde_json::Value| {
+        let event = json!({"type":kind,"payload":payload});
+        json!({"type":"session_event","payload":{"session_id":at.session,"event":event}})
+    };
+    let labeled = |label: &str| {
+        let payload = json!({"window_id":at.window,"label":label});
+        session_event("window_label_changed", payload)
+    };
+    let viewed = |revision| session_event("session_view_changed", json!({"revision":revision}));
+    // What came of these events, and how often that asked Rex.
+    let take = |payloads: Vec<serde_json::Value>| {
+        driver
+            .connected(|c| {
+                let before = c.control.request;
+                let mut windows = Vec::new();
+                for payload in payloads {
+                    windows.extend(c.translate(Reply { seq: 0, payload })?.windows);
+                }
+                Ok((windows, c.control.request - before))
+            })
+            .unwrap()
+    };
+    let with = |label: &str, revision| {
+        WindowChange::Labeled(WindowLabel {
+            label: Some(label.into()),
+            revision,
+            ..at.clone()
+        })
+    };
+    // A change of the view is always read, for the sake of hidden tabs.
+    let burst = (90..110).flat_map(|n| [labeled(&n.to_string()), viewed(n)]);
+    let expected: Vec<_> = (90..110).map(|n| with(&n.to_string(), n)).collect();
+    assert_eq!(take(burst.collect()), (expected, 20));
+    // Which of the two has revision 7 is open. One read tells of both.
+    let twice = vec![labeled("a"), labeled("b"), viewed(7), viewed(8)];
+    assert_eq!(take(twice), (vec![with("now", at.revision)], 3));
+    // The session has gone before the revision came.
+    let end = json!({"type":"session_destroyed","payload":{"session_id":at.session}});
+    let (windows, _) = take(vec![labeled("a"), end, viewed(9)]);
+    let is_label = |change: &WindowChange| matches!(change, WindowChange::Labeled(_));
+    assert!(!windows.iter().any(is_label), "{windows:?}");
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_moved_tab_is_told_with_its_new_window() {
+    let server = Server::start();
+    let driver = RexDriver::new(&server.socket);
+    let mut events = Stream::new(driver.events().unwrap());
+    let tab = driver.open("group", Some("first"), &keyed("a")).unwrap();
+    let pane = driver.split(&tab, &keyed("b")).unwrap();
+    let first = driver.window(&pane).unwrap().unwrap();
+    let other = driver.open("group", Some("second"), &keyed("c")).unwrap();
+    let mut app = person(&server, &tab);
+    let moved = |events: &mut Stream| {
+        let end = listed(&driver).seq;
+        let mut tabs = Vec::new();
+        while events.seq < end {
+            let event = events.next().unwrap();
+            let returned = event.changes.into_iter();
+            tabs.extend(returned.filter_map(|(tab, change)| {
+                matches!(change, Change::Returned).then(|| tab.block().to_owned())
+            }));
+            tabs.extend(event.windows.into_iter().filter_map(|change| match change {
+                WindowChange::Moved(tab) => Some(tab.block().to_owned()),
+                WindowChange::Labeled(_) => None,
+            }));
+        }
+        tabs.dedup();
+        tabs
+    };
+    moved(&mut events);
+    let (session, block) = ids(&pane).unwrap();
+    let args = json!({"session_id":session,"block_id":block,"anchor_block_id":other.block(),
+        "direction":"horizontal","side":"after"});
+    app.call("session.move_block", args).unwrap();
+    assert_eq!(moved(&mut events), [block]);
+    let second = driver.window(&pane).unwrap().unwrap();
+    assert_eq!(second, driver.window(&other).unwrap().unwrap());
+    assert_eq!(second.label.as_deref(), Some("second"));
+    assert_eq!(driver.window(&tab).unwrap().unwrap().window, first.window);
+
+    // A window takes its label along to another session, which counts for itself.
+    let to = app
+        .call("session.create", json!({"label":"elsewhere"}))
+        .unwrap();
+    let to = to.payload["session_id"].clone();
+    let args = json!({"session_id":session,"window_id":first.window,"to_session_id":to});
+    app.call("session.transfer_window", args).unwrap();
+    assert!(moved(&mut events).contains(&tab.block().to_owned()));
+    let there = driver.window(&tab).unwrap().unwrap();
+    assert_eq!((&there.window, &there.label), (&first.window, &first.label));
+    assert_eq!(there.session, to);
+    // Asked for where it was, the window is not there.
+    let late = driver.label(&first.session, &first.window, Some("late"));
+    assert!(matches!(late, Err(LabelError::Refused(_))), "{late:?}");
+
+    let args = json!({"session_id":to,"block_id":tab.block(),"undoable":true});
+    let mut app = person(&server, &there_tab(&there, &tab));
+    app.call("block.close", args).unwrap();
+    assert_eq!(driver.window(&tab).unwrap(), None, "it is hidden");
+}
+
+fn there_tab(at: &WindowLabel, tab: &TabId) -> TabId {
+    TabId(format!("{}/{}", at.session, tab.block()))
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn is_label_knows_what_rex_takes_as_it_stands() {
+    let server = Server::start();
+    let driver = RexDriver::new(&server.socket);
+    let _events = driver.events().unwrap();
+    let tab = driver.open("group", None, &keyed("a")).unwrap();
+    let at = driver.window(&tab).unwrap().unwrap();
+    let long = "é".repeat(128);
+    for good in ["x", "a  b", "🔥 Fix login", long.as_str()] {
+        assert!(is_label(good), "{good}");
+        driver.label(&at.session, &at.window, Some(good)).unwrap();
+        let read = driver.window(&tab).unwrap().unwrap();
+        assert_eq!(read.label.as_deref(), Some(good));
+    }
+    let too_long = "é".repeat(129);
+    for (n, bad) in ["a\tb", "a\x7fb", "a\u{85}b", too_long.as_str()]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(!is_label(bad), "{bad:?}");
+        let refused = driver.label(&at.session, &at.window, Some(bad));
+        assert!(
+            matches!(refused, Err(LabelError::BadLabel(_))),
+            "{refused:?}"
+        );
+        let refused = driver.open("group", Some(bad), &keyed(&format!("bad {n}")));
+        assert!(matches!(refused, Err(OpenError::Refused(_))), "{refused:?}");
+    }
+    for changed in ["", " ", " x", "x "] {
+        assert!(!is_label(changed), "{changed:?}");
+    }
 }

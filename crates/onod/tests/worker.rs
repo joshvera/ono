@@ -4,10 +4,11 @@
 mod common;
 use common::*;
 use ono_harnesses::event::*;
-use ono_rex::Status;
+use ono_rex::{Status, WindowLabel};
 use onod::{
     daemon::Daemon,
     engine::Settings,
+    names::{Era, Names, Now},
     worker::{
         WorkerStatus,
         link::{Approval, Approvals, HostName, Link, Token, WorkerUrl},
@@ -166,7 +167,7 @@ impl Machine {
             assert_eq!(request.uri(), "/api/hosts/mac/ws");
             assert_eq!(request.headers()["authorization"], expected);
             // Without it the worker refuses to open an agent with an effort.
-            assert_eq!(request.headers()["ono-features"], "effort");
+            assert_eq!(request.headers()["ono-features"], "effort,names");
             Ok(response)
         };
         Worker(tungstenite::accept_hdr(self.knock(), check).unwrap())
@@ -265,6 +266,69 @@ fn every_connection_starts_with_the_holds_then_all_that_nobody_acknowledged() {
     machine.start();
     let mut worker = machine.accept(TOKEN);
     worker.holds();
+    worker.nothing_more();
+}
+
+#[test]
+fn a_rename_is_told_only_to_a_worker_that_knows_of_names_until_it_is_taken() {
+    let mut host = Host::new(Harness::Claude);
+    let era = Era {
+        instance: "rex".into(),
+        boot: "boot".into(),
+    };
+    let now = Now {
+        awake_ms: 0,
+        era: &era,
+    };
+    let at = |label: &str, revision| WindowLabel {
+        session: "session".into(),
+        window: "window".into(),
+        label: Some(label.into()),
+        revision,
+    };
+    let rename = |names: &mut Names| {
+        *names = Names::opened(Some("Old".into()), false);
+        names.found(Some(at("Old", 1)), false, now);
+        names.labeled(&at("Mine", 2), now);
+    };
+    host.log.names("s", rename).unwrap();
+    let machine = Machine::linked(Some(host));
+    let renamed = Said::Report(HostReport::Renamed {
+        session: "s".into(),
+        count: 1,
+        label: Some("Mine".into()),
+    });
+    let hello = |features: &[&str]| json!({"type":"hello","features":features,"adopted":[]});
+
+    // An older worker says no hello, and would drop the connection over the report.
+    let mut worker = machine.accept(TOKEN);
+    worker.holds();
+    worker.nothing_more();
+    drop(worker);
+    for features in [&["effort"][..], &["effort", "names"]] {
+        let mut worker = machine.accept(TOKEN);
+        worker.holds();
+        worker.say(&hello(features));
+        if features.contains(&"names") {
+            assert_eq!(worker.hear(), renamed);
+        }
+        worker.nothing_more();
+    }
+
+    let mut worker = machine.accept(TOKEN);
+    worker.holds();
+    worker.say(&hello(&["names"]));
+    assert_eq!(worker.hear(), renamed);
+    // One from before it was taken, and one for an agent that is not here.
+    for (session, taken) in [("s", 0), ("nobody", 0), ("s", 1)] {
+        let name = json!({"type":"name","session":session,"label":"Mine","taken":taken});
+        worker.say(&name);
+    }
+    worker.nothing_more();
+    drop(worker);
+    let mut worker = machine.accept(TOKEN);
+    worker.holds();
+    worker.say(&hello(&["names"]));
     worker.nothing_more();
 }
 

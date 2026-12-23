@@ -5,8 +5,9 @@ use crate::{
     config::Config,
     delivery::{Clock, Conversation, Injection, Place, Session, Slot},
     ipc::{self, DaemonStatus, OpenTab, Placement, SessionView, StrayTab},
-    link::{self, Link, Listing, Opened, Purpose, Queue, Target, View},
+    link::{self, Ask, Link, Listing, Opened, Purpose, Queue, Said, Target, View},
     log::Log,
+    names::{self, Era, Label, Names},
     opens::{self, Mux, Now, Opens, Reply, Verdict},
     placeholder,
     process::ProcessIdentity,
@@ -20,7 +21,9 @@ use ono_harnesses::{
     Agy, Claude, Codex, HarnessAdapter, HarnessError, Hook, LaunchRequest, Moment, Pi, event::*,
     trust::TrustedWorkspace,
 };
-use ono_rex::{Change, Launch, MuxDriver, OpenError, OpenedAs, Program, RexDriver, TabId};
+use ono_rex::{
+    Change, Launch, MuxDriver, OpenError, OpenedAs, Program, RexDriver, TabId, WindowChange,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
@@ -297,6 +300,10 @@ pub struct Engine {
     /// Assignments of sessions that have no tab yet. The worker sends them ahead of the
     /// command that opens it, and all of them again on every connection.
     early: BTreeMap<String, Assignment>,
+    /// Names of such sessions, with the count of renames that the worker has taken.
+    early_names: BTreeMap<String, (Label, u32)>,
+    /// When to read a window's label again that Rex did not tell.
+    label_at: BTreeMap<String, u64>,
     /// The link that they came over. It has the token's hash only.
     early_from: Option<Approval>,
     worker: WorkerStatus,
@@ -366,9 +373,15 @@ impl Engine {
             left: BTreeMap::new(),
             retry_at: BTreeMap::new(),
             early: BTreeMap::new(),
+            early_names: BTreeMap::new(),
+            label_at: BTreeMap::new(),
             early_from: None,
             worker: WorkerStatus::default(),
         };
+        for id in engine.tabs.values() {
+            let now = engine.clock.awake_ms();
+            engine.log.names(id, |names| names.gap(now))?;
+        }
         engine.note("started");
         engine.write_notes();
         Ok(engine)
@@ -406,7 +419,9 @@ impl Engine {
         self.look()?;
         // It may have found exits.
         self.pump()?;
-        let asked = self.connecting.is_some() || self.looking.is_some();
+        self.keep_names()?;
+        let labels = self.link.as_ref().is_some_and(Link::asks_any);
+        let asked = labels || self.connecting.is_some() || self.looking.is_some();
         let mut wait = Duration::from_millis(if asked { 20 } else { 200 });
         for id in live {
             let session = self.log.session(&id)?;
@@ -628,7 +643,8 @@ impl Engine {
             resumed_from: None,
             by_hand: Some(agent),
         };
-        self.log.place(&id, harness, &self.boot, place)?;
+        self.log
+            .place(&id, harness, &self.boot, place, Names::default())?;
         self.tabs.insert(block.to_owned(), id.clone());
         self.roots.insert(id.clone(), agent);
         self.note(&format!("a person started {harness:?}: session {id}"));
@@ -777,10 +793,176 @@ impl Engine {
         self.opens.gap();
         self.rex_error = Some(error.to_string());
         self.connect_at = self.clock.awake_ms();
+        self.label_at.clear();
         for id in self.tabs.values() {
             self.log.gap(id)?;
+            self.log.names(id, |names| names.gap(self.connect_at))?;
         }
         Ok(())
+    }
+
+    // ─── Names ───────────────────────────────────────────────────────────────
+
+    fn era(&self) -> Option<Era> {
+        Some(Era {
+            instance: self.link.as_ref()?.instance().to_owned(),
+            boot: self.boot.clone(),
+        })
+    }
+
+    fn has_names(&self, id: &str) -> bool {
+        self.log.session(id).is_ok_and(|s| s.names().is_some())
+    }
+
+    /// The sessions with a name whose tab is, as far as is known, in this window.
+    fn in_window(&self, window: &str) -> Vec<String> {
+        let is_there = |id: &&String| {
+            let names = self.log.session(id).ok().and_then(Session::names);
+            names.is_some_and(|names| names.window() == Some(window))
+        };
+        self.tabs.values().filter(is_there).cloned().collect()
+    }
+
+    /// The tab may be in another window now.
+    fn tab_moved(&mut self, id: &str) -> io::Result<()> {
+        if let Some(link) = &mut self.link {
+            link.moved(id);
+        }
+        self.label_at.remove(id);
+        self.log.names(id, Names::moved)
+    }
+
+    /// The agent whose name a window had is in it no longer. Another one takes over.
+    fn vacate(&mut self, window: &str) -> io::Result<()> {
+        for id in self.in_window(window) {
+            let names = self.log.session(&id)?.names();
+            if names.is_some_and(Names::is_guest) {
+                self.tab_moved(&id)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn window_changed(&mut self, change: &WindowChange) -> io::Result<()> {
+        let (Some(era), awake_ms) = (self.era(), self.clock.awake_ms()) else {
+            return Ok(());
+        };
+        let now = names::Now {
+            awake_ms,
+            era: &era,
+        };
+        match change {
+            WindowChange::Moved(tab) => {
+                if let Some(id) = self.tabs.get(tab.block()).cloned() {
+                    self.tab_moved(&id)?;
+                }
+            }
+            WindowChange::Labeled(at) => {
+                for id in self.tabs.values().cloned().collect::<Vec<_>>() {
+                    if self.has_names(&id) {
+                        self.log.names(&id, |names| names.labeled(at, now))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes in what Rex has said about labels, then asks what there is to ask. Each
+    /// label is written down before Rex gets it.
+    fn keep_names(&mut self) -> io::Result<()> {
+        let Some(era) = self.era() else {
+            return Ok(());
+        };
+        while let Some((id, said)) = self.link.as_mut().and_then(Link::said) {
+            // Its session may be gone altogether.
+            if self.known(&id) {
+                self.take_label(&id, said, &era)?;
+            }
+        }
+        for id in self.tabs.values().cloned().collect::<Vec<_>>() {
+            let now = self.clock.awake_ms();
+            let waits = self.label_at.get(&id).is_some_and(|at| now < *at);
+            let asked = self.link.as_ref().is_none_or(|link| link.asks(&id));
+            let Some(names) = self.log.session(&id)?.names().filter(|_| !asked && !waits) else {
+                continue;
+            };
+            let ask = if names.wants_read() {
+                self.tab(&id)?.map(Ask::Read)
+            } else if names.wants_write() {
+                let write = self.log.names(&id, |names| names.write(&era))?;
+                self.note_bad(&id, false)?;
+                write.map(Ask::Write)
+            } else {
+                None
+            };
+            if let (Some(ask), Some(link)) = (ask, &mut self.link) {
+                link.ask(&id, ask);
+            }
+        }
+        Ok(())
+    }
+
+    fn take_label(&mut self, id: &str, said: Said, era: &Era) -> io::Result<()> {
+        let awake_ms = self.clock.awake_ms();
+        let now = names::Now { awake_ms, era };
+        match said {
+            Said::Read(Ok(at)) => {
+                let window = at.as_ref().map(|at| at.window.clone());
+                let there = window.as_deref().map(|window| self.in_window(window));
+                let is_owner = |other: &String| {
+                    let names = self.log.session(other).ok().and_then(Session::names);
+                    other != id && names.is_some_and(|names| !names.is_guest())
+                };
+                let taken = there.unwrap_or_default().iter().any(is_owner);
+                let names = self.log.session(id)?.names();
+                let left = names.and_then(Names::window).map(str::to_owned);
+                self.log.names(id, |names| names.found(at, taken, now))?;
+                if let Some(left) = left.filter(|left| window.is_some_and(|now| now != *left)) {
+                    self.vacate(&left)?;
+                }
+            }
+            // It was closing or moving just then, or Rex does not answer.
+            Said::Read(Err(_)) => {
+                self.label_at.insert(id.to_owned(), awake_ms + RETRY_MS);
+            }
+            Said::Written(answer) => {
+                if let Err(ono_rex::LabelError::Refused(error)) = &answer {
+                    self.note(&format!("Rex did not rename the tab of {id}: {error}"));
+                }
+                let was_bad = self.is_bad(id)?;
+                self.log.names(id, |names| names.answered(answer, now))?;
+                self.note_bad(id, was_bad)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn is_bad(&self, id: &str) -> io::Result<bool> {
+        let names = self.log.session(id)?.names();
+        Ok(names.is_some_and(Names::is_bad))
+    }
+
+    fn note_bad(&mut self, id: &str, was_bad: bool) -> io::Result<()> {
+        if !was_bad && self.is_bad(id)? {
+            self.note(&format!("Rex takes no such label as the name of {id}"));
+        }
+        Ok(())
+    }
+
+    /// What the worker calls an agent, and how many renames of its tab it has taken.
+    pub(crate) fn name(&mut self, id: &str, label: Label, taken: u32) -> io::Result<()> {
+        if !self.known(id) {
+            self.early_names.insert(id.to_owned(), (label, taken));
+        } else if self.has_names(id) {
+            self.log.names(id, |names| names.told(label, taken))?;
+        }
+        Ok(())
+    }
+
+    /// Every rename that the worker has not taken yet.
+    pub(crate) fn renames(&self) -> Vec<HostReport> {
+        self.log.sessions().filter_map(Session::renamed).collect()
     }
 
     /// Handles every event that has arrived.
@@ -807,12 +989,19 @@ impl Engine {
                 }
                 continue;
             };
+            // Closed or not, it can be in another window by now.
+            if matches!(change, Change::Returned) && self.has_names(&id) {
+                self.tab_moved(&id)?;
+            }
             if held {
                 self.log.held_change(&id, change)?;
             } else {
                 self.log.change(&id, change)?;
             }
             self.retire(&id)?;
+        }
+        while let Some(change) = self.link.as_mut().and_then(Link::next_window) {
+            self.window_changed(&change)?;
         }
         self.let_go()
     }
@@ -869,7 +1058,14 @@ impl Engine {
     /// Stops following the tab of a session that has ended.
     fn retire(&mut self, id: &str) -> io::Result<()> {
         if self.log.session(id)?.ended() {
+            let count = self.tabs.len();
             self.tabs.retain(|_, session| session != id);
+            let names = self.log.session(id)?.names();
+            let window = names.and_then(Names::window).map(str::to_owned);
+            if let Some(window) = window.filter(|_| self.tabs.len() < count) {
+                self.vacate(&window)?;
+            }
+            self.label_at.remove(id);
             self.roots.remove(id);
             self.ties.retain(|_, session| session != id);
             self.gone.remove(id);
@@ -900,10 +1096,12 @@ impl Engine {
         let from = Approval::from(link);
         if self.early_from.as_ref() == Some(&from) {
             let opens = &self.opens;
-            self.early
-                .retain(|id, _| opens.opening().any(|(_, session)| session == id));
+            let is_opening = |id: &String| opens.opening().any(|(_, session)| session == id);
+            self.early.retain(|id, _| is_opening(id));
+            self.early_names.retain(|id, _| is_opening(id));
         } else {
             self.early.clear();
+            self.early_names.clear();
             self.early_from = Some(from);
         }
         self.log.replay(link.host.to_string())
@@ -914,6 +1112,7 @@ impl Engine {
     pub(crate) fn answered_command(&mut self, session: &str) {
         if !self.known(session) {
             self.early.remove(session);
+            self.early_names.remove(session);
         }
     }
 
@@ -1041,13 +1240,14 @@ impl Engine {
                             sent_ms: self.clock.since_boot_ms(),
                             instance,
                             opened_as: match target {
-                                Target::Group(_) => OpenedAs::Tab,
+                                Target::Group { .. } => OpenedAs::Tab,
                                 Target::Beside(_) => OpenedAs::Split,
                             },
                             harness: open.harness,
                             cwd: open.cwd.clone(),
                             config_dir: open.config_dir.clone(),
                             resumed_from: open.resumed_from.clone(),
+                            label: open.label.clone(),
                         };
                         self.opens.start(request, session, plan)?;
                         self.answer_trust(open);
@@ -1153,6 +1353,8 @@ impl Engine {
             cwd,
             config_dir,
             resumed_from,
+            label,
+            opened_as,
             ..
         } = plan.clone();
         let place = Place {
@@ -1162,7 +1364,12 @@ impl Engine {
             resumed_from,
             by_hand: None,
         };
-        self.log.place(session, harness, &self.boot, place)?;
+        let names = Names::opened(label, opened_as == OpenedAs::Split);
+        self.log.place(session, harness, &self.boot, place, names)?;
+        self.note_bad(session, false)?;
+        if let Some((label, taken)) = self.early_names.remove(session) {
+            self.name(session, label, taken)?;
+        }
         if let Some(assignment) = self.early.remove(session) {
             self.log.assign(session, assignment)?;
         }
@@ -1243,7 +1450,10 @@ impl Engine {
             ipc::socket(&self.settings.state).into(),
         );
         let target = match &open.placement {
-            Placement::Group(group) => Target::Group(group.clone()),
+            Placement::Group(group) => Target::Group {
+                group: group.clone(),
+                label: names::for_rex(&open.label).map(str::to_owned),
+            },
             Placement::SplitWith(other) => match self.log.session(other).map(Session::place) {
                 Ok(Some(place)) if self.tabs.values().any(|id| id == other) => {
                     Target::Beside(TabId(place.tab.clone()))
@@ -1654,13 +1864,16 @@ impl Private for std::fs::DirBuilder {
 }
 
 #[cfg(test)]
+mod labels;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::link::support::Server;
     use ono_rex::{Change, Exit, RecordId, Report, Status, TabRead};
     use std::time::Instant;
 
-    fn until(engine: &mut Engine, what: &str, done: impl Fn(&Engine) -> bool) {
+    pub(super) fn until(engine: &mut Engine, what: &str, done: impl Fn(&Engine) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(30);
         while !done(engine) {
             assert!(Instant::now() < deadline, "waited too long for {what}");
@@ -1669,7 +1882,7 @@ mod tests {
         }
     }
 
-    fn command(session: &str, request: &str, action: Action) -> HostCommand {
+    pub(super) fn command(session: &str, request: &str, action: Action) -> HostCommand {
         HostCommand {
             request: request.into(),
             session: session.into(),
@@ -1677,7 +1890,7 @@ mod tests {
         }
     }
 
-    fn sleeper(state: &std::path::Path) -> Action {
+    pub(super) fn sleeper(state: &std::path::Path) -> Action {
         Action::Open(Box::new(OpenTab {
             harness: Harness::Claude,
             cwd: state.to_owned(),
@@ -1687,13 +1900,14 @@ mod tests {
             model: None,
             effort: None,
             resumed_from: None,
+            label: None,
             // It takes any arguments, and stays.
             program: Some(state.join("agent")),
             env: BTreeMap::new(),
         }))
     }
 
-    fn settings(state: &Path, rex: &Path) -> Settings {
+    pub(super) fn settings(state: &Path, rex: &Path) -> Settings {
         let test = std::env::current_exe().unwrap();
         let args = ["--exact", "placeholder::tests::as_a_placeholder"];
         let args = args.map(OsString::from);
@@ -1706,11 +1920,11 @@ mod tests {
     }
 
     /// An engine on a Rex server of its own.
-    fn connected() -> (Engine, Server, PathBuf) {
+    pub(super) fn connected() -> (Engine, Server, PathBuf) {
         connected_to(Server::start())
     }
 
-    fn connected_to(server: Server) -> (Engine, Server, PathBuf) {
+    pub(super) fn connected_to(server: Server) -> (Engine, Server, PathBuf) {
         let state = server.socket.with_file_name("onod");
         std::fs::create_dir(&state).unwrap();
         let agent = state.join("agent");
@@ -1722,7 +1936,7 @@ mod tests {
         (engine, server, state)
     }
 
-    fn work(engine: &mut Engine, command: &HostCommand) -> Work {
+    pub(super) fn work(engine: &mut Engine, command: &HostCommand) -> Work {
         match engine.begin(command).unwrap() {
             Next::Rex(work) => *work,
             Next::Done(report) => panic!("{report:?}"),
@@ -1731,7 +1945,7 @@ mod tests {
         }
     }
 
-    fn linked_as(host: &str) -> WorkerLink {
+    pub(super) fn linked_as(host: &str) -> WorkerLink {
         let text = |text: &str| text.to_owned();
         WorkerLink {
             worker: text("https://ono.test").try_into().unwrap(),
@@ -2041,7 +2255,7 @@ mod tests {
     }
 
     /// Rex carried the open out, but its answer never came.
-    fn unanswered(engine: &mut Engine, open: &HostCommand) {
+    pub(super) fn unanswered(engine: &mut Engine, open: &HostCommand) {
         let mut finished = work(engine, open).run();
         finished.answer = Answer::Open(Err(OpenError::Unanswered(io::ErrorKind::TimedOut.into())));
         assert_eq!(engine.complete(finished).unwrap(), None);
@@ -2064,7 +2278,7 @@ mod tests {
         std::fs::write(state.join("agent"), script).unwrap();
     }
 
-    fn tab_count(engine: &Engine) -> usize {
+    pub(super) fn tab_count(engine: &Engine) -> usize {
         let driver = engine.link.as_ref().unwrap().driver();
         driver.reconcile().unwrap().tabs.len()
     }
@@ -2146,7 +2360,7 @@ mod tests {
             key: "other".into(),
         };
         let driver = Arc::clone(engine.link.as_ref().unwrap().driver());
-        driver.open("tests", &other).unwrap();
+        driver.open("tests", None, &other).unwrap();
         let open = command("s", "r", sleeper(&state));
         // Rex never got the request.
         let Work {
@@ -2185,7 +2399,11 @@ mod tests {
     }
 
     /// What a person does with a Rex app, on the test's own server.
-    fn person(server: &Server, method: &str, args: serde_json::Value) -> serde_json::Value {
+    pub(super) fn person(
+        server: &Server,
+        method: &str,
+        args: serde_json::Value,
+    ) -> serde_json::Value {
         let output = std::process::Command::new("rex")
             .env("HOME", server.socket.parent().unwrap())
             .arg("--autostart=false")
@@ -2328,7 +2546,7 @@ mod tests {
                 key: "stays".into(),
             };
             let driver = Arc::clone(engine.link.as_ref().unwrap().driver());
-            driver.open(from, &stays).unwrap();
+            driver.open(from, None, &stays).unwrap();
             let to = move_away(&server, from, block);
             let mut at = TabId(format!("{to}/{block}"));
             if back {
@@ -2582,7 +2800,7 @@ mod tests {
     }
 
     /// Moves the window of `block` to a new session, whose id it gives back.
-    fn move_away(server: &Server, session: &str, block: &str) -> String {
+    pub(super) fn move_away(server: &Server, session: &str, block: &str) -> String {
         let label = serde_json::json!({"label":"elsewhere"});
         let to = person(server, "session.create", label);
         let to = to["session_id"].as_str().unwrap().to_owned();
@@ -2590,7 +2808,7 @@ mod tests {
         to
     }
 
-    fn move_to(server: &Server, session: &str, block: &str, to: &str) {
+    pub(super) fn move_to(server: &Server, session: &str, block: &str, to: &str) {
         use serde_json::json;
         let blocks = person(server, "session.list_blocks", json!({"session_id":session}));
         let blocks = blocks["blocks"].as_array().unwrap();

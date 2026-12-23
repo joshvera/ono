@@ -4,6 +4,7 @@ use ono_rex::*;
 use onod::{
     delivery::{Clock, Place, Session, Tab},
     log::Log,
+    names::Names,
     process::ProcessIdentity,
 };
 use std::{collections::VecDeque, fs, path::PathBuf};
@@ -158,7 +159,7 @@ impl Host {
             resumed_from: None,
             by_hand,
         };
-        log.place("s", h, "boot", place).unwrap();
+        log.place("s", h, "boot", place, Names::default()).unwrap();
         Self {
             dir,
             log,
