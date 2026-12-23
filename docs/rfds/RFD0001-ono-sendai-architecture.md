@@ -304,6 +304,7 @@ Two minutes is a margin over Rex's "about a minute", not a measured limit. If it
 - `Delivered`: the agent took this attempt, now or earlier. A retry of a taken attempt gets this
   whatever the tab is doing.
 - `Busy { state }`: the gate was closed, or this attempt is still in progress. Nothing new was typed.
+- `Busy { composer }`: the composer was not clearly empty. Nothing was typed ("`onod` looks before every paste").
 - `Busy { unconfirmed }`: this attempt was abandoned without confirmation. Nothing more is typed into
   the tab until it is free again ("A held tab frees itself").
 - An error if the session has ended. The `ended` event is already on its way.
@@ -323,7 +324,7 @@ from the paste until its turn has been seen:
 | State | Means | Leaves for |
 |---|---|---|
 | `free` | No delivery in progress; the composer holds nothing of ours | `typing(a)` when a delivery passes the gate |
-| `typing(a)` | Paste, pause, Enter, and up to one more Enter. Waits while the agent works or asks. | `submitted(a)` when the agent takes it; `unconfirmed(a)` as listed under "When `onod` gives up" |
+| `typing(a)` | Paste and Enter in one write, then up to one more Enter. That one waits while the agent works or asks. | `submitted(a)` when the agent takes it; `unconfirmed(a)` as listed under "When `onod` gives up" |
 | `submitted(a)` | Taken; its turn has not been seen yet | `free` when its turn has been seen, or on a person's `clear` |
 | `unconfirmed(a)` | Abandoned. The text may be in the composer, sent or lost, or never pasted. | `free` when it frees itself, or on `settle read` if the composer is empty; otherwise `dirty(a)` on any `settle` for `a`; as from `typing(a)` if its prompt comes late |
 | `dirty(a)` | The same, and the message is settled | `free` when it frees itself, or on a person's `clear`, once `onod` has emptied the composer; as from `typing(a)` if its prompt comes late |
@@ -338,8 +339,8 @@ set whatever the delivery state is, and closes the gate too ("Text that comes ba
   `UserPromptSubmit` in Claude Code and Codex, `before_agent_start` in Pi, and `PreInvocation` with
   `invocationNum` 0 in `agy`, whose `lastUserInput` is the prompt. It also cancels any
   Enter still to come.
-  - **They count anywhere in the prompt**, since a person's draft can come before them.
-  - **Every attempt found counts**, since two texts can be sent as one prompt.
+  - **They count anywhere in the prompt**, since a letter that a person typed between the look and the paste can come before them.
+  - **Every attempt found counts**, should two texts be sent as one prompt after all.
   - **An opening marker alone is a quote** and confirms nothing, for example when a person asks why that message is stuck. Nor does a marker of an attempt that `onod` did not type in this tab.
   - The text between them is not compared. All four agents change tabs, line endings or control characters
     in it, but both markers arrived in 124 of 124 prompts ([measurements](../research/2026-12-23-delivery-recovery-and-composer-wipe.md#what-a-hook-shows-of-the-paste)).
@@ -370,15 +371,16 @@ set whatever the delivery state is, and closes the gate too ("Text that comes ba
   but never in that gap.
 - **A `submitted` tab that shows no turn for a minute** is shown in `ono-web` as stuck. A person looks
   at it and sends `clear`. The message was taken, so it stays delivered and is not typed again.
-- **Before the paste and before each Enter, `onod` reads the tab's records from Rex**, not its own last
+- **Before the paste and before the second Enter, `onod` reads the tab's records from Rex**, not its own last
   state, and types only if the gate is open apart from this attempt. If Rex does not answer or the event
   stream is down, it does not type. Otherwise the text or the Enter could answer a dialog.
-  - **No answer is not a no.** After the paste, a read without an answer, or events that have not caught up with it, only mean that `onod` cannot tell yet. It checks again, for up to ten seconds for each Enter, and presses
+  - **No answer is not a no.** Before the second Enter, a read without an answer, or events that have not caught up with it, only mean that `onod` cannot tell yet. It checks again, for up to ten seconds, and presses
     nothing until a check is good. Reads of two seconds have been seen on a busy machine, and a late one also delays the next. Before the paste nothing is lost, so there one failed check is `Busy`.
   - **An agent that works or asks is waited for**, without a deadline, because the text stays in the composer meanwhile. This happens when an agent starts a turn by itself. The ten seconds start again when it rests.
     `ono-web` shows a tab that has waited for a minute.
-  - **The row with the cursor must still show what it showed after the paste.** `onod` reads it at the first Enter and compares it before every later one. If it differs, a person has changed the text or it is gone,
-    and `onod` gives up. A change before that first reading, or in another row, goes unseen.
+  - **The second Enter needs our text on the screen.** Left of the cursor, the row must end with at least eight characters that end our closing marker, or with the agent's sign for a paste of that size, such as `[Pasted text #1 +41 lines]`.
+    That held for 60 of 60 unsent deliveries of 1 to 450 lines, and for none after a person had typed behind them ([measurements](../research/2026-12-23-delivery-recovery-and-composer-wipe.md#what-an-unsent-delivery-looks-like)). If the composer is empty, the first Enter worked and
+    only the hook is late, so `onod` presses nothing and waits. If it shows anything else, a person has changed the text, and `onod` gives up. A change in another row goes unseen.
   - **It first handles every event up to that read**, then decides again from the new state, holds included. `typing`
     is written before the read, and is provisional until the paste. A hold set in that time cancels it in the same
     transaction and stays; so does any other failed check before the paste. Then the answer is `Busy` and nothing was typed. The stream has caught up when, for
@@ -386,20 +388,31 @@ set whatever the delivery state is, and closes the gate too ("Text that comes ba
     time of its own, so a record missing from the read means that its removal is still on the way. A record that `onod` read and applied after a gap
     counts as delivered, since Rex never sends the reports of a hidden tab later. If that takes longer than half a second, the check has failed.
     Otherwise a turn that started and was interrupted a moment ago looks like a tab at rest.
-  - What changes between the read and the key can still be hit: a dialog that opens, or a turn a person
-    starts. That gap is kept as short as possible, with no disk write in it.
-- **Two Enters at most.** The first comes 200 ms after the paste, because Codex ignores Enter for 120 ms after pasted text; the second, five seconds later.
+  - What changes between the last read and the write can still be hit: a dialog or menu that opens, a letter that a person types, or a turn they
+    start. That gap is one call to Rex, with no disk write and nothing else in it.
+- **`onod` looks before every paste.** An agent reports that it rests while a person's draft is in its composer, while a menu such as `/model` is open, and in the `!` mode, where a prompt runs as a shell command. So the last thing before the paste
+  is one `format` call with `format: "vt"`, `extra_style` and `extra_cursor`, which gives the row with the cursor and its styles.
+  - **Only a row that is clearly empty lets a paste through:** the agent's own sign and nothing else, or that sign and dim text with the cursor at its start ([the rows](../research/2026-12-23-delivery-recovery-and-composer-wipe.md#seeing-that-it-is-empty)). Freeing a tab and `clear` use the same reading.
+  - **Anything else is `Busy { composer }`**, also a row that `onod` does not recognize. The tab goes back to `free`, since nothing was typed, and the message stays in the mailbox under the usual rules.
+  - **`onod` then looks again every two seconds**, because no event says that a composer has become empty. Once it is, and the gate is open, it sends `ready`. It remembers only that it refused, not the prompt. A turn that starts ends the refusal too, and its end brings the usual `ready`.
+  - **A refusal is not silent.** `onod` tells `ono-worker` when one starts and ends, and lists them after a reconnect, as it does for holds. After a minute `ono-web` shows it as a state of its own: the message waits because
+    the composer of that agent is not empty, or `onod` cannot read it. If an update changes how an agent draws its composer, every delivery to it stops and shows up this way.
+  - There is no way around it from `ono-web`. The person sends or deletes their draft or closes the menu. For a changed agent, `onod` needs an update.
+- **The paste and the first Enter are one `input` call.** So no turn, restart or failed check can come between them and leave the text unsent, and a person's typing cannot split it. All four agents took 96 of 96 such prompts, with 1 to 1500 lines
+  ([measurements](../research/2026-12-23-delivery-recovery-and-composer-wipe.md#how-long-pasted-text-can-wait)).
+- **Two Enters at most.** The second comes five seconds after the first, and only if the text is still there. It is for an Enter that the agent swallowed. Codex did that when the Enter came as a call of its own within 120 ms of the paste, and never in one call.
 - **That Rex's paste or key call returned proves nothing.** The call can return after the hook, or after the
   whole turn, and it can fail although the key arrived. So its result never changes the delivery state. Only
   hooks, reads, status reports, deadlines and a person do.
 - **When `onod` gives up**, the attempt is `unconfirmed` and its Enter work is cancelled. That is so:
   - five seconds after the second Enter;
-  - when no check before an Enter was good for ten seconds;
-  - when the row with the cursor has changed, or a person's own prompt was sent;
+  - five seconds after the second Enter was due, if the composer was empty by then;
+  - when no check before the second Enter was good for ten seconds;
+  - when a person has changed the text, or a person's own prompt was sent;
   - when the tab gets a hold or is closing;
   - when `onod` restarts or its event stream breaks.
 - **`ono-worker` need not know these times.** It asks again every 11 seconds and gets `Busy { typing }`, which only makes it ask once more. Without a turn in between, `typing` lasts
-  30.2 seconds at most (0.2 + 10 + 5 + 10 + 5). `onod` reports the end by itself, so the repeated question is only for a lost report.
+  20 seconds at most (5 + 10 + 5). `onod` reports the end by itself, so the repeated question is only for a lost report.
 - When the tab ends, its delivery state goes with it.
 
 Receipts are on disk, keyed by message, session and attempt: `typed` before the paste, `taken` when the
@@ -442,6 +455,8 @@ agent took it.
   - `onod` does not paste `b` if an earlier attempt at the same message in this session is `taken`. It answers `Delivered`.
   - If `b` is pasted already, `onod` presses no more Enters and gives up on it. `ono-worker` settles `b` by itself, since its message is delivered. The text of `b` is still in the composer, so the tab is held until it is gone.
   - If `b` was entered already, the agent has the message twice. That cannot be prevented, only seen: both attempts are `taken`. It takes a person who chose `resend` although `ono-web` showed the turn.
+- **There is no `ono clear` or other local command** for a held tab or an unresolved message. The worker keeps `mcp`, which agents have, apart from `viewer`, which a person gets by signing in to `ono-web` through Cloudflare Access. Any agent on the host could run a local
+  command, and so answer for the person. With the single write, `unconfirmed` is left for rare cases such as a crash of `onod` in the middle of a delivery, and the tab then frees itself or on one `read`.
 - **`clear` is for text that is still there.** `onod` then empties the composer of a `dirty` tab, and frees it only if that worked. A person who only says so can be wrong, and the next prompt then joins the old one.
   1. The agent must rest, with every event up to the read handled.
   2. `onod` sends Ctrl+K 64 times, Ctrl+U 64 times and Backspace in one call. These only delete. In no agent do they stop a turn, quit or send anything, as Ctrl+C and Esc can
@@ -586,7 +601,7 @@ The tags prove nothing about who pasted: only both markers of an attempt that `o
 ### Readiness
 
 **The first `idle` is the ready signal, for all four agents.** Text typed before it is lost: 12 of 12
-attempts right after launch. With the pause before Enter, prompts typed after it arrived.
+attempts right after launch. Prompts typed after it arrived.
 
 Launching with the prompt is still better, because nothing has to be pasted at startup:
 
@@ -705,10 +720,10 @@ process. `onod` logs every hook it refuses, with the reason. Axo hit each of the
 1. send each program status report as an event, including the kind and the record id;
 2. return the current reports of a tab on request;
 3. tell a program's exit code from a closed tab, in order with its reports;
-4. paste text, and press Enter, Esc and Ctrl+C, each as a call of its own that says whether the key was confirmed; press many keys in one call; and show the row with the cursor, with its styles;
+4. paste text and press Enter in one call; press Enter, Esc and Ctrl+C, each as a call of its own, and say whether it was confirmed; press many keys in one call; and show the row with the cursor, with its styles;
 5. open only one tab for requests with the same key, answer each of them with that tab, tell which program a tab runs, and tell when it has restarted.
 
-It never learns an agent's state from the screen. The row with the cursor can only hold `onod` back, from an Enter or from freeing a tab. It confirms nothing. `ono open` refuses a multiplexer without a driver.
+It never learns an agent's state from the screen. The row with the cursor can only hold `onod` back, from a paste, an Enter or from freeing a tab. It confirms nothing. `ono open` refuses a multiplexer without a driver.
 
 | | Program status on 2026-12-22 | Verdict |
 |---|---|---|
@@ -875,8 +890,7 @@ when the target is `Busy`, its host is offline or the role is vacant.
 - **Before a message returns** to the mailbox, by `release` or `resend`, `ono-otp` checks that nothing
   has replaced it since. A released `blocked` whose record has since been unblocked, or whose session
   has ended, is dropped.
-- **Retry** on the target's next `ready`, not on a timer, or at once when a settle reports the gate
-  open. An unconfirmed message waits for `read`, `resend` or `release` (section 2).
+- **Retry** on the target's next `ready`, not on a timer. `onod` also sends one when a composer that held a prompt back is empty. When a settle reports the gate open, retry at once. An unconfirmed message waits for `read`, `resend` or `release` (section 2).
 - **When full**, refuse new `agents_prompt` messages with an error. Signals are always stored. Only
   messages still in the mailbox count. A delivered or settled one frees its place in the same
   transaction, so there is no second list that can disagree. Axo kept one, and on 2026-12-22 it refused
@@ -1063,8 +1077,8 @@ RFD0102 and are not listed. `AxoDaemonManager` (1,802 lines, a separate package)
 
 ## 7. What the models check
 
-`node tools/spock/check.mjs` runs 202 models with Spock v0.18.0. Twenty-nine of them belong to
-[RFD 0002](RFD0002-supervision-and-model-selection.md) and are described there. Of the other 173, twenty-two are searched in full and hold:
+`node tools/spock/check.mjs` runs 209 models with Spock v0.18.0. Twenty-nine of them belong to
+[RFD 0002](RFD0002-supervision-and-model-selection.md) and are described there. Of the other 180, twenty-four are searched in full and hold:
 
 | Model | States | Shows |
 |---|--:|---|
@@ -1072,13 +1086,15 @@ RFD0102 and are not listed. `AxoDaemonManager` (1,802 lines, a separate package)
 | `orchestrator_succession` | 1,997,637 | The same with three sessions and at most one supervised turn among them, so an orchestrator can end or hand over, with replies lost, and a successor inherit its mail; the host stays up |
 | `turns_while_onod_is_down` | 10,911,797 | One session with up to two supervised turns, and an orchestrator's own turns, with `onod` stopping and starting: whenever `onod` runs, a live session with a supervised turn that is resting has a logged end for its current turn, completed or unknown, and one that is blocked has a logged block. Logged includes already ingested. |
 | `signals_arrive` | 156 | Without faults or blocks, if turns end and starting, promotion, ingestion and delivery keep getting their chance, every owed signal is eventually settled. A signal about the orchestrator's own turn is dropped instead and is no longer owed. |
-| `delivery` | 6,946,722 | One tab with a person at it, two messages and up to three attempts, with swallowed Enters, late hooks, status events that lag behind them, turns the agent starts by itself, lost replies, repeated clears, tabs that free themselves, settling and `resend`: the composer never holds two of our texts, no prompt is pasted while the agent is about to start on the last one, nothing is typed into a dialog that was already open, `Delivered` is true, an attempt whose prompt `onod` was handed is `taken`, and `onod` neither pastes nor enters a message again while it knows that the agent has it or may still take it. Nor does it paste a message again that a turn has taken, unless the person who decided so had been shown that turn. It takes for granted that a person clears a tab only when nothing is about to start in it, and that a prompt taken just before shows as `working` before the composer is emptied or looked at a second time. Reading the row and pressing the key are one step. `onod` does not restart here: with restarts the model held once, with 31,857,252 states, but needs 42 GB of memory |
-| `delivery_behind_events` | 5,648,778 | The same with two attempts, `onod` restarts, `release` and a role that leaves and returns, and status events that lag further behind |
-| `delivery_of_three` | 3,174,084 | The same as `delivery` with three messages and one attempt each |
-| `delivery_among_drafts` | 5,511,624 | One message and two attempts, with `onod` restarts and a person who also types drafts, rewrites our text and quotes our markers: `onod`'s Enter never sends a text that is only the person's |
-| `stacked_texts_all_count` | 9,653,898 | If emptying went wrong and nobody noticed, two texts sent as one prompt are both `taken` |
-| `pasted_text_is_taken` | 448 | If nobody interferes, `onod` keeps running, at most two checks in a row fail and at most one Enter is swallowed, a pasted prompt is taken in the end, even if the agent asks something or starts turns of its own |
-| `a_clear_frees_the_tab` | 85,614 | A person's `clear` frees a `dirty` tab in the end, if `onod` keeps running, turns end, questions are answered and the keys work at some point |
+| `delivery` | 4,631,190 | One tab with a person at it, two messages and up to three attempts, with swallowed Enters, late hooks, status events that lag behind them, turns the agent starts by itself, lost replies, repeated clears, tabs that free themselves, settling and `resend`: the composer never holds two of our texts, no prompt is pasted while the agent is about to start on the last one, nothing is typed into a dialog that was already open, a tab that takes the next prompt has nothing of ours in its composer, `Delivered` is true, an attempt whose prompt `onod` was handed is `taken`, and `onod` neither pastes nor enters a message again while it knows that the agent has it or may still take it. Nor does it paste a message again that a turn has taken, unless the person who decided so had been shown that turn. It takes for granted that a person clears a tab only when nothing is about to start in it, and that a prompt taken just before shows as `working` before the composer is emptied or looked at a second time. Reading the row and pressing the key are one step. `onod` does not restart here: with restarts the model held once, with 21,238,258 states, but needs 28 GB of memory |
+| `delivery_behind_events` | 3,765,970 | The same with two attempts, `onod` restarts, `release` and a role that leaves and returns, and status events that lag further behind |
+| `delivery_of_three` | 2,116,112 | The same as `delivery` with three messages and one attempt each |
+| `delivery_among_drafts` | 5,108,350 | One message and two attempts, with `onod` restarts and a person who also types drafts, opens menus, rewrites our text and quotes our markers: `onod` types into no menu, and never sends anything of the person's except a letter typed between the look and the write |
+| `a_prompt_is_sent_at_once` | 1,643,018 | The same if no Enter is swallowed: an attempt that `onod` gave up on is never still in the composer, whatever the person, the agent or a restart does |
+| `a_refused_message_goes_on` | 12 | After `Busy { composer }`, the message is typed once the composer is empty and stays so, without any event, and a refusal that lasts is shown |
+| `stacked_texts_all_count` | 6,436,050 | If emptying went wrong, nobody noticed and the look was wrong too, two texts sent as one prompt are both `taken` |
+| `pasted_text_is_taken` | 385 | If nobody interferes, `onod` keeps running, at most two checks in a row fail and only the first Enter is swallowed, a pasted prompt is taken in the end, even if the agent asks something or starts turns of its own |
+| `a_clear_frees_the_tab` | 77,274 | A person's `clear` frees a `dirty` tab in the end, if `onod` keeps running, turns end, questions are answered, menus are closed and the keys work at some point |
 | `a_turn_frees_the_tab` | 1,768 | A held tab is freed in the end without a `clear`, if a person goes on sending prompts in it, each after `onod` has heard that the last turn is over, `onod` keeps running and turns end |
 | `a_read_frees_the_tab` | 1,628 | The same after a `read` for a message that the agent has, without any later turn |
 | `stop` | 1,097,131 | Up to three turns, with late events, repeated requests, lost replies and `onod` restarts: Esc reaches only the turn that was named, never a question that was already open, and at most once for each turn id, and the stored result is true. A turn that is working always has an id that `ono-worker` was told. After a gap `onod` does not know which turn it sees. Reading the tab and pressing the key are one step |
@@ -1092,7 +1108,7 @@ RFD0102 and are not listed. `AxoDaemonManager` (1,802 lines, a separate package)
 | `assignment` | 172,943 | One conversation with two revisions of the assignment, compactions, clears, lost hooks, lost and late answers, failed attempts, Esc, use in another tab and `onod` restarts: at most nine confirmed prompts run after the conversation has lost the assignment, however many hooks are lost; none does unless `onod` never heard of a compaction or the prompt's own hook got no answer; and after a hook that got no answer the next prompt has it, unless there was a compaction before that `onod` never heard of. A rewind counts as such a compaction. It leaves out how `agy` finds the assignment in its transcript |
 | `placement` | 35 | Ownership and placement change independently; an explicit placement is honored, then the project's default, then its name |
 
-A hundred and twenty-seven more each remove one rule, or one assumption about the agents or the person, and must fail in the stated way:
+A hundred and thirty-two more each remove one rule, or one assumption about the agents or the person, and must fail in the stated way:
 
 | Rule removed | What breaks |
 |---|---|
@@ -1122,7 +1138,7 @@ A hundred and twenty-seven more each remove one rule, or one assumption about th
 | No agent repeats an old `done` before `working` (assumed) | the same |
 | A clear names its attempt | the same |
 | `onod` gives up on a half-typed prompt when it restarts | the same |
-| Settling alone does not free the tab | two texts end up in one composer |
+| Settling alone does not free the tab | a tab is free with our text still in its composer |
 | `onod` looks at the composer before a tab frees itself | the same |
 | It looks a second time, after a prompt taken just before would show | the next prompt is pasted before the agent starts on the last one |
 | A tab that frees itself confirms no message | a message is reported delivered that the agent never took |
@@ -1132,9 +1148,13 @@ A hundred and twenty-seven more each remove one rule, or one assumption about th
 | A `read` frees the tab | the same |
 | A clear names the state it was given for | the next prompt is pasted before the agent starts on the last one |
 | A prompt taken just before shows before the composer is emptied (assumed) | the same |
-| `onod` empties the composer on a clear | two texts end up in one composer; if it only looks, the tab is never free (two models) |
-| It checks that the composer is empty | two texts end up in one composer |
-| A failed check before an Enter is repeated | a pasted prompt is never sent |
+| `onod` empties the composer on a clear | a tab is free with our text still in its composer; if it only looks, the tab is never free (two models) |
+| It checks that the composer is empty | a tab is free with our text still in its composer |
+| `onod` looks before every paste | a person's draft is sent; the paste goes into an open menu (two models) |
+| The paste and the first Enter are one write | a turn, a restart or a deadline leaves our text unsent |
+| It looks again after a refusal | the message waits although the composer is empty |
+| A refusal that lasts is shown | an agent that draws its composer differently gets no mail, and nobody knows |
+| A failed check before the second Enter is repeated | a pasted prompt is never sent |
 | `onod` waits while the agent runs a turn of its own | the same |
 | Enter only after a good check | it goes into a dialog |
 | Enter only if the row still shows our text | a person's draft is sent |
@@ -1317,10 +1337,9 @@ Herdr [agents](https://herdr.dev/docs/agents/) and
   finds in any Rex tab. The checklist keeps them on separate Rex servers until cutover.
 - **Rex is required** until a second driver exists, and few multiplexers can have one today.
 - **An agent that does not report program status cannot be supported.** All four in scope do.
-- **Typing into a tab can mix with a person's draft.** An agent with unsent text in its composer still
-  reports `idle`. Both are then sent as one prompt, and the delivery counts. If the draft starts with `!`, Claude Code, Codex and `agy` run the prompt as a shell command
-  ([measurements](../research/2026-12-23-delivery-recovery-and-composer-wipe.md)). While a person types, our text lands in the middle of theirs. While a menu such as `/model` is open, the agent still reports that it rests, and our Enter picks an entry. Rex 1.1.0-preview.2 does not say when a person last typed.
-  Looking at the composer before each paste prevented all of this in tests ([measurements](../research/2026-12-23-delivery-recovery-and-composer-wipe.md#a-person-who-is-typing)), but then the screen could stop every delivery. That is not decided.
+- **The screen can hold back every delivery.** `onod` types only into a composer that it recognizes as empty, so an agent update that draws it differently stops deliveries to that agent until `onod` is updated. A draft that a person leaves behind stops them for that tab. `ono-web` shows both after a minute.
+  Without the look, a delivery during a person's typing spoiled their prompt in 80 of 80 tries, and one into an open `/model` menu changed a default model ([measurements](../research/2026-12-23-delivery-recovery-and-composer-wipe.md#a-person-who-is-typing)).
+- **Typing into a tab can still mix with a person's.** Rex 1.1.0-preview.2 does not say when a person last typed, and cannot check and write in one step. A letter typed between the look and the write is sent with our text, and the delivery counts.
 - **No native approval panel or global shortcut** at cutover.
 
 ## Alternatives
@@ -1350,7 +1369,14 @@ Decided on 2026-12-22:
    rule for adding one. Agents that need them keep Axo's MCP server connected.
 4. **Agent state comes from Rex's program status events, not from hooks.** This replaces the original
    brief's "hooks and exit codes". The intent stays: the agent declares its state, and nothing is
-   guessed from a transcript or the screen. The composer's row is read only as a reason not to type or not to free a tab (section 2, "Writing a prompt").
+   guessed from a transcript or the screen. The composer's row is read only as a reason not to type or not to free a tab (decision 7, and section 2, "Writing a prompt").
 5. **Only multiplexers that pass on program status are supported.** Rex now; section 2 has the others.
 6. **Project context is added by a hook when its revision changes.** This replaces Axo's instruction to
    read `$AXO_SESSION_CONTEXT` every turn (section 2, "Project context").
+
+Decided on 2026-12-23 (section 2, "Writing a prompt"):
+
+7. **`onod` looks at the composer before every paste**, and refuses unless it is clearly empty. `ono-web` shows a refusal after a minute.
+8. **The paste and the first Enter are one write.**
+9. **Our markers count anywhere in a prompt**, for a letter typed between the look and the write.
+10. **No local `ono clear`.** Tabs free themselves, `read` frees them at once, and `ono-web` has the rest.
