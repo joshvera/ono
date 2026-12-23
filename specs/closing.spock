@@ -394,7 +394,7 @@ impl Tab {
         require self.sight && self.waiting && !self.must_read && self.state == Closing;
         require self.place == Gone
         || !self.away_all_along && (self.place != Shown || !BLOCK_IS_THE_IDENTITY);
-        require WAIT_ENDS_CAUGHT_UP ==> !self.behind && !self.left;
+        require WAIT_ENDS_CAUGHT_UP ==> self.caught_up();
         self.end_session()
     }
 
@@ -411,6 +411,7 @@ impl Tab {
             heard_closed: false,
             must_read: false,
             waiting: self.waiting && !GAP_STOPS_THE_WAIT,
+            exit_was_sent: false,
             had_gap: true,
         }
     }
@@ -481,9 +482,9 @@ impl Tab {
         ==> self.place == Hidden || self.place == Gone || !self.running && !self.as_closed
     }
 
-    // A program that exited in view is not reported as a closed tab.
+    // An exit that Rex sent over the current stream is not reported as a closed tab.
     fn an_exit_is_reported_as_one(self) -> Bool {
-        self.state == Ended && self.as_closed && self.exit_was_sent ==> self.had_gap
+        self.state == Ended && self.as_closed ==> !self.exit_was_sent
     }
 
     // Nothing left to handle or read means that what `onod` knows is true.
@@ -686,6 +687,13 @@ model ended_process_ends_the_session {
 model ended_process_hides_the_exit {
     ..closing;
     const ENDED_PROCESS_IS_NO_PROOF = false;
+    invariants = [Tab::an_exit_is_reported_as_one];
+    expect = invariant(Tab::an_exit_is_reported_as_one);
+}
+
+model long_wait_hides_the_exit {
+    ..closing;
+    const WAIT_ENDS_CAUGHT_UP = false;
     invariants = [Tab::an_exit_is_reported_as_one];
     expect = invariant(Tab::an_exit_is_reported_as_one);
 }

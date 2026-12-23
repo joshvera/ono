@@ -297,6 +297,7 @@ it runs long, ship Claude Code and Codex and let the other two follow.
     - [ ] The same while `onod` is stopped, while its event stream is broken, and moved twice in quick succession.
     - [ ] Move it, then close it: with Undo and undone (it goes on), with Undo and left (it ends), and for good (it ends after ten seconds).
     - [ ] Move it, let the agent exit with 7 right after, and hold back every event after the first `block_closed` for longer than ten seconds. The reason is `crashed`.
+    - [ ] Restart `onod`, let the agent exit with 7 and its tab close, and hold back those events until the two minutes are over. The reason is `crashed`.
     - [ ] Let a program fail at once so that Rex keeps its tab, with `onod` stopped. Start `onod` and move the tab at the same time. The reason is still `crashed`.
     - [ ] Stop Rex for 20 seconds in the middle of a move. The session goes on.
     - [ ] Detach a tab from its window. The session goes on.

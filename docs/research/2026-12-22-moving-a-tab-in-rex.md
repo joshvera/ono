@@ -50,10 +50,15 @@ with the same `last_exit`. So a tab can move although its process has ended.
 | `block.close`, 66 tabs, six of them ignoring hangup or hangup and terminate | had ended when Rex answered |
 | with Undo, then freed by Rex after a minute, 12 tabs, six ignoring both | still ran at `block_closed`, and ended 0.1 to 1.4 seconds later |
 
+## Hidden tabs
+
+Rex did not move a tab that was hidden for Undo: `session.transfer_window` answered `not_found` for its window, three of three times. When a tab was moved and then hidden at once, also three
+times, `block_created` still followed `block_closed`. So `block_closed` was never the last event about a hidden tab.
+
 ## Detaching
 
 `session.detach_block` sent `window_closed` and `session_view_changed`, but no `block_closed`. The tab's status could still be read.
 
 ## Not tested
 
-Moving a tab by hand in the app, moving a tab while it is hidden, and a real agent.
+Moving a tab by hand in the app, and a real agent.
