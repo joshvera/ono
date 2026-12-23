@@ -354,6 +354,25 @@ fn only_confirmed_recent_stop_wipes_once() {
         assert_eq!(h.s().hold().is_none(), case == 0);
     }
 }
+/// The permission to press Ctrl+C does not outlive `onod`, but the hold does.
+#[test]
+fn a_restart_before_the_text_is_back_keeps_the_hold_and_empties_nothing() {
+    let (mut h, t) = working();
+    assert_eq!(h.stop(&t), StopResult::Sent);
+    h.report(Status::Idle);
+    h.tick(1);
+    h.tick(1000);
+    let hold = h.s().hold().map(str::to_owned);
+    assert!(hold.is_some());
+    let mut h = h.reopen();
+    h.read();
+    for _ in 0..5 {
+        h.tick(1000);
+    }
+    assert_eq!(h.tab.wipes, 0);
+    assert_eq!(h.s().hold().map(str::to_owned), hold);
+    assert!(!h.s().gate_open());
+}
 #[test]
 fn previous_hold_prevents_wipe() {
     let (mut h, _) = working();
@@ -383,6 +402,7 @@ fn die_during_escape() {
         Change::Reported {
             record: RecordId::Main,
             report: report.clone(),
+            reporter: None,
         },
     )
     .unwrap();
@@ -437,6 +457,7 @@ fn same_attempt_in_another_message_or_session_has_no_receipt() {
             Change::Reported {
                 record: RecordId::Main,
                 report: h.tab.records[&RecordId::Main].clone(),
+                reporter: None,
             },
         )
         .unwrap();

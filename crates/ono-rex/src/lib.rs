@@ -102,11 +102,17 @@ pub struct Report {
 
 pub type Records = BTreeMap<RecordId, Report>;
 
+/// The pid of the process that made a report, if Rex names it.
+pub type Reporter = Option<u32>;
+pub type Reporters = BTreeMap<RecordId, Reporter>;
+
 #[derive(Debug, Clone)]
 pub enum Change {
     Reported {
         record: RecordId,
         report: Report,
+        /// Another program in the same tab may have replaced the record.
+        reporter: Reporter,
     },
     Removed {
         record: RecordId,
@@ -143,6 +149,8 @@ pub enum TabRead {
         tab: TabId,
         seq: u64,
         records: Records,
+        /// Who made each of these reports.
+        reporters: Reporters,
     },
     NotFound {
         seq: u64,

@@ -7,7 +7,8 @@ use crate::delivery::{Clock, Tab};
 use crate::process::ProcessIdentity;
 use ono_harnesses::event::Harness;
 use ono_rex::{
-    Change, Exit, Launch, MuxDriver, MuxEvent, OpenError, Records, RexDriver, TabId, TabRead,
+    Change, Exit, Launch, MuxDriver, MuxEvent, OpenError, Records, Reporters, RexDriver, TabId,
+    TabRead,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -328,6 +329,7 @@ impl Link {
             tab,
             first,
             records,
+            reporters,
         } = opened;
         let seq = first.seq;
         // It may have been in another session in between, under another id.
@@ -337,7 +339,12 @@ impl Link {
         let later = self.items.iter().position(|item| item.seq > seq);
         let at = later.unwrap_or(self.items.len());
         for (record, report) in records {
-            let change = Change::Reported { record, report };
+            let reporter = reporters.get(&record).copied().flatten();
+            let change = Change::Reported {
+                record,
+                report,
+                reporter,
+            };
             let tab = tab.clone();
             self.items.insert(at, Item { seq, tab, change });
         }
@@ -372,8 +379,9 @@ pub enum Target {
 pub struct Opened {
     pub tab: TabId,
     first: FirstRead,
-    /// What it found.
+    /// What it found, and who had reported it.
     records: Records,
+    reporters: Reporters,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -417,8 +425,6 @@ pub struct Listed {
     pub tab: TabId,
     /// Who reports its status, if that is an agent that onod knows and it runs.
     pub agent: Option<(Harness, ProcessIdentity)>,
-    /// The process that reported the status last, even if it is gone.
-    pub reporter: Option<u32>,
     /// Where the program in the foreground works.
     pub cwd: Option<PathBuf>,
     /// Whatever it says about the status includes the events up to here.
@@ -441,7 +447,6 @@ pub fn list(driver: &RexDriver) -> io::Result<Listing> {
         result = driver.reconcile();
     }
     let tabs = result?.tabs.into_iter().map(|(tab, found)| {
-        let reporter = found.agent.as_ref().map(|agent| agent.pid);
         let agent = found.agent.and_then(|agent| {
             let harness = ono_harnesses::reports_as(&agent.app)?;
             Some((harness, ProcessIdentity::of(agent.pid)?))
@@ -449,7 +454,6 @@ pub fn list(driver: &RexDriver) -> io::Result<Listing> {
         let listed = Listed {
             tab: tab.clone(),
             agent,
-            reporter,
             cwd: found.cwd,
             seq: found.seq,
             root: found.root_pid.and_then(ProcessIdentity::of),
@@ -479,19 +483,26 @@ pub fn open(
             found: false,
         },
         records: Records::new(),
+        reporters: Reporters::new(),
     }))
 }
 
 /// Reads a tab that was opened before.
 pub fn read(driver: &RexDriver, tab: TabId) -> io::Result<Opened> {
-    let (tab, seq, found, records) = match driver.program_status_records(&tab)? {
-        TabRead::Found { tab, seq, records } => (tab, seq, true, records),
-        TabRead::NotFound { seq } => (tab, seq, false, Records::new()),
+    let (tab, seq, found, records, reporters) = match driver.program_status_records(&tab)? {
+        TabRead::Found {
+            tab,
+            seq,
+            records,
+            reporters,
+        } => (tab, seq, true, records, reporters),
+        TabRead::NotFound { seq } => (tab, seq, false, Records::new(), Reporters::new()),
     };
     Ok(Opened {
         tab,
         first: FirstRead { seq, found },
         records,
+        reporters,
     })
 }
 
@@ -684,6 +695,7 @@ mod tests {
         let other = TabId("session:s/block:c".into());
         let report = |status: Status, updated_at| Report { status, updated_at };
         let reported = |status, at| Change::Reported {
+            reporter: None,
             record: RecordId::Main,
             report: report(status, at),
         };
@@ -701,6 +713,7 @@ mod tests {
             link.items.push_back(Item { seq, tab, change });
         }
         link.adopt(Opened {
+            reporters: Reporters::new(),
             tab: tab.clone(),
             first: FirstRead {
                 seq: 4,
@@ -729,6 +742,7 @@ mod tests {
             error: None,
         };
         let read = |found| Opened {
+            reporters: Reporters::new(),
             tab: home.clone(),
             first: FirstRead { seq: 5, found },
             records: Records::new(),

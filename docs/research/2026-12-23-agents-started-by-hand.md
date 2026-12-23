@@ -19,6 +19,9 @@ and with Codex's shared daemon nothing in a hook says which tab it is about.
 | Claude Code, Codex, `agy` or Pi is killed with `kill -9` | still `idle` | the shell |
 | Claude Code is suspended with Ctrl+Z | still `idle` | the shell |
 
+If another agent starts in that shell, its first report replaces the one of a killed agent, with its own process as the owner. No `program_status_removed` comes before it. After a clean exit the
+removal comes first (`each_report_names_the_process_that_made_it` in `crates/ono-rex`).
+
 A paste on that `idle` runs in the shell. With `onod`'s check for the foreground taken out, it did.
 
 ## Codex's shared daemon

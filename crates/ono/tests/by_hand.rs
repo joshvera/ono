@@ -6,7 +6,11 @@
 mod support;
 
 use ono_harnesses::event::{DeliveryResult, EndReason, Harness, Lifecycle};
-use onod::delivery::{Receipt, Slot};
+use onod::{
+    delivery::{Receipt, Slot},
+    process::ProcessIdentity,
+};
+use std::time::{Duration, Instant};
 use support::{Pane, Rig, mail};
 
 /// How the session ended, and whether a turn was open.
@@ -24,6 +28,31 @@ fn end(rig: &Rig, id: &str) -> (EndReason, bool) {
             _ => None,
         })
     })
+}
+
+/// Ctrl+C as often as this agent wants it, until its process has ended. Whether `onod`
+/// notices that is another question.
+fn quit(rig: &Rig, pane: &Pane, id: &str) {
+    quit_agent(rig, pane, rig.session(id, |s| s.by_hand()).unwrap());
+}
+fn quit_agent(rig: &Rig, pane: &Pane, agent: ProcessIdentity) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while agent.is_running() {
+        let screen = || rig.screen_of(pane);
+        assert!(Instant::now() < deadline, "it does not quit:\n{}", screen());
+        rig.press_in(pane, "ctrl+c");
+        let next = Instant::now() + Duration::from_millis(300);
+        while agent.is_running() && Instant::now() < next {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+fn kill(agent: ProcessIdentity) {
+    let kill = std::process::Command::new("/bin/kill")
+        .args(["-9", &agent.pid.to_string()])
+        .status();
+    assert!(kill.unwrap().success());
 }
 
 fn never_run_by_the_shell(rig: &Rig, pane: &Pane) {
@@ -61,11 +90,7 @@ fn found_and_left_alone_until_a_marker(harness: Option<Harness>) {
     assert!(rig.received(&second), "{}", rig.explain(&id));
 
     // It quits, and the shell goes on.
-    rig.press(&id, "ctrl+c");
-    if harness.is_some() {
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        rig.press(&id, "ctrl+c");
-    }
+    quit(&rig, &pane, &id);
     assert_eq!(end(&rig, &id), (EndReason::Normal, false));
     let late = rig.with(|e| e.deliver(&mail(&id, "b", "Too late.")));
     assert_eq!(late, DeliveryResult::SessionEnded);
@@ -88,10 +113,7 @@ fn nothing_is_typed_into_the_shell_of_a_killed_agent(harness: Option<Harness>) {
     let id = rig.start_in(&pane, "");
     rig.until_ready(&id);
     let agent = rig.session(&id, |s| s.by_hand()).unwrap();
-    let kill = std::process::Command::new("/bin/kill")
-        .args(["-9", &agent.pid.to_string()])
-        .status();
-    assert!(kill.unwrap().success());
+    kill(agent);
     rig.wait(&id, "the agent to be gone", || {
         (!agent.is_running()).then_some(())
     });
@@ -147,13 +169,9 @@ fn known_again_after_a_restart(harness: Option<Harness>) {
     rig.until_ready(&second);
     rig.deliver(&mail(&first, "a", "Before."));
     rig.turns(&first, 1);
+    let agent = rig.session(&second, |s| s.by_hand()).unwrap();
     rig.stop_daemon();
-    rig.press_in(&quits, "ctrl+c");
-    if harness.is_some() {
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        rig.press_in(&quits, "ctrl+c");
-    }
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    quit_agent(&rig, &quits, agent);
     rig.start_daemon();
     end(&rig, &second);
     assert_eq!(rig.session_in(&stays).as_deref(), Some(first.as_str()));
@@ -179,6 +197,61 @@ fn nothing_is_typed_into_the_shell_of_a_killed_scripted_agent() {
 #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
 fn a_scripted_agent_is_known_again_after_a_restart() {
     known_again_after_a_restart(None);
+}
+
+/// The shell starts the next agent the moment the first one is killed in a turn, so
+/// that its reports come while the first one's session is still open.
+fn the_next_agent_in_the_shell_is_another_session(restart: bool) {
+    let mut rig = Rig::scripted();
+    let pane = rig.shell();
+    let first = rig.start_in(&pane, "; start");
+    rig.until_ready(&first);
+    rig.say(&first, "HOLD one");
+    rig.wait(&first, "its turn", || {
+        rig.session(&first, |s| s.turn().is_some()).then_some(())
+    });
+    let before = rig.events(&first).len();
+    let agent = rig.session(&first, |s| s.by_hand()).unwrap();
+    if restart {
+        rig.stop_daemon();
+    }
+    kill(agent);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while rig.status_in(&pane) != "idle" {
+        assert!(Instant::now() < deadline, "{}", rig.screen_of(&pane));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    rig.say_in(&pane, "HOLD two");
+    while rig.status_in(&pane) != "working" {
+        assert!(Instant::now() < deadline, "{}", rig.screen_of(&pane));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if restart {
+        rig.start_daemon();
+    }
+    assert_eq!(end(&rig, &first), (EndReason::Crashed, true));
+    let events = rig.events(&first);
+    assert_eq!(events.len(), before + 1, "{events:#?}");
+
+    let next = rig.wait(&first, "the next one", || rig.session_in(&pane));
+    assert_ne!(next, first);
+    rig.wait(&next, "its turn", || {
+        rig.session(&next, |s| s.turn().is_some()).then_some(())
+    });
+    assert!(rig.outcomes(&next).is_empty());
+    std::fs::write(rig.file("finish"), "").unwrap();
+    rig.turns(&next, 1);
+    assert_eq!(rig.events(&first).len(), before + 1);
+}
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn the_next_agent_in_the_shell_is_another_session_at_once() {
+    the_next_agent_in_the_shell_is_another_session(false);
+}
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn the_next_agent_in_the_shell_is_another_session_after_a_restart() {
+    the_next_agent_in_the_shell_is_another_session(true);
 }
 
 /// Two tabs in one folder whose turns run in one daemon. Its hooks descend from the
@@ -236,6 +309,29 @@ fn each_delivery_confirms_its_own_tab_of_a_shared_codex_daemon() {
     assert!(!rig.received(&news[0]), "{}", rig.explain(&a));
 }
 
+/// The worker makes a new attempt for each session. If it ever did not, the marker
+/// would not say which of the two tabs a hook is about.
+#[test]
+#[ignore = "needs rex, node and codex"]
+fn one_attempt_sent_to_two_codex_tabs_ties_neither() {
+    let (rig, [(_, a), (_, b)]) = two_codex_tabs();
+    let deliveries = [&a, &b].map(|id| mail(id, "same", "To both."));
+    rig.wait(&a, "both to be typing", || {
+        let answers = deliveries.each_ref().map(|d| rig.with(|e| e.deliver(d)));
+        assert!(!answers.contains(&DeliveryResult::Delivered));
+        let typing = |id: &str| rig.session(id, |s| matches!(s.slot(), Slot::Typing { .. }));
+        (typing(&a) && typing(&b)).then_some(())
+    });
+    for id in [&a, &b] {
+        rig.wait(id, "the attempt to be given up", || {
+            rig.session(id, |s| matches!(s.slot(), Slot::Unconfirmed(_)))
+                .then_some(())
+        });
+        assert!(!rig.session(id, |s| s.tied()));
+        assert_eq!(rig.session(id, |s| s.conversation().cloned()), None);
+    }
+}
+
 /// The person's prompt has no marker, so it could be from any tab.
 #[test]
 #[ignore = "needs rex, node and codex"]
@@ -265,9 +361,7 @@ fn a_codex_conversation_resumed_in_another_tab_belongs_to_neither_until_a_marker
     rig.turns(&a, 1);
     let conversation = rig.session(&a, |s| s.conversation().unwrap().id.clone());
     rig.say(&a, "/new");
-    rig.press(&b, "ctrl+c");
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    rig.press(&b, "ctrl+c");
+    quit(&rig, &pane, &b);
     end(&rig, &b);
     let b = rig.start_in(&pane, &format!("resume {conversation}"));
     rig.until_ready(&b);

@@ -605,14 +605,16 @@ impl Rig {
 
     /// The state of the main record according to Rex, whether or not onod runs.
     pub fn status(&self, id: &str) -> String {
-        let (session, block) = self.pane(id);
+        self.status_in(&self.pane(id))
+    }
+    pub fn status_in(&self, (session, block): &Pane) -> String {
         let args = [
             "block",
             "call",
             "-s",
-            &session,
+            session,
             "-b",
-            &block,
+            block,
             "program_status",
             "{}",
         ];

@@ -1,5 +1,5 @@
 use crate::{
-    Agent, Launch, RecordId, Report, Status, TabId,
+    Agent, Launch, RecordId, Report, Reporter, Status, TabId,
     control::{Result, invalid},
 };
 use serde::Deserialize;
@@ -165,6 +165,10 @@ pub(crate) fn agent(records: &[Value]) -> Option<Agent> {
         app: first.effective_app,
         pid: first.owner.pid,
     })
+}
+
+pub(crate) fn reporter(record: &Value) -> Reporter {
+    u32::try_from(record["owner"]["pid"].as_u64()?).ok()
 }
 
 pub(crate) fn report(value: Value) -> Result<(RecordId, Report)> {

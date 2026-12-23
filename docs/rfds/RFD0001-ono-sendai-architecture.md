@@ -524,7 +524,8 @@ draft during a turn `onod` stops, that text is emptied too. The Up key brings it
 ### Long pastes
 
 Claude Code 2.1.357 puts `<pasted_content id="…">` before a paste of four lines or more, or of several hundred characters, and gives the prompt hook the text with that tag.
-The adapter takes it off, or the marker would not be at the start and `onod` would give up on its own delivery. The model still sees the tag.
+The adapter takes off that tag and the closing one with the same id, or the marker would not be at the start and `onod` would give up on its own delivery. The model still sees both.
+Text with only one of them, or with two that do not match, stays as it is. The tags prove nothing about who pasted: only the marker of the attempt in progress confirms a delivery.
 
 ### Readiness
 
@@ -614,7 +615,7 @@ A hook belongs to the tab whose root process it descends from. Two kinds of hook
     attempt in progress then ends by its deadline.
   - The tie ends when the tab ends or another conversation is tied to the tab. If two tabs could own a
     conversation, for example after it was resumed in a second one, it belongs to neither until a
-    marker decides again.
+    marker decides again. The same goes for a marker that two tabs are being sent at once, which takes the same message and attempt for both.
 
 **`onod` finds agents that a person started** by the status they report, and gives each a session of its own ([measurements](../research/2026-12-23-agents-started-by-hand.md)):
 
@@ -623,6 +624,9 @@ A hook belongs to the tab whose root process it descends from. Two kinds of hook
 - **Its root is the agent, not the tab.** The tab's root is a shell, and other agents can run in that later. When the agent has gone and the shell is still there, the
   session ends: `normal` if the agent took back its status, `crashed` if it left it, which is what a killed agent does. `agy` leaves it even when it quits at rest, so
   there that is `normal`. Rex does not tell the exit code of a program inside a shell.
+- **Only the agent's own reports count for its session.** Rex names the process behind each one. Another agent in the same shell replaces the record of one that was killed, with
+  no removal in between, so without that check its turns would be taken for the first one's. `onod` leaves such a report out, live or read, and so the removal of it. A read that finds only
+  another's says nothing about this agent, so the session stays closed to input. If the agent has gone by then, it ends as `crashed`, since nobody saw it take back its status. Then the other agent gets its own session.
 - **`onod` types only while the agent is in the foreground.** After Ctrl+Z or `kill -9` Rex still says `idle`, and the shell would run the prompt as a command.
   This check comes just before each paste and each Enter. As with every key, the agent can still leave in between.
 - **A tie to a conversation of Codex's daemon does not survive a restart of `onod`**, since the conversation can move to another tab meanwhile. The next delivery ties it again.

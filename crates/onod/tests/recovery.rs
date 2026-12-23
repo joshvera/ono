@@ -431,6 +431,7 @@ fn append_child() {
                         Status::Done
                     },
                 },
+                reporter: None,
             },
         )
         .unwrap();
@@ -580,6 +581,7 @@ fn a_report_as_old_as_the_known_one_changes_nothing() {
                     status: status.clone(),
                     updated_at: h.tab.stamp,
                 },
+                reporter: None,
             };
             if held {
                 h.log.held_change("s", change).unwrap();

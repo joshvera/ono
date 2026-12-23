@@ -140,7 +140,7 @@ fn reports_and_removals_precede_exit() {
                     | Change::BlockClosed
             )
         }) {
-            Change::Reported { record, report } => {
+            Change::Reported { record, report, .. } => {
                 assert!(report.updated_at > 0);
                 reports.push((record, report.status));
             }
@@ -173,6 +173,59 @@ fn reports_and_removals_precede_exit() {
         removed.contains(&(Named("startup/hooks".into()), true)),
         "{removed:?}"
     );
+}
+
+/// Agents that follow each other in one shell. Rex keeps the report of one that was
+/// killed until the next replaces it, and says nothing of that.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn each_report_names_the_process_that_made_it() {
+    let server = Server::start();
+    let driver = RexDriver::new(&server.socket);
+    let mut events = Stream::new(driver.events().unwrap());
+    let agent = |state: &str, then: &str| {
+        format!("/bin/sh -c 'printf \"\\033]7501;state={state}:app=claude-code\\007\"; {then}'\n")
+    };
+    let script = [
+        "set -m\n".to_owned(),
+        agent("working", "read -r line; kill -9 $$"),
+        agent(
+            "idle",
+            "read -r line; printf \"\\033]7501;state=clear\\007\"; sleep 0.3",
+        ),
+        agent("done", "read -r line"),
+        "exec sleep 60".to_owned(),
+    ]
+    .concat();
+    let tab = driver.open("replaced", &shell(&script)).unwrap();
+    let mut seen = vec![];
+    let mut reporters = vec![];
+    while reporters.len() < 3 {
+        let change = events.until(&tab, |c| {
+            matches!(c, Change::Reported { .. } | Change::Removed { .. })
+        });
+        let Change::Reported {
+            record,
+            report,
+            reporter,
+        } = change
+        else {
+            seen.push(None);
+            continue;
+        };
+        seen.push(Some(report.status.clone()));
+        reporters.push(reporter.expect("Rex names the process"));
+        let read = driver.program_status_records(&tab).unwrap();
+        let TabRead::Found { reporters: now, .. } = read else {
+            panic!("{read:?}")
+        };
+        assert_eq!(now[&record], reporter);
+        driver.enter(&tab).unwrap();
+    }
+    use Status::{Done, Idle, Working};
+    assert_eq!(seen, [Some(Working), Some(Idle), None, Some(Done)]);
+    reporters.dedup();
+    assert_eq!(reporters.len(), 3, "each is a process of its own");
 }
 
 #[test]
@@ -256,7 +309,7 @@ fn reconnect_reads_current_records_and_detects_transport_loss() {
             }
         )
     });
-    let Change::Reported { record, report } = change else {
+    let Change::Reported { record, report, .. } = change else {
         unreachable!()
     };
     let snapshot = driver.reconcile().unwrap();

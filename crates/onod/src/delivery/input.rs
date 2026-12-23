@@ -79,7 +79,18 @@ impl Log {
             return Ok(None);
         }
         let records = match tab.read(deadline) {
-            Some(TabRead::Found { tab, records, .. }) if self.session(id)?.is_at(&tab) => records,
+            Some(TabRead::Found {
+                tab,
+                mut records,
+                reporters,
+                ..
+            }) if self.session(id)?.is_at(&tab) => {
+                let others = self.session(id)?.take_out_others(&mut records, &reporters);
+                if others.contains(&RecordId::Main) {
+                    return Ok(None);
+                }
+                records
+            }
             // Closed or moved, whether or not the events have said so yet.
             Some(_) => {
                 self.change(id, Change::Hidden)?;

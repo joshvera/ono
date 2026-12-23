@@ -11,5 +11,5 @@ mod link;
 pub mod log;
 pub mod opens;
 pub mod placeholder;
-mod process;
+pub mod process;
 pub mod requests;

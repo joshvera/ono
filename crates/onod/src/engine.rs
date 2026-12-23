@@ -276,9 +276,8 @@ pub struct Engine {
     ties: BTreeMap<String, String>,
     /// Since when an agent that a person started has been gone, by session.
     gone: BTreeMap<String, u64>,
-    /// Those whose tab goes on without them, once these events have been handled,
-    /// and whether they took back their status.
-    left: BTreeMap<String, (u64, bool)>,
+    /// Those whose tab goes on without them, once these events have been handled.
+    left: BTreeMap<String, u64>,
     retry_at: BTreeMap<String, u64>,
 }
 
@@ -612,7 +611,9 @@ impl Engine {
         for id in live {
             let session = self.log.session(id)?;
             let gone = session.by_hand().is_some_and(|agent| !agent.is_running());
-            if gone && !session.closing() && !session.ended() {
+            // While another program reports in its place, no read is about this one.
+            let read = !session.closing() || session.replaced();
+            if gone && read && !session.ended() {
                 if !self.gone.contains_key(id) {
                     self.look_wait = RETRY_MS;
                     self.look_at = now + GONE_MS;
@@ -634,11 +635,13 @@ impl Engine {
         };
         let blocks = self.tabs.iter();
         let ready = blocks.filter_map(|(block, id)| {
-            let (seq, cleared) = self.left.get(id)?;
-            (link.processed(block) >= *seq).then(|| (block.clone(), id.clone(), *cleared))
+            let seq = self.left.get(id)?;
+            let session = self.log.session(id).ok()?;
+            let read = !session.closing() || session.replaced();
+            (read && link.processed(block) >= *seq).then(|| (block.clone(), id.clone()))
         });
-        for (block, id, cleared) in ready.collect::<Vec<_>>() {
-            self.log.leave(&id, cleared)?;
+        for (block, id) in ready.collect::<Vec<_>>() {
+            self.log.leave(&id)?;
             self.retire(&id)?;
             self.strangers.insert(block);
         }
@@ -669,8 +672,7 @@ impl Engine {
                 }
                 // Without a root, Rex tells how the tab's program ended.
                 (Some(agent), Some(root)) if root != agent && self.gone.contains_key(id) => {
-                    let cleared = listed.reporter != Some(agent.pid);
-                    self.left.insert(id.clone(), (listed.seq, cleared));
+                    self.left.insert(id.clone(), listed.seq);
                 }
                 _ => {}
             }
@@ -1289,9 +1291,14 @@ impl Engine {
             }
         }
         let prompt = parsed.prompt.as_deref();
-        let sent = prompt.and_then(|p| self.log.sent_by_hand_to(Harness::Codex, p));
-        let known = || self.ties.get(conversation).map(String::as_str);
-        Ok(sent.or_else(known).map(str::to_owned))
+        let sent = prompt.map(|p| self.log.sent_by_hand_to(Harness::Codex, p));
+        let id = match sent.unwrap_or_default()[..] {
+            [] => self.ties.get(conversation).map(String::as_str),
+            [id] => Some(id),
+            // Any of them could have it, whatever this conversation was tied to.
+            _ => None,
+        };
+        Ok(id.map(str::to_owned))
     }
 
     /// A conversation has one tab, and a tab one conversation.
@@ -2384,7 +2391,12 @@ mod tests {
             updated_at: working.updated_at + 1,
         };
         let record = record.clone();
-        let seq = link.inject(tab.clone(), Change::Reported { record, report });
+        let change = Change::Reported {
+            record,
+            report,
+            reporter: None,
+        };
+        let seq = link.inject(tab.clone(), change);
         let exit = Exit {
             exit_code: 7,
             error: None,

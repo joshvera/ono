@@ -5,7 +5,7 @@ mod status;
 
 use crate::{log::Log, process::ProcessIdentity};
 use ono_harnesses::{Moment, event::*};
-use ono_rex::{Change, RecordId, Records, Report, Status, TabId, TabRead};
+use ono_rex::{Change, RecordId, Records, Report, Reporter, Reporters, Status, TabId, TabRead};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -131,6 +131,9 @@ pub struct Session {
     events: VecDeque<Event>,
     #[serde(with = "status::records")]
     records: Records,
+    /// Those of Rex's records that another program in the shell has made its own.
+    #[serde(skip)]
+    others: BTreeSet<RecordId>,
     turn: Option<Turn>,
     owed: BTreeMap<String, BTreeSet<String>>,
     ended: bool,
@@ -182,6 +185,7 @@ impl Session {
             next_id: 0,
             events: VecDeque::new(),
             records: Records::new(),
+            others: BTreeSet::new(),
             turn: None,
             owed: BTreeMap::new(),
             ended: false,
@@ -226,6 +230,15 @@ impl Session {
     /// With an agent that a person started, that takes a prompt with onod's marker.
     pub fn tied(&self) -> bool {
         self.marked || self.by_hand().is_none()
+    }
+    /// Whether a report is another program's, which can follow in the same shell.
+    fn is_anothers(&self, reporter: Reporter) -> bool {
+        self.by_hand()
+            .is_some_and(|agent| reporter != Some(agent.pid))
+    }
+    /// Whether another program reports in this agent's place.
+    pub fn replaced(&self) -> bool {
+        !self.others.is_empty()
     }
     pub(crate) fn placed(mut self, place: Place) -> Self {
         self.place = Some(place);
@@ -461,17 +474,18 @@ impl Log {
         })
     }
     /// The agent that a person started is gone, and every event up to then handled.
-    /// Its exit code went to the shell. `cleared` says that it took back its status,
-    /// which Claude Code, Codex and Pi do when they quit.
-    pub fn leave(&mut self, id: &str, cleared: bool) -> io::Result<()> {
-        self.update(id, |s| s.leave(cleared))
+    /// Its exit code went to the shell.
+    pub fn leave(&mut self, id: &str) -> io::Result<()> {
+        self.update(id, Session::leave)
     }
-    /// The session of an agent started by a person that is being sent this prompt.
-    pub fn sent_by_hand_to(&self, harness: Harness, prompt: &str) -> Option<&str> {
-        let mut sessions = self.sessions().filter(|s| !s.ended);
-        let session = sessions
-            .find(|s| s.harness == harness && s.by_hand().is_some() && s.is_being_sent(prompt));
-        session.map(Session::id)
+    /// The sessions of agents started by a person that are being sent this prompt.
+    /// More than one if the worker gave two of them the same message and attempt.
+    pub fn sent_by_hand_to(&self, harness: Harness, prompt: &str) -> Vec<&str> {
+        let sessions = self.sessions().filter(|s| !s.ended);
+        sessions
+            .filter(|s| s.harness == harness && s.by_hand().is_some() && s.is_being_sent(prompt))
+            .map(Session::id)
+            .collect()
     }
     /// Call once the hook that carried this revision has had its answer.
     pub fn injected(&mut self, id: &str, revision: u32) -> io::Result<()> {

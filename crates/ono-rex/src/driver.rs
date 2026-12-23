@@ -1,6 +1,6 @@
 use crate::{
-    Agent, Launch, MuxDriver, MuxEvent, OpenError, OpenedAs, Program, Snapshot, TabId, TabRead,
-    TabSnapshot, Tabs,
+    Agent, Launch, MuxDriver, MuxEvent, OpenError, OpenedAs, Program, Records, Reporters, Snapshot,
+    TabId, TabRead, TabSnapshot, Tabs,
     control::{Control, Result, invalid},
     wire::{self, Locations, Session, field, ids, tab},
 };
@@ -213,12 +213,20 @@ impl Connection {
                         .as_array()
                         .ok_or_else(|| invalid("missing status records"))?;
                     let agent = wire::agent(records);
-                    let records = records
-                        .iter()
-                        .cloned()
-                        .map(wire::report)
-                        .collect::<Result<_>>()?;
-                    return Ok((TabRead::Found { tab, seq, records }, agent));
+                    let mut reporters = Reporters::new();
+                    let mut reports = Records::new();
+                    for record in records {
+                        let (id, report) = wire::report(record.clone())?;
+                        reporters.insert(id.clone(), wire::reporter(record));
+                        reports.insert(id, report);
+                    }
+                    let read = TabRead::Found {
+                        tab,
+                        seq,
+                        records: reports,
+                        reporters,
+                    };
+                    return Ok((read, agent));
                 }
             }
         }
@@ -240,7 +248,13 @@ impl Connection {
                 let root_pid = serde_json::from_value(process["child"]["pid"].clone())?;
                 let exit = serde_json::from_value(process["last_exit"].clone())?;
                 let cwd = serde_json::from_value(process["foreground"]["cwd"].clone())?;
-                if let (TabRead::Found { tab, seq, records }, agent) = self.status(&target)? {
+                if let (
+                    TabRead::Found {
+                        tab, seq, records, ..
+                    },
+                    agent,
+                ) = self.status(&target)?
+                {
                     tabs.insert(
                         tab,
                         TabSnapshot {

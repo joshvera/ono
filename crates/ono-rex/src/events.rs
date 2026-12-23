@@ -122,8 +122,13 @@ impl Connection {
 fn terminal(id: TabId, name: &str, p: &Value) -> Result<Changes> {
     let change = match name {
         "program_status_changed" => {
+            let reporter = wire::reporter(&p["record"]);
             let (record, report) = wire::report(p["record"].clone())?;
-            Change::Reported { record, report }
+            Change::Reported {
+                record,
+                report,
+                reporter,
+            }
         }
         "program_status_removed" => {
             let removed: Vec<String> = serde_json::from_value(p["ids"].clone())?;

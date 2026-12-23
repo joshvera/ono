@@ -113,6 +113,7 @@ impl Session {
     }
     fn hide(&mut self) -> io::Result<()> {
         self.closing = true;
+        self.others.clear();
         self.gate = false;
         self.absence = None;
         self.closed = None;
@@ -161,12 +162,14 @@ impl Session {
         };
         self.end(reason, true, None)
     }
-    pub(super) fn leave(&mut self, cleared: bool) -> io::Result<()> {
+    /// Claude Code, Codex and Pi take back their status when they quit. Without having
+    /// seen that, it counts as a crash, also if another program's status hides it.
+    pub(super) fn leave(&mut self) -> io::Result<()> {
         if self.ended {
             return Ok(());
         }
         // agy leaves its status behind however it ends.
-        let quit = cleared || self.harness == Harness::Agy && self.turn.is_none();
+        let quit = self.records.is_empty() || self.harness == Harness::Agy && self.turn.is_none();
         let reason = if quit {
             EndReason::Normal
         } else {
@@ -174,6 +177,18 @@ impl Session {
         };
         let stranded = self.turn.is_some() || !self.read_since_connect;
         self.end(reason, stranded, None)
+    }
+    /// Leaves only this agent's own records, and returns which the others were.
+    pub(super) fn take_out_others(
+        &self,
+        records: &mut Records,
+        reporters: &Reporters,
+    ) -> BTreeSet<RecordId> {
+        let reporter = |id: &RecordId| reporters.get(id).copied().flatten();
+        let others = records.keys().filter(|id| self.is_anothers(reporter(id)));
+        let others: BTreeSet<_> = others.cloned().collect();
+        records.retain(|id, _| !others.contains(id));
+        others
     }
     /// What the harness crate's status table needs to know about this session.
     fn status(&self) -> StatusState {
@@ -375,13 +390,27 @@ impl Session {
         if let Some(closed) = &mut self.closed {
             closed.quiet = None;
         }
+        match &change {
+            Change::Reported {
+                record, reporter, ..
+            } if self.is_anothers(*reporter) => {
+                self.others.insert(record.clone());
+                return Ok(());
+            }
+            Change::Removed {
+                record,
+                child_exited: false,
+            } if self.others.remove(record) => return Ok(()),
+            _ => {}
+        }
         // Of two reports with one time nothing tells which came first. The known
         // one may be from a read that already included this one.
-        if let Change::Reported { record, report } = &change
-            && let Some(known) = self.records.get(record)
-            && report.updated_at <= known.updated_at
-        {
-            return Ok(());
+        if let Change::Reported { record, report, .. } = &change {
+            let known = self.records.get(record);
+            if known.is_some_and(|known| report.updated_at <= known.updated_at) {
+                return Ok(());
+            }
+            self.others.remove(record);
         }
         match change {
             Change::Hidden | Change::Returned => self.hide(),
@@ -482,12 +511,17 @@ impl Log {
     /// Replay a buffered event after a snapshot. Untimed removals and records
     /// without a baseline require another read, never a blind replay.
     pub fn held_change(&mut self, id: &str, change: Change) -> io::Result<()> {
+        let s = self.session(id)?;
         match &change {
+            Change::Reported { reporter, .. } if s.is_anothers(*reporter) => {
+                self.change(id, change)
+            }
+            Change::Removed { record, .. } if s.others.contains(record) => self.change(id, change),
             Change::Removed {
                 child_exited: false,
                 ..
             } => self.change(id, Change::Hidden),
-            Change::Reported { record, .. } if !self.session(id)?.records.contains_key(record) => {
+            Change::Reported { record, .. } if !s.records.contains_key(record) => {
                 self.change(id, Change::Hidden)
             }
             _ => self.change(id, change),
@@ -524,8 +558,12 @@ impl Log {
             }
             match read {
                 Some(TabRead::Found {
-                    tab, mut records, ..
+                    tab,
+                    mut records,
+                    reporters,
+                    ..
                 }) => {
+                    s.others = s.take_out_others(&mut records, &reporters);
                     for (id, r) in &mut records {
                         if let Some(old) = s.records.get(id)
                             && old.updated_at >= r.updated_at
@@ -538,6 +576,11 @@ impl Log {
                     }
                     s.absence = None;
                     s.closed = None;
+                    // It says nothing of this agent's own last status, so it is no
+                    // read of it.
+                    if s.others.contains(&RecordId::Main) || records.is_empty() && s.replaced() {
+                        return Ok(());
+                    }
                     s.unavailable = false;
                     s.boot = boot.into();
                     s.reopen(records)
