@@ -1,0 +1,156 @@
+struct Box {
+    working: Bool, held: Bool, allowed: Bool, answer: 0..=2,
+    wipes: 0..=2, escapes: 0..=2, ready: Bool,
+}
+impl Box {
+    action init() -> Box {
+        Box { working: true, held: false, allowed: false, answer: 0, wipes: 0, escapes: 0, ready: false }
+    }
+    action press_escape(self) -> Box {
+        require self.working && self.escapes == 0;
+        Self { ..self, allowed: true, escapes: 1, answer: 1 }
+    }
+    action uncertain(self) -> Box {
+        require self.working && self.escapes == 0;
+        Self { ..self, escapes: 1, answer: 2 }
+    }
+    action turn_is_interrupted(self) -> Box {
+        require self.working;
+        Self { ..self, working: false, held: true }
+    }
+    action restart(self) -> Box {
+        require self.escapes != 0;
+        Self { ..self, allowed: false }
+    }
+    action old_hold(self) -> Box { require self.held; self }
+    action agent_prompts_itself(self) -> Box { require self.held; self }
+    action onod_wipes(self) -> Box {
+        require self.held;
+        if self.allowed { Self { ..self, held: false, ready: true, allowed: false, wipes: 1 } } else { self }
+    }
+    action late_wipe(self) -> Box {
+        require self.held && self.allowed;
+        Self { ..self, working: true, allowed: false }
+    }
+    action next(self) -> Box {
+        any { self.press_escape(), self.uncertain(), self.turn_is_interrupted(), self.restart(),
+              self.old_hold(), self.agent_prompts_itself(), self.onod_wipes(), self.late_wipe() }
+    }
+}
+model composer { init = Box::init; next = Box::next; }
+test composer_drive {
+    model = composer;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "drive", "--", "composer"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = ok;
+}
+
+test interrupted_tab_stays_free {
+    model = composer;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["composer", "interrupted_tab_stays_free"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test every_interruption_is_wiped {
+    model = composer;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["composer", "every_interruption_is_wiped"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test any_clear_lifts_the_hold {
+    model = composer;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["composer", "any_clear_lifts_the_hold"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test uncertain_escape_allows_a_wipe {
+    model = composer;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["composer", "uncertain_escape_allows_a_wipe"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test wipe_survives_a_gap {
+    model = composer;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["composer", "wipe_survives_a_gap"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test wiping_on_old_reports {
+    model = composer;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["composer", "wiping_on_old_reports"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test any_turn_lifts_the_hold {
+    model = composer;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["composer", "any_turn_lifts_the_hold"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test wiping_after_a_later_turn_began {
+    model = composer;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["composer", "wiping_after_a_later_turn_began"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}

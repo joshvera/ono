@@ -1,0 +1,149 @@
+// The first published ID is always the target. Answers and stored results:
+// 0 none, 1 sent, 2 uncertain, 3 already over, 4 lost, 5 blocked, 6 unavailable.
+struct Stop {
+    working: Bool, blocked: Bool, answer: 0..=6, stored: 0..=4,
+    escapes: 0..=2, retired: Bool, reported: Bool,
+}
+impl Stop {
+    action init() -> Stop {
+        Stop { working: true, blocked: false, answer: 0, stored: 0, escapes: 0, retired: false, reported: false }
+    }
+    fn request(self, result: Int) -> Stop {
+        if self.stored != 0 { Self { ..self, answer: self.stored } }
+        else { if self.blocked { Self { ..self, answer: 5 } }
+               else { Self { ..self, escapes: 1, stored: result, answer: result } } }
+    }
+    action ask_to_stop(self) -> Stop { self.request(1) }
+    action lose_reply(self) -> Stop { self.request(2) }
+    action stale_stop(self) -> Stop { Self { ..self, answer: 3 } }
+    action withdraw(self) -> Stop { Self { ..self, answer: if self.stored == 0 { 6 } else { self.stored } } }
+    action question_opens(self) -> Stop {
+        require !self.retired && !self.blocked;
+        Self { ..self, blocked: true }
+    }
+    action person_answers(self) -> Stop {
+        require self.blocked;
+        Self { ..self, blocked: false, working: true, reported: self.retired }
+    }
+    action newer_working(self) -> Stop {
+        require !self.retired && self.escapes == 0;
+        Self { ..self, blocked: false, retired: true, reported: true, stored: 4 }
+    }
+    action newer_blocked(self) -> Stop {
+        require !self.retired && self.escapes == 0;
+        Self { ..self, working: false, blocked: true, retired: true, stored: 4 }
+    }
+    action catch_up(self) -> Stop {
+        require !self.retired && self.escapes == 0;
+        Self { ..self, blocked: false, retired: true, reported: true, stored: 3, answer: 3 }
+    }
+    action restart(self) -> Stop { require self.escapes != 0; self }
+    action next(self) -> Stop {
+        any { self.ask_to_stop(), self.lose_reply(), self.stale_stop(), self.withdraw(), self.question_opens(),
+              self.person_answers(), self.newer_working(), self.newer_blocked(), self.catch_up(), self.restart() }
+    }
+}
+model stop { init = Stop::init; next = Stop::next; }
+test stop_drive {
+    model = stop;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "drive", "--", "stop"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = ok;
+}
+
+test late_stop_hits_the_next_turn {
+    model = stop;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["stop", "late_stop_hits_the_next_turn"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test stop_trusts_old_reports {
+    model = stop;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["stop", "stop_trusts_old_reports"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test escape_during_a_question {
+    model = stop;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["stop", "escape_during_a_question"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test key_before_writing_it_down {
+    model = stop;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["stop", "key_before_writing_it_down"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test lost_reply_counts_as_not_sent {
+    model = stop;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["stop", "lost_reply_counts_as_not_sent"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test id_survives_a_gap {
+    model = stop;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["stop", "id_survives_a_gap"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test question_after_a_gap_hides_the_id {
+    model = stop;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["stop", "question_after_a_gap_hides_the_id"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}

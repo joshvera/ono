@@ -1,0 +1,213 @@
+struct Tab {
+    closing: Bool, waiting: Bool, ended: Bool, ready: Bool, stranded: Bool, answer: 0..=12, working: Bool,
+}
+impl Tab {
+    action init() -> Tab {
+        Tab { closing: false, waiting: false, ended: false, ready: true, stranded: false, answer: 0, working: false }
+    }
+    action turn_starts(self) -> Tab {
+        require !self.ended && !self.working && !self.closing;
+        Self { ..self, ready: false, working: true }
+    }
+    action handle_window_event(self) -> Tab {
+        require !self.ended && !self.closing;
+        Self { ..self, closing: true, ready: false }
+    }
+    action read_finds_the_tab(self) -> Tab {
+        require self.closing;
+        Self { ..self, closing: false, waiting: false, ready: !self.working }
+    }
+    action reconnect(self) -> Tab {
+        require !self.ended;
+        Self { ..self, closing: true, ready: false, waiting: true }
+    }
+    action break_stream(self) -> Tab { require self.waiting; self }
+    action behind(self) -> Tab { require self.waiting; self }
+    fn end_session(self) -> Tab {
+        Self { ..self, ended: true, closing: false, waiting: false, working: false, ready: false,
+               stranded: self.working || self.waiting }
+    }
+    action wait_runs_out(self) -> Tab { require self.waiting; self.end_session() }
+    action handle_block_closed(self) -> Tab { require !self.ended; self.end_session() }
+    action delivery(self) -> Tab {
+        require self.closing || self.ended;
+        Self { ..self, answer: if self.ended { 12 } else { 6 } }
+    }
+    action return_working(self) -> Tab {
+        require self.closing && !self.working;
+        Self { ..self, closing: false, waiting: false, working: true }
+    }
+    action next(self) -> Tab {
+        any { self.turn_starts(), self.handle_window_event(), self.read_finds_the_tab(), self.reconnect(),
+              self.behind(), self.wait_runs_out(), self.handle_block_closed(), self.delivery(), self.return_working(), self.break_stream() }
+    }
+}
+model closing { init = Tab::init; next = Tab::next; }
+test closing_drive {
+    model = closing;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "drive", "--", "closing"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = ok;
+}
+
+test hidden_counts_as_ended {
+    model = closing;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["closing", "hidden_counts_as_ended"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test start_does_not_wait {
+    model = closing;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["closing", "start_does_not_wait"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test returned_tab_is_not_read {
+    model = closing;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["closing", "returned_tab_is_not_read"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test closed_turn_is_not_stranded {
+    model = closing;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["closing", "closed_turn_is_not_stranded"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test reconnect_does_not_wait {
+    model = closing;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["closing", "reconnect_does_not_wait"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test wait_goes_on_after_a_return {
+    model = closing;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["closing", "wait_goes_on_after_a_return"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test wait_ends_behind_the_stream {
+    model = closing;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["closing", "wait_ends_behind_the_stream"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test missing_after_a_gap_is_not_stranded {
+    model = closing;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["closing", "missing_after_a_gap_is_not_stranded"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test wait_goes_on_after_a_gap {
+    model = closing;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["closing", "wait_goes_on_after_a_gap"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test unchanged_tab_is_not_ready_again {
+    model = closing;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["closing", "unchanged_tab_is_not_ready_again"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test undo_before_the_event_is_handled {
+    model = closing;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["closing", "undo_before_the_event_is_handled"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test hidden_report_blocks_typing {
+    model = closing;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["closing", "hidden_report_blocks_typing"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}

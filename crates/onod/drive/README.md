@@ -1,0 +1,60 @@
+# Driving the host
+
+From the repository root, run
+
+```sh
+"$(node tools/spock/ensure-spock.mjs)" test crates/onod/drive --json
+```
+
+Use `--filter _drive` for positives alone. Each reset opens a fresh, locked
+directory. The Rust example uses the same log, hooks, timers and key paths
+as callers of the library. The test tab owns the current Rex records, queued
+changes and counts of actual key calls. The driver retains the last API
+answer. It reads the session, events, receipts, links and gate from onod.
+
+The positive tests require strict action and field coverage. Spock samples
+disabled steps every fourth step. The driver refuses actions outside each
+fixture's domain. A delivery that gets Busy or a stale clear that does
+nothing is a successful input. The integration tests also exercise refusals
+directly, including mismatched keys, late hooks, stale snapshots and
+incomplete reads.
+
+The negative tests keep the design counterexample names. Each invokes
+`mutant.mjs` to compile a separate copy under `target/onod-drive`, changing
+one production expression. The launcher requires that expression to occur
+exactly once. After a refactor, update the matching expression and check the
+shrunk trace. Build errors and missing coverage do not satisfy `diverges`.
+
+| Drive fixture | Design comparison |
+| --- | --- |
+| delivery | One real paste, another attempt probing Busy, deadlines, hook and retry results, restart, settle and clear from delivery.spock |
+| stop | The first published Working ID, including a question, a newer snapshot and an intervening complete turn from stop.spock |
+| links | Confirmation before Working, missing or late reads and abandoned link searches from cancel.spock. The delivery fixture also checks Working before confirmation. |
+| composer | A Claude turn, Esc, interruption, late events and the one-shot wipe from composer.spock |
+| holds | Claude holds during paste, at restart and between turns, plus live changes and replacement snapshots from holds.spock |
+| closing | Live hide, reconnect, absence, sequence lag, Undo and definitive close from closing.spock |
+
+The worker owns attempt allocation, cancellation routing and applying
+replacement snapshots. These tests make no claims about a person's clear
+decision, repeated old done reports, an interruption hidden by a later turn,
+or the interval between a read and a key. Live harness tests belong to
+Phase 2.
+
+## Integration boundary
+
+Use a private local directory per host. A session transaction rewrites its
+checkpoint and unacknowledged events together. Cost grows with the session's
+pending events and retained history. Stop processing on storage errors and
+reopen before retrying. A recovery read needs the boot ID of the current
+machine and a clock whose awake counter pauses during sleep.
+
+Serialize operations per tab. Subscribe before reading, call `gap` on
+connection loss, reconcile, then replay buffered events with `held_change`
+for a found tab or `change` for a missing one. Dispatch a whole MuxEvent
+before advancing the connection's sequence. Route live changes in order,
+including changes available to `Tab::pending` within a read budget. Schedule
+`tick` for Enter, retry, wipe and absence deadlines. A missing Rex reply
+must never be replaced with cached records. Send the worker a fresh
+`replay` on connection, pending unresolved attempts and events in sequence,
+then live reports. The executable, connection routing and real adapter
+integration are Phase 2 work.

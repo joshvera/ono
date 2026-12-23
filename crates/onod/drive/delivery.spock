@@ -1,0 +1,215 @@
+// A is the only offered attempt. B probes Busy and stale hooks/clears.
+// slot: free, typing, submitted, unconfirmed, dirty. receipt: none, typed, taken, abandoned.
+// answer: none, delivered, typing, submitted, dirty, unconfirmed.
+struct Tab {
+    slot: 0..=4, attempt: Bool, receipt: 0..=3, answer: 0..=5,
+    pastes: 0..=2, enters: 0..=2, linked: Bool, working: Bool,
+}
+impl Tab {
+    action init() -> Tab {
+        Tab { slot: 0, attempt: false, receipt: 0, answer: 0, pastes: 0, enters: 0, linked: false, working: false }
+    }
+    action paste(self) -> Tab {
+        require self.receipt == 0;
+        Self { ..self, slot: 1, attempt: true, receipt: 1, answer: 2, pastes: 1 }
+    }
+    action retry(self) -> Tab {
+        require self.receipt != 0;
+        Self { ..self, answer: if self.receipt == 2 { 1 } else { if self.receipt == 3 { 5 } else { 2 } } }
+    }
+    action busy(self) -> Tab {
+        require self.slot != 0;
+        Self { ..self, answer: if self.slot == 1 { 2 } else { if self.slot == 2 { 3 } else { 4 } } }
+    }
+    action press_enter(self) -> Tab {
+        require self.slot == 1 && self.enters < 2;
+        Self { ..self, enters: self.enters + 1 }
+    }
+    action give_up(self) -> Tab {
+        require self.slot == 1 && self.enters == 2;
+        Self { ..self, slot: 3, receipt: 3 }
+    }
+    action wrong_hook(self) -> Tab { require self.slot == 1; self }
+    action hook_arrives(self) -> Tab {
+        require self.slot == 1;
+        Self { ..self, slot: 2, receipt: 2 }
+    }
+    action confirm_working(self) -> Tab {
+        require self.slot == 1;
+        Self { ..self, slot: 0, attempt: false, receipt: 2, linked: true, working: true }
+    }
+    action unmarked_hook_arrives(self) -> Tab {
+        require self.slot == 1;
+        Self { ..self, slot: 3, receipt: 3 }
+    }
+    action boot_onod(self) -> Tab {
+        require self.slot == 1;
+        Self { ..self, slot: 3, receipt: 3 }
+    }
+    action hear_report(self) -> Tab {
+        require self.slot == 2;
+        Self { ..self, slot: 0, attempt: false, linked: true, working: true }
+    }
+    action settle_arrives(self) -> Tab {
+        require self.slot == 3;
+        Self { ..self, slot: 4 }
+    }
+    action wrong_clear(self) -> Tab { require self.slot == 2 || self.slot == 4; self }
+    action clear_arrives(self) -> Tab {
+        require self.slot == 2 || self.slot == 4;
+        Self { ..self, slot: 0, attempt: false }
+    }
+    action dialog_before_enter(self) -> Tab {
+        require self.slot == 1 && self.enters < 2;
+        Self { ..self, slot: 3, receipt: 3 }
+    }
+    action next(self) -> Tab {
+        any { self.paste(), self.retry(), self.busy(), self.press_enter(),
+              self.hook_arrives(), self.wrong_hook(), self.confirm_working(), self.give_up(),
+              self.unmarked_hook_arrives(), self.boot_onod(), self.hear_report(),
+              self.settle_arrives(), self.wrong_clear(), self.clear_arrives(), self.dialog_before_enter() }
+    }
+}
+model delivery { init = Tab::init; next = Tab::next; }
+test delivery_drive {
+    model = delivery;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "drive", "--", "delivery"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 256;
+    steps = 20;
+    expect = ok;
+}
+
+test tab_is_free_once_taken {
+    model = delivery;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["delivery", "tab_is_free_once_taken"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test old_report_confirms_the_turn {
+    model = delivery;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["delivery", "old_report_confirms_the_turn"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test settling_frees_the_tab {
+    model = delivery;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["delivery", "settling_frees_the_tab"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test any_clear_frees_the_tab {
+    model = delivery;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["delivery", "any_clear_frees_the_tab"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test any_hook_confirms {
+    model = delivery;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["delivery", "any_hook_confirms"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test restart_types_again {
+    model = delivery;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["delivery", "restart_types_again"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test taken_prompt_is_forgotten {
+    model = delivery;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["delivery", "taken_prompt_is_forgotten"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test third_enter {
+    model = delivery;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["delivery", "third_enter"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 256;
+    steps = 20;
+    expect = diverges;
+}
+
+test unmarked_prompt_is_ignored {
+    model = delivery;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["delivery", "unmarked_prompt_is_ignored"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
+
+test typing_without_reading {
+    model = delivery;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["delivery", "typing_without_reading"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 20;
+    expect = diverges;
+}
