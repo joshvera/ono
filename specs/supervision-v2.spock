@@ -1,0 +1,846 @@
+// RFD 0002: which finished turns wake a supervisor, and when a waiting signal can go.
+//
+// One worker, and two sessions that hold the coordinator role in turn. `ono-otp.spock` covers lost and repeated events, restarts and
+// vacancies, so here every event arrives once and in order. What is left is what RFD 0002 adds:
+//   - A prompt can say that nobody waits for its turn.
+//   - Completed turns that wait together become one message.
+//   - A completed turn that the reader has read already is struck from it.
+//   - An agent that rests while its background jobs run on is reported once.
+//
+// History, only to state properties: `owed` is what a supervisor still has to learn, from what really happened. `known` is which waiting
+// lines a session has in its own conversation. `untold` says that a line was settled although the holder of the role did not have it.
+
+type Reader =
+    R1
+    | R2;
+
+const TURNS: Int;
+const HAS_ONCE: Bool;
+const HAS_READS: Bool;
+const QUIET_TURNS_ARE_SILENT: Bool;
+const QUIET_FAILURES_SIGNAL: Bool;
+const QUIET_NOTES_SIGNAL: Bool;
+const UNASKED_TURNS_SIGNAL: Bool;
+const ONCE_OUTLASTS_A_BLOCK: Bool;
+const ONCE_NEEDS_A_KNOWN_ORIGIN: Bool;
+const DOUBT_OUTLASTS_THE_ATTEMPT: Bool;
+const MERGE_KEEPS_BOTH: Bool;
+const MERGE_ONLY_COMPLETED: Bool;
+const MERGE_ONLY_INTO_THE_LAST: Bool;
+const MERGE_SKIPS_AN_ATTEMPT: Bool;
+const ANSWER_IS_NOT_A_RECEIPT: Bool;
+const RECEIPT_STATES_THE_FACT: Bool;
+const READER_IS_CHECKED: Bool;
+const SUBAGENT_IS_NOT_THE_READER: Bool;
+const READ_COVERS_ONLY_ITS_TURN: Bool;
+const READ_COVERS_ONLY_COMPLETED: Bool;
+const READ_TAKES_ONLY_ITS_LINES: Bool;
+const RESTING_IS_REPORTED: Bool;
+
+type Turn = 0..=TURNS;
+
+// `Unasked`: a person typed it, or the agent started it.
+type Origin =
+    Asked
+    | Quiet
+    | Unasked;
+
+type Phase =
+    Idle
+    | Working
+    | Blocked
+    | Resting;
+
+// `Note` is a completed turn with more to say: subagents that still run, or a question.
+type Kind =
+    Rest
+    | Block
+    | Plain
+    | Note
+    | Fail;
+
+struct Line {
+    turn: Turn,
+    kind: Kind,
+}
+
+struct Known {
+    reader: Reader,
+    line: Line,
+}
+
+struct Attempt {
+    lines: Set<Line>,
+    // What the message held when it was typed.
+    typed: Set<Line>,
+    to: Reader,
+}
+
+// An answer that shows how one turn ended, on its way to a session or to one of its subagents.
+struct Answer {
+    turn: Turn,
+    to: Reader,
+    subagent: Bool,
+}
+
+struct State {
+    phase: Phase,
+    turn: Turn,
+    origin: Origin,
+    // `ono-otp` knows which prompt the turn took.
+    linked: Bool,
+    // Attempts at quiet prompts that may have been typed, named by the turn that took them, which `ono-otp` does not know yet.
+    // Only `once` needs them.
+    quiet_unplaced: Set<Turn>,
+    has_blocked: Bool,
+    rest_told: Bool,
+    holder: Reader,
+    // The supervision is still there. One made with `once` goes with the first turn that completes.
+    link: Bool,
+    // History: a turn that was not quiet completed, and `once` had to be used up by it.
+    finished: Bool,
+    over: Bool,
+    mailbox: Set<Set<Line>>,
+    attempt: Option<Attempt>,
+    answer: Option<Answer>,
+    // A hook in the reader's own tab has shown `onod` the answer.
+    receipt: Option<Answer>,
+    owed: Set<Line>,
+    known: Set<Known>,
+    untold: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            phase: Idle,
+            turn: 0,
+            origin: Asked,
+            linked: false,
+            quiet_unplaced: {},
+            has_blocked: false,
+            rest_told: false,
+            holder: R1,
+            link: true,
+            finished: false,
+            over: false,
+            mailbox: {},
+            attempt: None,
+            answer: None,
+            receipt: None,
+            owed: {},
+            known: {},
+            untold: false,
+        }
+    }
+
+    // By the time an agent rests, no block of the same turn waits.
+    fn position(l: Line) -> Int {
+        l.turn * 3 + match l.kind {
+            Rest => 0,
+            Block => 1,
+            Plain => 2,
+            Note => 2,
+            Fail => 2,
+        }
+    }
+
+    fn before(a: Set<Line>, b: Set<Line>) -> Bool {
+        all x in a {
+            all y in b {
+                State::position(x) < State::position(y)
+            }
+        }
+    }
+
+    fn is_completed(k: Kind) -> Bool {
+        k == Rest || k == Plain || k == Note
+    }
+
+    fn only_completed(m: Set<Line>) -> Bool {
+        all l in m {
+            State::is_completed(l.kind)
+        }
+    }
+
+    fn over(self, l: Line) -> Bool {
+        l.kind == Block && !(self.phase == Blocked && self.turn == l.turn)
+    }
+
+    // In the mailbox, or being typed.
+    fn waits(self, l: Line) -> Bool {
+        exists m in self.mailbox {
+            l in m
+        }
+        || match self.attempt {
+            Some(a) => l in a.lines,
+            None => false,
+        }
+    }
+
+    // ─── The mailbox ─────────────────────────────────────────────────────────
+
+    // A completed turn joins the worker's last waiting message, if that one is about completed turns too.
+    fn store(self, l: Line) -> State {
+        let joins = {
+            m for m in self.mailbox if State::is_completed(l.kind)
+            && (State::only_completed(m) || !MERGE_ONLY_COMPLETED)
+            && (
+                !MERGE_ONLY_INTO_THE_LAST
+                || all other in self.mailbox {
+                    other == m || State::before(other, m)
+                }
+            )
+        };
+        let kept = if MERGE_KEEPS_BOTH { {x for m in joins, x in m} } else { ({}) };
+        let typing = match self.attempt {
+            Some(a) => a.lines,
+            None => ({}),
+        };
+        if !MERGE_SKIPS_AN_ATTEMPT
+        && l.kind == Plain
+        && typing != {}
+        && State::only_completed(typing) {
+            State {
+                ..self,
+                attempt:
+                    match self.attempt {
+                        Some(a) => Some(Attempt {
+                            ..a,
+                            lines: a.lines | {l},
+                        }),
+                        None => None,
+                    },
+            }
+        } else {
+            State {
+                ..self,
+                mailbox: (self.mailbox - joins) | {kept | {l}},
+            }
+        }
+    }
+
+    // What happened, and what `ono-otp` makes of it.
+    fn signal(self, kind: Kind) -> State {
+        let l = Line { turn: self.turn, kind };
+        let quiet = self.origin == Quiet && self.linked;
+        let is_due = !(quiet && kind == Plain) && !self.finished;
+        let silent = quiet
+        && (
+            kind == Plain && QUIET_TURNS_ARE_SILENT || kind == Fail && !QUIET_FAILURES_SIGNAL
+            || kind == Note && !QUIET_NOTES_SIGNAL
+        )
+        || self.origin == Unasked && kind == Plain && !UNASKED_TURNS_SIGNAL;
+        // Could this be the turn of a quiet prompt whose link is late? Then `once` stays.
+        let origin_known = self.linked || self.quiet_unplaced == {};
+        let completes = kind == Plain && !silent && (origin_known || !ONCE_NEEDS_A_KNOWN_ORIGIN);
+        let used = HAS_ONCE && (completes || kind == Block && !ONCE_OUTLASTS_A_BLOCK);
+        let is_real = HAS_ONCE && kind == Plain && self.origin != Quiet;
+        let told = if silent || !self.link { self } else { self.store(l) };
+        State {
+            ..told,
+            link: self.link && !used,
+            finished: self.finished || is_real,
+            over: self.over || is_real && origin_known,
+            owed: if is_due { self.owed | {l} } else { self.owed },
+        }
+    }
+
+    // These lines wait no longer. The holder of the role should have them.
+    fn settle(self, lines: Set<Line>) -> State {
+        State {
+            ..self,
+            untold:
+                self.untold
+                || exists l in lines {
+                    !(Known { reader: self.holder, line: l } in self.known)
+                },
+            owed: self.owed - lines,
+            known: {k for k in self.known if !(k.line in lines)},
+        }
+    }
+
+    // ─── The worker ──────────────────────────────────────────────────────────
+
+    action turn_starts(self, origin: Origin) -> State {
+        require self.phase == Idle && self.turn < TURNS;
+        Self {
+            ..self,
+            phase: Working,
+            turn: self.turn + 1,
+            origin,
+            has_blocked: false,
+            rest_told: false,
+            quiet_unplaced:
+                if HAS_ONCE && origin == Quiet {
+                    self.quiet_unplaced | {self.turn + 1}
+                } else {
+                    self.quiet_unplaced
+                },
+        }
+    }
+
+    // The link can come late, or never.
+    action link_arrives(self) -> State {
+        require self.phase != Idle && !self.linked && self.origin != Unasked;
+        Self {
+            ..self,
+            linked: true,
+            quiet_unplaced: self.quiet_unplaced - {self.turn},
+        }
+    }
+
+    // The link of a quiet turn that is over. A link names its attempt, so it clears no other.
+    action late_link_arrives(self, turn: Turn) -> State {
+        require turn in self.quiet_unplaced && !(self.phase != Idle && turn == self.turn);
+        Self {
+            ..self,
+            quiet_unplaced: self.quiet_unplaced - {turn},
+        }
+    }
+
+    // The attempt is unconfirmed, and a person lets the prompt be sent again or releases it. That does not say that nothing was typed: its turn
+    // may be running. So the doubt stays, and this changes nothing.
+    action attempt_is_given_up(self, turn: Turn) -> State {
+        require turn in self.quiet_unplaced && !DOUBT_OUTLASTS_THE_ATTEMPT;
+        Self {
+            ..self,
+            quiet_unplaced: self.quiet_unplaced - {turn},
+        }
+    }
+
+    action blocks(self) -> State {
+        require self.phase == Working && !self.has_blocked;
+        let now = self.signal(Block);
+        State {
+            ..now,
+            phase: Blocked,
+            has_blocked: true,
+        }
+    }
+
+    // A block that is over is not worth telling any more.
+    action person_answers(self) -> State {
+        require self.phase == Blocked;
+        let block = Line { turn: self.turn, kind: Block };
+        Self {
+            ..self,
+            phase: Working,
+            mailbox: {m for m in self.mailbox if !(block in m)},
+            owed: self.owed - {block},
+            known: {k for k in self.known if k.line != block},
+        }
+    }
+
+    // The agent stops, but the harness goes on saying `working` while its background jobs run.
+    action rests(self) -> State {
+        require self.phase == Working && !self.rest_told;
+        Self {
+            ..self,
+            phase: Resting,
+        }
+    }
+
+    // It has rested for ten minutes.
+    action rest_is_reported(self) -> State {
+        require RESTING_IS_REPORTED && self.phase == Resting && !self.rest_told;
+        let now = self.signal(Rest);
+        State {
+            ..now,
+            rest_told: true,
+        }
+    }
+
+    action jobs_end(self) -> State {
+        require self.phase == Resting;
+        Self {
+            ..self,
+            phase: Working,
+        }
+    }
+
+    action turn_ends(self, kind: Kind) -> State {
+        require self.phase == Working && (kind == Plain || kind == Note || kind == Fail);
+        let now = self.signal(kind);
+        State {
+            ..now,
+            phase: Idle,
+            origin: Asked,
+            linked: false,
+            has_blocked: false,
+            rest_told: false,
+        }
+    }
+
+    // ─── Delivery ────────────────────────────────────────────────────────────
+
+    // Oldest first.
+    action delivery_starts(self, m: Set<Line>) -> State {
+        require self.attempt == None
+        && all other in self.mailbox {
+            other == m
+            || all x in other {
+                exists y in m {
+                    State::position(y) < State::position(x)
+                }
+            }
+        };
+        Self {
+            ..self,
+            mailbox: self.mailbox - {m},
+            attempt: Some(Attempt { lines: m, typed: m, to: self.holder }),
+        }
+    }
+
+    // A message comes back, unless it is about a block that is over.
+    fn put_back(self, m: Set<Line>) -> State {
+        let gone = exists l in m {
+            self.over(l)
+        };
+        State {
+            ..self,
+            attempt: None,
+            mailbox: if gone { self.mailbox } else { self.mailbox | {m} },
+        }
+    }
+
+    // The agent took the text. After a handover the message is still the next holder's.
+    action delivery_lands(self) -> State {
+        require let Some(a) = self.attempt;
+        let now = Self {
+            ..self,
+            attempt: None,
+            known: self.known | {Known { reader: a.to, line: l } for l in a.typed},
+        };
+        if a.to == self.holder { now.settle(a.lines) } else { now.put_back(a.lines) }
+    }
+
+    // Busy, or given up on and released.
+    action delivery_returns(self) -> State {
+        require let Some(a) = self.attempt;
+        self.put_back(a.lines)
+    }
+
+    action hand_over(self, to: Reader) -> State {
+        require to != self.holder;
+        Self {
+            ..self,
+            holder: to,
+        }
+    }
+
+    // ─── Reading ─────────────────────────────────────────────────────────────
+
+    // Anybody can read. Only answers about a completed turn that still waits matter here.
+    action reads(self, turn: Turn, to: Reader, subagent: Bool) -> State {
+        require HAS_READS;
+        require self.answer == None
+        && self.receipt == None
+        && self.waits(Line { turn, kind: Plain });
+        let a = Answer { turn, to, subagent };
+        if ANSWER_IS_NOT_A_RECEIPT {
+            Self {
+                ..self,
+                answer: Some(a),
+            }
+        } else {
+            self.strike(a)
+        }
+    }
+
+    action answer_is_lost(self) -> State {
+        require self.answer != None;
+        Self {
+            ..self,
+            answer: None,
+        }
+    }
+
+    // `cut`: the receipt got through without the line that says how the turn ended.
+    action answer_arrives(self, cut: Bool) -> State {
+        require let Some(a) = self.answer;
+        let l = Line { turn: a.turn, kind: Plain };
+        let has = !a.subagent && !cut && self.waits(l);
+        Self {
+            ..self,
+            answer: None,
+            receipt: if cut && RECEIPT_STATES_THE_FACT { None } else { Some(a) },
+            known: if has { self.known | {Known { reader: a.to, line: l }} } else { self.known },
+        }
+    }
+
+    fn covers(a: Answer, l: Line) -> Bool {
+        (l.turn == a.turn || !READ_COVERS_ONLY_ITS_TURN && l.turn < a.turn)
+        && (l.kind == Plain || !READ_COVERS_ONLY_COMPLETED)
+    }
+
+    // Strike what was read from the waiting messages. One that is being typed stays as it is.
+    fn strike(self, a: Answer) -> State {
+        let counts = (a.to == self.holder || !READER_IS_CHECKED)
+        && (!a.subagent || !SUBAGENT_IS_NOT_THE_READER);
+        let read = {l for m in self.mailbox, l in m if counts && State::covers(a, l)};
+        let gone = if READ_TAKES_ONLY_ITS_LINES {
+            read
+        } else {
+            {
+                l for m in self.mailbox,
+                l in m if exists x in m {
+                    x in read
+                }
+            }
+        };
+        let now = self.settle(gone);
+        State {
+            ..now,
+            mailbox: {m - gone for m in self.mailbox} - {{}},
+        }
+    }
+
+    action receipt_is_handled(self) -> State {
+        require let Some(a) = self.receipt;
+        let now = self.strike(a);
+        State {
+            ..now,
+            receipt: None,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any o: Origin {
+                self.turn_starts(o)
+            },
+            any k: Kind {
+                self.turn_ends(k)
+            },
+            self.link_arrives(),
+            any t in self.quiet_unplaced {
+                self.late_link_arrives(t)
+            },
+            any t in self.quiet_unplaced {
+                self.attempt_is_given_up(t)
+            },
+            self.blocks(),
+            self.person_answers(),
+            self.rests(),
+            self.rest_is_reported(),
+            self.jobs_end(),
+            any m in self.mailbox {
+                self.delivery_starts(m)
+            },
+            self.delivery_lands(),
+            self.delivery_returns(),
+            any r: Reader {
+                self.hand_over(r)
+            },
+            any t: Turn,
+            r: Reader,
+            s: Bool {
+                self.reads(t, r, s)
+            },
+            self.answer_is_lost(),
+            any c: Bool {
+                self.answer_arrives(c)
+            },
+            self.receipt_is_handled(),
+        }
+    }
+
+    // ─── Properties ──────────────────────────────────────────────────────────
+
+    fn nothing_is_lost(self) -> Bool {
+        all l in self.owed {
+            self.waits(l)
+        }
+    }
+
+    // A turn that nobody waits for wakes nobody.
+    fn nothing_extra_waits(self) -> Bool {
+        all m in self.mailbox {
+            m <= self.owed
+        }
+    }
+
+    // A failure or a block is never put together with anything else.
+    fn failures_stand_alone(self) -> Bool {
+        all m in self.mailbox {
+            State::only_completed(m) || m.len() == 1
+        }
+    }
+
+    // A supervision made with `once` does end.
+    fn once_ends(self) -> Bool {
+        self.over ==> !self.link
+    }
+
+    fn settled_is_known(self) -> Bool {
+        !self.untold
+    }
+
+    // A message never tells of turns on both sides of another one, so none is told after a later one.
+    fn messages_keep_their_order(self) -> Bool {
+        all a in self.mailbox,
+        b in self.mailbox {
+            a == b || State::before(a, b) || State::before(b, a)
+        }
+    }
+
+    fn resting_is_noticed() -> Temporal {
+        leads_to(
+            fn(s: State) {
+                s.phase == Resting
+            },
+            fn(s: State) {
+                s.phase != Resting || s.rest_told
+            }
+        )
+    }
+
+    // ─── Witnesses ───────────────────────────────────────────────────────────
+
+    fn no_message_tells_of_all_turns(self) -> Bool {
+        !(
+            {
+                Line { turn: 1, kind: Plain },
+                Line { turn: 2, kind: Plain },
+                Line { turn: 3, kind: Plain },
+            } in self.mailbox
+        )
+    }
+
+    // Nothing was typed, and the mailbox is empty again.
+    fn reading_never_saves_a_message(self, next: State) -> Bool {
+        !(
+            self.receipt != None && next.receipt == None && self.mailbox != {} && next.mailbox == {}
+            && self.attempt == None
+        )
+    }
+
+    fn a_failure_never_keeps_its_place(self) -> Bool {
+        self.mailbox != {
+            {Line { turn: 1, kind: Plain }},
+            {Line { turn: 2, kind: Fail }},
+            {Line { turn: 3, kind: Plain }},
+        }
+    }
+}
+
+model supervision_v2 {
+    const TURNS = 2;
+    const HAS_ONCE = false;
+    const HAS_READS = true;
+    const QUIET_TURNS_ARE_SILENT = true;
+    const QUIET_FAILURES_SIGNAL = true;
+    const QUIET_NOTES_SIGNAL = true;
+    const UNASKED_TURNS_SIGNAL = true;
+    const ONCE_OUTLASTS_A_BLOCK = true;
+    const ONCE_NEEDS_A_KNOWN_ORIGIN = true;
+    const DOUBT_OUTLASTS_THE_ATTEMPT = true;
+    const MERGE_KEEPS_BOTH = true;
+    const MERGE_ONLY_COMPLETED = true;
+    const MERGE_ONLY_INTO_THE_LAST = true;
+    const MERGE_SKIPS_AN_ATTEMPT = true;
+    const ANSWER_IS_NOT_A_RECEIPT = true;
+    const RECEIPT_STATES_THE_FACT = true;
+    const READER_IS_CHECKED = true;
+    const SUBAGENT_IS_NOT_THE_READER = true;
+    const READ_COVERS_ONLY_ITS_TURN = true;
+    const READ_COVERS_ONLY_COMPLETED = true;
+    const READ_TAKES_ONLY_ITS_LINES = true;
+    const RESTING_IS_REPORTED = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::nothing_is_lost,
+        State::nothing_extra_waits,
+        State::settled_is_known,
+        State::failures_stand_alone,
+        State::messages_keep_their_order,
+    ];
+    deadlock = false;
+}
+
+// The same with a supervision that ends with the first completed turn.
+model supervised_once {
+    ..supervision_v2;
+    const HAS_ONCE = true;
+    invariants = [
+        State::nothing_is_lost,
+        State::settled_is_known,
+        State::failures_stand_alone,
+        State::messages_keep_their_order,
+        State::once_ends,
+    ];
+}
+
+// Messages can only get out of order with a third turn. Nobody reads here, to keep it small.
+model three_turns_in_order {
+    ..supervision_v2;
+    const TURNS = 3;
+    const HAS_READS = false;
+}
+
+// If `onod` keeps running, an agent that rests for long is reported, even if its jobs never end.
+model long_rests_are_noticed {
+    ..supervision_v2;
+    invariants = [];
+    properties = [State::resting_is_noticed];
+    fairness = [weakly_fair(fn(s: State) { s.rest_is_reported() })];
+}
+
+// ─── Negative controls: drop one rule, break the property it protects ────────
+
+model quiet_turns_wake_the_supervisor {
+    ..supervision_v2;
+    const QUIET_TURNS_ARE_SILENT = false;
+    invariants = [State::nothing_extra_waits];
+    expect = invariant(State::nothing_extra_waits);
+}
+
+model quiet_hides_a_failure {
+    ..supervision_v2;
+    const QUIET_FAILURES_SIGNAL = false;
+    invariants = [State::nothing_is_lost];
+    expect = invariant(State::nothing_is_lost);
+}
+
+model quiet_hides_a_question {
+    ..supervision_v2;
+    const QUIET_NOTES_SIGNAL = false;
+    invariants = [State::nothing_is_lost];
+    expect = invariant(State::nothing_is_lost);
+}
+
+model only_requested_turns_signal {
+    ..supervision_v2;
+    const UNASKED_TURNS_SIGNAL = false;
+    invariants = [State::nothing_is_lost];
+    expect = invariant(State::nothing_is_lost);
+}
+
+model merging_forgets_the_older_turn {
+    ..supervision_v2;
+    const MERGE_KEEPS_BOTH = false;
+    invariants = [State::nothing_is_lost];
+    expect = invariant(State::nothing_is_lost);
+}
+
+model merging_takes_in_a_failure {
+    ..supervision_v2;
+    const MERGE_ONLY_COMPLETED = false;
+    invariants = [State::failures_stand_alone];
+    expect = invariant(State::failures_stand_alone);
+}
+
+model merging_skips_past_a_failure {
+    ..three_turns_in_order;
+    const MERGE_ONLY_INTO_THE_LAST = false;
+    invariants = [State::messages_keep_their_order];
+    expect = invariant(State::messages_keep_their_order);
+}
+
+model merging_into_a_message_being_typed {
+    ..supervision_v2;
+    const MERGE_SKIPS_AN_ATTEMPT = false;
+    invariants = [State::settled_is_known];
+    expect = invariant(State::settled_is_known);
+}
+
+model a_lost_answer_counts_as_read {
+    ..supervision_v2;
+    const ANSWER_IS_NOT_A_RECEIPT = false;
+    invariants = [State::settled_is_known];
+    expect = invariant(State::settled_is_known);
+}
+
+model anybody_can_read_it_away {
+    ..supervision_v2;
+    const READER_IS_CHECKED = false;
+    invariants = [State::settled_is_known];
+    expect = invariant(State::settled_is_known);
+}
+
+model a_subagent_reads_it_away {
+    ..supervision_v2;
+    const SUBAGENT_IS_NOT_THE_READER = false;
+    invariants = [State::settled_is_known];
+    expect = invariant(State::settled_is_known);
+}
+
+model a_newer_read_covers_older_turns {
+    ..supervision_v2;
+    const READ_COVERS_ONLY_ITS_TURN = false;
+    invariants = [State::settled_is_known];
+    expect = invariant(State::settled_is_known);
+}
+
+model reading_covers_other_news {
+    ..supervision_v2;
+    const READ_COVERS_ONLY_COMPLETED = false;
+    invariants = [State::settled_is_known];
+    expect = invariant(State::settled_is_known);
+}
+
+model reading_one_turn_drops_the_message {
+    ..supervision_v2;
+    const READ_TAKES_ONLY_ITS_LINES = false;
+    invariants = [State::settled_is_known];
+    expect = invariant(State::settled_is_known);
+}
+
+model a_bare_token_counts_as_read {
+    ..supervision_v2;
+    const RECEIPT_STATES_THE_FACT = false;
+    invariants = [State::settled_is_known];
+    expect = invariant(State::settled_is_known);
+}
+
+model once_is_used_up_by_a_quiet_turn {
+    ..supervised_once;
+    const ONCE_NEEDS_A_KNOWN_ORIGIN = false;
+    invariants = [State::nothing_is_lost];
+    expect = invariant(State::nothing_is_lost);
+}
+
+model a_resend_forgets_the_quiet_turn {
+    ..supervised_once;
+    const DOUBT_OUTLASTS_THE_ATTEMPT = false;
+    invariants = [State::nothing_is_lost];
+    expect = invariant(State::nothing_is_lost);
+}
+
+model once_is_used_up_by_a_block {
+    ..supervised_once;
+    const ONCE_OUTLASTS_A_BLOCK = false;
+    invariants = [State::nothing_is_lost];
+    expect = invariant(State::nothing_is_lost);
+}
+
+model a_job_that_never_ends_hides_the_agent {
+    ..long_rests_are_noticed;
+    const RESTING_IS_REPORTED = false;
+    expect = property(State::resting_is_noticed);
+}
+
+// ─── Witnesses: the interesting states are reachable ─────────────────────────
+
+model three_turns_share_a_message {
+    ..supervision_v2;
+    const TURNS = 3;
+    invariants = [State::no_message_tells_of_all_turns];
+    expect = invariant(State::no_message_tells_of_all_turns);
+}
+
+model reading_saves_a_message {
+    ..supervision_v2;
+    invariants = [];
+    step_properties = [State::reading_never_saves_a_message];
+    expect = step_property(State::reading_never_saves_a_message);
+}
+
+model a_failure_keeps_its_place {
+    ..supervision_v2;
+    const TURNS = 3;
+    invariants = [State::a_failure_never_keeps_its_place];
+    expect = invariant(State::a_failure_never_keeps_its_place);
+}

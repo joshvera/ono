@@ -784,6 +784,9 @@ The `stranded` row goes beyond the original brief, which signals only on a crash
 closing a worker's tab mid-turn leaves the coordinator waiting for a result that will never come.
 This extends the original brief and was confirmed on 2026-12-22.
 
+[RFD 0002](RFD0002-supervision-and-model-selection.md) adds a signal for an agent that rests while its background jobs run on, and says which
+completed turns do not signal.
+
 A signal is stored before the session is shown as ended, so nobody sees a dead worker with no
 explanation.
 
@@ -798,7 +801,8 @@ when the target is `Busy`, its host is offline or the role is vacant.
 - **Coalesce** only `blocked`, which a later event about the same record replaces: its `unblocked`, a
   new block on it, or, for the main record, the end of the turn. A block on another record stays until
   the session ends, which replaces all its blocks. An unresolved delivery is not in the mailbox and is
-  never coalesced. `completed` and `failed` are never dropped or merged away.
+  never coalesced. `failed` is never dropped or merged away. Waiting `completed` signals of one worker are merged, and
+  those the reader has read are struck ([RFD 0002](RFD0002-supervision-and-model-selection.md)).
 - **Settle** only on `Delivered`. `Busy` leaves the message where it is.
 - **Before a message returns** to the mailbox, by `release` or `resend`, `ono-otp` checks that nothing
   has replaced it since. A released `blocked` whose record has since been unblocked, or whose session
@@ -842,7 +846,8 @@ questions also arrive as `PermissionRequest`; they are not approvals, and stay i
 - `Submission.reply` is omitted. Use `agents_history` for the conversation.
 - `projects_usage` omits cost, cache and message breakdowns. Each session's `tokens` counts tokens
   used in that session, excluding the resumed prefix.
-- `agents_models` keeps `harness` and the available models. Current selection and `Session.model` are deferred.
+- `agents_models` keeps `harness` and the available models. Current selection is deferred. The requested
+  model and effort are stored ([RFD 0002](RFD0002-supervision-and-model-selection.md)).
 - `agents_wake.wakeRequested`, `Host.lastSeenAt` and `lastActivityAt` are omitted.
 
 Project reads return the account revision alongside the project or list. Each project's members and
@@ -986,7 +991,8 @@ RFD0102 and are not listed. `AxoDaemonManager` (1,802 lines, a separate package)
 
 ## 7. What the models check
 
-`node tools/spock/check.mjs` runs 136 models with Spock v0.18.0. Fourteen are searched in full and hold:
+`node tools/spock/check.mjs` runs 162 models with Spock v0.18.0. Twenty-six of them belong to
+[RFD 0002](RFD0002-supervision-and-model-selection.md) and are described there. Of the other 136, fourteen are searched in full and hold:
 
 | Model | States | Shows |
 |---|--:|---|
