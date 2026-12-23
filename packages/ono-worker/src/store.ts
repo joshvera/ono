@@ -3,7 +3,6 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
 import type { Session, State } from "ono-otp/contract";
 import { empty } from "ono-otp/transition";
-import { renameCoordinator } from "#worker/orchestrator-rename";
 
 // ─── Values ──────────────────────────────────────────────────────────────────
 
@@ -78,8 +77,9 @@ export class Store {
         position INTEGER PRIMARY KEY, field TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, UNIQUE (field, key)
       );
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      -- The old rows that the rename to orchestrator kept. Remove this line once every account has started with it.
+      DROP TABLE IF EXISTS entries_before_rename;
     `);
-    renameCoordinator(storage);
     const [alarm] = storage.sql.exec<{ value: string }>("SELECT value FROM meta WHERE key = ?", ALARM).toArray();
     this.#alarm = alarm ? Number(alarm.value) : null;
   }
