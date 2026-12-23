@@ -428,7 +428,8 @@ agent took it.
   1. The agent must rest, with every event up to the read handled.
   2. `onod` sends Ctrl+K 64 times, Ctrl+U 64 times and Backspace in one call. These only delete. In no agent do they stop a turn, quit or send anything, as Ctrl+C and Esc can
      ([measurements](../research/2026-12-23-delivery-recovery-and-composer-wipe.md#one-recipe-for-all)).
-  3. It reads the row with the cursor until it is empty twice in a row, and otherwise starts again, up to 12 times.
+  3. It reads the row with the cursor until it is empty twice in a row, and otherwise starts again, up to 12 times. Dim text that an agent shows in an empty composer, such as Claude Code's suggestions, counts as empty, so the
+     reading needs the styles too.
   4. It reads the tab again. If the agent still rests as before, the tab is `free`.
   5. If any step fails, it stays `dirty`, and `ono-web` says so. A person can then empty the composer and send `clear` again.
   - This deletes a person's draft too, so `onod` does it only on a `clear`, and `ono-web` says so beside the button.
@@ -686,7 +687,7 @@ process. `onod` logs every hook it refuses, with the reason. Axo hit each of the
 1. send each program status report as an event, including the kind and the record id;
 2. return the current reports of a tab on request;
 3. tell a program's exit code from a closed tab, in order with its reports;
-4. paste text, and press Enter, Esc and Ctrl+C, each as a call of its own that says whether the key was confirmed; press many keys in one call; and show the row with the cursor;
+4. paste text, and press Enter, Esc and Ctrl+C, each as a call of its own that says whether the key was confirmed; press many keys in one call; and show the row with the cursor, with its styles;
 5. open only one tab for requests with the same key, answer each of them with that tab, tell which program a tab runs, and tell when it has restarted.
 
 It never learns an agent's state from the screen. The row with the cursor can only hold `onod` back, from an Enter or from freeing a tab. It confirms nothing. `ono open` refuses a multiplexer without a driver.
@@ -1291,7 +1292,8 @@ Herdr [agents](https://herdr.dev/docs/agents/) and
 - **An agent that does not report program status cannot be supported.** All four in scope do.
 - **Typing into a tab can mix with a person's draft.** An agent with unsent text in its composer still
   reports `idle`. Both are then sent as one prompt, and the delivery counts. If the draft starts with `!`, Claude Code, Codex and `agy` run the prompt as a shell command
-  ([measurements](../research/2026-12-23-delivery-recovery-and-composer-wipe.md)). Looking at the composer before each paste would prevent both, but then the screen could stop every delivery.
+  ([measurements](../research/2026-12-23-delivery-recovery-and-composer-wipe.md)). While a person types, our text lands in the middle of theirs. While a menu such as `/model` is open, the agent still reports that it rests, and our Enter picks an entry. Rex 1.1.0-preview.2 does not say when a person last typed.
+  Looking at the composer before each paste prevented all of this in tests ([measurements](../research/2026-12-23-delivery-recovery-and-composer-wipe.md#a-person-who-is-typing)), but then the screen could stop every delivery. That is not decided.
 - **No native approval panel or global shortcut** at cutover.
 
 ## Alternatives

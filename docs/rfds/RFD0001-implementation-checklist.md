@@ -321,7 +321,7 @@ it runs long, ship Claude Code and Codex and let the other two follow.
   - [ ] Change the pasted text by hand during such a wait. `onod` presses nothing more.
   - [ ] Hold back the prompt hook until the attempt is `unconfirmed`, then until it is `dirty`, and across a restart of `onod`. The message is delivered each time, without a person.
   - [ ] The same after `resend`: before the new paste, and between that paste and its Enter. The message is taken once. `packages/ono-otp/src/mailbox.ts` ignores `taken` for an unresolved attempt today.
-  - [ ] Clear a `dirty` tab with each of the four agents and a text of 3 and of 40 lines in the composer. The next prompt arrives alone. With Codex and 450 lines the tab stays `dirty`.
+  - [ ] Clear a `dirty` tab with each of the four agents and a text of 3 and of 40 lines in the composer, in Claude Code also while it suggests a next prompt. The next prompt arrives alone. With Codex and 450 lines the tab stays `dirty`.
   - [ ] Paste behind a person's draft, and two texts into one prompt. Every attempt in it is delivered. A prompt that quotes only an opening marker delivers nothing.
   - [ ] Deliver a text with tabs, Windows line endings and `</pasted_content>` in it to all four.
 
