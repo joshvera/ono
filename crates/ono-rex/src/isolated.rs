@@ -569,6 +569,22 @@ fn marked(mark: &str) -> Launch {
     launch
 }
 
+fn proof(server: &Server) -> std::path::PathBuf {
+    server.socket.with_file_name("proof")
+}
+
+/// Asks until there is an answer.
+fn settled(server: &Server, driver: &RexDriver, mark: &str, opened_as: OpenedAs) -> Settled {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match driver.settle(mark, opened_as, &proof(server)) {
+            Ok(settled) => return settled,
+            Err(e) => assert!(std::time::Instant::now() < deadline, "{e}"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn labels(server: &Server) -> Vec<String> {
     let mut app = Control::connect(&server.socket).unwrap();
     let sessions = app.call("session.attach_all", json!({"event_scope":"all"}));
@@ -614,7 +630,7 @@ fn an_open_without_an_answer_is_told_apart_from_a_refused_one_and_settled() {
         let _events = next.events().unwrap();
         // Asking twice changes nothing.
         for _ in 0..2 {
-            let settled = next.settle("m", OpenedAs::Tab).unwrap();
+            let settled = settled(&server, &next, "m", OpenedAs::Tab);
             assert_eq!(matches!(settled, Settled::Opened(_)), opened, "{what}");
         }
     }
@@ -640,12 +656,12 @@ fn an_open_that_reaches_rex_after_it_was_settled_opens_nothing() {
             OpenedAs::Split => driver.split(&beside, &marked("m")).unwrap_err(),
         };
         assert!(matches!(error, OpenError::Unanswered(_)), "{error:?}");
-        assert_eq!(next.settle("m", opened_as).unwrap(), Settled::Never);
+        assert_eq!(settled(&server, &next, "m", opened_as), Settled::Never);
         release.send(()).unwrap();
         let answer = late_answer.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(answer.contains("block_ids"), "{answer}");
         assert!(!labels(&server).contains(&"m".to_owned()), "{opened_as:?}");
-        assert_eq!(next.settle("m", opened_as).unwrap(), Settled::Never);
+        assert_eq!(settled(&server, &next, "m", opened_as), Settled::Never);
     }
 }
 
@@ -665,9 +681,10 @@ fn a_tab_is_found_after_a_person_has_renamed_it_and_not_guessed_between_two() {
         let args = json!({"session_id":session,"block_id":block,"label":label});
         app.call("session.set_block_label", args).unwrap();
     };
-    rename(&tab, "mine");
+    // Not even that name makes it the placeholder.
+    rename(&tab, "ono placeholder");
     rename(&pane, "mine too");
-    let settle = |mark, opened_as| driver.settle(mark, opened_as).unwrap();
+    let settle = |mark, opened_as| settled(&server, &driver, mark, opened_as);
     assert_eq!(settle("m", OpenedAs::Tab), Settled::Opened(tab.clone()));
     assert_eq!(settle("n", OpenedAs::Split), Settled::Opened(pane.clone()));
     rename(&tab, "same");
@@ -677,14 +694,87 @@ fn a_tab_is_found_after_a_person_has_renamed_it_and_not_guessed_between_two() {
 
 #[test]
 #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
-fn a_placeholder_and_its_session_go_away_by_themselves() {
+fn a_tab_that_undo_can_bring_back_is_not_taken_for_one_that_never_opened() {
+    for (whole_session, opened_as) in [
+        (true, OpenedAs::Tab),
+        (false, OpenedAs::Tab),
+        (false, OpenedAs::Split),
+    ] {
+        let server = Server::start();
+        let driver = RexDriver::new(&server.socket);
+        let _events = driver.events().unwrap();
+        let beside = driver.open("group", &marked("beside")).unwrap();
+        let tab = match opened_as {
+            OpenedAs::Tab => driver.open("group", &marked("m")).unwrap(),
+            OpenedAs::Split => driver.split(&beside, &marked("m")).unwrap(),
+        };
+        let (session, block) = ids(&tab).unwrap();
+        let mut app = Control::connect(&server.socket).unwrap();
+        app.call("session.attach", json!({"session_id":session}))
+            .unwrap();
+        let (method, mut args) = if whole_session {
+            ("session.destroy", json!({"session_id":session}))
+        } else {
+            (
+                "block.close",
+                json!({"session_id":session,"block_id":block}),
+            )
+        };
+        args["undoable"] = json!(true);
+        app.call(method, args).unwrap();
+        for _ in 0..20 {
+            let early = driver.settle("m", opened_as, &proof(&server));
+            assert!(early.is_err(), "{early:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        app.call("client.undo_close", json!({})).unwrap();
+        assert_eq!(
+            settled(&server, &driver, "m", opened_as),
+            Settled::Opened(tab)
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_renamed_placeholder_is_not_taken_for_the_tab() {
+    let server = Server::start();
+    let driver = RexDriver::new(&server.socket);
+    let _events = driver.events().unwrap();
+    // One that has not proved itself yet, with a new name.
+    let tab = driver.open("ono placeholder", &marked("m")).unwrap();
+    let (session, block) = ids(&tab).unwrap();
+    let mut app = Control::connect(&server.socket).unwrap();
+    app.call("session.attach", json!({"session_id":session}))
+        .unwrap();
+    let args = json!({"session_id":session,"block_id":block,"label":"mine"});
+    app.call("session.set_block_label", args).unwrap();
+    // A proof of another block says nothing about this one either.
+    std::fs::write(proof(&server), "block:other").unwrap();
+    for _ in 0..3 {
+        let early = driver.settle("m", OpenedAs::Tab, &proof(&server));
+        assert!(early.is_err(), "{early:?}");
+    }
+    std::fs::write(proof(&server), block).unwrap();
+    assert_eq!(
+        driver.settle("m", OpenedAs::Tab, &proof(&server)).unwrap(),
+        Settled::Never
+    );
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_placeholder_closes_by_itself() {
     let server = Server::start();
     let driver = RexDriver::new(&server.socket);
     let _events = driver.events().unwrap();
     for (mark, opened_as) in [("m", OpenedAs::Tab), ("n", OpenedAs::Split)] {
-        assert_eq!(driver.settle(mark, opened_as).unwrap(), Settled::Never);
+        assert_eq!(settled(&server, &driver, mark, opened_as), Settled::Never);
+        // It has to stay for long enough that every event stream sees it.
+        assert!(labels(&server).contains(&"ono placeholder".to_owned()));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(labels(&server).contains(&"ono placeholder".to_owned()));
     }
-    assert_eq!(labels(&server), vec!["ono placeholder"; 3]);
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     while !labels(&server).is_empty() {
         assert!(std::time::Instant::now() < deadline, "it is still there");

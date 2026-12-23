@@ -159,8 +159,14 @@ pub trait MuxDriver {
     fn open(&self, group: &str, launch: &Launch) -> Result<TabId, OpenError<Self::Error>>;
     fn split(&self, beside: &TabId, launch: &Launch) -> Result<TabId, OpenError<Self::Error>>;
     /// Finds out what became of an unanswered open, over a new connection. On
-    /// error nothing is known yet, and it can be called again.
-    fn settle(&self, mark: &str, opened_as: OpenedAs) -> Result<Settled, Self::Error>;
+    /// error nothing is known yet, and it has to be called again. `proof` is a
+    /// file for this open alone, kept until the outcome has been stored.
+    fn settle(
+        &self,
+        mark: &str,
+        opened_as: OpenedAs,
+        proof: &std::path::Path,
+    ) -> Result<Settled, Self::Error>;
     fn close(&self, tab: &TabId) -> Result<(), Self::Error>;
     fn focus(&self, tab: &TabId) -> Result<(), Self::Error>;
     fn paste(&self, tab: &TabId, text: &str) -> Result<(), Self::Error>;

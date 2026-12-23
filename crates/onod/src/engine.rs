@@ -394,20 +394,23 @@ impl Engine {
         let asked = Arc::clone(&driver);
         // Not the ones that still run: their requests are meant to open a tab.
         let unsettled = self.unanswered.iter().filter_map(|request| {
-            let plan = self.requests.plan(request)?;
-            Some((request.clone(), plan.mark.clone(), plan.opened_as))
+            let Plan {
+                mark, opened_as, ..
+            } = self.requests.plan(request)?;
+            Some((request.clone(), mark.clone(), *opened_as, self.proof(mark)))
         });
         let unsettled: Vec<_> = unsettled.collect();
         let (done, answer) = mpsc::channel();
         thread::spawn(move || {
-            let settle = |(request, mark, opened_as): (String, String, OpenedAs)| {
-                let outcome = match asked.settle(&mark, opened_as)? {
-                    Settled::Opened(tab) => Outcome::Opened(link::read(&asked, tab)?),
-                    Settled::Never => Outcome::Never,
-                    Settled::Ambiguous => Outcome::Ambiguous,
+            let settle =
+                |(request, mark, opened_as, proof): (String, String, OpenedAs, PathBuf)| {
+                    let outcome = match asked.settle(&mark, opened_as, &proof)? {
+                        Settled::Opened(tab) => Outcome::Opened(link::read(&asked, tab)?),
+                        Settled::Never => Outcome::Never,
+                        Settled::Ambiguous => Outcome::Ambiguous,
+                    };
+                    Ok((request, outcome))
                 };
-                Ok((request, outcome))
-            };
             // Whatever fails here is asked again, and holds up nothing else.
             let settled = unsettled.into_iter().map(settle);
             let settled = settled.filter_map(io::Result::ok).collect();
@@ -417,6 +420,11 @@ impl Engine {
         });
         self.looking = Some(Look { driver, answer });
         Ok(())
+    }
+
+    /// Where a placeholder proves that this open can open nothing any more.
+    fn proof(&self, mark: &str) -> PathBuf {
+        self.settings.state.join(format!("{mark}.proof"))
     }
 
     /// Takes in what became of an open that Rex never answered.
@@ -454,7 +462,12 @@ impl Engine {
                 return Ok(());
             }
         };
+        let proof = self.requests.plan(request).map(|p| self.proof(&p.mark));
         self.requests.finish(request, &session, &result)?;
+        // Only now, or a restart could not tell any more. There may be none.
+        if let Some(proof) = proof {
+            let _ = std::fs::remove_file(proof);
+        }
         self.unanswered.remove(request);
         self.unclear.remove(request);
         Ok(())
@@ -1479,6 +1492,9 @@ mod tests {
         assert!(engine.tabs.is_empty());
         // Nothing keeps onod looking, and only the other tab stays.
         assert!(engine.unanswered.is_empty());
+        let files = std::fs::read_dir(&engine.settings.state).unwrap();
+        let mut names = files.map(|f| f.unwrap().file_name().into_string().unwrap());
+        assert!(!names.any(|name| name.ends_with(".proof")));
         until(&mut engine, "the placeholder to go", |e| tab_count(e) == 1);
     }
 

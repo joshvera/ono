@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, Weak},
     time::Duration,
 };
@@ -231,29 +231,45 @@ impl Connection {
     /// none, the key is spent on a placeholder, and the open can only get that
     /// placeholder as its answer if Rex should still come to it.
     ///
+    /// Which of the two came back is not to be seen in Rex: a person can rename
+    /// a tab, and one that Undo can bring back looks like one that is gone. So
+    /// the placeholder writes its own id into `proof`.
+    ///
     /// Rex does not say how long it knows a key. Measured, it did after
     /// 330 seconds but not after 620.
-    fn spend(&mut self, mark: &str, opened_as: OpenedAs) -> Result<Settled> {
-        // It closes by itself.
-        let layout = wire::layout(&Launch {
-            program: "/bin/sleep".into(),
-            args: vec!["5".into()],
-            cwd: "/".into(),
-            env: BTreeMap::new(),
-            mark: PLACEHOLDER.into(),
-        })?;
+    fn spend(
+        &mut self,
+        mark: &str,
+        opened_as: OpenedAs,
+        proof: &Path,
+        before: &[(TabId, String)],
+    ) -> Result<Settled> {
+        let layout = |command: &str| {
+            wire::layout(&Launch {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), command.into(), "sh".into(), proof.into()],
+                cwd: "/".into(),
+                env: BTreeMap::new(),
+                mark: PLACEHOLDER.into(),
+            })
+        };
+        // Rex closes a tab whose program has succeeded. One that is gone before the
+        // event stream has looked at it would break the stream.
+        let placeholder = layout(r#"printf %s "$REX_BLOCK" > "$1"; exec sleep 5"#)?;
         let session = self.group(PLACEHOLDER)?;
         self.view(&session)?;
-        let mut window = json!({"session_id":session,"layout":layout,"focus":false});
+        let window = |layout: Value| json!({"session_id":session,"layout":layout,"focus":false});
         let reply = match opened_as {
             OpenedAs::Tab => {
+                let mut window = window(placeholder);
                 window["idempotency_key"] = json!(mark);
                 self.control.call("session.new_window", window)?
             }
             OpenedAs::Split => {
-                let beside = self.control.call("session.new_window", window)?;
+                let beside = window(layout("exec sleep 5")?);
+                let beside = self.control.call("session.new_window", beside)?;
                 let split = json!({"session_id":session,"anchor_id":beside.payload["block_ids"][0],
-                    "direction":"horizontal","side":"after","layout":layout,"focus":false,
+                    "direction":"horizontal","side":"after","layout":placeholder,"focus":false,
                     "idempotency_key":mark});
                 self.control.call("session.new_split", split)?
             }
@@ -261,13 +277,22 @@ impl Connection {
         let block = reply.payload["block_ids"][0]
             .as_str()
             .ok_or_else(|| invalid("missing launched block"))?;
-        // If it is not there, it was the placeholder of an earlier attempt, or a
-        // person has closed the tab.
-        let opened = self
-            .labels()?
-            .into_iter()
-            .find(|(tab, label)| label != PLACEHOLDER && ids(tab).is_ok_and(|(_, b)| b == block));
-        Ok(opened.map_or(Settled::Never, |(tab, _)| Settled::Opened(tab)))
+        // Usually it is written by the next attempt.
+        if std::fs::read(proof).is_ok_and(|id| id == block.as_bytes()) {
+            return Ok(Settled::Never);
+        }
+        // No placeholder of this attempt is among these, and none of an earlier
+        // one outside of that session.
+        let opened = before
+            .iter()
+            .find(|(tab, _)| ids(tab).is_ok_and(|(s, b)| b == block && s != session));
+        match opened {
+            Some((tab, _)) => Ok(Settled::Opened(tab.clone())),
+            None => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "it is not known yet what the request opened",
+            )),
+        }
     }
 
     /// Sends the one request that opens a tab.
@@ -363,14 +388,14 @@ impl MuxDriver for RexDriver {
         })?
     }
 
-    fn settle(&self, mark: &str, opened_as: OpenedAs) -> Result<Settled> {
+    fn settle(&self, mark: &str, opened_as: OpenedAs, proof: &Path) -> Result<Settled> {
         self.connected(|c| {
             let labels = c.labels()?;
-            let mut marked = labels.into_iter().filter(|(_, label)| label == mark);
+            let mut marked = labels.iter().filter(|(_, label)| label == mark);
             match (marked.next(), marked.next()) {
-                (Some((tab, _)), None) => Ok(Settled::Opened(tab)),
+                (Some((tab, _)), None) => Ok(Settled::Opened(tab.clone())),
                 (Some(_), Some(_)) => Ok(Settled::Ambiguous),
-                (None, _) => c.spend(mark, opened_as),
+                (None, _) => c.spend(mark, opened_as, proof, &labels),
             }
         })
     }

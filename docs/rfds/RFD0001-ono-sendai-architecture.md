@@ -530,13 +530,16 @@ one. Then `onod` sends no `host_result` yet: to `ono-otp`, `failed` means that n
 - Each open has a random mark, written down with it. The request that opens the tab carries it twice: as the tab's label and as
   Rex's `idempotency_key`. After reconnecting, `onod` looks for the label. If exactly one tab has it, `onod` follows that tab and answers `ok`.
 - A missing tab proves nothing yet, since Rex can still carry out a request whose connection is gone. So `onod` uses the key
-  itself, to open a placeholder that closes after five seconds. If Rex gives back the tab of the first request, that is the one. If it opens the
-  placeholder, the first request can only get the placeholder as its answer, and `onod` answers `failed`.
-- Until then, a repeated request opens nothing, and a delete of that session waits as well. If several tabs have the label, or the
-  tab already belongs to a session, `onod` never guesses, and the request stays open.
+  itself, to open a placeholder. If the first request got the key, Rex gives back its tab. If not, the placeholder opens, and the first
+  request can only get the placeholder as its answer.
+- Rex does not show which of the two it was: a person can rename a tab, and one that Undo can bring back looks like one that is gone. So
+  the placeholder writes its own `REX_BLOCK` to a file in the state folder, and closes after five seconds. `onod` answers `failed` only if that is the block that Rex
+  returned for the key. The file stays until the answer is stored.
+- Until then, a repeated request opens nothing, and a delete of that session waits as well. If several tabs have the label, the
+  tab already belongs to a session, or the returned tab is hidden, `onod` never guesses, and the request stays open.
 - One limit: Rex promises to remember a key only for "a short time". Measured, it knew one after 330 seconds but not after 620.
-  If it has forgotten the key, a tab that a person has renamed counts as one that never opened, and a request that Rex carries
-  out only then opens a tab after all.
+  If it has forgotten the key, a tab that a person has renamed or that waits for Undo counts as one that never opened, and a request that
+  Rex carries out only then opens a tab after all.
 
 Rex keeps the tab of a program that fails within its first moments, and tells how it ended. `onod` reads that too, so an agent
 that failed at launch has `ended` even if `onod` missed the event. A later exit closes the tab.
