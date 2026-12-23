@@ -130,3 +130,55 @@ pub trait MuxDriver {
     fn program_status_records(&self, tab: &TabId) -> Result<TabRead, Self::Error>;
     fn reconcile(&self) -> Result<Snapshot, Self::Error>;
 }
+
+/// Classification is separate from evidence. Keep the original child event
+/// even for signals that are conventional ways to end a terminal program.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExitReason {
+    Normal,
+    Crashed,
+    HostRebooted,
+}
+
+impl ExitReason {
+    /// Use the first terminal event. BlockClosed after ChildExited cannot
+    /// override an observed crash.
+    pub fn observed(change: &Change) -> Option<Self> {
+        match change {
+            Change::BlockClosed
+            | Change::ChildExited {
+                exit_code: 0 | 129, ..
+            } => Some(Self::Normal),
+            Change::ChildExited { error, .. }
+                if matches!(
+                    error.as_deref(),
+                    Some("signal: hangup" | "signal: interrupt")
+                ) =>
+            {
+                Some(Self::Normal)
+            }
+            Change::ChildExited { .. } => Some(Self::Crashed),
+            _ => None,
+        }
+    }
+
+    /// Only after onod has established absence across reconnect. With
+    /// the same boot ID, record "exit not observed" and no exit evidence.
+    pub fn missing(previous_boot: &str, current_boot: &str) -> Self {
+        if previous_boot == current_boot {
+            Self::Crashed
+        } else {
+            Self::HostRebooted
+        }
+    }
+}
+
+mod control;
+mod driver;
+mod events;
+mod wire;
+
+pub use driver::{RexDriver, RexEvents};
+
+#[cfg(test)]
+mod isolated;
