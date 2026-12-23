@@ -26,7 +26,7 @@ pub enum Moment {
     /// Pi's first before_agent_start after session_start or session_compact
     /// returns Start and also carries the submitted prompt.
     Start,
-    /// Claude /clear reinjects like Start and marks the turn completed.
+    /// Claude /clear only restores project context, even if the hook is late.
     Clear,
     /// Includes subsequent Pi before_agent_start hooks and agy's PreInvocation
     /// at invocationNum 0, which carries the prompt in lastUserInput.
@@ -74,7 +74,17 @@ pub enum Turn {
 pub struct StatusState {
     pub records: Records,
     pub turn: Turn,
+    /// Start in Closing with no read when recovering a session.
+    pub tab: TabState,
     pub gate_open: bool,
+}
+
+/// Only finding the tab on this connection establishes that it was read.
+/// A live hide can close the gate without losing that evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabState {
+    Open,
+    Closing { read_since_connect: bool },
 }
 
 /// Gate inputs are recomputed even if no program report changed.
@@ -92,11 +102,15 @@ pub struct TurnInputs {
     pub fresh_id: String,
     pub subagents: Subagents,
     pub asked: bool,
-    pub cleared: bool,
 }
 
 pub enum Observation {
     Live(Change),
+    /// Enter Closing with read_since_connect false before processing any
+    /// events from a new connection, including a possible BlockClosed.
+    ConnectionGap,
+    /// A fresh read found the tab after a gap or Undo. NotFound and timeout
+    /// leave it closing, even if a Returned event was observed.
     Reconnected(Records),
     GateChanged,
 }
@@ -129,12 +143,18 @@ pub trait HarnessAdapter {
     fn submitted_prompt<'a>(&self, hook: &'a Self::Hook) -> Option<&'a str>;
 
     /// Pure status table. onod supplies the previous state and numbers the output in order.
+    /// Hidden and Returned enter Closing, preserving read_since_connect
+    /// (true from Open). Closing forces gate_open false and never emits Ready,
+    /// even on GateChanged. Reconnected restores Open and emits Ready if the
+    /// gate permits it, even when every record is unchanged.
+    /// BlockClosed is stranded if a turn remains open or possibly open, or
+    /// if Closing has read_since_connect false, even with no recorded turn.
     /// Retire the previous ID on a newer working/blocked snapshot. Use the
     /// published working ID on TurnEnded, or fresh_id for an unseen opening.
-    /// Only Claude Code can restore interrupted text. Its idle ending (also a
-    /// newer idle after a gap) suppresses Ready until the hold is resolved.
-    /// A /clear ending is completed and sets no hold. Codex, agy and Pi do
-    /// not restore text.
+    /// In Claude Code, idle ending an open turn always sets a hold and
+    /// suppresses Ready until resolved. So does a newer idle after a gap,
+    /// even without an observed opening. A live /clear at rest ends no turn.
+    /// Its hook never overrides an idle. Codex, agy and Pi do not restore text.
     /// After Ended, onod stops feeding this session (including a trailing BlockClosed).
     fn transition(
         previous: StatusState,

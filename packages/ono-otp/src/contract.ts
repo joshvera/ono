@@ -1,6 +1,6 @@
 // Account-local domain interface. MCP owns external schemas and result formatting.
 import type {
-  Assignment, AttemptKey, BusyState, Clear, ClearState, Delivery, DeliveryResult, EndReason, Event, Harness,
+  ActiveHold, Assignment, AttemptKey, BusyState, Clear, Delivery, DeliveryResult, EndReason, Event, Harness,
   HostReport, Lifecycle, Settle, Stop, StopResult, Unresolved,
 } from "./generated/event";
 
@@ -36,7 +36,8 @@ export type Session = {
   placement: Placement | null;
   sequence: number;
   ready: boolean;
-  // ID of the opening working event. A stop reply never closes a turn.
+  // Last observed opening working ID. It may be stale after a host restart.
+  // A stop reply never closes a turn or retargets a stop to a replacement ID.
   activeTurn: string | null;
   // A later turn may start before the earlier turn's subagents end.
   awaitingSubagents: ReadonlyMap<string, number>;
@@ -76,7 +77,10 @@ export type Submission = { id: string } & (
 );
 
 export type CancelResult =
+  // Delivered without a known turn. Press nothing. A later cancel may find a link.
+  | { status: "not_linked" }
   | { status: "cancelled" | "unconfirmed" }
+  // A linked turn known to have ended returns stop with already_over.
   | { status: "stop"; stop: Stop; result: StopResult };
 
 export type State = {
@@ -92,6 +96,8 @@ export type State = {
   // Queued mail stays counted while in flight until the final answer.
   // Immediate turns never queue. Busy refuses one without typing. A pasted
   // but unconfirmed attempt still requires a person's decision.
+  // Resend of an unconfirmed turn queues a fresh followUp for the same
+  // session so it waits for the tab to clear.
   readonly mailbox: readonly (Mail & { delivery: Exclude<DeliveryMode, "turn"> })[];
   readonly inFlight: readonly Pending[];
   readonly unresolved: readonly Pending[];
@@ -100,7 +106,8 @@ export type State = {
   // Infer dirty only for a live session with gateOpen false and a still-pending
   // matching settle. Never restore a cleared key. Match each freed ID independently.
   // An ended session drops all outstanding holds.
-  readonly uncleared: readonly Exclude<ClearState, { state: "freed" }>[];
+  // Apply tab_holds via replaceHostHolds before subsequent single-key changes.
+  readonly uncleared: readonly ActiveHold[];
   // Sent and uncertain prohibit another Esc for this ID. Lost retires the ID
   // without redirecting the request to the new active turn.
   readonly stops: readonly { stop: Stop; requestedAt: number; result: StopResult | null }[];

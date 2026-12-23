@@ -50,13 +50,30 @@ pub enum Change {
         exit_code: i32,
         error: Option<String>,
     },
+    /// A window/session close is a gap even if Undo already restored the tab.
+    /// On a view change alone, emit Hidden only for a missing tab.
+    Hidden,
+    /// Window/session creation or block_owner_changed with reason take.
+    /// Both Hidden and Returned require a fresh read before accepting input.
+    Returned,
+    /// Definitive close, distinct from a tab hidden during the Undo interval.
     BlockClosed,
 }
 
+/// One entry per Rex sequence, including empty batches for unrelated events.
+/// Finish every affected tab before advancing the processed sequence.
 #[derive(Debug, Clone)]
 pub struct MuxEvent {
-    pub tab: TabId,
-    pub change: Change,
+    pub seq: u64,
+    pub changes: Vec<(TabId, Change)>,
+}
+
+/// The sequence belongs to this connection's attach (or attach_all for a
+/// missing session). It is not a timestamp for individual program records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TabRead {
+    Found { seq: u64, records: Records },
+    NotFound { seq: u64 },
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +90,10 @@ pub struct TabSnapshot {
 /// them blindly. Keep child_exited removals paired with the ordered exit.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
+    /// Sequence included in the session list read on the events connection.
+    /// Process events through this seq before relying on a tab's absence.
+    /// Individual status reads still use per-record updated_at for replay.
+    pub seq: u64,
     pub tabs: BTreeMap<TabId, TabSnapshot>,
 }
 
@@ -94,6 +115,7 @@ pub trait MuxDriver {
     fn ctrl_c(&self, tab: &TabId) -> Result<(), Self::Error>;
 
     /// Subscribe before reconciling. Preserve report and exit order across the stream.
+    /// A disconnect or sequence gap invalidates outstanding reads and absence timers.
     fn events(&self) -> Result<Self::Events, Self::Error>;
 
     /// Read all current records directly from Rex before paste, each Enter,
@@ -102,6 +124,9 @@ pub trait MuxDriver {
     /// Before typing, process reports through each read timestamp or newer.
     /// If a stored record is missing from the read, resolve its removal first.
     /// On error, withhold input. For confirmation, keep the tab submitted and retry.
-    fn program_status_records(&self, tab: &TabId) -> Result<Records, Self::Error>;
+    /// Read on the events connection. NotFound keeps a hidden tab closing.
+    /// After a reconnect, expiry requires a fresh NotFound and processing
+    /// through its seq without a return or stream break. Silence never suffices.
+    fn program_status_records(&self, tab: &TabId) -> Result<TabRead, Self::Error>;
     fn reconcile(&self) -> Result<Snapshot, Self::Error>;
 }

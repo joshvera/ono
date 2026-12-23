@@ -1,5 +1,5 @@
 // Compile against the public workspace export, including command-specific results.
-import type { ContractError, Effect, Input, Otp, Placement, Session, State, Submission } from "ono-otp/contract";
+import type { CancelResult, ContractError, Effect, Input, Otp, Placement, Session, State, Submission } from "ono-otp/contract";
 
 export async function create(otp: Otp, placement: Placement): Promise<Session | null> {
   const project = await otp.query("projects_get", { name: "Ono" });
@@ -72,3 +72,11 @@ export const linked: Input = {
 };
 // @ts-expect-error An unconfirmed paste requires an attempt key and a decision.
 export const refusedPaste: Submission = { id: "r", status: "busy", state: "unconfirmed" };
+
+export const notLinked: CancelResult = { status: "not_linked" };
+export const closing: Input = {
+  type: "reply", key: linked.key, result: { type: "busy", state: "closing" },
+};
+export const noHolds: Input = { type: "tab_holds", host: "h", holds: [] };
+// @ts-expect-error A delta releasing a hold cannot appear in an active snapshot.
+export const releaseInSnapshot: Input = { ...noHolds, holds: [{ state: "freed", key: held.key }] };
