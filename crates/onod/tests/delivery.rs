@@ -49,7 +49,8 @@ fn gate_refuses_starting_working_approvals_named_blocks_and_unavailable_reads() 
         child_exited: false,
     });
     h.flush();
-    h.log.change("s", Change::BlockClosed).unwrap();
+    h.block_closes();
+    h.seconds(11);
     assert_eq!(h.send("a"), DeliveryResult::SessionEnded);
 }
 #[test]

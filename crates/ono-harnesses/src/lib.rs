@@ -172,7 +172,8 @@ pub trait HarnessAdapter {
     /// (true from Open). Closing forces gate_open false and never emits Ready,
     /// even on GateChanged. Reconnected restores Open and emits Ready if the
     /// gate permits it, even when every record is unchanged.
-    /// BlockClosed is stranded if a turn remains open or possibly open, or
+    /// Pass BlockClosed only once the tab is known to be gone, not moved.
+    /// It is stranded if a turn remains open or possibly open, or
     /// if Closing has read_since_connect false, even with no recorded turn.
     /// Retire the previous ID on a newer working/blocked snapshot. Use the
     /// published working ID on TurnEnded, or fresh_id for an unseen opening.

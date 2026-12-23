@@ -192,7 +192,8 @@ fn hidden_tab_never_times_out_and_return_clears_missing_block() {
             .iter()
             .any(|e| matches!(e.event, Lifecycle::Unblocked { .. }))
     );
-    h.log.change("s", Change::BlockClosed).unwrap();
+    h.block_closes();
+    h.seconds(11);
     assert!(matches!(
         h.s().events().back().unwrap().event,
         Lifecycle::Ended {
@@ -200,6 +201,149 @@ fn hidden_tab_never_times_out_and_return_clears_missing_block() {
             ..
         }
     ));
+}
+fn end(h: &Host) -> Option<(EndReason, bool)> {
+    h.s().events().iter().find_map(|e| match e.event {
+        Lifecycle::Ended {
+            reason, stranded, ..
+        } => Some((reason, stranded)),
+        _ => None,
+    })
+}
+#[test]
+fn block_closed_ends_a_session_once_nothing_follows_for_ten_seconds() {
+    for (working, gap) in [(false, false), (true, false), (false, true)] {
+        let mut h = Host::new(Harness::Pi);
+        h.report(Status::Idle);
+        if working {
+            h.report(Status::Working);
+        }
+        if gap {
+            h = h.reopen();
+        }
+        h.block_closes();
+        assert_eq!(
+            h.send("a"),
+            DeliveryResult::Busy {
+                state: BusyState::Closing
+            }
+        );
+        // The first answer starts the ten seconds.
+        h.seconds(10);
+        assert_eq!(end(&h), None);
+        h.tick(999);
+        assert_eq!(end(&h), None);
+        h.tick(1);
+        assert_eq!(end(&h), Some((EndReason::Normal, working || gap)));
+    }
+}
+#[test]
+fn whatever_interrupts_the_ten_seconds_starts_them_again() {
+    type Interruption = (&'static str, fn(&mut Host));
+    let interruptions: [Interruption; 5] = [
+        ("Rex does not answer", |h| {
+            h.tab.timeout = true;
+            h.seconds(1);
+            h.tab.timeout = false;
+        }),
+        ("onod does not ask", |h| h.tick(2001)),
+        ("the events lag behind", |h| {
+            h.tab.seq = 1;
+            h.seconds(1);
+            h.tick(999);
+            h.tab.processed = 1;
+        }),
+        ("a report comes", |h| h.report(Status::Working)),
+        ("it is closed again", |h| {
+            h.log.change("s", Change::Returned).unwrap();
+            h.block_closes();
+        }),
+    ];
+    for (what, interrupt) in interruptions {
+        let mut h = Host::new(Harness::Pi);
+        h.report(Status::Idle);
+        h.block_closes();
+        h.seconds(10);
+        interrupt(&mut h);
+        h.seconds(9);
+        assert_eq!(end(&h), None, "{what}");
+        h.seconds(2);
+        assert!(h.s().ended(), "{what}");
+    }
+}
+#[test]
+fn an_answer_counts_from_when_its_events_are_handled() {
+    let mut h = Host::new(Harness::Pi);
+    h.block_closes();
+    for second in 1..=11 {
+        h.tab.seq = second;
+        h.seconds(1);
+        h.time.0 += 400;
+        h.tab.processed = second;
+        h.tick(0);
+        // The first answer counts from here, so the eleventh read began too early.
+        assert_eq!(end(&h), None);
+        h.time.0 -= 400;
+    }
+    h.seconds(1);
+    assert_eq!(end(&h), Some((EndReason::Normal, false)));
+}
+#[test]
+fn an_exit_that_is_still_on_its_way_gives_the_reason() {
+    for gap in [false, true] {
+        let mut h = Host::new(Harness::Pi);
+        h.report(Status::Idle);
+        if gap {
+            h = h.reopen();
+        }
+        h.block_closes();
+        h.seconds(9);
+        h.tab.seq = 1;
+        h.seconds(130);
+        h.tick(120_000);
+        assert_eq!(end(&h), None);
+        let exit = Change::ChildExited {
+            exit_code: 7,
+            error: None,
+        };
+        h.log.change("s", exit).unwrap();
+        h.tab.processed = 1;
+        h.seconds(1);
+        assert_eq!(end(&h), Some((EndReason::Crashed, gap)));
+        assert!(matches!(
+            h.s().events().back().unwrap().event,
+            Lifecycle::Ended {
+                evidence: Some(ExitEvidence::ExitCode(7)),
+                ..
+            }
+        ));
+    }
+}
+#[test]
+fn a_tab_that_arrives_in_another_session_goes_on_there() {
+    let mut h = Host::new(Harness::Pi);
+    h.report(Status::Working);
+    let turn = h.s().turn().unwrap().to_owned();
+    h.block_closes();
+    h.seconds(5);
+    h.tab.home = 1;
+    h.tab.missing = false;
+    h.log.change("s", Change::Returned).unwrap();
+    h.seconds(1);
+    let mut h = h.reopen();
+    assert_eq!(h.s().place().unwrap().tab, tab_in(1).0);
+    h.read();
+    assert_eq!(h.s().turn(), Some(turn.as_str()));
+    h.report(Status::Done);
+    assert!(h.s().gate_open());
+    // Before a word about the next move has come, nothing is typed into it.
+    h.tab.home = 0;
+    h.send("a");
+    assert!(h.tab.pastes.is_empty());
+    assert!(h.s().closing());
+    h.seconds(1);
+    assert!(h.s().gate_open());
+    assert_eq!(h.s().place().unwrap().tab, tab_in(0).0);
 }
 #[test]
 fn buffered_reports_do_not_reopen_an_old_turn_and_untimed_removals_require_a_read() {
@@ -250,7 +394,8 @@ fn gap_settles_owed_notices_before_stranded_exit() {
         }
     )));
     let mut h = h.reopen();
-    h.log.change("s", Change::BlockClosed).unwrap();
+    h.block_closes();
+    h.seconds(11);
     let mut events = h.s().events().iter().rev();
     assert!(matches!(
         events.next().unwrap().event,
@@ -384,7 +529,8 @@ fn an_erased_session_stays_until_its_last_event_is_acknowledged() {
     let mut h = Host::new(Harness::Claude);
     h.report(Status::Idle);
     h.log.erase("s").unwrap();
-    h.log.change("s", Change::BlockClosed).unwrap();
+    h.block_closes();
+    h.seconds(11);
     assert!(h.s().ended());
     let mut h = h.reopen();
     let events: Vec<_> = h.s().events().iter().map(|e| e.id.clone()).collect();

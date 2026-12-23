@@ -32,7 +32,7 @@ shrunk trace. Build errors and missing coverage do not satisfy `diverges`.
 | links | Confirmation before Working, missing or late reads and abandoned link searches from cancel.spock. The delivery fixture also checks Working before confirmation. |
 | composer | A Claude turn, Esc, interruption, late events and the one-shot wipe from composer.spock |
 | holds | Claude holds during paste, at restart and between turns, plus live changes and replacement snapshots from holds.spock |
-| closing | Live hide, reconnect, absence, sequence lag, Undo and definitive close from closing.spock |
+| closing | Live hide, reconnect, Undo, moves between two Rex sessions, late arrivals and exits, the ten seconds after `block_closed` read by read, and the two-minute wait from closing.spock |
 | open | An open without an answer from `specs/open.spock`: late requests, a key asked for again, placeholders, Undo, moves, the two-minute wait, a person settling, and restarts of onod and Rex |
 
 `open` has an adapter of its own, `examples/open.rs`. Rex, the person and the
@@ -44,6 +44,12 @@ design have no fault here. `label_is_trusted`, `name_is_trusted` and
 pass on any label. The driver in `ono-rex` and the engine are tested with a
 real Rex server instead. So are tabs that move between a read and its use,
 which is up to the engine and `link`.
+
+`closing` moves the tab between two sessions, but the search through all of
+them is the driver's, and is tested with a real Rex server. So is a crash right
+after a move whose events come late. The two rules about an ended process have
+no fault here, because `Log` is never told of one. `long_wait_hides_the_exit`
+has the same fault as `wait_ends_behind_the_stream`.
 
 The worker owns attempt allocation, cancellation routing and applying
 replacement snapshots. These tests make no claims about a person's clear
@@ -61,7 +67,9 @@ machine and a clock whose awake counter pauses during sleep.
 
 Serialize operations per tab. Subscribe before reading, call `gap` on
 connection loss, reconcile, then replay buffered events with `held_change`
-for a found tab or `change` for a missing one. Dispatch a whole MuxEvent
+for a found tab or `change` for a missing one. `BlockClosed` ends no session by
+itself: `tick` reads once a second and ends it when nothing has followed for
+ten. Dispatch a whole MuxEvent
 before advancing the connection's sequence. Route live changes in order,
 including changes available to `Tab::pending` within a read budget. Schedule
 `tick` for Enter, retry, wipe and absence deadlines. A missing Rex reply

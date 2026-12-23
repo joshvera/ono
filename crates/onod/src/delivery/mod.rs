@@ -5,7 +5,7 @@ mod status;
 
 use crate::log::Log;
 use ono_harnesses::{Moment, event::*};
-use ono_rex::{Change, RecordId, Records, Report, Status, TabRead};
+use ono_rex::{Change, RecordId, Records, Report, Status, TabId, TabRead};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -71,10 +71,30 @@ struct Turn {
     agents: BTreeSet<String>,
 }
 
-/// Where a session runs, fixed when its tab opens.
+/// `block_closed` was the last event about the tab. It is gone, or on its way to
+/// another session.
+#[derive(Debug, Clone, Copy, Default)]
+struct Closed {
+    quiet: Option<Quiet>,
+}
+/// Rex has answered a read every second, and none found the tab.
+#[derive(Debug, Clone, Copy)]
+struct Quiet {
+    since_ms: u64,
+    /// When the last of these reads began.
+    asked_ms: u64,
+}
+/// A read that found no tab. It counts once the events up to `seq` are handled.
+#[derive(Debug, Clone, Copy)]
+struct Missing {
+    asked_ms: u64,
+    seq: u64,
+}
+
+/// Where a session runs. Only the tab's Rex session can change.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Place {
-    /// Rex's `session:<id>/block:<id>`, kept verbatim.
+    /// Rex's `session:<id>/block:<id>`. The block names the tab.
     pub tab: String,
     pub cwd: PathBuf,
     pub config_dir: PathBuf,
@@ -125,6 +145,10 @@ pub struct Session {
     #[serde(skip)]
     absence: Option<u64>,
     #[serde(skip)]
+    closed: Option<Closed>,
+    #[serde(skip)]
+    missing: Option<Missing>,
+    #[serde(skip)]
     retry_at: u64,
     #[serde(skip)]
     expecting: Option<Unresolved>,
@@ -164,6 +188,8 @@ impl Session {
             stops: BTreeMap::new(),
             lost: BTreeSet::new(),
             absence: None,
+            closed: None,
+            missing: None,
             retry_at: 0,
             expecting: None,
             sent: None,
@@ -218,6 +244,17 @@ impl Session {
     }
     pub fn absence_since(&self) -> Option<u64> {
         self.absence
+    }
+    /// Whether `block_closed` was the last event about the tab. It may be moving.
+    pub fn block_closed(&self) -> bool {
+        self.closed.is_some()
+    }
+    /// Since when nothing has followed `block_closed`, on the awake clock.
+    pub fn quiet_since(&self) -> Option<u64> {
+        Some(self.closed?.quiet?.since_ms)
+    }
+    fn is_at(&self, tab: &TabId) -> bool {
+        self.place.as_ref().is_none_or(|place| place.tab == tab.0)
     }
     pub fn awaiting_link(&self) -> bool {
         self.expecting.is_some()

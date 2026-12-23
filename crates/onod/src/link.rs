@@ -47,6 +47,29 @@ impl Queue {
             .unwrap_or_else(PoisonError::into_inner);
         events.pop_front()
     }
+    /// As if the events after `last` were still on their way. Waits until those up
+    /// to `seq` are here, and they do not come by themselves any more.
+    #[cfg(test)]
+    pub fn stall(&self, seq: u64, last: impl Fn(&(TabId, Change)) -> bool) -> Stalled {
+        let lacks = |events: &mut VecDeque<io::Result<MuxEvent>>| {
+            let newest = events.back().map(|e| e.as_ref().unwrap().seq);
+            newest.is_none_or(|newest| newest < seq)
+        };
+        let (mut events, waited) = self
+            .arrived
+            .wait_timeout_while(lock(&self.events), Duration::from_secs(10), lacks)
+            .unwrap();
+        assert!(!waited.timed_out(), "the events never arrived");
+        let is_last = |e: &io::Result<MuxEvent>| e.as_ref().unwrap().changes.iter().any(&last);
+        let at = events.iter().position(is_last).unwrap();
+        Stalled(events.split_off(at + 1))
+    }
+    #[cfg(test)]
+    pub fn go_on(&self, stalled: Stalled) {
+        for event in stalled.0 {
+            self.push(event);
+        }
+    }
     /// Returns once there is something to pop, or after `wait`.
     pub fn wait(&self, wait: Duration) {
         let events = lock(&self.events);
@@ -55,6 +78,9 @@ impl Queue {
             .wait_timeout_while(events, wait, |events| events.is_empty());
     }
 }
+
+#[cfg(test)]
+pub struct Stalled(VecDeque<io::Result<MuxEvent>>);
 
 /// Calls Rex. What it returns hands over the answer.
 type Job = Box<dyn FnOnce(&RexDriver) -> Box<dyn FnOnce()> + Send>;
@@ -136,13 +162,13 @@ pub struct Link {
     items: VecDeque<Item>,
     /// The last event taken off the queue.
     taken: u64,
-    /// What a read after a gap already included. Older events only repeat it.
-    included: BTreeMap<TabId, u64>,
-    /// The first read of each tab. Some events up to there add nothing to it.
-    opened: BTreeMap<TabId, FirstRead>,
+    /// What a read after a gap already included, by block. Older events only repeat it.
+    included: BTreeMap<String, u64>,
+    /// The first read of each block. Some events up to there add nothing to it.
+    opened: BTreeMap<String, FirstRead>,
     /// Programs that a listing found ended, to be told once the events up to it
     /// have been handled. Rex sent the event itself before this connection.
-    exited: Vec<(u64, TabId, Exit)>,
+    exited: Vec<(u64, String, Exit)>,
     broken: Option<io::Error>,
 }
 
@@ -229,8 +255,8 @@ impl Link {
     }
 
     /// Everything up to here has been handled for this tab.
-    fn processed(&self, tab: &TabId) -> u64 {
-        let waiting = self.items.iter().find(|item| item.tab == *tab);
+    fn processed(&self, block: &str) -> u64 {
+        let waiting = self.items.iter().find(|item| item.tab.block() == block);
         waiting.map_or(self.taken, |item| item.seq - 1)
     }
 
@@ -243,7 +269,7 @@ impl Link {
             Some(Ok(event)) => {
                 self.taken = event.seq;
                 for (tab, change) in event.changes {
-                    let first = self.opened.get(&tab);
+                    let first = self.opened.get(tab.block());
                     if !first.is_some_and(|first| first.supersedes(event.seq, &change)) {
                         self.items.push_back(Item {
                             seq: event.seq,
@@ -264,9 +290,9 @@ impl Link {
 
     /// The next change, and whether a read after a gap already included it. The
     /// changes of tabs that `leave` picks stay where they are.
-    pub fn next(&mut self, leave: impl Fn(&TabId) -> bool) -> Option<(TabId, Change, bool)> {
+    pub fn next(&mut self, leave: impl Fn(&str) -> bool) -> Option<(String, Change, bool)> {
         let at = loop {
-            match self.items.iter().position(|item| !leave(&item.tab)) {
+            match self.items.iter().position(|item| !leave(item.tab.block())) {
                 Some(at) => break at,
                 None if self.take(Duration::ZERO) => {}
                 None => return self.next_exit(leave),
@@ -275,21 +301,22 @@ impl Link {
         let item = self.items.remove(at)?;
         let held = self
             .included
-            .get(&item.tab)
+            .get(item.tab.block())
             .is_some_and(|at| item.seq <= *at);
-        Some((item.tab, item.change, held))
+        Some((item.tab.block().into(), item.change, held))
     }
 
-    fn next_exit(&mut self, leave: impl Fn(&TabId) -> bool) -> Option<(TabId, Change, bool)> {
-        let ready = |(seq, tab, _): &(u64, TabId, Exit)| !leave(tab) && self.processed(tab) >= *seq;
+    fn next_exit(&mut self, leave: impl Fn(&str) -> bool) -> Option<(String, Change, bool)> {
+        let ready =
+            |(seq, block, _): &(u64, String, Exit)| !leave(block) && self.processed(block) >= *seq;
         let at = self.exited.iter().position(ready)?;
-        let (_, tab, Exit { exit_code, error }) = self.exited.remove(at);
-        Some((tab, Change::ChildExited { exit_code, error }, false))
+        let (_, block, Exit { exit_code, error }) = self.exited.remove(at);
+        Some((block, Change::ChildExited { exit_code, error }, false))
     }
 
     /// The program of a tab had ended when event `seq` was the last one.
-    pub fn exited(&mut self, tab: TabId, seq: u64, exit: Exit) {
-        self.exited.push((seq, tab, exit));
+    pub fn exited(&mut self, block: String, seq: u64, exit: Exit) {
+        self.exited.push((seq, block, exit));
     }
 
     /// Follows a tab that onod has opened. If that was over an earlier connection,
@@ -306,9 +333,6 @@ impl Link {
         let ours = |item: &Item| item.tab.block() == tab.block();
         self.items
             .retain(|item| !ours(item) || !first.supersedes(item.seq, &item.change));
-        for item in self.items.iter_mut().filter(|item| ours(item)) {
-            item.tab = tab.clone();
-        }
         let later = self.items.iter().position(|item| item.seq > seq);
         let at = later.unwrap_or(self.items.len());
         for (record, report) in records {
@@ -316,7 +340,7 @@ impl Link {
             let tab = tab.clone();
             self.items.insert(at, Item { seq, tab, change });
         }
-        self.opened.insert(tab, first);
+        self.opened.insert(tab.block().into(), first);
     }
 
     /// Whether a tab that was there at its first read is there still, as far as the
@@ -333,8 +357,8 @@ impl Link {
     /// Whether every event that the last read after a gap included has been handled.
     pub fn caught_up(&self, tab: &TabId) -> bool {
         self.included
-            .get(tab)
-            .is_none_or(|at| self.processed(tab) >= *at)
+            .get(tab.block())
+            .is_none_or(|at| self.processed(tab.block()) >= *at)
     }
 }
 
@@ -393,7 +417,8 @@ pub struct Listed {
     /// Set once the program has ended, with the last event before the listing.
     pub exit: Option<(u64, Exit)>,
 }
-pub type Listing = BTreeMap<TabId, Listed>;
+/// By block.
+pub type Listing = BTreeMap<String, Listed>;
 
 /// Every tab there is.
 pub fn list(driver: &RexDriver) -> io::Result<Listing> {
@@ -410,7 +435,7 @@ pub fn list(driver: &RexDriver) -> io::Result<Listing> {
             root: found.root_pid.and_then(ProcessIdentity::of),
             exit: found.exit.map(|exit| (found.seq, exit)),
         };
-        (tab, listed)
+        (tab.block().into(), listed)
     });
     Ok(tabs.collect())
 }
@@ -439,15 +464,28 @@ pub fn open(
 
 /// Reads a tab that was opened before.
 pub fn read(driver: &RexDriver, tab: TabId) -> io::Result<Opened> {
-    let (seq, found, records) = match driver.program_status_records(&tab)? {
-        TabRead::Found { seq, records } => (seq, true, records),
-        TabRead::NotFound { seq } => (seq, false, Records::new()),
+    let (tab, seq, found, records) = match driver.program_status_records(&tab)? {
+        TabRead::Found { tab, seq, records } => (tab, seq, true, records),
+        TabRead::NotFound { seq } => (tab, seq, false, Records::new()),
     };
     Ok(Opened {
         tab,
         first: FirstRead { seq, found },
         records,
     })
+}
+
+/// Closes a tab, also if it has just moved. `NotFound` if it is in no session.
+pub fn close(driver: &RexDriver, tab: &TabId) -> io::Result<()> {
+    match driver.close(tab) {
+        Err(gone) if gone.kind() == io::ErrorKind::NotFound => {
+            match driver.program_status_records(tab)? {
+                TabRead::Found { tab, .. } => driver.close(&tab),
+                TabRead::NotFound { .. } => Err(gone),
+            }
+        }
+        result => result,
+    }
 }
 
 /// What a read is for.
@@ -514,7 +552,7 @@ impl<C: Clock> Tab for View<'_, C> {
         if self.purpose == Purpose::Recover
             && let TabRead::Found { seq, .. } = &read
         {
-            link.included.insert(self.tab.clone(), *seq);
+            link.included.insert(self.tab.block().into(), *seq);
         }
         Some(read)
     }
@@ -523,7 +561,11 @@ impl<C: Clock> Tab for View<'_, C> {
             let wait = self.left(deadline_ms);
             let link = self.link.as_deref_mut()?;
             // Other tabs' changes stay where they are, in order.
-            if let Some(at) = link.items.iter().position(|item| item.tab == self.tab) {
+            if let Some(at) = link
+                .items
+                .iter()
+                .position(|i| i.tab.block() == self.tab.block())
+            {
                 return link.items.remove(at).map(|item| item.change);
             }
             if wait.is_zero() || !link.take(wait) {
@@ -534,7 +576,7 @@ impl<C: Clock> Tab for View<'_, C> {
     fn processed_seq(&self) -> u64 {
         self.link
             .as_ref()
-            .map_or(0, |link| link.processed(&self.tab))
+            .map_or(0, |link| link.processed(self.tab.block()))
     }
     /// Waits for the reply so that Enter keeps its distance from the text. What
     /// the reply says does not matter.
@@ -579,12 +621,12 @@ mod tests {
         };
         let first = open(&driver, &Target::Group("tests".into()), &launch).unwrap();
         let second = open(&driver, &Target::Beside(first.tab.clone()), &launch).unwrap();
-        let ours = [&first.tab, &second.tab];
+        let ours = [first.tab.block(), second.tab.block()];
         // The events can be there before the tab is known to be ours.
         let deadline = Instant::now() + Duration::from_secs(5);
         while link.taken < second.first.seq {
             assert!(Instant::now() < deadline, "the events never arrived");
-            assert!(link.next(|tab| ours.contains(&tab)).is_none());
+            assert!(link.next(|block| ours.contains(&block)).is_none());
             link.queue().wait(Duration::from_millis(20));
         }
         let returned = |link: &Link| {
@@ -666,7 +708,6 @@ mod tests {
             assert_eq!(link.stays(&read(true)), stays);
             assert!(!link.stays(&read(false)), "nothing was found");
             link.adopt(read(true));
-            assert!(link.items.iter().all(|item| item.tab == home));
             let changes: Vec<_> = link.items.iter().map(|item| &item.change).collect();
             assert_eq!(format!("{changes:?}"), format!("{left:?}"));
         };

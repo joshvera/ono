@@ -20,8 +20,8 @@ use std::{
 /// iterator and build a new driver with updated `with_known_tabs` seeds.
 /// Opening tabs does not update the original seeds.
 ///
-/// Moving a window between sessions changes the tab ID. The old ID receives
-/// `BlockClosed` even if the program continues in the destination session.
+/// A tab can move to another session. Its block stays the same, and `TabId` says
+/// where it is now. A read finds it wherever it is.
 pub struct RexDriver {
     socket: PathBuf,
     seeds: Vec<TabId>,
@@ -32,8 +32,17 @@ pub struct RexEvents(Option<Arc<Mutex<Connection>>>);
 
 pub(crate) struct Connection {
     pub control: Control,
-    // Keep the last window while hidden. Startup seeds may lack a window.
-    pub known: BTreeMap<TabId, Option<String>>,
+    /// By block.
+    pub known: BTreeMap<String, Known>,
+}
+
+/// Where a tab was last, kept while it is hidden.
+pub(crate) struct Known {
+    pub session: String,
+    /// Startup seeds may lack a window.
+    pub window: Option<String>,
+    /// Whether the last view had it. Only a tab that was there can go missing.
+    pub shown: bool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
@@ -108,11 +117,14 @@ impl Connection {
     }
 
     pub fn remember(&mut self, locations: &Locations) {
-        self.known.extend(
-            locations
-                .iter()
-                .map(|(id, at)| (id.clone(), Some(at.window.clone()))),
-        );
+        for (tab, at) in locations {
+            let known = Known {
+                session: tab.session().into(),
+                window: Some(at.window.clone()),
+                shown: true,
+            };
+            self.known.insert(tab.block().into(), known);
+        }
     }
 
     pub fn view(&mut self, session: &str) -> Result<(u64, Locations)> {
@@ -137,27 +149,46 @@ impl Connection {
         Ok((reply.seq, labels.collect()))
     }
 
-    fn read(&mut self, target: &TabId) -> Result<TabRead> {
-        let (session, block) = ids(target)?;
-        // A block can disappear between attach and program_status. Only
-        // a fresh attach that actually excludes it is an absence witness.
-        for _ in 0..2 {
-            let (seq, tabs) = match self.blocks(session) {
+    /// Where a tab is now, and the last event before that was known. The events up
+    /// to there may still say that it was on its way to another session.
+    fn find(&mut self, target: &TabId) -> Result<(u64, Option<TabId>)> {
+        // It rarely moves.
+        match self.blocks(target.session()) {
+            Ok((seq, tabs)) if tabs.contains_key(target) => return Ok((seq, Some(target.clone()))),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let (mut last, sessions) = self.sessions()?;
+        for session in sessions {
+            let (seq, tabs) = match self.blocks(&session.session_id) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    let (seq, list) = self.sessions()?;
-                    if list.iter().all(|s| s.session_id != session) {
-                        return Ok(TabRead::NotFound { seq });
-                    }
+                    // Its last tab may just have moved to a session listed before.
+                    last = last.max(self.sessions()?.0);
                     continue;
                 }
                 other => other?,
             };
-            if !tabs.contains_key(target) {
-                return Ok(TabRead::NotFound { seq });
+            last = last.max(seq);
+            let mut tabs = tabs.into_keys();
+            if let Some(tab) = tabs.find(|tab| tab.block() == target.block()) {
+                return Ok((seq, Some(tab)));
             }
+        }
+        Ok((last, None))
+    }
+
+    fn read(&mut self, target: &TabId) -> Result<TabRead> {
+        ids(target)?;
+        // A block can disappear between being found and program_status. Only
+        // a fresh search that does not find it is an absence witness.
+        for _ in 0..2 {
+            let (seq, found) = self.find(target)?;
+            let Some(tab) = found else {
+                return Ok(TabRead::NotFound { seq });
+            };
             let response = self.control.call(
                 "com.superlogical.terminal.program_status",
-                json!({"session_id":session,"block_id":block,"args":{}}),
+                json!({"session_id":tab.session(),"block_id":tab.block(),"args":{}}),
             );
             match response {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -169,7 +200,7 @@ impl Connection {
                         .cloned()
                         .map(wire::report)
                         .collect::<Result<_>>()?;
-                    return Ok(TabRead::Found { seq, records });
+                    return Ok(TabRead::Found { tab, seq, records });
                 }
             }
         }
@@ -193,9 +224,9 @@ impl Connection {
                 };
                 let root_pid = serde_json::from_value(process.payload["child"]["pid"].clone())?;
                 let exit = serde_json::from_value(process.payload["last_exit"].clone())?;
-                if let TabRead::Found { seq, records } = self.read(&target)? {
+                if let TabRead::Found { tab, seq, records } = self.read(&target)? {
                     tabs.insert(
-                        target,
+                        tab,
                         TabSnapshot {
                             group: session.label.clone(),
                             root_pid,
@@ -311,7 +342,12 @@ impl Connection {
             .as_str()
             .ok_or_else(|| invalid("missing launched block"))?;
         let target = tab(session, block);
-        self.known.insert(target.clone(), window);
+        let known = Known {
+            session: session.into(),
+            window,
+            shown: true,
+        };
+        self.known.insert(block.into(), known);
         Ok(target)
     }
 }
@@ -331,7 +367,12 @@ impl MuxDriver for RexDriver {
         };
         for seed in &self.seeds {
             ids(seed)?;
-            c.known.insert(seed.clone(), None);
+            let known = Known {
+                session: seed.session().into(),
+                window: None,
+                shown: false,
+            };
+            c.known.insert(seed.block().into(), known);
         }
         let (_, sessions) = c.sessions()?;
         for session in sessions {
@@ -369,7 +410,7 @@ impl MuxDriver for RexDriver {
         let (session, block) = ids(beside)?;
         let layout = wire::layout(launch, None)?;
         self.connected(|c| {
-            let window = c.known.get(beside).cloned().flatten();
+            let window = c.known.get(block).and_then(|known| known.window.clone());
             let args = json!({"session_id":session,"anchor_id":block,
                 "direction":"horizontal","side":"after","layout":layout,"focus":true,
                 "idempotency_key":launch.key});

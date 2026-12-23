@@ -288,7 +288,7 @@ fn reconnect_reads_current_records_and_detects_transport_loss() {
     let restart = RexDriver::new(&server.socket).with_known_tabs([tab.clone()]);
     let mut resumed = Stream::new(restart.events().unwrap());
     let snapshot = restart.reconcile().unwrap();
-    let TabRead::Found { seq, records } = restart.program_status_records(&tab).unwrap() else {
+    let TabRead::Found { seq, records, .. } = restart.program_status_records(&tab).unwrap() else {
         panic!("missing tab")
     };
     assert!(seq >= snapshot.seq && seq > 0);
@@ -403,6 +403,43 @@ fn window_and_split_undo_preserve_identity_and_require_a_fresh_read() {
             driver.reconcile().unwrap().tabs[id].root_pid,
             before.tabs[id].root_pid
         );
+    }
+}
+
+/// Otherwise no wait for a missing tab would ever end in a session that is in use.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_missing_tab_is_not_reported_again_whenever_the_focus_changes() {
+    let server = Server::start();
+    let driver = RexDriver::new(&server.socket);
+    let mut events = Stream::new(driver.events().unwrap());
+    let launch = || shell("exec sleep 60");
+    let tabs = [(); 3].map(|()| driver.open("tabs", &launch()).unwrap());
+    let [hidden, others @ ..] = &tabs;
+    let mut app = person(&server, hidden);
+    let (session, block) = ids(hidden).unwrap();
+    let args = json!({"session_id":session,"block_id":block,"undoable":true});
+    app.call("block.close", args).unwrap();
+    events.until(hidden, |c| matches!(c, Change::Hidden));
+    // As after a restart of onod.
+    let restarted = RexDriver::new(&server.socket).with_known_tabs(tabs.iter().cloned());
+    let mut restarted_events = Stream::new(restarted.events().unwrap());
+    for (driver, events) in [(&driver, &mut events), (&restarted, &mut restarted_events)] {
+        // The rest of the close.
+        let mut end = driver.tabs().unwrap().seq;
+        while events.seq < end {
+            events.next().unwrap();
+        }
+        for other in others.iter().chain(others) {
+            driver.focus(other).unwrap();
+        }
+        end = driver.tabs().unwrap().seq;
+        assert!(end > events.seq, "the focus never changed");
+        while events.seq < end {
+            for (tab, change) in events.next().unwrap().changes {
+                assert!(tab != *hidden, "{change:?}");
+            }
+        }
     }
 }
 
@@ -712,6 +749,11 @@ fn a_key_gives_its_tab_whatever_a_person_did_to_it() {
     let (moved, _) = both("moved").unwrap();
     assert_ne!(moved, tab);
     assert_eq!(ids(&moved).unwrap().0, to);
+    let read = driver.program_status_records(&tab).unwrap();
+    assert!(
+        matches!(&read, TabRead::Found { tab, .. } if *tab == moved),
+        "looked for where it was: {read:?}"
+    );
 
     let mut app = person(&server, &moved);
     let args = json!({"session_id":to,"block_id":block});

@@ -5,6 +5,14 @@ use ono_harnesses::{
 };
 use ono_rex::ExitReason;
 
+/// Undo brings a closed tab back for about a minute.
+const UNDO_MS: u64 = 120_000;
+/// A tab that moves arrives in its next session long before that.
+const MOVE_MS: u64 = 10_000;
+/// How often to read a tab that may be moving, and any other missing one.
+const POLL_MS: u64 = 1_000;
+const RETRY_MS: u64 = 5_000;
+
 // Rex's types deliberately have no storage format.
 pub(super) mod records {
     use super::*;
@@ -107,6 +115,8 @@ impl Session {
         self.closing = true;
         self.gate = false;
         self.absence = None;
+        self.closed = None;
+        self.missing = None;
         self.retry_at = 0;
         self.sent = None;
         self.wipe = None;
@@ -129,6 +139,8 @@ impl Session {
         self.slot = Slot::Free;
         self.hold = None;
         self.absence = None;
+        self.closed = None;
+        self.missing = None;
         self.ended = true;
         self.closing = false;
         self.gate = false;
@@ -345,6 +357,9 @@ impl Session {
         if self.ended {
             return Ok(());
         }
+        if let Some(closed) = &mut self.closed {
+            closed.quiet = None;
+        }
         // Of two reports with one time nothing tells which came first. The known
         // one may be from a read that already included this one.
         if let Change::Reported { record, report } = &change
@@ -355,8 +370,45 @@ impl Session {
         }
         match change {
             Change::Hidden | Change::Returned => self.hide(),
+            Change::BlockClosed => {
+                // It has not come back, so the long wait goes on.
+                let absence = self.absence;
+                self.hide()?;
+                self.absence = absence;
+                self.closed = Some(Closed::default());
+                Ok(())
+            }
             change => self.observe(Observation::Live(change)),
         }
+    }
+    /// Takes in a read that found no tab, once every event up to it is handled.
+    pub(super) fn take_missing(&mut self, boot: &str, processed: u64, now: u64) -> io::Result<()> {
+        let Some(Missing { asked_ms, seq }) = self.missing else {
+            return Ok(());
+        };
+        if processed < seq {
+            return Ok(());
+        }
+        self.missing = None;
+        if let Some(closed) = &mut self.closed {
+            // The read was due a second after the last one, and had a second.
+            let in_time = |quiet: &Quiet| now.saturating_sub(quiet.asked_ms) <= 2 * POLL_MS;
+            let since_ms = closed.quiet.filter(in_time).map_or(now, |q| q.since_ms);
+            if asked_ms.saturating_sub(since_ms) >= MOVE_MS {
+                return self.observe(Observation::Live(Change::BlockClosed));
+            }
+            closed.quiet = Some(Quiet { since_ms, asked_ms });
+        }
+        if !self.read_since_connect {
+            if self.boot != boot {
+                return self.end_unseen(boot);
+            }
+            let since_ms = *self.absence.get_or_insert(now);
+            if asked_ms.saturating_sub(since_ms) >= UNDO_MS {
+                return self.end_unseen(boot);
+            }
+        }
+        Ok(())
     }
     pub(super) fn refresh(&mut self) -> io::Result<()> {
         if self.ended {
@@ -426,8 +478,8 @@ impl Log {
             _ => self.change(id, change),
         }
     }
-    /// Call after subscribing and on the five-second retry timer. Expiry
-    /// requires a *new* read started after the full awake interval.
+    /// Call after subscribing. `tick` repeats it. A wait ends only with a read
+    /// that began after it and whose events have been handled.
     pub fn reconcile(
         &mut self,
         id: &str,
@@ -439,12 +491,26 @@ impl Log {
         if !s.closing || s.ended {
             return Ok(());
         }
-        let now = clock.awake_ms();
-        let read = tab.read(now.saturating_add(500));
+        let asked_ms = clock.awake_ms();
+        let read = tab.read(asked_ms.saturating_add(500));
+        let processed = tab.processed_seq();
         self.update(id, |s| {
-            s.retry_at = clock.awake_ms().saturating_add(5000);
+            let pause = if s.closed.is_some() {
+                POLL_MS
+            } else {
+                RETRY_MS
+            };
+            s.retry_at = asked_ms.saturating_add(pause);
+            // This read has no answer, or the one before never caught up.
+            if (read.is_none() || s.missing.take().is_some())
+                && let Some(closed) = &mut s.closed
+            {
+                closed.quiet = None;
+            }
             match read {
-                Some(TabRead::Found { mut records, .. }) => {
+                Some(TabRead::Found {
+                    tab, mut records, ..
+                }) => {
                     for (id, r) in &mut records {
                         if let Some(old) = s.records.get(id)
                             && old.updated_at >= r.updated_at
@@ -452,24 +518,20 @@ impl Log {
                             *r = old.clone()
                         }
                     }
+                    if let Some(place) = &mut s.place {
+                        place.tab = tab.0;
+                    }
                     s.absence = None;
+                    s.closed = None;
                     s.unavailable = false;
                     s.boot = boot.into();
                     s.reopen(records)
                 }
-                Some(TabRead::NotFound { seq })
-                    if !s.read_since_connect && tab.processed_seq() >= seq =>
-                {
-                    if s.boot != boot {
-                        return s.end_unseen(boot);
-                    }
-                    let start = *s.absence.get_or_insert_with(|| clock.awake_ms());
-                    if now.saturating_sub(start) >= 120_000 {
-                        return s.end_unseen(boot);
-                    }
-                    Ok(())
+                Some(TabRead::NotFound { seq }) => {
+                    s.missing = Some(Missing { asked_ms, seq });
+                    s.take_missing(boot, processed, clock.awake_ms())
                 }
-                _ => Ok(()),
+                None => Ok(()),
             }
         })
     }
