@@ -193,6 +193,11 @@ impl Opens {
         self.requests.answer(request)
     }
 
+    /// See `Requests::has_been`.
+    pub fn has_been(&self, session: &str) -> bool {
+        self.requests.has_been(session)
+    }
+
     /// The opens without an outcome, and the session that each is for.
     pub fn opening(&self) -> impl Iterator<Item = (&str, &str)> {
         self.requests.opening()

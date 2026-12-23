@@ -4,9 +4,13 @@ use crate::{
     args::Args,
     client::Client,
     config::{self, State},
+    daemon::describe,
     hooks,
 };
-use onod::ipc::{Request, Response};
+use onod::{
+    ipc::{Request, Response},
+    worker::WorkerStatus,
+};
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: ono doctor";
@@ -30,6 +34,12 @@ pub fn run(mut args: Args) -> Outcome {
                 );
                 checks.push((line, false));
             }
+            // Without a worker ono still runs agents on this machine.
+            let linked = matches!(
+                status.worker,
+                WorkerStatus::NotLinked | WorkerStatus::Connected { .. }
+            );
+            checks.push((describe(&status.worker), linked));
             let rex = status.rex.display();
             checks.push(match status.rex_error {
                 None => (format!("connected to Rex at {rex}"), true),

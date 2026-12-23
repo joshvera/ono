@@ -3,6 +3,7 @@ use onod::{
     daemon,
     engine::{Settings, own_placeholder},
     ipc, placeholder,
+    worker::link::Approvals,
 };
 use std::{path::PathBuf, process::ExitCode};
 
@@ -27,6 +28,7 @@ fn settings(home: &std::path::Path) -> Result<Settings, String> {
         state,
         rex,
         placeholder,
+        approvals: Approvals::of_this_machine(),
     })
 }
 

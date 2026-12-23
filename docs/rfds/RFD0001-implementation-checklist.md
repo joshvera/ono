@@ -318,13 +318,18 @@ it runs long, ship Claude Code and Codex and let the other two follow.
 ## Phase 3: the worker
 
 - [ ] `ono-worker`: one Durable Object per account running `ono-otp`, its storage and its alarms.
-- [ ] Host connection, `ono link`, account authentication for MCP and web.
+- [x] Host connection, `ono link`, account authentication for MCP and web.
+  `crates/onod/tests/worker.rs` has the connection against a scripted worker, and
+  `crates/ono/tests/cloud.rs` against the real one in `workerd`.
+  *Not tested:* the step under `sudo` as root, and a deployed worker.
 - [ ] End to end through MCP:
   - [ ] Worker completes, blocks and crashes; the coordinator gets each signal once.
+    *Tested so far:* completes, also when the connection, `onod` or the worker's process breaks off.
   - [ ] Close the coordinator's tab with a worker running. The project shows `vacant`; promote
     another session; it receives the signal.
   - [ ] Drop the connection between delivery and reply. The prompt is pasted once. Promote another
     session before the retry: the new coordinator gets it too.
+    *Tested so far:* all but the other session.
   - [ ] Promote a worker, let it finish a turn. It is not prompted about itself, and its first signal
     arrives with its new role.
   - [ ] Paste a delivery, kill `onod` before Enter, restart, then hand over the role. The message goes
@@ -344,7 +349,7 @@ it runs long, ship Claude Code and Codex and let the other two follow.
   - [ ] `interrupt` with other mail waiting: the turn ends, then the interrupting prompt comes first. Cancel a
     waiting submission, a delivered one whose turn is over, and an unconfirmed one: only the first is
     removed, and no other turn is stopped.
-  - [ ] Take the host offline, prompt it, bring it back.
+  - [x] Take the host offline, prompt it, bring it back.
 
 ## Phase 4: viewers
 

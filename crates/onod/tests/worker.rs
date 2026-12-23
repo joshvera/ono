@@ -1,0 +1,563 @@
+//! The connection to the worker, against one that a test scripts: gaps, refusals and
+//! takeovers, which the real one shows only when something has gone wrong.
+//! `crates/ono/tests/cloud.rs` has the real one.
+mod common;
+use common::*;
+use ono_harnesses::event::*;
+use ono_rex::Status;
+use onod::{
+    daemon::Daemon,
+    engine::Settings,
+    worker::{
+        WorkerStatus,
+        link::{Approval, Approvals, HostName, Link, Token, WorkerUrl},
+    },
+};
+use serde::Deserialize;
+use serde_json::json;
+use std::{
+    fs::{self, Permissions},
+    io::Write,
+    net::{TcpListener, TcpStream},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    path::PathBuf,
+    sync::atomic::{AtomicU32, Ordering},
+    time::{Duration, Instant},
+};
+use tungstenite::{
+    Message, WebSocket,
+    handshake::server::{Request, Response},
+    protocol::{CloseFrame, frame::coding::CloseCode},
+};
+
+const TOKEN: &str = "token-of-the-first-link-0123456789";
+const OTHER: &str = "token-of-the-other-link-0123456789";
+const LIMIT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(untagged)]
+enum Said {
+    Report(HostReport),
+    Own(Own),
+}
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Own {
+    Event {
+        event: Event,
+    },
+    Reply {
+        key: Unresolved,
+        result: DeliveryResult,
+    },
+    Unresolved {
+        key: Unresolved,
+    },
+}
+
+/// A socket's path must be short, so not in the usual temporary directory.
+fn short() -> Directory {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let id = std::process::id();
+    let next = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path = PathBuf::from(format!("/tmp/onod-worker-{id}-{next}"));
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    Directory(path)
+}
+
+struct Machine {
+    // First, so that the daemon ends before its files do.
+    daemon: Option<Daemon>,
+    worker: TcpListener,
+    dir: Directory,
+}
+
+impl Machine {
+    /// With the sessions that `host` has, and no Rex.
+    fn new(host: Option<Host>) -> Self {
+        let dir = short();
+        let sessions = dir.0.join("state/sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        if let Some(host) = host {
+            for entry in fs::read_dir(&host.dir.0).unwrap() {
+                let entry = entry.unwrap();
+                fs::copy(entry.path(), sessions.join(entry.file_name())).unwrap();
+            }
+        }
+        Self {
+            daemon: None,
+            worker: TcpListener::bind("127.0.0.1:0").unwrap(),
+            dir,
+        }
+    }
+
+    fn state(&self) -> PathBuf {
+        self.dir.0.join("state")
+    }
+    fn link(&self, token: &str) -> Link {
+        let port = self.worker.local_addr().unwrap().port();
+        Link {
+            worker: WorkerUrl::try_from(format!("http://127.0.0.1:{port}")).unwrap(),
+            host: HostName::try_from("mac".to_owned()).unwrap(),
+            token: Token::try_from(token.to_owned()).unwrap(),
+        }
+    }
+    fn approve(&self, link: &Link) {
+        let file = self.dir.0.join("approval.json");
+        fs::write(&file, serde_json::to_vec(&Approval::from(link)).unwrap()).unwrap();
+        fs::set_permissions(file, Permissions::from_mode(0o644)).unwrap();
+    }
+    fn start(&mut self) {
+        let settings = Settings {
+            state: self.state(),
+            rex: self.dir.0.join("no-rex.sock"),
+            placeholder: vec!["unused".into()],
+            approvals: Approvals::at(
+                self.dir.0.join("approval.json"),
+                fs::metadata(&self.dir.0).unwrap().uid(),
+            ),
+        };
+        self.daemon = Some(Daemon::start(settings).unwrap());
+    }
+    fn linked(host: Option<Host>) -> Self {
+        let mut machine = Self::new(host);
+        let link = machine.link(TOKEN);
+        machine.approve(&link);
+        link.save(&machine.state()).unwrap();
+        machine.start();
+        machine
+    }
+
+    fn status(&self) -> WorkerStatus {
+        let daemon = self.daemon.as_ref().unwrap();
+        daemon.with(|e| Ok(e.status().worker)).unwrap()
+    }
+    fn until(&self, what: &str, f: impl Fn(&WorkerStatus) -> bool) {
+        let deadline = Instant::now() + LIMIT;
+        while !f(&self.status()) {
+            assert!(Instant::now() < deadline, "no {what}: {:?}", self.status());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    fn journal(&self) -> String {
+        fs::read_to_string(self.state().join("onod.log")).unwrap()
+    }
+
+    fn knock(&self) -> TcpStream {
+        self.worker.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            match self.worker.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(LIMIT)).unwrap();
+                    return stream;
+                }
+                Err(e) => assert!(Instant::now() < deadline, "{e}: {:?}", self.status()),
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    /// The next connection, which has to bring this token.
+    fn accept(&self, token: &str) -> Worker {
+        let expected = format!("Bearer {token}");
+        #[allow(clippy::result_large_err)]
+        let check = |request: &Request, response: Response| {
+            assert_eq!(request.uri(), "/api/hosts/mac/ws");
+            assert_eq!(request.headers()["authorization"], expected);
+            Ok(response)
+        };
+        Worker(tungstenite::accept_hdr(self.knock(), check).unwrap())
+    }
+}
+
+struct Worker(WebSocket<TcpStream>);
+impl Worker {
+    fn say(&mut self, message: &serde_json::Value) {
+        self.0.send(Message::text(message.to_string())).unwrap();
+    }
+    fn hear(&mut self) -> Said {
+        let message = self.0.read().unwrap();
+        serde_json::from_str(message.to_text().unwrap()).unwrap()
+    }
+    fn holds(&mut self) -> Vec<ActiveHold> {
+        match self.hear() {
+            Said::Report(HostReport::TabHolds { host, holds }) => {
+                assert_eq!(host, "mac");
+                holds
+            }
+            other => panic!("expected the holds first: {other:?}"),
+        }
+    }
+    fn event(&mut self) -> Event {
+        match self.hear() {
+            Said::Own(Own::Event { event }) => event,
+            other => panic!("expected an event: {other:?}"),
+        }
+    }
+    fn sequences(&mut self, count: usize) -> Vec<u32> {
+        (0..count).map(|_| self.event().sequence).collect()
+    }
+    fn ack(&mut self, event: &Event) {
+        self.say(&json!({"type": "ack_event", "session": event.session, "id": event.id}));
+    }
+    fn refuse(&mut self, id: &str, error: &serde_json::Value) {
+        self.say(&json!({"type": "refused", "session": "s", "id": id, "error": error}));
+    }
+    /// Everything before this has been handled, and nothing else was said.
+    fn nothing_more(&mut self) {
+        let key = Unresolved {
+            message: "m".into(),
+            session: "nobody".into(),
+            attempt: "a".into(),
+        };
+        self.say(&json!({"type": "confirm", "key": key}));
+        let gate_open = false;
+        let answer = HostReport::Confirmed { key, gate_open };
+        assert_eq!(self.hear(), Said::Report(answer));
+    }
+}
+
+/// Four events and a hold: ready, working, turn ended, and working again.
+fn busy() -> Host {
+    let mut host = Host::new(Harness::Claude);
+    host.report(Status::Idle);
+    host.report(Status::Working);
+    host.report(Status::Done);
+    host.report(Status::Working);
+    host.report(Status::Idle);
+    assert!(host.s().hold().is_some());
+    host
+}
+
+#[test]
+fn every_connection_starts_with_the_holds_then_all_that_nobody_acknowledged() {
+    let host = busy();
+    let logged: Vec<_> = host.s().events().iter().cloned().collect();
+    let mut machine = Machine::linked(Some(host));
+    let mut worker = machine.accept(TOKEN);
+    assert!(matches!(&worker.holds()[..], [ActiveHold::Held { key }] if key.session == "s"));
+    let heard: Vec<_> = (0..logged.len()).map(|_| worker.event()).collect();
+    assert_eq!(heard, logged);
+    machine.until(
+        "connection",
+        |s| matches!(s, WorkerStatus::Connected { host, .. } if host == "mac"),
+    );
+
+    // An acknowledgement out of order takes nothing.
+    worker.ack(&logged[2]);
+    worker.ack(&logged[0]);
+    worker.nothing_more();
+    drop(worker);
+    let mut worker = machine.accept(TOKEN);
+    assert_eq!(worker.holds().len(), 1);
+    let heard: Vec<_> = (1..logged.len()).map(|_| worker.event()).collect();
+    assert_eq!(heard, logged[1..]);
+    for event in &heard {
+        worker.ack(event);
+    }
+    worker.nothing_more();
+
+    // Also when onod itself starts again.
+    machine.daemon = None;
+    machine.start();
+    let mut worker = machine.accept(TOKEN);
+    worker.holds();
+    worker.nothing_more();
+}
+
+#[test]
+fn attempts_and_their_turns_follow_the_events_and_an_answer_follows_its_effects() {
+    let mut host = Host::new(Harness::Claude);
+    host.report(Status::Idle);
+    host.send("taken");
+    host.report(Status::Working);
+    assert!(host.take());
+    host.report(Status::Done);
+    // onod stops before this one is confirmed.
+    host.send("lost");
+    let attempt = |attempt: &str| Unresolved {
+        attempt: attempt.into(),
+        ..key()
+    };
+    let events = host.s().events().len();
+    let turn = match host.s().links().next().unwrap() {
+        HostReport::TurnLinked { turn, .. } => turn,
+        other => panic!("{other:?}"),
+    };
+    let machine = Machine::linked(Some(host));
+    let linked = Said::Report(HostReport::TurnLinked {
+        key: attempt("taken"),
+        turn,
+    });
+
+    let mut worker = machine.accept(TOKEN);
+    worker.holds();
+    worker.sequences(events);
+    let key = attempt("lost");
+    let unresolved = Said::Own(Own::Unresolved { key: key.clone() });
+    assert_eq!(worker.hear(), unresolved);
+    assert_eq!(worker.hear(), linked);
+    worker.nothing_more();
+    drop(worker);
+
+    let mut worker = machine.accept(TOKEN);
+    worker.holds();
+    worker.sequences(events);
+    assert_eq!(worker.hear(), unresolved);
+    assert_eq!(worker.hear(), linked);
+    worker.say(&json!({"type": "ack_unresolved", "key": key}));
+    let settle = Settle {
+        message: key.message.clone(),
+        session: key.session.clone(),
+        attempt: key.attempt.clone(),
+        action: SettleAction::Read,
+    };
+    let gate_open = false;
+    let tab = AttemptKey {
+        session: key.session.clone(),
+        attempt: key.attempt.clone(),
+    };
+    // The tab turns dirty, and only then is the message settled.
+    worker.say(&json!({"type": "settle", "settle": settle}));
+    let change = ClearState::Active(ActiveHold::Dirty { key: tab.clone() });
+    assert_eq!(worker.hear(), Said::Report(HostReport::TabHold { change }));
+    let settled = HostReport::Settled { key, gate_open };
+    assert_eq!(worker.hear(), Said::Report(settled));
+    drop(worker);
+
+    let mut worker = machine.accept(TOKEN);
+    assert_eq!(worker.holds(), [ActiveHold::Dirty { key: tab.clone() }]);
+    worker.sequences(events);
+    assert_eq!(worker.hear(), linked);
+    let key = Clear::Attempt(tab);
+    worker.say(&json!({"type": "clear", "clear": key}));
+    let change = ClearState::Freed { key: key.clone() };
+    assert_eq!(worker.hear(), Said::Report(HostReport::TabHold { change }));
+    let cleared = HostReport::Cleared { key, gate_open };
+    assert_eq!(worker.hear(), Said::Report(cleared));
+}
+
+#[test]
+fn after_a_gap_the_events_start_again_where_the_worker_says_if_they_still_exist() {
+    let host = busy();
+    let logged: Vec<_> = host.s().events().iter().cloned().collect();
+    let count = logged.len();
+    let machine = Machine::linked(Some(host));
+    let mut worker = machine.accept(TOKEN);
+    worker.holds();
+    worker.sequences(count);
+    worker.ack(&logged[0]);
+    // It refuses everything behind a gap, but wants it only once.
+    let gap = json!({"code": "sequence_gap", "session": "s", "expected": 2});
+    worker.refuse(&logged[2].id, &gap);
+    let expected: Vec<_> = (2..=u32::try_from(count).unwrap()).collect();
+    assert_eq!(worker.sequences(count - 1), expected);
+    for event in &logged[3..] {
+        worker.refuse(&event.id, &gap);
+    }
+    worker.nothing_more();
+
+    // The first one was acknowledged, so nobody has it any more.
+    let gone = json!({"code": "sequence_gap", "session": "s", "expected": 1});
+    worker.refuse(&logged[1].id, &gone);
+    worker.nothing_more();
+    assert!(machine.journal().contains("misses event 1 of session s"));
+
+    drop(worker);
+    let mut worker = machine.accept(TOKEN);
+    worker.holds();
+    worker.sequences(count - 1);
+    let unknown = json!({"code": "not_found", "resource": "session", "id": "s"});
+    worker.refuse(&logged[1].id, &unknown);
+    worker.nothing_more();
+    let daemon = machine.daemon.as_ref().unwrap();
+    let kept = daemon.with(|e| e.log().session("s").map(|s| s.events().len()));
+    assert_eq!(kept.unwrap(), count - 1);
+}
+
+#[test]
+fn a_connection_that_was_replaced_stays_away_until_there_is_a_new_link() {
+    let machine = Machine::linked(None);
+    let mut worker = machine.accept(TOKEN);
+    assert_eq!(worker.holds(), []);
+    let code = CloseCode::from(4409);
+    let reason = "This host connected again.".into();
+    worker.0.close(Some(CloseFrame { code, reason })).unwrap();
+    machine.until(
+        "retreat",
+        |s| matches!(s, WorkerStatus::Unusable { reason } if reason.contains("another onod")),
+    );
+    // Had the old link been tried again, its token would come first.
+    let link = machine.link(OTHER);
+    machine.approve(&link);
+    link.save(&machine.state()).unwrap();
+    machine.accept(OTHER).holds();
+}
+
+#[test]
+fn onod_only_connects_where_an_administrator_said_so() {
+    let mut machine = Machine::new(None);
+    let (link, other) = (machine.link(TOKEN), machine.link(OTHER));
+    machine.approve(&other);
+    link.save(&machine.state()).unwrap();
+    machine.start();
+    let unapproved = |s: &WorkerStatus| matches!(s, WorkerStatus::Unusable { reason } if reason.contains("no administrator"));
+    machine.until("refusal", unapproved);
+    machine.approve(&link);
+    let mut worker = machine.accept(TOKEN);
+    worker.holds();
+
+    // An agent links the machine elsewhere: the old connection ends, and no new one begins.
+    other.save(&machine.state()).unwrap();
+    machine.until("refusal", unapproved);
+    Link::remove(&machine.state()).unwrap();
+    machine.until("unlinking", |s| *s == WorkerStatus::NotLinked);
+    let journal = machine.journal();
+    assert!(
+        !journal.contains(TOKEN) && !journal.contains(OTHER),
+        "{journal}"
+    );
+}
+
+#[test]
+fn an_approval_taken_back_during_the_handshake_ends_the_connection_before_it_says_anything() {
+    let machine = Machine::linked(None);
+    let stream = machine.knock();
+    // onod has sent its request, and waits for the answer.
+    fs::remove_file(machine.dir.0.join("approval.json")).unwrap();
+    let mut worker = Worker(tungstenite::accept(stream).unwrap());
+    if let Ok(message) = worker.0.read() {
+        assert!(!message.is_text(), "{message:?}");
+    }
+    machine.until(
+        "refusal",
+        |s| matches!(s, WorkerStatus::Unusable { reason } if reason.contains("no administrator")),
+    );
+}
+
+#[test]
+fn what_the_worker_says_on_closing_is_shown_nowhere() {
+    let machine = Machine::linked(None);
+    let mut worker = machine.accept(TOKEN);
+    worker.holds();
+    let code = CloseCode::from(4400);
+    let reason = format!("Bearer {TOKEN}").into();
+    worker.0.close(Some(CloseFrame { code, reason })).unwrap();
+    machine.until(
+        "end",
+        |s| matches!(s, WorkerStatus::Offline { reason, .. } if reason.contains("4400")),
+    );
+    let shown = format!("{:?} {}", machine.status(), machine.journal());
+    assert!(!shown.contains(TOKEN), "{shown}");
+}
+
+#[test]
+fn the_commands_for_one_session_are_carried_out_in_the_order_they_came() {
+    let machine = Machine::linked(None);
+    let mut worker = machine.accept(TOKEN);
+    worker.holds();
+    let sessions: Vec<_> = (0..40).map(|n| format!("s{n}")).collect();
+    let daemon = machine.daemon.as_ref().unwrap();
+    // Nothing can begin until all of them have arrived.
+    let sent = daemon.with(|_| {
+        for session in &sessions {
+            let mut open = json!({
+                "type": "host_command", "request": format!("open {session}"), "host": "mac",
+                "session": session, "harness": "claude", "workspace": "file://mac/",
+                "placement": null, "resumedFrom": null,
+                "command": {"name": "agents_create", "args": {"idempotencyKey": "k", "digest": "d"}},
+            });
+            worker.say(&open);
+            open["request"] = json!(format!("delete {session}"));
+            open["command"] = json!({"name": "agents_delete", "args": {"mode": "archive"}});
+            worker.say(&open);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        Ok(())
+    });
+    sent.unwrap();
+    let mut answered = Vec::new();
+    while answered.len() < 2 * sessions.len() {
+        match worker.hear() {
+            Said::Report(HostReport::HostResult { request, .. }) => answered.push(request),
+            other => panic!("{other:?}"),
+        }
+    }
+    for session in &sessions {
+        let at = |what: &str| {
+            let request = format!("{what} {session}");
+            answered.iter().position(|r| *r == request).unwrap()
+        };
+        assert!(at("open") < at("delete"), "{session}: {answered:?}");
+    }
+}
+
+#[test]
+fn a_refused_token_is_tried_again_later_and_a_new_link_at_once() {
+    let machine = Machine::linked(None);
+    for _ in 0..4 {
+        let mut stream = machine.knock();
+        stream
+            .write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n")
+            .unwrap();
+        // Closed only once it was read, or the answer could get lost.
+        let _ = std::io::copy(&mut stream, &mut std::io::sink());
+        machine.until("reason", |s| {
+            matches!(s, WorkerStatus::Offline { reason, .. } if reason.contains("does not know the token"))
+        });
+    }
+    // The next try is four seconds away, but not for another link.
+    let link = machine.link(OTHER);
+    machine.approve(&link);
+    link.save(&machine.state()).unwrap();
+    let linked = Instant::now();
+    machine.accept(OTHER).holds();
+    assert!(linked.elapsed() < Duration::from_secs(3), "waited it out");
+}
+
+#[test]
+fn what_onod_cannot_do_is_answered_and_never_stops_it() {
+    let machine = Machine::linked(None);
+    let mut worker = machine.accept(TOKEN);
+    worker.holds();
+    let assignment = Assignment {
+        role: Role::Worker,
+        project_id: None,
+        project_name: None,
+        instructions: String::new(),
+        revision: 1,
+    };
+    // The worker assigns before it opens, so onod cannot know the session yet.
+    worker.say(&json!({"type": "assign", "session": "new", "assignment": assignment}));
+    worker.say(&json!({"type": "from a later version"}));
+    worker.0.send(Message::text("no JSON at all")).unwrap();
+    worker.say(&json!({"type": "ack_unresolved", "key": key()}));
+
+    let Unresolved { message, .. } = key();
+    let delivery = Delivery {
+        message,
+        ..mail("a")
+    };
+    worker.say(&json!({"type": "deliver", "delivery": delivery}));
+    let (key, result) = (key(), DeliveryResult::SessionEnded);
+    assert_eq!(worker.hear(), Said::Own(Own::Reply { key, result }));
+
+    worker.say(&json!({
+        "type": "host_command", "request": "r", "host": "mac", "session": "new",
+        "harness": "claude", "workspace": "file://mac/", "placement": null, "resumedFrom": null,
+        "command": {"name": "agents_create", "args": {"idempotencyKey": "k", "digest": "d"}},
+    }));
+    match worker.hear() {
+        Said::Report(HostReport::HostResult {
+            request,
+            session,
+            result: HostResult::Failed { reason },
+        }) => {
+            assert_eq!((&*request, &*session), ("r", "new"));
+            assert!(reason.contains("hooks for claude"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+    worker.nothing_more();
+}

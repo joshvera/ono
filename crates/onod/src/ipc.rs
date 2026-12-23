@@ -4,6 +4,7 @@
 //! There is no request to deliver, clear, stop or approve, or to settle a message.
 //! Those come from the worker, which knows the person. An agent can run `ono` too
 //! (RFD 0001, section 6).
+use crate::worker::WorkerStatus;
 use ono_harnesses::event::{BusyState, Event, Harness, HostResult};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -143,6 +144,9 @@ pub struct DaemonStatus {
     /// None while connected.
     pub rex_error: Option<String>,
     pub sessions: usize,
+    /// An older onod does not say.
+    #[serde(default)]
+    pub worker: WorkerStatus,
 }
 
 pub fn send(mut stream: &UnixStream, message: &impl Serialize) -> io::Result<()> {
