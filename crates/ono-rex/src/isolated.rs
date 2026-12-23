@@ -442,3 +442,44 @@ fn close_during_disconnect_has_no_observed_exit_after_restart() {
     assert_eq!(ExitReason::missing("a", "a"), ExitReason::Crashed);
     assert_eq!(ExitReason::missing("a", "b"), ExitReason::HostRebooted);
 }
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn focus_in_a_nonterminal_session_keeps_the_stream_contiguous() {
+    let server = Server::start();
+    let mut app = Control::connect(&server.socket).unwrap();
+    let window = json!({"layout":{"block":{"flavor":"com.superlogical.onboarding.onboarding"}}});
+    let created = app
+        .call("session.create", json!({"initial_windows":[window,window]}))
+        .unwrap();
+    let session = &created.payload["session_id"];
+    let windows = &created.payload["initial_windows"];
+    let attached = app
+        .call("session.attach", json!({"session_id":session}))
+        .unwrap();
+    let mut active = attached.payload["view"]["active_window_id"].clone();
+
+    let driver = RexDriver::new(&server.socket);
+    let mut events = Stream::new(driver.events().unwrap());
+    let mut seq = driver.reconcile().unwrap().seq;
+    for _ in 0..3 {
+        let next = if active == windows[0]["window_id"] {
+            1
+        } else {
+            0
+        };
+        active = windows[next]["window_id"].clone();
+        app.call(
+            "session.focus_window",
+            json!({"session_id":session,"window_id":active}),
+        )
+        .unwrap();
+        let snapshot = driver.reconcile().unwrap();
+        assert!(snapshot.seq > seq, "focus must advance the event stream");
+        assert!(snapshot.tabs.is_empty());
+        seq = snapshot.seq;
+        while events.seq < seq {
+            assert!(events.next().unwrap().changes.is_empty());
+        }
+    }
+}

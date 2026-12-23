@@ -202,6 +202,9 @@ mod tests {
                 server.send(Message::text(value.to_string())).unwrap();
             }
             server.read().unwrap();
+            // Keep the peer open until join. On macOS, closing it can make
+            // set_read_timeout fail before the client reads the queued gap.
+            server
         });
         let snapshot = client
             .call("session.attach_all", json!({"event_scope":"all"}))

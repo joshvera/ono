@@ -87,7 +87,9 @@ impl Connection {
             };
             affected.push((id.clone(), change));
         }
-        if !close && !resolved {
+        // Focus also changes the view. Only creation can hide an unresolved
+        // return here. A restored split pane has its own owner "take" event.
+        if !close && !view_only && !resolved {
             return Err(invalid(format!("unresolved Rex {kind} for {session}")));
         }
         Ok(affected)

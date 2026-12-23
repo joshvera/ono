@@ -15,7 +15,12 @@ use std::{
 /// Targets only the supplied Unix socket. Persist TabId verbatim, including
 /// the session prefix, so a hidden session can be identified after restart.
 /// Start with `events()` and retain its iterator for the lifetime of the
-/// connection. Drop it before reconnecting. Calls without a subscription fail.
+/// connection. Calls without a subscription fail. To reconnect, drop the
+/// iterator and build a new driver with updated `with_known_tabs` seeds.
+/// Opening tabs does not update the original seeds.
+///
+/// Moving a window between sessions changes the tab ID. The old ID receives
+/// `BlockClosed` even if the program continues in the destination session.
 pub struct RexDriver {
     socket: PathBuf,
     seeds: Vec<TabId>,
