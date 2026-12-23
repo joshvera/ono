@@ -209,17 +209,25 @@ impl Session {
         records.retain(|id, _| !others.contains(id));
         others
     }
-    /// Whether a read says nothing of how this agent is. Rex keeps the last status of one
-    /// that rests, so that its absence means that the agent has quit. Of one that was at
-    /// work it means nothing: Rex may have taken that away.
+    /// Whether a read says nothing of how this agent is, which is for its main record to
+    /// say. Rex keeps the last status of one that rests, so that its absence means that
+    /// the agent has quit. Of one that was at work it means nothing: Rex may have taken
+    /// that away. One with an id can stay behind, or come before the first main one.
     fn loses_sight(&self, own: &Records, others: &BTreeSet<RecordId>) -> bool {
         let at_work = |r: &Report| matches!(r.status, Status::Working | Status::Blocked { .. });
-        let unclear = || {
+        let by_hand = self.by_hand().is_some();
+        let main_is_hidden = || {
+            self.displaced.contains(&RecordId::Main)
+                || by_hand && main(&self.records).is_some_and(at_work)
+        };
+        let all_are_hidden = || {
             !others.is_empty()
                 || self.out_of_sight()
-                || self.by_hand().is_some() && self.records.values().any(at_work)
+                || by_hand && self.records.values().any(at_work)
         };
-        others.contains(&RecordId::Main) || own.is_empty() && unclear()
+        others.contains(&RecordId::Main)
+            || !own.contains_key(&RecordId::Main) && main_is_hidden()
+            || own.is_empty() && all_are_hidden()
     }
     /// What the harness crate's status table needs to know about this session.
     fn status(&self) -> StatusState {
@@ -623,7 +631,9 @@ impl Log {
                     s.closed = None;
                     if s.loses_sight(&records, &others) {
                         s.displaced.extend(others);
-                        s.displaced.extend(s.records.keys().cloned());
+                        let known = s.records.keys();
+                        let missing = known.filter(|id| !records.contains_key(id));
+                        s.displaced.extend(missing.cloned());
                         return Ok(());
                     }
                     s.displaced = others;

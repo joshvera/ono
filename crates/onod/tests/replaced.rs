@@ -248,3 +248,83 @@ fn an_agent_that_rested_and_left_no_status_has_quit() {
     assert!(!h.s().out_of_sight());
     assert_eq!(end(&mut h).0, EndReason::Normal);
 }
+
+/// Another record of the agent that Rex still has says nothing of its turn.
+#[test]
+fn a_named_record_does_not_stand_in_for_a_main_one_that_is_hidden() {
+    #[derive(Debug, Clone, Copy)]
+    enum Hidden {
+        Removed,
+        RemovedWhileDown,
+        Replaced,
+    }
+    let named = || RecordId::Named("other".into());
+    for hidden in [Hidden::Removed, Hidden::RemovedWhileDown, Hidden::Replaced] {
+        for comes_back in [false, true] {
+            let mut h = by_hand(Status::Working);
+            h.queue(named(), Status::Done);
+            h.flush();
+            let before = events(&h);
+            let why = match hidden {
+                Hidden::Replaced => {
+                    replace(&mut h, Status::Idle);
+                    h.flush();
+                    Removal::Cleared
+                }
+                Hidden::Removed | Hidden::RemovedWhileDown => Removal::ByRex,
+            };
+            h.tab.records.remove(&RecordId::Main);
+            if !matches!(hidden, Hidden::RemovedWhileDown) {
+                h.tab.pending.push_back(Change::Removed {
+                    record: RecordId::Main,
+                    why,
+                });
+                h.flush();
+                assert!(h.s().out_of_sight());
+            }
+            for _ in 0..2 {
+                h = h.reopen();
+                h.read();
+            }
+            assert_eq!(events(&h), before, "{hidden:?}");
+            assert!(h.s().closing() && h.s().out_of_sight());
+            if comes_back {
+                h.tab.reporter = AGENT;
+                h.queue(RecordId::Main, Status::Done);
+                h.tab.pending.clear();
+                h.read();
+                assert!(!h.s().closing() && !h.s().out_of_sight());
+                assert!(h.s().turn().is_none());
+                assert_eq!(h.s().records(), &h.tab.records);
+            } else {
+                assert_eq!(end(&mut h), (EndReason::Crashed, true), "{hidden:?}");
+            }
+        }
+    }
+}
+
+/// Codex asks about its hooks before it has a main record.
+#[test]
+fn an_agent_without_a_main_record_yet_is_not_out_of_sight() {
+    let mut h = Host::with_agent(Harness::Codex, agent());
+    h.tab.reporter = AGENT;
+    let ask = Status::Blocked { kind: "ask".into() };
+    h.queue(RecordId::Named("startup/hooks".into()), ask);
+    h.flush();
+    let before = events(&h);
+    let mut h = h.reopen();
+    h.read();
+    assert!(!h.s().closing() && !h.s().out_of_sight());
+    assert_eq!(events(&h), before);
+}
+
+/// It never had a main record to take back.
+#[test]
+fn an_agent_killed_at_its_first_question_has_not_quit() {
+    let mut h = Host::with_agent(Harness::Codex, agent());
+    h.tab.reporter = AGENT;
+    let ask = Status::Blocked { kind: "ask".into() };
+    h.queue(RecordId::Named("startup/hooks".into()), ask);
+    h.flush();
+    assert_eq!(end(&mut h).0, EndReason::Crashed);
+}

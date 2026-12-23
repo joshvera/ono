@@ -23,6 +23,9 @@ That is so for a status at rest. When a program is killed that last reported `wo
 `clear`. It did that when the shell went on for half a second, and not when the next program reported within 50 ms. `idle`, `done` and `error` stayed
 (`rex_removes_the_status_of_a_killed_program_that_was_at_work` in `crates/ono-rex`).
 
+Rex's own removal takes each of the program's records that is `working` or `blocked`, so one with an id that is at rest outlasts the main one. A `clear` without an id takes all of them, in one event
+(`a_named_record_at_rest_outlasts_a_main_one_that_rex_removes` in `crates/ono-rex`).
+
 If another agent starts in that shell at once, its first report replaces the one of a killed agent, with its own process as the owner. No `program_status_removed` comes before it. After a clean exit the
 removal comes first (`each_report_names_the_process_that_made_it` in `crates/ono-rex`).
 

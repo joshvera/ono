@@ -208,6 +208,39 @@ fn rex_removes_the_status_of_a_killed_program_that_was_at_work() {
     }
 }
 
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_named_record_at_rest_outlasts_a_main_one_that_rex_removes() {
+    let server = Server::start();
+    let driver = RexDriver::new(&server.socket);
+    let mut events = Stream::new(driver.events().unwrap());
+    let named = RecordId::Named("other".into());
+    for (then, why) in [
+        (
+            r#"printf "\033]7501;state=clear\007""#,
+            crate::Removal::Cleared,
+        ),
+        ("kill -9 $$", crate::Removal::ByRex),
+    ] {
+        let report = r"\033]7501;state=working\007\033]7501;state=done:id=other\007";
+        let script =
+            format!("set -m\n/bin/sh -c 'printf \"{report}\"; sleep 0.3; {then}'\nexec sleep 60");
+        let tab = driver.open("named", &shell(&script)).unwrap();
+        let removed = events.until(&tab, |c| matches!(c, Change::Removed { .. }));
+        assert!(
+            matches!(&removed, Change::Removed { record: RecordId::Main, why: w } if *w == why),
+            "{removed:?}"
+        );
+        let read = driver.program_status_records(&tab).unwrap();
+        let TabRead::Found { records, .. } = read else {
+            panic!("{read:?}")
+        };
+        let left = (why == crate::Removal::ByRex).then_some(&named);
+        assert_eq!(records.keys().collect::<Vec<_>>(), Vec::from_iter(left));
+        driver.close(&tab).unwrap();
+    }
+}
+
 /// Agents that follow each other in one shell. Rex keeps the report of one that was
 /// killed until the next replaces it, and says nothing of that.
 #[test]

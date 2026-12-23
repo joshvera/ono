@@ -629,8 +629,9 @@ A hook belongs to the tab whose root process it descends from. Two kinds of hook
 - **Only a `clear` says that the agent took its status back.** Rex itself removes a `working` or `blocked`, with the reason `foreground`, when another program has the foreground, such as the shell
   after `kill -9` or Ctrl+Z. After that, or once another agent's report is in its place, the session keeps the agent's last status and its open turn, and takes no input. That lasts, over
   restarts of `onod` too, until the agent reports again or has gone, and then it is `crashed`.
-  - A read that finds no status says that an agent last seen at rest has quit, since Rex keeps that status. Of one last seen at work it says nothing. So one that quits cleanly during a turn while `onod` is down
-    counts as `crashed`. And one that was at rest, began a turn while `onod` was down and was then killed counts as `normal`, after a `turn_ended { unknown }`.
+  - The main record decides. Rex's own removal leaves those of the agent's others that are at rest. A `clear` takes all of them.
+    A read without it says that an agent last seen at rest has quit, since Rex keeps that status. Of one last seen at work it says nothing.
+    So one that quits cleanly during a turn while `onod` is down counts as `crashed`. And one that was at rest, began a turn while `onod` was down and was then killed counts as `normal`, after a `turn_ended { unknown }`.
 - **`onod` types only while the agent is in the foreground.** After Ctrl+Z or `kill -9` Rex still says `idle`, and the shell would run the prompt as a command.
   This check comes just before each paste and each Enter. As with every key, the agent can still leave in between.
 - **A tie to a conversation of Codex's daemon does not survive a restart of `onod`**, since the conversation can move to another tab meanwhile. The next delivery ties it again.
