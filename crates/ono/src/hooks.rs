@@ -9,13 +9,13 @@ use onod::config::{self as names, Config, HarnessConfig};
 use std::{fs, path::Path, process::ExitCode};
 
 const USAGE: &str = "\
-usage: ono hooks install --harness NAME --config-dir DIR
+usage: ono hooks install --harness NAME (--config-dir DIR | --default)
        ono hooks remove --harness NAME
        ono hooks status
 
 NAME is claude, codex, agy or pi. DIR is what the agent will run with: its
-CLAUDE_CONFIG_DIR or CODEX_HOME, or a whole HOME for agy and pi. The default
-directories are refused while Axo uses them.";
+CLAUDE_CONFIG_DIR or CODEX_HOME, or a whole HOME for agy and pi. Pass --default
+only after stopping Axo so ono can install hooks in the default directory.";
 
 pub fn run(mut args: Args) -> Outcome {
     if args.help(USAGE) {
@@ -27,11 +27,19 @@ pub fn run(mut args: Args) -> Outcome {
     match action.as_deref() {
         Some("install") => {
             let harness = required(&mut args)?;
-            let config_dir = args
-                .path("--config-dir")?
-                .ok_or("--config-dir is missing")?;
+            let use_default = args.flag("--default");
+            let given = args.path("--config-dir")?;
+            if use_default && given.is_some() {
+                return Err("pass either --config-dir or --default, not both".into());
+            }
+            let config_dir = if use_default {
+                Installer::default_config_dir(harness, &config::home()?)
+            } else {
+                given.ok_or("--config-dir is missing")?
+            };
             args.done()?;
             let hooks = installer()?
+                .allow_default(use_default)
                 .install(harness, &config_dir)
                 .map_err(|e| e.to_string())?;
             println!("installed ono's hooks in {}", hooks.display());
@@ -50,6 +58,7 @@ pub fn run(mut args: Args) -> Outcome {
                 .get(name)
                 .ok_or_else(|| format!("ono's hooks are not installed for {name}"))?;
             let hooks = installer()?
+                .allow_default(true)
                 .uninstall(harness, &entry.config_dir)
                 .map_err(|e| e.to_string())?;
             println!("removed ono's hooks from {}", hooks.display());

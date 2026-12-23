@@ -19,15 +19,16 @@ use std::{
 
 const LABEL: &str = "dev.ono-sendai.onod";
 const USAGE: &str = "\
-usage: ono daemon install [--rex SOCKET]   start onod now and at every login
-       ono daemon restart                  no tab notices
+usage: ono daemon install [--rex SOCKET | --default-rex]   start onod now and at every login
+       ono daemon restart                                  no tab notices
        ono daemon status
        ono daemon remove
-       ono daemon run [--rex SOCKET]       run it here until it is interrupted
+       ono daemon run [--rex SOCKET | --default-rex]       run it here until it is interrupted
 
 SOCKET is the Unix socket of a Rex server of ono's own, from
 `rex server run --listen unix://SOCKET --state-dir DIR`. The default server is
-refused while Axo watches it. It is remembered after the first time.";
+refused unless --default-rex is passed after stopping Axo. It is remembered
+after the first time.";
 
 pub fn run(mut args: Args) -> Outcome {
     if args.help(USAGE) {
@@ -37,7 +38,7 @@ pub fn run(mut args: Args) -> Outcome {
     let state = State::from(&mut args)?;
     match action.as_deref() {
         Some("run") => {
-            let rex = rex(&state, &mut args)?;
+            let (rex, allow_default) = rex(&state, &mut args)?;
             args.done()?;
             let settings = Settings {
                 state: state.0,
@@ -45,7 +46,8 @@ pub fn run(mut args: Args) -> Outcome {
                 placeholder: own_placeholder().map_err(|e| e.to_string())?,
                 approvals: Approvals::of_this_machine(),
             };
-            daemon::run(settings, &config::home()?).map_err(|e| format!("onod: {e}"))?;
+            daemon::run_with_default_rex(settings, &config::home()?, allow_default)
+                .map_err(|e| format!("onod: {e}"))?;
         }
         Some("install") => {
             rex(&state, &mut args)?;
@@ -96,19 +98,33 @@ pub fn describe(worker: &WorkerStatus) -> String {
     }
 }
 
-/// `--rex`, which is then remembered, or the remembered one.
-fn rex(state: &State, args: &mut Args) -> Result<PathBuf, String> {
+/// `--rex` or `--default-rex`, which is then remembered, or the remembered one.
+fn rex(state: &State, args: &mut Args) -> Result<(PathBuf, bool), String> {
     let mut config = state.load()?;
-    if let Some(given) = args.option("--rex")? {
+    let default_rex = args.flag("--default-rex");
+    let given = args.option("--rex")?;
+    if default_rex && given.is_some() {
+        return Err("pass either --rex or --default-rex, not both".into());
+    }
+    if default_rex {
+        let path = daemon::default_rex(&config::home()?);
+        if config.rex.as_ref() != Some(&path) || !config.allow_default_rex {
+            config.rex = Some(path);
+            config.allow_default_rex = true;
+            state.save(&config)?;
+        }
+    } else if let Some(given) = given {
         let path = given.strip_prefix("unix://").unwrap_or(&given);
         let path = crate::args::absolute(path)?;
         daemon::allowed_rex(&path, &config::home()?)?;
-        if config.rex.as_ref() != Some(&path) {
+        if config.rex.as_ref() != Some(&path) || config.allow_default_rex {
             config.rex = Some(path);
+            config.allow_default_rex = false;
             state.save(&config)?;
         }
     }
-    config.rex.ok_or_else(|| "--rex is missing".into())
+    let path = config.rex.ok_or_else(|| "--rex is missing".to_owned())?;
+    Ok((path, config.allow_default_rex))
 }
 
 fn install(state: &State) -> Result<(), String> {
