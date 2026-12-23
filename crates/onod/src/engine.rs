@@ -2232,10 +2232,11 @@ mod tests {
     }
 
     /// An agent that reports whatever is written to `say`, and fails once `stop` is there.
+    /// It takes the file away first, or it could remove the next one unread.
     fn talker(engine: &mut Engine, state: &Path) -> TabId {
         let script = format!(
             "#!/bin/sh\ncd '{}'\nwhile [ ! -e stop ]; do\n\
-             if [ -e say ]; then printf '\\033]7501;state=%s\\007' \"$(cat say)\"; rm say; fi\n\
+             if [ -e say ]; then mv say said; printf '\\033]7501;state=%s\\007' \"$(cat said)\"; fi\n\
              sleep 0.05\ndone\nexit 7\n",
             state.display()
         );
