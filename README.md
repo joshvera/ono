@@ -58,6 +58,9 @@ An agent that `ono` starts in it, or in a linked worktree of it anywhere, then f
 as trusted in the harness's own settings. Any other folder is still asked about. `ono trust remove`
 stops this for later launches and leaves the marks that are there.
 
+After an upgrade from an `ono` without `trust`, run `ono daemon restart` first. An older `onod` cannot
+read a configuration with trusted folders in it and refuses what the worker asks it to open.
+
 ## Link a machine to a worker
 
 [`packages/ono-worker`](packages/ono-worker/README.md) says how to make a token and give the worker its hash.

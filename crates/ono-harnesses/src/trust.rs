@@ -21,15 +21,20 @@ const ATTEMPTS: u32 = 5;
 /// Git's own files here have one path in them.
 const MAX_POINTER: u64 = 8 * 1024;
 
-/// The real path of a folder that a person trusts. Only `find` makes one.
+/// A folder that a person trusts. Only `find` makes one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TrustedWorkspace(PathBuf);
+pub struct TrustedWorkspace {
+    /// Its real path.
+    folder: PathBuf,
+    /// The top of its worktree and that of the repository's main one, if it has them.
+    above: Vec<PathBuf>,
+}
 
 impl TrustedWorkspace {
     /// None unless the folder is in one of the roots, or is in a linked worktree of a
     /// repository in one of them. Links are followed first, on both sides.
     pub fn find(roots: &[PathBuf], workspace: &Path) -> io::Result<Option<Self>> {
-        let workspace = fs::canonicalize(workspace)?;
+        let folder = fs::canonicalize(workspace)?;
         // A relative root would depend on where onod runs, which can be `/`. One that
         // is gone covers nothing.
         let roots: Vec<PathBuf> = roots
@@ -38,19 +43,31 @@ impl TrustedWorkspace {
             .filter_map(|root| fs::canonicalize(root).ok())
             .collect();
         let inside = |path: &Path| roots.iter().any(|root| path.starts_with(root));
-        // A repository can keep its Git directory elsewhere, behind a link.
-        let is_git_of_root = |path: &Path| {
-            let mut gits = roots.iter().map(|root| fs::canonicalize(root.join(".git")));
-            gits.any(|git| git.is_ok_and(|git| git == path))
+        let is_git_of_a_root = |git: &Path| {
+            // Any file in a root can come from a branch, except below a `.git`, which Git
+            // never tracks. So nothing else there can pass for a repository.
+            let mut below = roots.iter().filter_map(|root| git.strip_prefix(root).ok());
+            // And a repository can keep its Git directory elsewhere, behind a link.
+            let mut linked = roots.iter().map(|root| fs::canonicalize(root.join(".git")));
+            below.any(|path| path.iter().any(|part| part == ".git"))
+                || linked.any(|known| known.is_ok_and(|known| known == git))
         };
-        let trusted = inside(&workspace)
-            || repository_of_worktree(&workspace)
-                .is_some_and(|common| inside(&common) || is_git_of_root(&common));
-        Ok(trusted.then_some(Self(workspace)))
+        let top = top_of(&folder);
+        let link = top.and_then(Link::of);
+        let trusted = inside(&folder)
+            || link
+                .as_ref()
+                .is_some_and(|link| link.registered && is_git_of_a_root(&link.common));
+        if !trusted {
+            return Ok(None);
+        }
+        let main = link.as_ref().and_then(|link| link.common.parent());
+        let above = top.into_iter().chain(main).map(Path::to_owned).collect();
+        Ok(Some(Self { folder, above }))
     }
 
     pub fn path(&self) -> &Path {
-        &self.0
+        &self.folder
     }
 
     /// Marks the folder as trusted for a launch with this `config_dir`, and returns the
@@ -64,60 +81,74 @@ impl TrustedWorkspace {
         if !config_dir.is_absolute() {
             return Err(InstallError::ConfigDirNotAbsolute(config_dir.to_owned()));
         }
-        let (file, edit): (_, Edit) = match harness {
+        let file = match harness {
             // Claude Code keeps this file beside its default directory, and in any other.
             Harness::Claude if resolve(config_dir)? == resolve(&user_home.join(".claude"))? => {
-                (user_home.join(".claude.json"), claude)
+                user_home.join(".claude.json")
             }
-            Harness::Claude => (config_dir.join(".claude.json"), claude),
-            Harness::Codex => (config_dir.join("config.toml"), codex),
-            Harness::Agy => (
-                config_dir.join(".gemini/antigravity-cli/settings.json"),
-                agy,
-            ),
+            Harness::Claude => config_dir.join(".claude.json"),
+            Harness::Codex => config_dir.join("config.toml"),
+            Harness::Agy => config_dir.join(".gemini/antigravity-cli/settings.json"),
             Harness::Pi => return Ok(None),
         };
         let file = resolve(&file)?;
         let folder = self
-            .0
+            .folder
             .to_str()
             .filter(|folder| !folder.contains(char::is_control))
             .ok_or_else(|| unexpected(&file, "the folder's name cannot be written in it"))?;
-        let changed = update(&file, |before| edit(&file, before, folder))?;
+        let changed = update(&file, |before| match harness {
+            Harness::Claude => claude(&file, before, folder),
+            Harness::Codex => codex(&file, before, folder, &self.above),
+            Harness::Agy => agy(&file, before, folder),
+            Harness::Pi => Ok(None),
+        })?;
         Ok(changed.then_some(file))
     }
 }
 
-/// The new text of a file that is at this path and has this text, with this folder
-/// marked as trusted. None to leave it as it is.
-type Edit = fn(&Path, Option<&str>, &str) -> Result<Option<String>, InstallError>;
-
-/// The Git directory of the repository that this folder is a linked worktree of, or is
-/// in one of. Reads the files itself, so no configuration or environment has a say.
-///
-/// Anybody can write a `.git` file that names a repository. So the repository has to
-/// have the worktree registered in turn, in this very place.
-fn repository_of_worktree(folder: &Path) -> Option<PathBuf> {
-    // The nearest one counts: a repository in a worktree is a repository of its own.
-    let top = folder.ancestors().find(|directory| {
+/// The folder with the nearest `.git`, whatever that is: a repository in a worktree is a
+/// repository of its own.
+fn top_of(folder: &Path) -> Option<&Path> {
+    folder.ancestors().find(|directory| {
         !matches!(
             fs::symlink_metadata(directory.join(".git")),
             Err(error) if error.kind() == io::ErrorKind::NotFound
         )
-    })?;
-    let link = pointer(&top.join(".git"))?;
-    let registration = top.join(OsStr::from_bytes(link.strip_prefix(b"gitdir: ")?));
-    let registration = fs::canonicalize(registration).ok()?;
-    let named = |file: &str| {
-        let text = pointer(&registration.join(file))?;
-        Some(registration.join(OsStr::from_bytes(&text)))
-    };
-    let common = fs::canonicalize(named("commondir")?).ok()?;
-    let back = named("gitdir")?;
-    let registered = registration.parent()? == common.join("worktrees")
-        && back.file_name()? == ".git"
-        && fs::canonicalize(back.parent()?).ok()? == top;
-    registered.then_some(common)
+    })
+}
+
+/// What the `.git` file of a linked worktree leads to. This reads Git's files itself, so
+/// no configuration or environment has a say.
+struct Link {
+    /// The Git directory of the repository.
+    common: PathBuf,
+    /// Anybody can write a `.git` file that names a repository. This says that the
+    /// repository has a worktree registered in this very place, too.
+    registered: bool,
+}
+
+impl Link {
+    fn of(top: &Path) -> Option<Self> {
+        let link = pointer(&top.join(".git"))?;
+        let registration = top.join(OsStr::from_bytes(link.strip_prefix(b"gitdir: ")?));
+        let registration = fs::canonicalize(registration).ok()?;
+        let named = |file: &str| {
+            let text = pointer(&registration.join(file))?;
+            Some(registration.join(OsStr::from_bytes(&text)))
+        };
+        let common = fs::canonicalize(named("commondir")?).ok()?;
+        let leads_back = |git: PathBuf| {
+            git.file_name().is_some_and(|name| name == ".git")
+                && git
+                    .parent()
+                    .and_then(|folder| fs::canonicalize(folder).ok())
+                    .is_some_and(|folder| folder == top)
+        };
+        let registered = registration.parent() == Some(&common.join("worktrees"))
+            && named("gitdir").is_some_and(leads_back);
+        Some(Self { common, registered })
+    }
 }
 
 /// What is in one of Git's small files. None for a link, a directory or a pipe.
@@ -202,31 +233,46 @@ fn pretty(path: &Path, root: Map<String, Value>) -> Result<String, InstallError>
 
 /// `config.toml`. A table of its own at the end is valid whatever comes before it, unless
 /// the folder has an entry or `projects` is not made of tables. This looks for just that,
-/// line by line, and changes nothing if in doubt. Whatever an entry says, it stays.
-fn codex(path: &Path, before: Option<&str>, folder: &str) -> Result<Option<String>, InstallError> {
+/// line by line, and changes nothing if in doubt.
+///
+/// Codex applies the entry of a repository to its folders and worktrees, unless they have
+/// their own. So any entry `above` stays the answer too, whatever it says.
+fn codex(
+    path: &Path,
+    before: Option<&str>,
+    folder: &str,
+    above: &[PathBuf],
+) -> Result<Option<String>, InstallError> {
     let before = before.unwrap_or_default();
-    for (at, line) in before.lines().enumerate() {
+    let answers = |known: &str| {
+        let known = Path::new(known);
+        let is = |known: &Path| known == Path::new(folder) || above.iter().any(|a| a == known);
+        // A person may have written it with a link in it.
+        is(known) || known.is_absolute() && fs::canonicalize(known).is_ok_and(|known| is(&known))
+    };
+    let text = before.strip_prefix('\u{feff}').unwrap_or(before);
+    for (at, line) in text.lines().enumerate() {
         let line = line.trim_start();
         let unclear = || {
-            let reason = format!(
-                "line {} sets `projects` in a way that ono does not edit",
-                at + 1
-            );
+            let line = at + 1;
+            let reason = format!("line {line} may set `projects` in a way that ono does not edit");
             Err(unexpected(path, &reason))
         };
         let header = line.strip_prefix('[');
         let Some((key, rest)) = dotted_key(header.unwrap_or(line)) else {
-            // A list of tables, or a header with an escape that only TOML has.
-            if header.is_some_and(|header| header.contains("projects")) {
+            // A list of tables, or a key with an escape that only TOML has.
+            let is_key = header.is_some() || line.starts_with(['"', '\'']);
+            let is_projects = line.starts_with("projects") || header.is_some();
+            if is_key && line.contains('\\') || is_projects && line.contains("projects") {
                 return unclear();
             }
             continue;
         };
         let key: Vec<&str> = key.iter().map(String::as_str).collect();
         match (header, &key[..]) {
-            (Some(_), ["projects", known, ..]) if *known == folder => return Ok(None),
+            (Some(_), ["projects", known, ..]) if answers(known) => return Ok(None),
             // An entry of a plain `[projects]` table.
-            (None, [known, ..]) if *known == folder && rest.starts_with('=') => return Ok(None),
+            (None, [known, ..]) if rest.starts_with('=') && answers(known) => return Ok(None),
             (None, ["projects", ..]) if rest.starts_with('=') => return unclear(),
             _ => {}
         }
@@ -281,5 +327,38 @@ fn dotted_key(text: &str) -> Option<(Vec<String>, &str)> {
             Some(more) => rest = more,
             None => return Some((parts, rest)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn what_another_program_writes_meanwhile_is_kept() {
+        let name = format!("ono-trust-update-{}", std::process::id());
+        let directory = std::env::temp_dir().join(name);
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings");
+        fs::write(&path, "old").unwrap();
+        let others = Cell::new(0);
+        // Another program writes after the first `times` reads.
+        let update_against = |times: u32| {
+            others.set(0);
+            update(&path, |before| {
+                if others.get() < times {
+                    others.set(others.get() + 1);
+                    fs::write(&path, format!("theirs {}", others.get())).unwrap();
+                }
+                Ok(Some(format!("{}, ours", before.unwrap())))
+            })
+        };
+        assert!(update_against(ATTEMPTS - 1).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "theirs 4, ours");
+        let gave_up = update_against(ATTEMPTS);
+        assert!(matches!(gave_up, Err(InstallError::ChangedMeanwhile(_))));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "theirs 5");
+        fs::remove_dir_all(directory).unwrap();
     }
 }

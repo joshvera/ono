@@ -240,6 +240,49 @@ fn a_folder_cannot_claim_to_be_a_worktree() {
 }
 
 #[test]
+fn files_in_the_repository_cannot_register_a_worktree() {
+    let fixture = Fixture::new();
+    let evil = fixture.folder("evil");
+    // Such files can come with a branch. Git tracks no path with `.git` in it.
+    for at in ["fixtures/x/worktrees/e", "worktrees/e"] {
+        let forged = fixture.trusted.join(at);
+        fs::create_dir_all(&forged).unwrap();
+        fs::write(forged.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            forged.join("gitdir"),
+            format!("{}\n", evil.join(".git").display()),
+        )
+        .unwrap();
+        fs::write(evil.join(".git"), format!("gitdir: {}\n", forged.display())).unwrap();
+        assert!(!fixture.trusts(&evil), "{at}");
+    }
+}
+
+#[test]
+fn a_worktree_of_a_repository_deeper_in_the_root_is_trusted() {
+    let fixture = Fixture::new();
+    let inner = fixture.folder("github/trusted/vendor/inner");
+    fixture.git(&inner, &["init", "--quiet"]);
+    let commit = ["commit", "--quiet", "--allow-empty", "--message", "first"];
+    fixture.git(&inner, &commit);
+    let sibling = fixture.worktree(&inner, "github/sibling");
+    assert!(fixture.trusts(&sibling));
+}
+
+#[test]
+fn a_pipe_in_the_place_of_a_git_file_holds_nothing_up() {
+    let fixture = Fixture::new();
+    let folder = fixture.folder("piped");
+    let made = Command::new("mkfifo").arg(folder.join(".git")).status();
+    assert!(made.unwrap().success());
+    let (done, answer) = std::sync::mpsc::channel();
+    let roots = [fixture.trusted.clone()];
+    std::thread::spawn(move || done.send(TrustedWorkspace::find(&roots, &folder).unwrap()));
+    let limit = std::time::Duration::from_secs(10);
+    assert_eq!(answer.recv_timeout(limit).expect("it reads the pipe"), None);
+}
+
+#[test]
 fn a_root_that_is_gone_or_not_absolute_covers_nothing() {
     let fixture = Fixture::new();
     let gone = fixture.root.join("gone");
@@ -374,6 +417,7 @@ fn an_answer_that_codex_has_is_never_changed() {
     assert_ne!(escaped, folder);
     for before in [
         format!("[projects.\"{folder}\"]\ntrust_level = \"untrusted\"\n"),
+        format!("\u{feff}[projects.\"{folder}\"]\ntrust_level = \"untrusted\"\n"),
         format!("[projects.\"{folder}\"]\r\ntrust_level = \"untrusted\"\r\n"),
         format!("  [ projects . '{folder}' ] # no\ntrust_level = \"untrusted\"\n"),
         format!("[\"projects\".\"{escaped}\"]\ntrust_level = \"untrusted\"\n"),
@@ -386,6 +430,53 @@ fn an_answer_that_codex_has_is_never_changed() {
         assert_eq!(changed, None, "{before}");
         assert_eq!(text(&path), before);
     }
+}
+
+/// Codex applies the answer for a repository to all of its folders and worktrees, but
+/// one for the folder itself wins.
+#[test]
+fn an_answer_that_codex_has_for_the_repository_is_not_overruled() {
+    let fixture = Fixture::new();
+    let nested = fixture.worktree(&fixture.trusted, "github/trusted/.worktrees/a");
+    let sibling = fixture.worktree(&fixture.trusted, "github/sibling");
+    let within = fixture.folder("github/sibling/src");
+    let alias = fixture.root.join("alias");
+    symlink(&fixture.trusted, &alias).unwrap();
+    let accept = |folder: &Path| {
+        let workspace = fixture.find(folder).unwrap();
+        workspace.accept(Harness::Codex, &fixture.config, &fixture.home)
+    };
+    for answered in [&fixture.trusted, &alias] {
+        let before = format!(
+            "[projects.\"{}\"]\ntrust_level = \"untrusted\"\n",
+            answered.display()
+        );
+        let path = fixture.write("config.toml", &before);
+        for folder in [&nested, &sibling, &within] {
+            assert_eq!(accept(folder).unwrap(), None, "{}", folder.display());
+            assert_eq!(text(&path), before);
+        }
+    }
+    // One for the worktree is also for the folders in it, and for no other worktree.
+    let before = format!(
+        "[projects.\"{}\"]\ntrust_level = \"untrusted\"\n",
+        sibling.display()
+    );
+    fixture.write("config.toml", &before);
+    assert_eq!(accept(&within).unwrap(), None);
+    assert!(accept(&nested).unwrap().is_some());
+}
+
+#[test]
+fn a_name_that_would_need_escapes_is_left_to_the_harness() {
+    let fixture = Fixture::new();
+    let folder = fixture.folder("github/trusted/two\nlines");
+    let workspace = fixture.find(&folder).unwrap();
+    for harness in [Harness::Claude, Harness::Codex, Harness::Agy] {
+        let result = workspace.accept(harness, &fixture.config, &fixture.home);
+        assert!(matches!(result, Err(InstallError::Unexpected { .. })));
+    }
+    assert_eq!(fs::read_dir(&fixture.config).unwrap().count(), 0);
 }
 
 #[test]
@@ -408,8 +499,16 @@ fn a_file_that_is_not_understood_is_left_alone() {
             "projects.\"/x\".trust_level = \"trusted\"\n",
         ),
         (Harness::Codex, "config.toml", "[[projects]]\n"),
-        // An escape that JSON does not have.
+        // Escapes that JSON does not have. They can spell the folder or `projects`.
         (Harness::Codex, "config.toml", "[projects.\"/\\e\"]\n"),
+        (Harness::Codex, "config.toml", "[\"\\x70rojects\".\"/x\"]\n"),
+        (Harness::Codex, "config.toml", "\"\\x70rojects\" = {}\n"),
+        (
+            Harness::Codex,
+            "config.toml",
+            "[projects]\n\"/\\x78\" = {}\n",
+        ),
+        (Harness::Codex, "config.toml", "\u{feff}projects = {}\n"),
     ] {
         let path = fixture.write(file, before);
         let error = fixture.accept(harness, &fixture.config).unwrap_err();

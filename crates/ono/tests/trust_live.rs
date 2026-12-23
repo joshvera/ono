@@ -61,6 +61,28 @@ fn claude_starts_in_a_worktree_of_a_trusted_repository() {
 fn codex_starts_in_a_worktree_of_a_trusted_repository() {
     asks_only_where_nobody_trusts_the_repository(Harness::Codex);
 }
+/// So onod adds nothing for the worktree, which would overrule an `untrusted`.
+#[test]
+#[ignore = "needs rex, node and codex"]
+fn codex_applies_its_answer_for_a_repository_to_a_worktree() {
+    let rig = Rig::start(Harness::Codex);
+    let [trusted, linked] = ["../trusted", "../linked"].map(|folder| rig.file(folder));
+    fs::create_dir(&trusted).unwrap();
+    git(&trusted, &["init", "--quiet"]);
+    git(&trusted, &["commit", "--quiet", "--allow-empty", "-m", "a"]);
+    let linked = linked.to_str().unwrap();
+    git(&trusted, &["worktree", "add", "--quiet", linked]);
+    let trusted = trusted.canonicalize().unwrap();
+    let trusted = trusted.to_str().unwrap();
+    rig.ono_ok(&["trust", "add", trusted]);
+    let settings = rig.config().join("config.toml");
+    let answer = format!("\n[projects.\"{trusted}\"]\ntrust_level = \"trusted\"\n");
+    let before = fs::read_to_string(&settings).unwrap() + &answer;
+    fs::write(&settings, before).unwrap();
+    let id = rig.ono_ok(&["open", "--harness", "codex", "--cwd", linked]);
+    rig.until_ready(&id);
+    assert!(!rig.journal().contains("as trusted"), "{}", rig.journal());
+}
 #[test]
 #[ignore = "needs rex, node and agy"]
 fn agy_starts_in_a_worktree_of_a_trusted_repository() {
