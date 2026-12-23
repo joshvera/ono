@@ -9,12 +9,12 @@ use crate::{
     status,
 };
 use ono_rex::Launch;
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use std::{
     ffi::OsString,
     fs::{self, File},
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
@@ -79,38 +79,51 @@ fn effort(request: &LaunchRequest<'_>) -> Option<String> {
     Some(format!("model_reasoning_effort=\"{effort}\""))
 }
 
-/// A line of the transcript. Two kinds name the model that the conversation goes on with:
-/// one for each turn, and one for each change of the settings.
+/// A line of the transcript. Its payload is looked at only if the kind can name a model.
 #[derive(Deserialize)]
 struct Line {
     #[serde(rename = "type")]
     kind: String,
-    payload: LinePayload,
+    payload: Option<Value>,
 }
 #[derive(Deserialize)]
-struct LinePayload {
-    #[serde(rename = "type")]
-    kind: Option<String>,
-    thread_id: Option<String>,
-    model: Option<String>,
-    thread_settings: Option<Settings>,
+struct SessionMeta {
+    id: String,
 }
+#[derive(Deserialize)]
+struct Event {
+    #[serde(rename = "type")]
+    kind: String,
+}
+#[derive(Deserialize)]
+struct SettingsApplied {
+    thread_id: String,
+    thread_settings: Settings,
+}
+/// Also what matters of a `turn_context`.
 #[derive(Deserialize)]
 struct Settings {
-    model: Option<String>,
+    model: String,
 }
 
 /// How much of the transcript's end is read at first, and at most.
 const TAIL: u64 = 1024 * 1024;
 const MAX_TAIL: u64 = 64 * TAIL;
+/// The first line has the instructions in it.
+const MAX_FIRST_LINE: u64 = 16 * 1024 * 1024;
 
 /// The model that the conversation used last. Codex writes it down whoever runs it, so
-/// this also knows of other tabs, and of changes while onod was not running.
-fn model_of(conversation: &str, transcript: &Path) -> io::Result<Option<String>> {
-    if !fs::metadata(transcript)?.is_file() {
-        return Err(io::ErrorKind::InvalidInput.into());
+/// this also knows of other tabs, and of changes while onod was not running. Codex does
+/// not promise this format, so anything unexpected is an error and never an older model.
+fn model_of(conversation: &str, transcript: &Path, home: &Path) -> io::Result<String> {
+    let mut file = File::open(inside(home, transcript)?)?;
+    let mut first = Vec::new();
+    BufReader::new((&file).take(MAX_FIRST_LINE)).read_until(b'\n', &mut first)?;
+    let first: Line = serde_json::from_slice(&first)?;
+    if first.kind != "session_meta" || details::<SessionMeta>(first)?.id != conversation {
+        return Err(unexpected("the transcript of another conversation"));
     }
-    let mut file = File::open(transcript)?;
+
     let length = file.metadata()?.len();
     let mut tail = TAIL;
     loop {
@@ -118,34 +131,70 @@ fn model_of(conversation: &str, transcript: &Path) -> io::Result<Option<String>>
         file.seek(SeekFrom::Start(start))?;
         let mut text = Vec::new();
         (&file).take(length - start).read_to_end(&mut text)?;
-        // The first line may be cut off. It does not parse, and more is read then.
-        let lines = text.rsplit(|byte| *byte == b'\n');
-        let last = lines
-            .filter_map(|line| serde_json::from_slice::<Line>(line).ok())
-            .find_map(|line| named(conversation, line));
-        if let Some(model) = last {
-            return Ok(model.filter(|model| !model.trim().is_empty()));
+        let Some(mut lines) = text.strip_suffix(b"\n") else {
+            return Err(unexpected("the last line is not complete"));
+        };
+        if start > 0 {
+            // Only the first line can be cut off here. Any other has to be sound.
+            let end = lines.iter().position(|byte| *byte == b'\n');
+            lines = end.map_or(&[], |end| &lines[end + 1..]);
+        }
+        if !lines.is_empty() {
+            for line in lines.rsplit(|byte| *byte == b'\n') {
+                if let Some(model) = named(conversation, line)? {
+                    return Ok(model);
+                }
+            }
         }
         if start == 0 || tail >= MAX_TAIL {
-            return Ok(None);
+            return Err(unexpected("no line names a model"));
         }
         tail *= 8;
     }
 }
 
-/// None if this line is about something else. A line that should name the model and
-/// does not leaves it unknown, or an older one would be taken for the last.
-fn named(conversation: &str, Line { kind, payload }: Line) -> Option<Option<String>> {
-    if payload.thread_id.is_some_and(|id| id != conversation) {
-        return None;
+/// The real path of the transcript, if Codex would find it there with this home. The
+/// folder with the sessions can itself be a link.
+fn inside(home: &Path, transcript: &Path) -> io::Result<PathBuf> {
+    let path = fs::canonicalize(transcript)?;
+    let holds = |folder: &Path| fs::canonicalize(folder).is_ok_and(|real| path.starts_with(real));
+    if !fs::metadata(&path)?.is_file() || !(holds(home) || holds(&home.join("sessions"))) {
+        return Err(unexpected("no transcript in this home"));
     }
-    match (kind.as_str(), payload.kind.as_deref()) {
-        ("turn_context", _) => Some(payload.model),
-        ("event_msg", Some("thread_settings_applied")) => {
-            Some(payload.thread_settings.and_then(|settings| settings.model))
+    Ok(path)
+}
+
+/// None if this line is about something else. There is one for each turn, and one for
+/// each change of the settings.
+fn named(conversation: &str, line: &[u8]) -> io::Result<Option<String>> {
+    let line: Line = serde_json::from_slice(line)?;
+    let model = match line.kind.as_str() {
+        "turn_context" => details::<Settings>(line)?.model,
+        "event_msg" => {
+            let payload = line.payload.unwrap_or_default();
+            if Event::deserialize(&payload)?.kind != "thread_settings_applied" {
+                return Ok(None);
+            }
+            let applied = SettingsApplied::deserialize(payload)?;
+            if applied.thread_id != conversation {
+                return Ok(None);
+            }
+            applied.thread_settings.model
         }
-        _ => None,
+        _ => return Ok(None),
+    };
+    if model.trim().is_empty() {
+        return Err(unexpected("a model without a name"));
     }
+    Ok(Some(model))
+}
+
+fn details<T: DeserializeOwned>(line: Line) -> io::Result<T> {
+    Ok(T::deserialize(line.payload.unwrap_or_default())?)
+}
+
+fn unexpected(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what)
 }
 
 impl HarnessAdapter for Codex {
@@ -176,7 +225,7 @@ impl HarnessAdapter for Codex {
         let model = match (request.model, request.effort) {
             (None, Some(_)) => {
                 let own = conversation.transcript.as_deref();
-                let own = own.and_then(|path| model_of(id, path).ok().flatten());
+                let own = own.and_then(|path| model_of(id, path, request.config_dir).ok());
                 Some(own.ok_or(HarnessError::UnknownModel)?)
             }
             (model, _) => model.map(str::to_owned),
@@ -197,7 +246,8 @@ impl HarnessAdapter for Codex {
             name,
             common.hook_event_name,
             common.session_id,
-            common.transcript_path,
+            // When a subagent starts, this is its own.
+            common.transcript_path.filter(|_| common.agent_id.is_none()),
             Moment::Other,
         )?;
         parsed.moment = match (name, common.agent_id) {

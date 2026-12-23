@@ -5,6 +5,7 @@ use ono_harnesses::{
 use ono_rex::Launch;
 use std::{
     fs,
+    os::unix::fs::symlink,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU32, Ordering},
 };
@@ -124,13 +125,14 @@ fn pi_resumes_the_file_and_reads_no_prompt_as_one() {
 /// The arguments of a start and of a resume, both with a prompt.
 fn both<A: HarnessAdapter>(
     adapter: &A,
-    old: &Conversation,
+    (config_dir, old): (&Path, &Conversation),
     model: Option<&str>,
     effort: Option<Effort>,
 ) -> [String; 2] {
     let request = || LaunchRequest {
         model,
         effort,
+        config_dir,
         ..request(Some("hi"))
     };
     let start = adapter.launch(request()).unwrap();
@@ -153,35 +155,73 @@ fn said(text: &str) -> String {
     format!(r#"{{"type":"response_item","payload":{{"type":"message","content":"{text}"}}}}"#)
 }
 
-struct Transcript(PathBuf);
+/// The first line of every transcript.
+fn about(conversation: &str) -> String {
+    format!(
+        r#"{{"ordinal":0,"type":"session_meta","payload":{{"id":"{conversation}","cwd":"/work"}}}}"#
+    )
+}
+
+/// The transcript of `c1` in a Codex home of its own.
+struct Transcript {
+    home: PathBuf,
+    path: PathBuf,
+}
 impl Transcript {
-    fn new(lines: &[String]) -> Self {
+    fn of(lines: &[String]) -> Self {
+        Self::new(&([&[about("c1")], lines].concat().join("\n") + "\n"))
+    }
+    fn new(text: &str) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
-        let name = format!(
-            "ono-launch-{}-{}.jsonl",
+        let home = std::env::temp_dir().join(format!(
+            "ono-launch-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        let path = std::env::temp_dir().join(name);
-        fs::write(&path, lines.join("\n") + "\n").unwrap();
-        Self(path)
+        ));
+        fs::create_dir_all(home.join("sessions")).unwrap();
+        let path = home.join("sessions/rollout-c1.jsonl");
+        fs::write(&path, text).unwrap();
+        Self { home, path }
     }
     fn conversation(&self) -> Conversation {
         Conversation {
             id: "c1".into(),
-            transcript: Some(self.0.clone()),
+            transcript: Some(self.path.clone()),
         }
+    }
+    /// The model that `c1` goes on with if it is given only an effort.
+    fn model(&self) -> Option<String> {
+        model_in(&self.home, self.conversation().transcript)
     }
 }
 impl Drop for Transcript {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_dir_all(&self.home);
+    }
+}
+
+fn model_in(home: &Path, transcript: Option<PathBuf>) -> Option<String> {
+    let request = LaunchRequest {
+        model: None,
+        effort: Some(Effort::High),
+        config_dir: home,
+        ..request(None)
+    };
+    let old = Conversation {
+        id: "c1".into(),
+        transcript,
+    };
+    match Codex::default().resume(request, &old) {
+        Ok(launch) => Some(args(&launch)[3].to_owned()),
+        Err(HarnessError::UnknownModel) => None,
+        Err(error) => panic!("{error}"),
     }
 }
 
 #[test]
 fn an_effort_follows_the_model_on_a_start_and_a_resume() {
-    let transcript = Transcript::new(&[turn("own")]);
+    let transcript = Transcript::of(&[turn("own")]);
+    let elsewhere = (Path::new("/config"), &conversation());
     for (effort, word) in [
         (Effort::Low, "low"),
         (Effort::Medium, "medium"),
@@ -193,7 +233,7 @@ fn an_effort_follows_the_model_on_a_start_and_a_resume() {
         let codex = format!(r#"-c model_reasoning_effort="{word}""#);
         for (model, flag) in [(Some("m"), "--model m "), (None, "")] {
             assert_eq!(
-                both(&Claude::default(), &conversation(), model, Some(effort)),
+                both(&Claude::default(), elsewhere, model, Some(effort)),
                 [
                     format!("{flag}--effort {word} -- hi"),
                     format!("--resume c1 {flag}--effort {word} -- hi"),
@@ -202,7 +242,7 @@ fn an_effort_follows_the_model_on_a_start_and_a_resume() {
             assert_eq!(
                 both(
                     &Codex::default(),
-                    &transcript.conversation(),
+                    (&transcript.home, &transcript.conversation()),
                     model,
                     Some(effort)
                 ),
@@ -216,14 +256,14 @@ fn an_effort_follows_the_model_on_a_start_and_a_resume() {
                 ]
             );
             assert_eq!(
-                both(&Agy::default(), &conversation(), model, Some(effort)),
+                both(&Agy::default(), elsewhere, model, Some(effort)),
                 [
                     format!("{flag}--effort {word} --prompt-interactive hi"),
                     format!("{flag}--effort {word} --conversation c1 --prompt-interactive hi"),
                 ]
             );
             assert_eq!(
-                both(&Pi::default(), &conversation(), model, Some(effort)),
+                both(&Pi::default(), elsewhere, model, Some(effort)),
                 [
                     format!("{flag}--thinking {word} -- hi"),
                     format!("{flag}--thinking {word} --session /t/c1.jsonl -- hi"),
@@ -235,21 +275,7 @@ fn an_effort_follows_the_model_on_a_start_and_a_resume() {
 
 #[test]
 fn codex_with_only_an_effort_goes_on_with_the_last_model_of_the_conversation() {
-    let resume = |old: &Conversation| {
-        let request = LaunchRequest {
-            model: None,
-            effort: Some(Effort::High),
-            ..request(None)
-        };
-        Codex::default().resume(request, old)
-    };
-    let model = |lines: &[String]| match resume(&Transcript::new(lines).conversation()) {
-        Ok(launch) => Some(args(&launch)[3].to_owned()),
-        Err(HarnessError::UnknownModel) => None,
-        Err(error) => panic!("{error}"),
-    };
-    let long = said(&"x".repeat(3 * 1024 * 1024));
-    let cut = turn("cut")[..40].to_owned();
+    let long = said(&"x".repeat(1024 * 1024));
     for (lines, expected) in [
         (vec![turn("a"), said("hi")], Some("a")),
         (vec![turn("a"), turn("b")], Some("b")),
@@ -260,31 +286,108 @@ fn codex_with_only_an_effort_goes_on_with_the_last_model_of_the_conversation() {
         (vec![turn("a"), settings("c2", "b")], Some("a")),
         // Text that looks like it is not it.
         (vec![turn("a"), said("turn_context model b")], Some("a")),
+        // More than is read at first, also where that begins inside a line.
         (vec![turn("a"), long.clone()], Some("a")),
-        (vec![turn("a"), cut], Some("a")),
-        // The last one says nothing, so an older one could be wrong.
-        (vec![turn("a"), turn("")], None),
-        (
-            vec![turn("a"), r#"{"type":"turn_context","payload":{}}"#.into()],
-            None,
-        ),
+        (vec![turn("a"), long.clone(), said("hi")], Some("a")),
+        // Damage before the last one does not matter.
+        (vec![turn("a")[..40].to_owned(), turn("b")], Some("b")),
         (vec![said("hi")], None),
         (vec![], None),
     ] {
-        assert_eq!(
-            model(&lines).as_deref(),
-            expected,
-            "{:.300}",
-            lines.concat()
-        );
+        let model = Transcript::of(&lines).model();
+        assert_eq!(model.as_deref(), expected, "{:.300}", lines.concat());
+    }
+}
+
+#[test]
+fn a_damaged_or_strange_line_after_the_last_model_leaves_it_unknown() {
+    let event = |payload: &str| format!(r#"{{"type":"event_msg","payload":{payload}}}"#);
+    let context = |payload: &str| format!(r#"{{"type":"turn_context","payload":{payload}}}"#);
+    let mut strange = vec![
+        turn("b")[..40].to_owned(),
+        String::new(),
+        "null".into(),
+        r#"{"payload":{"model":"b"}}"#.into(),
+        r#"{"type":7,"payload":{"model":"b"}}"#.into(),
+        r#"{"type":"turn_context"}"#.into(),
+        r#"{"type":"event_msg"}"#.into(),
+        turn(""),
+        turn(" "),
+    ];
+    strange.extend(
+        [
+            "{}",
+            "null",
+            r#"{"model":null}"#,
+            r#"{"model":{"name":"b"}}"#,
+        ]
+        .map(context),
+    );
+    strange.extend(
+        [
+            "{}",
+            r#"{"type":["thread_settings_applied"]}"#,
+            r#"{"type":"thread_settings_applied"}"#,
+            r#"{"type":"thread_settings_applied","thread_settings":{"model":"b"}}"#,
+            r#"{"type":"thread_settings_applied","thread_id":"c1"}"#,
+            r#"{"type":"thread_settings_applied","thread_id":"c1","thread_settings":"b"}"#,
+            r#"{"type":"thread_settings_applied","thread_id":"c1","thread_settings":{"model":["b"]}}"#,
+        ]
+        .map(event),
+    );
+    // It is not in what is read at first.
+    let long = said(&"x".repeat(1024 * 1024));
+    let lines = [turn("a"), turn("b")[..40].to_owned(), long];
+    assert_eq!(Transcript::of(&lines).model(), None);
+    for line in strange {
+        for lines in [
+            vec![turn("a"), line.clone()],
+            vec![turn("a"), line.clone(), said("hi")],
+        ] {
+            assert_eq!(Transcript::of(&lines).model(), None, "{line}");
+        }
+        // The next turn settles it.
+        let lines = [turn("a"), line, turn("c")];
+        assert_eq!(Transcript::of(&lines).model().as_deref(), Some("c"));
+    }
+    // Codex ends each line. This one may have been cut off where it still parses.
+    let unfinished = [about("c1"), turn("a"), turn("b")].join("\n");
+    assert_eq!(Transcript::new(&unfinished).model(), None);
+}
+
+#[test]
+fn a_transcript_of_another_conversation_or_home_does_not_tell_the_model() {
+    let text = |first: &str| format!("{first}\n{}\n", turn("a"));
+    for first in [
+        about("c2"),
+        // A subagent's names the one that started it as well.
+        r#"{"type":"session_meta","payload":{"id":"c2","parent_thread_id":"c1"}}"#.into(),
+        r#"{"type":"session_meta","payload":{}}"#.into(),
+        r#"{"type":"session_meta"}"#.into(),
+        r#"{"type":"response_item","payload":{"id":"c1"}}"#.into(),
+        about("c1")[..40].into(),
+        turn("a"),
+    ] {
+        assert_eq!(Transcript::new(&text(&first)).model(), None, "{first}");
     }
 
-    for transcript in [None, Some("/nowhere".into()), Some(std::env::temp_dir())] {
-        let old = Conversation {
-            id: "c1".into(),
-            transcript,
-        };
-        assert!(matches!(resume(&old), Err(HarnessError::UnknownModel)));
+    let own = Transcript::of(&[turn("a")]);
+    let other = Transcript::new(&text(&about("c2")));
+    let linked = own.home.join("sessions/linked.jsonl");
+    symlink(&other.path, &linked).unwrap();
+    assert_eq!(model_in(&own.home, Some(linked)), None);
+    // The same conversation, copied into another home.
+    assert_eq!(model_in(&other.home, Some(own.path.clone())), None);
+    // A person can keep the sessions elsewhere.
+    let home = Transcript::of(&[]);
+    fs::remove_dir_all(home.home.join("sessions")).unwrap();
+    symlink(own.home.join("sessions"), home.home.join("sessions")).unwrap();
+    let moved = home.home.join("sessions/rollout-c1.jsonl");
+    assert_eq!(model_in(&home.home, Some(moved)).as_deref(), Some("a"));
+
+    let directory = Some(own.home.join("sessions"));
+    for transcript in [None, Some("/nowhere".into()), directory] {
+        assert_eq!(model_in(&own.home, transcript.clone()), None);
         // Nothing has to be known if a model is given, or nothing is.
         for (model, effort) in [
             (Some("m"), Some(Effort::High)),
@@ -295,6 +398,10 @@ fn codex_with_only_an_effort_goes_on_with_the_last_model_of_the_conversation() {
                 model,
                 effort,
                 ..request(None)
+            };
+            let old = Conversation {
+                id: "c1".into(),
+                transcript: transcript.clone(),
             };
             assert!(Codex::default().resume(request, &old).is_ok());
         }

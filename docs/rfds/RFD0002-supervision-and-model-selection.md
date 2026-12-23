@@ -182,7 +182,8 @@ not what runs: the agent can fall back, and a person can switch in the tab. `nul
 
 **An effort alone changes only the effort.** That has to hold for an old conversation too, on a wake and for `agents_create` with a `sessionId`. Codex writes the model into its transcript for each turn
 and each change, so its adapter reads the last one there and passes it with the effort. `onod` keeps no copy: the model belongs to the conversation, which other sessions, or a person outside `ono`, can go on with and change.
-`requested.model` stays `null`, since nobody asked for it. If the transcript does not tell, the open fails and says to give a model. A new conversation gets the configured one.
+`requested.model` stays `null`, since nobody asked for it. The transcript has to be this conversation's, by its first line, and in the Codex home that the agent gets.
+Codex does not promise the format, so a line after the last model that is damaged or not as expected makes the open fail and say to give a model. An older model is never taken instead. A new conversation gets the configured one.
 
 **Not included.** `agents_configure` stays refused, since `onod` cannot change an open agent. Its `thinkingLevel` keeps its name. Defaults per project can follow if coordinators keep repeating themselves.
 
