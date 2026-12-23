@@ -5,6 +5,7 @@ import type { Sightings } from "#web/attention";
 import { moment } from "#web/clock";
 import type { Moment } from "#web/clock";
 import { Malformed } from "#web/parse";
+import { proofOf } from "#web/settings";
 import type { Credentials } from "#web/settings";
 import { EventParser } from "#web/sse";
 import { parseView } from "#web/wire";
@@ -23,7 +24,7 @@ export type Link =
   | { type: "connecting"; problem: Problem | null }
   | { type: "live" }
   | { type: "waiting"; problem: Problem; retryAt: number }
-  /** Trying again with the same token is no use. */
+  /** Trying again with the same token or session is no use. */
   | { type: "refused"; refusal: Refusal };
 
 export type Snapshot = {
@@ -41,6 +42,7 @@ export const SILENCE_MS = 60_000;
 const WAKE_SILENCE_MS = 30_000;
 const FIRST_RETRY_MS = 1_000;
 const LAST_RETRY_MS = 30_000;
+const PROBE_MS = 10_000;
 
 type End = { refusal: Refusal } | { problem: Problem };
 
@@ -140,10 +142,9 @@ export class Connection {
     };
     heard();
     try {
-      const { endpoint, token } = this.#credentials;
-      const response = await this.#fetch(`${endpoint}/api/view/stream`, {
-        headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.any([stopped, abort.signal]),
-        cache: "no-store", credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
+      const response = await this.#fetch(`${this.#credentials.endpoint}/api/view/stream`, {
+        ...proofOf(this.#credentials), signal: AbortSignal.any([stopped, abort.signal]),
+        cache: "no-store", redirect: "error", referrerPolicy: "no-referrer",
       });
       if (response.status === 401) return { refusal: "unauthorized" };
       if (response.status === 403) return { refusal: "forbidden" };
@@ -166,13 +167,31 @@ export class Connection {
     } catch (error) {
       if (error instanceof Malformed) return { problem: { type: "incompatible", reason: error.message } };
       if (error instanceof SyntaxError) return { problem: { type: "incompatible", reason: "the event is not JSON" } };
-      return { problem: { type: abort.signal.aborted ? "silent" : "unreachable" } };
+      if (abort.signal.aborted) return { problem: { type: "silent" } };
+      return await this.#hasSessionEnded(stopped) ? { refusal: "unauthorized" } : { problem: { type: "unreachable" } };
     } finally {
       clearTimeout(timer);
       // Also after an answer that was not read to its end.
       abort.abort();
       if (this.#attempt === attempt) this.#attempt = null;
       if (!stopped.aborted && this.#snapshot.link.type === "live") this.#set({ heardAt: attempt.heardAt });
+    }
+  }
+
+  /**
+   * Access refuses in the worker's place, without letting this origin read that, so it looks like no network. But this
+   * page is behind Access as well, and may read what is said to itself. With this header that is a 401, not a login page.
+   */
+  async #hasSessionEnded(stopped: AbortSignal): Promise<boolean> {
+    if (this.#credentials.token !== null) return false;
+    try {
+      const { status, type } = await this.#fetch("/", {
+        headers: { "x-requested-with": "XMLHttpRequest" }, signal: AbortSignal.any([stopped, AbortSignal.timeout(PROBE_MS)]),
+        cache: "no-store", credentials: "same-origin", redirect: "manual",
+      });
+      return status === 401 || type === "opaqueredirect";
+    } catch {
+      return false;
     }
   }
 
