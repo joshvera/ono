@@ -2,7 +2,27 @@
   "name": "ono-web",
   "private": true,
   "type": "module",
+  "imports": {
+    "#web/*": "./src/*.ts",
+    "#ui/*": "./src/ui/*.tsx"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "dev": "node build.mjs --serve",
+    "typecheck": "tsc --noEmit -p .",
+    "test": "pnpm run typecheck && node --test test/*.test.mjs"
+  },
   "dependencies": {
-    "ono-otp": "workspace:*"
+    "ono-otp": "workspace:*",
+    "ono-worker": "workspace:*",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "esbuild": "0.28.2",
+    "jsdom": "31.3.0",
+    "typescript": "5.9.3"
   }
 }

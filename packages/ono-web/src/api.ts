@@ -1,0 +1,91 @@
+// A person's decisions, sent to ono-worker. Nothing is assumed from the answer: the next View shows what happened.
+import type { Clear, SettleAction, Unresolved } from "ono-otp/contract";
+import { fields, isRecord, Malformed, record, text } from "#web/parse";
+import type { Credentials } from "#web/settings";
+
+export type Outcome =
+  | { type: "done" }
+  | { type: "refused"; message: string }
+  /** No usable answer. The decision may or may not have been stored. */
+  | { type: "unknown" };
+
+export type Answer = { action: "accept"; content?: Record<string, unknown> } | { action: "decline" | "cancel" };
+
+const PATIENCE_MS = 30_000;
+
+const REFUSALS = new Map([
+  ["stale_attempt", "Someone was faster, or this delivery changed. The list shows how it is now."],
+  ["stale_clear", "This tab changed since you looked. The list shows how it is now."],
+  ["not_found", "This no longer exists."],
+  ["already_answered", "This was answered elsewhere, or nobody waits for it any more."],
+  ["unauthorized", "The token is no longer accepted."],
+  ["forbidden", "This token may not decide this. Use a viewer token."],
+]);
+
+export class Api {
+  readonly #credentials: Credentials;
+  readonly #fetch: typeof fetch;
+
+  constructor(credentials: Credentials, request: typeof fetch = (...args) => fetch(...args)) {
+    this.#credentials = credentials;
+    this.#fetch = request;
+  }
+
+  settle(key: Unresolved, action: SettleAction): Promise<Outcome> {
+    return this.#post("/api/settle", { ...key, action }, () => ({ type: "done" }));
+  }
+
+  /** Only after the person has said that the composer is empty and that no turn is about to start. */
+  clear(clear: Clear): Promise<Outcome> {
+    return this.#post("/api/clear", clear, () => ({ type: "done" }));
+  }
+
+  answer(request: string, answer: Answer): Promise<Outcome> {
+    return this.#post(`/api/questions/${encodeURIComponent(request)}`, answer, () => ({ type: "done" }));
+  }
+
+  /**
+   * "coordinate" fills a vacant role and is refused if someone filled it first. "promote" hands it over.
+   * The revision refuses either one if projects changed since the view.
+   */
+  coordinate(args: { projectId: string; session: string; mode: "coordinate" | "promote"; revision: number }): Promise<Outcome> {
+    return this.#post("/mcp", {
+      jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "projects_coordinate", arguments: args },
+    }, toolOutcome);
+  }
+
+  async #post(path: string, body: unknown, read: (answer: unknown) => Outcome): Promise<Outcome> {
+    try {
+      const { endpoint, token } = this.#credentials;
+      const response = await this.#fetch(endpoint + path, {
+        method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify(body), signal: AbortSignal.timeout(PATIENCE_MS),
+        cache: "no-store", credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
+      });
+      if (response.status >= 500) return { type: "unknown" };
+      const answer: unknown = await response.json();
+      return response.ok ? read(answer) : refusal(answer);
+    } catch {
+      return { type: "unknown" };
+    }
+  }
+}
+
+function refusal(answer: unknown): Outcome {
+  const { error } = record(answer, "answer");
+  const code = fields(error, "error")("code", text);
+  return { type: "refused", message: REFUSALS.get(code) ?? `The worker refused this (${code}).` };
+}
+
+function toolOutcome(answer: unknown): Outcome {
+  const { result } = record(answer, "answer");
+  // A JSON-RPC error means that the tool never ran.
+  if (result === undefined) return { type: "refused", message: "The worker does not offer this action." };
+  const { isError, structuredContent } = record(result, "result");
+  if (isError !== true) {
+    if (!isRecord(structuredContent)) throw new Malformed("the result must have content");
+    return { type: "done" };
+  }
+  const get = fields(record(structuredContent, "result").error, "error");
+  return get("retry", text) === "unknown" ? { type: "unknown" } : { type: "refused", message: get("message", text) };
+}
