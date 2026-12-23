@@ -66,7 +66,7 @@ impl Chat {
         let attempt = format!("a{}", self.attempts);
         assert_eq!(self.h.send(&attempt), typing);
         let text = self.h.tab.pastes.last().unwrap();
-        let bare = format!("[ono [\"m\",\"{attempt}\"]]\nprivate prompt");
+        let bare = typed_text(&attempt);
         // `agy` looks for the tag, so a bare prompt has no trace of the block.
         assert_eq!(!text.contains("ono-assignment"), *text == bare, "{text}");
         *text != bare
@@ -89,19 +89,22 @@ impl Chat {
     }
     /// A prompt that is typed and never taken, until a person clears the tab.
     fn fail(&mut self) -> bool {
+        self.h.tab.swallows = true;
         let full = self.paste();
-        for ms in [200, 5000, 5000] {
-            self.h.tick(ms);
-        }
+        self.h.tab.swallows = false;
+        self.h.tab.composer = "changed by hand".into();
+        self.h.tick(5000);
         let attempt = format!("a{}", self.attempts);
-        self.h
-            .log
-            .settle(Settle {
-                attempt: attempt.clone(),
-                ..settle()
-            })
-            .unwrap();
-        self.h.log.clear(clear(&attempt)).unwrap();
+        let release = Settle {
+            message: key_of(&attempt).message,
+            attempt: attempt.clone(),
+            action: SettleAction::Release,
+            ..settle()
+        };
+        assert!(self.h.settle(release).is_some());
+        assert_eq!(self.h.clear(clear(&attempt)), None);
+        self.h.seconds(3);
+        assert_eq!(self.h.s().slot(), &Slot::Free);
         full
     }
 }
@@ -134,7 +137,7 @@ fn without_an_assignment_nothing_is_added() {
     let mut h = Host::new(Harness::Claude);
     h.report(Status::Idle);
     h.send("a");
-    assert_eq!(h.tab.pastes, ["[ono [\"m\",\"a\"]]\nprivate prompt"]);
+    assert_eq!(h.tab.pastes, [typed_text("a")]);
 }
 
 #[test]

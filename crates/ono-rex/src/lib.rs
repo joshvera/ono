@@ -240,7 +240,13 @@ pub trait MuxDriver {
     fn foreground(&self, tab: &TabId) -> Result<Option<u32>, Self::Error>;
     fn close(&self, tab: &TabId) -> Result<(), Self::Error>;
     fn focus(&self, tab: &TabId) -> Result<(), Self::Error>;
-    fn paste(&self, tab: &TabId, text: &str) -> Result<(), Self::Error>;
+    /// Pastes the text and presses Enter in one write, so that nothing can come between.
+    fn send(&self, tab: &TabId, text: &str) -> Result<(), Self::Error>;
+    /// The screen with its styles and the cursor, as terminal output.
+    fn screen(&self, tab: &TabId) -> Result<String, Self::Error>;
+    /// Empties the composer with keys that only delete, all in one write. They stop no
+    /// turn and send nothing. Look at the screen to know if it worked.
+    fn delete_text(&self, tab: &TabId) -> Result<(), Self::Error>;
     fn enter(&self, tab: &TabId) -> Result<(), Self::Error>;
     /// Ok confirms the Esc key only. On error it may have been sent.
     /// Never repeat the key for this turn ID, even after a lost reply.

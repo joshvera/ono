@@ -455,8 +455,7 @@ fn split_focus_and_input_reach_the_selected_pty() {
     let pane = driver.split(&parent, &launch).unwrap();
     driver.focus(&parent).unwrap();
     events.until(&pane, |c| matches!(c, Change::Reported { .. }));
-    driver.paste(&pane, text).unwrap();
-    driver.enter(&pane).unwrap();
+    driver.send(&pane, text).unwrap();
     driver.escape(&pane).unwrap();
     driver.ctrl_c(&pane).unwrap();
     let change = events.until(&pane, |c| matches!(c, Change::ChildExited { .. }));
@@ -469,6 +468,42 @@ fn split_focus_and_input_reach_the_selected_pty() {
         driver.program_status_records(&parent).unwrap(),
         TabRead::Found { .. }
     ));
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_screen_has_its_styles_and_cursor_and_keys_that_delete_arrive_together() {
+    let server = Server::start();
+    let driver = RexDriver::new(&server.socket);
+    let mut events = Stream::new(driver.events().unwrap());
+    let output = server.socket.with_extension("keys");
+    let mut launch = shell(
+        r#"
+        stty raw -echo
+        printf 'plain \033[2mdim\033[0m\r\nbelow\033[1;3H'
+        printf '\033]7501;state=idle\007'
+        exec dd bs=1 count=129 of="$OUTPUT" 2>/dev/null"#,
+    );
+    launch
+        .env
+        .insert("OUTPUT".into(), output.clone().into_os_string());
+    let pane = driver.open("screen", &launch).unwrap();
+    events.until(&pane, |c| matches!(c, Change::Reported { .. }));
+    let screen = driver.screen(&pane).unwrap();
+    assert!(
+        screen.contains("plain ") && screen.contains("below"),
+        "{screen:?}"
+    );
+    assert!(
+        screen.contains("\x1b[2m") || screen.contains(";2m"),
+        "{screen:?}"
+    );
+    assert!(screen.contains("\x1b[1;3H"), "{screen:?}");
+    driver.delete_text(&pane).unwrap();
+    events.until(&pane, |c| matches!(c, Change::ChildExited { .. }));
+    let mut keys = [[0x0b; 64], [0x15; 64]].concat();
+    keys.push(0x7f);
+    assert_eq!(std::fs::read(output).unwrap(), keys);
 }
 
 #[test]

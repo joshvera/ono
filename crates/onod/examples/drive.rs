@@ -46,8 +46,13 @@ enum View {
         attempt: bool,
         receipt: u8,
         answer: u8,
+        composer: u8,
+        refused: bool,
         pastes: u32,
         enters: u32,
+        frees: bool,
+        turn_seen: bool,
+        resent: u8,
         linked: bool,
         working: bool,
     },
@@ -101,6 +106,7 @@ fn answer(d: DeliveryResult) -> u8 {
             BusyState::Working => 9,
             BusyState::Blocked => 10,
             BusyState::Starting => 11,
+            BusyState::Composer => 13,
         },
         DeliveryResult::SessionEnded => 12,
     }
@@ -121,6 +127,15 @@ struct Driver {
     moving: bool,
     /// The kind of event that Rex has sent and onod has not handled.
     late: u8,
+    /// Whether another attempt was sent back to the person, or typed.
+    resent: u8,
+}
+/// The agent takes our text, with something of the person's before it.
+fn takes_ours(h: &mut Host) {
+    if h.tab.composer == typed_text("a") {
+        h.tab.composer.clear();
+    }
+    h.hook(&format!("x{}", typed_text("a")));
 }
 fn first(h: &Host) -> String {
     h.s()
@@ -150,6 +165,7 @@ impl Driver {
             answer: 0,
             moving: false,
             late: 0,
+            resent: 0,
         }
     }
     fn view(&self, model: &str) -> View {
@@ -201,9 +217,18 @@ impl Driver {
                     slot,
                     attempt,
                     receipt,
-                    answer,
+                    answer: if answer == 13 { 6 } else { answer },
+                    composer: match h.tab.composer.as_str() {
+                        "" => 0,
+                        text if text == typed_text("a") => 1,
+                        _ => 2,
+                    },
+                    refused: s.is_refused(),
                     pastes: h.tab.pastes.len() as u32,
                     enters: h.tab.enters,
+                    frees: s.frees_itself(),
+                    turn_seen: s.last_turn(&key()).is_some(),
+                    resent: self.resent,
                     linked: s.links().next().is_some(),
                     working,
                 }
@@ -285,6 +310,9 @@ impl Driver {
             .values()
             .any(|r| matches!(r.status, Status::Blocked { .. }));
         let submitted = matches!(s.slot(), Slot::Submitted { .. });
+        if action.starts_with("Tab::") {
+            return self.deliver(a);
+        }
         if action.starts_with("Holds::") {
             h.log.drain_reports();
             match a {
@@ -376,45 +404,7 @@ impl Driver {
                 self.host = self.host.reopen();
                 self.host.read();
             }
-            "paste" if s.receipt(&key()).is_none() => self.answer = answer(h.send("a")),
-            "retry" if s.receipt(&key()).is_some() => self.answer = answer(h.send("a")),
-            "busy" if s.slot() != &Slot::Free => self.answer = answer(h.send("b")),
-            "hook_arrives" if typing => {
-                h.take();
-            }
-            "wrong_hook" if typing => {
-                h.hook("[ono [\"m\",\"b\"]]\nlate");
-            }
-            "unmarked_hook_arrives" if typing => {
-                h.hook("person");
-            }
-            "press_enter" if typing && h.tab.enters < 2 => {
-                h.tick(if h.tab.enters == 0 { 200 } else { 5000 })
-            }
-            "dialog_before_enter" if typing && h.tab.enters < 2 => {
-                h.queue(RecordId::Main, Status::Blocked { kind: "ask".into() });
-                h.tick(5000)
-            }
-            "give_up" if typing && h.tab.enters == 2 => h.tick(5000),
-            "settle_arrives" if matches!(s.slot(), Slot::Unconfirmed(_)) => {
-                h.log.settle(settle()).unwrap();
-            }
-            "clear_arrives" | "wrong_clear"
-                if matches!(s.slot(), Slot::Dirty(_) | Slot::Submitted { .. }) =>
-            {
-                h.log
-                    .clear(clear(if a == "clear_arrives" { "a" } else { "b" }))
-                    .unwrap();
-            }
             "hear_report" if submitted && !working => h.report(Status::Working),
-            "confirm_working" if typing => {
-                h.queue(RecordId::Main, Status::Working);
-                h.take();
-            }
-            "boot_onod" if typing => {
-                self.host = self.host.reopen();
-                self.host.read()
-            }
             "ask_to_stop" | "lose_reply" | "withdraw" | "stale_stop" => {
                 h.tab.lost = a == "lose_reply";
                 h.tab.timeout = a == "withdraw";
@@ -488,6 +478,135 @@ impl Driver {
     }
 }
 impl Driver {
+    fn deliver(mut self, action: &str) -> (Self, &'static str) {
+        let h = &mut self.host;
+        let s = h.s();
+        let receipt = s.receipt(&key());
+        let free = s.slot() == &Slot::Free;
+        let typing = matches!(s.slot(), Slot::Typing { .. });
+        let submitted = matches!(s.slot(), Slot::Submitted { .. });
+        let dirty = matches!(s.slot(), Slot::Dirty(_));
+        let unconfirmed = matches!(s.slot(), Slot::Unconfirmed(_));
+        let held = dirty || unconfirmed;
+        let refused = s.is_refused();
+        let given_up = receipt == Some(Receipt::Abandoned);
+        let last = s.last_turn(&key());
+        let unsent = typing && !h.tab.composer.is_empty();
+        match action {
+            "paste" | "paste_unsent" if receipt.is_none() && !refused => {
+                h.tab.swallows = action == "paste_unsent";
+                self.answer = answer(h.send("a"));
+                h.tab.swallows = false;
+            }
+            "draft_refuses" if receipt.is_none() => {
+                h.tab.composer = "a draft".into();
+                self.answer = answer(h.send("a"));
+            }
+            "draft_is_deleted" if refused => {
+                h.tab.composer.clear();
+                h.tick(2000)
+            }
+            "retry" if receipt.is_some() => self.answer = answer(h.send("a")),
+            "busy" if !free => self.answer = answer(h.send("b")),
+            "press_enter" if unsent => h.tick(5000),
+            "check_fails" if unsent => {
+                h.tab.blind = true;
+                h.tick(5000);
+                h.tab.blind = false;
+            }
+            "dialog_before_enter" if unsent => {
+                let dialog = || RecordId::Named("dialog".into());
+                h.queue(dialog(), Status::Blocked { kind: "ask".into() });
+                h.tick(5000);
+                h.queue(dialog(), Status::Done);
+                h.flush();
+            }
+            "person_changes_the_text" if unsent => {
+                h.tab.composer = "changed".into();
+                h.tick(5000)
+            }
+            "give_up" if typing && !unsent => {
+                h.tick(5000);
+                h.tick(5000)
+            }
+            "quoted_marker" if held => {
+                let text = typed_text("a");
+                h.hook(&format!("{} was that?", text.lines().next().unwrap()));
+            }
+            "hook_arrives" if typing || held => takes_ours(h),
+            "hook_after_the_tab_is_free" if free && given_up && self.resent < 2 => takes_ours(h),
+            "confirm_working" if typing => {
+                h.queue(RecordId::Main, Status::Working);
+                takes_ours(h);
+            }
+            "unmarked_hook_arrives" if typing => {
+                h.hook("person");
+            }
+            "boot_onod" | "boot_onod_later"
+                if if action == "boot_onod" {
+                    typing
+                } else {
+                    held || refused
+                } =>
+            {
+                self.host = self.host.reopen();
+                self.host.read()
+            }
+            "hear_report" if submitted => h.report(Status::Working),
+            "own_turn" if held => {
+                h.report(Status::Working);
+                h.report(Status::Done)
+            }
+            "person_deletes_the_text" if held && !h.tab.composer.is_empty() => {
+                h.tab.composer.clear()
+            }
+            "look" if held => h.seconds(4),
+            "release_arrives" if unconfirmed => {
+                let release = Settle {
+                    action: SettleAction::Release,
+                    ..settle()
+                };
+                h.settle(release);
+            }
+            "read_arrives" if unconfirmed => {
+                if h.settle(settle()).is_none() {
+                    h.tick(1000)
+                }
+            }
+            "wrong_clear" if submitted || dirty => {
+                h.clear(clear("b"));
+            }
+            "clear_arrives" if submitted || dirty => {
+                if h.clear(clear("a")).is_none() {
+                    h.seconds(3)
+                }
+            }
+            "clear_fails" if dirty && !h.tab.composer.is_empty() => {
+                h.tab.stubborn = u32::MAX;
+                h.clear(clear("a"));
+                h.seconds(60);
+                h.tab.stubborn = 0;
+            }
+            "resend_too_early" if free && given_up && last.is_some() && self.resent == 0 => {
+                self.answer = answer(h.deliver(&again("b", Some(0))));
+                self.resent = 1;
+            }
+            "resend" if free && given_up && self.resent < 2 => {
+                let attempt = if self.resent == 0 { "b" } else { "c" };
+                self.answer = answer(h.deliver(&again(attempt, last)));
+                h.take();
+                h.report(Status::Working);
+                self.resent = 2;
+            }
+            "resend_of_a_taken_one"
+                if free && receipt == Some(Receipt::Taken) && self.resent == 0 =>
+            {
+                self.answer = answer(h.deliver(&again("b", None)))
+            }
+            _ => return (self, "refused"),
+        }
+        (self, "took")
+    }
     /// Whether the action was possible.
     fn close_or_move(&mut self, action: &str) -> bool {
         let h = &mut self.host;

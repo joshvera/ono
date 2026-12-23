@@ -4,7 +4,7 @@
 mod common;
 use common::*;
 use ono_harnesses::event::*;
-use ono_rex::Status;
+use ono_rex::{Change, RecordId, Status};
 use onod::{
     daemon::Daemon,
     engine::Settings,
@@ -183,13 +183,18 @@ impl Worker {
         serde_json::from_str(message.to_text().unwrap()).unwrap()
     }
     fn holds(&mut self) -> Vec<ActiveHold> {
-        match self.hear() {
+        let holds = match self.hear() {
             Said::Report(HostReport::TabHolds { host, holds }) => {
                 assert_eq!(host, "mac");
                 holds
             }
             other => panic!("expected the holds first: {other:?}"),
-        }
+        };
+        let host = "mac".into();
+        let sessions = vec![];
+        let refusals = HostReport::ComposerRefusals { host, sessions };
+        assert_eq!(self.hear(), Said::Report(refusals));
+        holds
     }
     fn event(&mut self) -> Event {
         match self.hear() {
@@ -213,6 +218,10 @@ impl Worker {
             session: "nobody".into(),
             attempt: "a".into(),
         };
+        self.confirm(key);
+    }
+    /// The tab's gate is closed.
+    fn confirm(&mut self, key: Unresolved) {
         self.say(&json!({"type": "confirm", "key": key}));
         let gate_open = false;
         let answer = HostReport::Confirmed { key, gate_open };
@@ -278,10 +287,7 @@ fn attempts_and_their_turns_follow_the_events_and_an_answer_follows_its_effects(
     host.report(Status::Done);
     // onod stops before this one is confirmed.
     host.send("lost");
-    let attempt = |attempt: &str| Unresolved {
-        attempt: attempt.into(),
-        ..key()
-    };
+    let attempt = key_of;
     let events = host.s().events().len();
     let turn = match host.s().links().next().unwrap() {
         HostReport::TurnLinked { turn, .. } => turn,
@@ -313,7 +319,7 @@ fn attempts_and_their_turns_follow_the_events_and_an_answer_follows_its_effects(
         message: key.message.clone(),
         session: key.session.clone(),
         attempt: key.attempt.clone(),
-        action: SettleAction::Read,
+        action: SettleAction::Release,
     };
     let gate_open = false;
     let tab = AttemptKey {
@@ -332,12 +338,69 @@ fn attempts_and_their_turns_follow_the_events_and_an_answer_follows_its_effects(
     assert_eq!(worker.holds(), [ActiveHold::Dirty { key: tab.clone() }]);
     worker.sequences(events);
     assert_eq!(worker.hear(), linked);
-    let key = Clear::Attempt(tab);
+    let key = Clear::Attempt(AttemptClear {
+        session: tab.session,
+        attempt: tab.attempt,
+        state: Some(AttemptState::Dirty),
+    });
+    // Without Rex nobody can empty the composer, so the tab stays as it is.
     worker.say(&json!({"type": "clear", "clear": key}));
-    let change = ClearState::Freed { key: key.clone() };
-    assert_eq!(worker.hear(), Said::Report(HostReport::TabHold { change }));
-    let cleared = HostReport::Cleared { key, gate_open };
-    assert_eq!(worker.hear(), Said::Report(cleared));
+    let failed = HostReport::ClearFailed { key };
+    assert_eq!(worker.hear(), Said::Report(failed));
+}
+
+#[test]
+fn a_late_prompt_and_a_refusal_are_told_on_every_connection_until_they_are_over() {
+    let mut host = given_up();
+    assert!(host.take());
+    let place = host.s().place().unwrap().clone();
+    host.log.place("t", Harness::Claude, "boot", place).unwrap();
+    let mut other = Rex {
+        records: host.tab.records.clone(),
+        composer: "a draft".into(),
+        ..Rex::default()
+    };
+    let change = Change::Reported {
+        record: RecordId::Main,
+        report: other.records[&RecordId::Main].clone(),
+        reporter: None,
+    };
+    host.log.change("t", change).unwrap();
+    let mail = Delivery {
+        session: "t".into(),
+        ..mail("b")
+    };
+    host.log.deliver(&mail, &mut other, &host.time).unwrap();
+    let events: usize = host.log.sessions().map(|s| s.events().len()).sum();
+    let machine = Machine::linked(Some(host));
+
+    let taken = Said::Report(HostReport::Taken { key: key() });
+    for _ in 0..2 {
+        let mut worker = machine.accept(TOKEN);
+        assert!(matches!(
+            worker.hear(),
+            Said::Report(HostReport::TabHolds { .. })
+        ));
+        let refusals = HostReport::ComposerRefusals {
+            host: "mac".into(),
+            sessions: vec!["t".into()],
+        };
+        assert_eq!(worker.hear(), Said::Report(refusals));
+        worker.sequences(events);
+        assert_eq!(worker.hear(), taken);
+    }
+    let mut worker = machine.accept(TOKEN);
+    worker.hear();
+    worker.hear();
+    worker.sequences(events);
+    assert_eq!(worker.hear(), taken);
+    worker.confirm(key());
+    drop(worker);
+    let mut worker = machine.accept(TOKEN);
+    worker.hear();
+    worker.hear();
+    worker.sequences(events);
+    worker.nothing_more();
 }
 
 #[test]

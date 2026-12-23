@@ -50,6 +50,7 @@ fn mail(session: &str, attempt: &str, text: &str) -> Delivery {
         session: session.into(),
         attempt: attempt.into(),
         text: text.into(),
+        seen: None,
     }
 }
 
@@ -118,7 +119,7 @@ fn the_assignment_is_added_once_per_revision_and_only_by_the_tabs_own_agent() {
     };
     // The conversation lacks it, so the delivered text has it, and its hook adds nothing.
     assert!(delivered.prompt.contains("first instructions"));
-    assert!(delivered.prompt.ends_with("delivered prompt"));
+    assert!(delivered.prompt.contains("\ndelivered prompt\n"));
     assert_eq!(delivered.context, "");
     assert_eq!(
         (typed.prompt.as_str(), typed.context.as_str()),
@@ -153,7 +154,7 @@ fn a_delivery_has_the_assignment_only_if_the_conversation_may_lack_it() {
         deliver(&rig, &mail(&id, &format!("a{n}"), &format!("prompt {n}")));
         turns(&rig, &id, n);
         let last = seen(&rig).pop().unwrap();
-        assert!(last.prompt.ends_with(&format!("prompt {n}")), "{last:?}");
+        assert!(last.prompt.contains(&format!("\nprompt {n}\n")), "{last:?}");
         assert_eq!(
             last.prompt.contains("ono-assignment"),
             last.prompt.contains("the instructions")

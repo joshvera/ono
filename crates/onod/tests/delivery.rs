@@ -2,7 +2,7 @@ mod common;
 use common::*;
 use ono_harnesses::{Moment, event::*};
 use ono_rex::*;
-use onod::delivery::{Abandoned, Ignored, Note, Receipt, Slot, Unread};
+use onod::delivery::{Abandoned, Ignored, Note, Slot, Unread};
 use onod::engine::{Engine, Settings};
 use onod::log::Log;
 use onod::process::ProcessIdentity;
@@ -13,9 +13,6 @@ fn ready() -> Host {
     let mut h = Host::new(Harness::Claude);
     h.report(Status::Idle);
     h
-}
-fn busy(state: BusyState) -> DeliveryResult {
-    DeliveryResult::Busy { state }
 }
 fn working() -> (Host, String) {
     let mut h = ready();
@@ -71,17 +68,15 @@ fn catch_up_cancels_provisional_paste_and_interruption_holds_without_mail() {
     );
     let mut h = h.reopen();
     assert!(
-        matches!(&h.log.replay("host".into())[..],[HostReport::TabHolds{holds,..}] if holds.len()==1)
+        matches!(&h.log.replay("host".into())[..],[HostReport::TabHolds{holds,..}, ..] if holds.len()==1)
     );
     h.read();
     h.report(Status::Working);
     h.report(Status::Idle);
-    h.log
-        .clear(Clear::Hold(HoldKey {
-            session: "s".into(),
-            hold: hold.clone(),
-        }))
-        .unwrap();
+    h.clear(Clear::Hold(HoldKey {
+        session: "s".into(),
+        hold: hold.clone(),
+    }));
     assert_ne!(h.s().hold().unwrap(), hold);
     h.log
         .hook("s", Moment::Clear, None, &mut h.tab, &h.time)
@@ -101,77 +96,91 @@ fn catch_up_cancels_provisional_paste_and_interruption_holds_without_mail() {
         }
     )));
     assert!(
-        matches!(&h.log.replay("host".into())[..],[HostReport::TabHolds{holds,..}] if holds.is_empty())
+        matches!(&h.log.replay("host".into())[..],[HostReport::TabHolds{holds,..}, ..] if holds.is_empty())
     );
 }
 #[test]
-fn two_enters_only_and_settling_never_clears() {
+fn one_more_enter_only_and_a_retry_never_types_again() {
     let mut h = ready();
+    h.tab.swallows = true;
     assert_eq!(h.send("a"), busy(BusyState::Typing));
+    assert_eq!(h.tab.pastes, [typed_text("a")]);
     assert_eq!(h.send("a"), busy(BusyState::Typing));
     assert_eq!(h.send("b"), busy(BusyState::Typing));
-    assert_eq!(h.tab.pastes.len(), 1);
-    h.tick(199);
+    h.tick(4999);
     assert_eq!(h.tab.enters, 0);
     h.tick(1);
-    h.tick(4999);
     assert_eq!(h.tab.enters, 1);
-    h.tick(1);
     h.tick(4999);
-    assert_eq!(h.tab.enters, 2);
     assert!(h.log.unresolved().next().is_none());
     h.tick(1);
+    assert_eq!(h.tab.enters, 1);
     assert_eq!(h.log.unresolved().collect::<Vec<_>>(), [&key()]);
-    assert!(!h.take());
     assert_eq!(h.send("a"), busy(BusyState::Unconfirmed));
-    h.log.clear(clear("a")).unwrap();
-    assert_eq!(h.s().slot(), &Slot::Unconfirmed(key()));
-    let mut wrong = settle();
-    wrong.message = "another".into();
-    h.log.settle(wrong).unwrap();
-    assert_eq!(h.s().slot(), &Slot::Unconfirmed(key()));
-    h.log.settle(settle()).unwrap();
-    h.log.settle(settle()).unwrap();
-    h.log.clear(clear("b")).unwrap();
     assert_eq!(h.send("b"), busy(BusyState::Dirty));
-    assert_eq!(h.tab.enters, 2);
-    h.log.clear(clear("a")).unwrap();
+    assert_eq!(h.tab.pastes.len(), 1);
+}
+#[test]
+fn a_clear_works_only_after_the_message_is_settled() {
+    let mut h = given_up();
+    assert!(matches!(
+        h.clear(clear("a")),
+        Some(HostReport::Cleared {
+            gate_open: false,
+            ..
+        })
+    ));
+    assert_eq!(h.s().slot(), &Slot::Unconfirmed(key()));
+    let mut wrong = release();
+    wrong.message = "another".into();
+    h.settle(wrong);
+    assert_eq!(h.s().slot(), &Slot::Unconfirmed(key()));
+    for _ in 0..2 {
+        assert!(matches!(
+            h.settle(release()),
+            Some(HostReport::Settled {
+                gate_open: false,
+                ..
+            })
+        ));
+    }
+    h.clear(clear("b"));
+    assert_eq!(h.send("b"), busy(BusyState::Dirty));
+    h.seconds(5);
+    assert_eq!((h.tab.enters, h.tab.deletions), (0, 0));
+    h.clear(clear("a"));
+    h.seconds(3);
     assert!(h.s().gate_open());
     assert_eq!(h.send("a"), busy(BusyState::Unconfirmed));
     assert_eq!(h.tab.pastes.len(), 1);
 }
 #[test]
-fn failed_enter_read_person_prompt_and_restart_all_abandon() {
-    for case in 0..4 {
-        let mut h = ready();
-        h.send("a");
-        match case {
-            0 => {
-                h.tab.timeout = true;
-                h.tick(200)
-            }
-            1 => {
-                h.hook("person");
-            }
-            2 => {
-                h = h.reopen();
-                h.read()
-            }
-            _ => {
-                h.queue(
-                    RecordId::Named("q".into()),
-                    Status::Blocked { kind: "ask".into() },
-                );
-                h.tick(200)
-            }
-        }
+fn no_answer_a_persons_prompt_and_a_restart_all_abandon() {
+    type Failure = fn(Host) -> Host;
+    let failures: [(&str, Failure); 3] = [
+        ("no answer", |mut h| {
+            h.tab.timeout = true;
+            h.seconds(20);
+            h
+        }),
+        ("a person's prompt", |mut h| {
+            h.hook("person");
+            h
+        }),
+        ("a restart", |h| {
+            let mut h = h.reopen();
+            h.read();
+            h
+        }),
+    ];
+    for (what, fail) in failures {
+        let mut h = fail(typed(1));
         h.tick(5000);
-        assert_eq!(h.tab.enters, 0);
-        assert!(!h.take());
-        assert_eq!(h.send("a"), busy(BusyState::Unconfirmed));
+        assert_eq!(h.tab.enters, 0, "{what}");
+        assert_eq!(h.send("a"), busy(BusyState::Unconfirmed), "{what}");
         assert!(h.log.acknowledge_unresolved(&key()).unwrap());
         let h = h.reopen();
-        assert!(h.log.unresolved().next().is_none());
+        assert!(h.log.unresolved().next().is_none(), "{what}");
     }
 }
 #[test]
@@ -189,8 +198,6 @@ fn taken_receipt_and_link_survive_confirmation_gap_and_closing() {
     assignment.revision = 2;
     h.log.assign("s", assignment).unwrap();
     assert_eq!(h.s().revision(&key()), Some(1));
-    assert!(!h.hook("[ono [\"m\",\"b\"]]\nlate"));
-    assert_eq!(h.s().receipt(&key()), Some(Receipt::Typed));
     assert!(h.take());
     h.tick(10000);
     assert_eq!(h.tab.enters, 0);
@@ -250,7 +257,7 @@ fn no_link_after_late_read_another_prompt_or_gap() {
                 h.report(Status::Working)
             }
             _ => {
-                h.log.clear(clear("a")).unwrap();
+                h.clear(clear("a"));
                 h.report(Status::Working)
             }
         }
@@ -483,25 +490,29 @@ fn a_gap_during_paste_check_never_claims_a_paste() {
 }
 #[test]
 fn clear_both_matches_each_target_independently() {
-    let mut h = ready();
-    h.send("a");
-    h.hook("person");
-    h.log.settle(settle()).unwrap();
-    h.report(Status::Working);
-    h.report(Status::Idle);
-    let hold = h.s().hold().unwrap().to_owned();
     let both = |a: &str, h: &str| {
         Clear::Both(AttemptAndHold {
             session: "s".into(),
             attempt: a.into(),
             hold: h.into(),
+            state: None,
         })
     };
-    h.log.clear(both("a", "old")).unwrap();
+    let mut h = given_up();
+    h.settle(release());
+    h.report(Status::Working);
+    h.report(Status::Idle);
+    let hold = h.s().hold().unwrap().to_owned();
+    assert!(h.clear(both("other", &hold)).is_some());
+    assert_eq!(h.s().hold(), None);
+    assert_eq!(h.s().slot(), &Slot::Dirty(key()));
+    h.report(Status::Working);
+    h.report(Status::Idle);
+    let hold = h.s().hold().unwrap().to_owned();
+    assert_eq!(h.clear(both("a", "old")), None);
+    h.seconds(3);
     assert_eq!(h.s().slot(), &Slot::Free);
     assert_eq!(h.s().hold(), Some(hold.as_str()));
-    h.log.clear(both("other", &hold)).unwrap();
-    assert!(h.s().gate_open());
 }
 
 #[test]
@@ -615,45 +626,40 @@ fn ignored(attempt: &str, enters: Option<u8>, why: Ignored) -> Note {
         why,
     }
 }
-/// Pasted, with this many Enters.
-fn typed(enters: u32) -> Host {
-    let mut h = ready();
-    h.send("a");
-    for ms in [200, 5000].into_iter().take(enters as usize) {
-        h.tick(ms);
-    }
-    assert_eq!(h.tab.enters, enters);
-    assert_eq!(h.log.drain_notes(), []);
-    h
-}
 #[test]
 fn a_failed_check_before_enter_is_noted_with_what_failed() {
-    let unread = |why| Abandoned::Unchecked { why, ms: 0 };
-    let mut h = typed(0);
+    let unread = |why| Abandoned::Unchecked { why, ms: 10_000 };
+    let mut h = typed(1);
     h.tab.timeout = true;
-    h.tick(200);
-    assert_eq!(abandoned(&mut h), (0, unread(Unread::NoAnswer)));
+    h.tick(5000);
+    assert_eq!(h.log.drain_notes(), [], "it is tried again");
+    h.tick(10_000);
+    assert_eq!(abandoned(&mut h), (1, unread(Unread::NoAnswer)));
 
     let mut h = typed(1);
     h.queue(RecordId::Main, Status::Idle);
     h.tab.pending.clear();
     h.tick(5000);
+    h.tick(10_000);
     assert_eq!(abandoned(&mut h), (1, unread(Unread::Behind)));
 
-    let mut h = typed(0);
-    h.report(Status::Working);
-    h.tick(200);
-    assert_eq!(abandoned(&mut h), (0, Abandoned::Busy(BusyState::Working)));
-
-    let mut h = typed(0);
+    let mut h = typed(1);
     h.queue(RecordId::Main, Status::Working);
     h.queue(RecordId::Main, Status::Idle);
-    h.tick(200);
-    assert_eq!(abandoned(&mut h), (0, Abandoned::Held));
+    h.tick(5000);
+    assert_eq!(abandoned(&mut h), (1, Abandoned::Held));
 
     let mut h = typed(2);
     h.tick(5000);
     assert_eq!(abandoned(&mut h), (2, Abandoned::Unanswered));
+
+    let mut h = typed(1);
+    h.tab.composer.clear();
+    h.tick(5000);
+    h.tick(4999);
+    assert_eq!(h.log.drain_notes(), []);
+    h.tick(1);
+    assert_eq!(abandoned(&mut h), (1, Abandoned::Gone));
     h.tick(5000);
     assert_eq!(h.log.drain_notes(), []);
 }
@@ -664,13 +670,9 @@ fn another_prompt_and_a_lost_tab_are_noted_as_reasons() {
     assert_eq!(abandoned(&mut h), (1, Abandoned::AnotherPrompt));
 
     let mut h = typed(1);
-    let draft = format!("half a wor{}d", h.tab.pastes[0]);
-    h.hook(&draft);
-    assert_eq!(abandoned(&mut h), (1, Abandoned::MarkerNotFirst));
-
-    let mut h = typed(1);
     h.tab.home = 1;
     h.tick(5000);
+    h.tick(10_000);
     assert_eq!(abandoned(&mut h), (1, Abandoned::OutOfSight));
 
     let mut h = typed(1);
@@ -690,42 +692,18 @@ fn an_attempt_that_was_never_pasted_is_not_noted() {
     assert_eq!(h.log.drain_notes(), []);
 }
 #[test]
-fn a_confirmation_that_comes_too_late_is_noted() {
-    let mut h = typed(0);
-    h.tab.timeout = true;
-    h.tick(200);
+fn a_late_prompt_is_noted_and_counts() {
+    let mut h = given_up();
+    assert!(h.take());
+    assert_eq!(h.log.drain_notes(), [Note::Late { key: key() }]);
+    let h = &mut given_up().reopen();
     h.log.drain_notes();
-    assert!(!h.take());
-    assert_eq!(h.log.drain_notes(), [ignored("a", Some(0), Ignored::Late)]);
-    assert_eq!(h.s().slot(), &Slot::Unconfirmed(key()));
-
-    let mut h = h.reopen();
-    assert!(!h.take());
-    assert_eq!(h.log.drain_notes(), [ignored("a", None, Ignored::Late)]);
-}
-#[test]
-fn both_markers_of_a_prompt_with_two_pastes_are_noted() {
-    let mut h = typed(0);
-    h.tab.timeout = true;
-    h.tick(200);
-    h.tab.timeout = false;
-    h.log.settle(settle()).unwrap();
-    h.log.clear(clear("a")).unwrap();
-    h.send("b");
-    h.tick(200);
-    h.log.drain_notes();
-    let both = h.tab.pastes.concat();
-    assert!(!h.hook(&both));
-    let expected = [
-        ignored("a", Some(0), Ignored::Late),
-        ignored("b", Some(1), Ignored::NotFirst),
-    ];
-    assert_eq!(h.log.drain_notes(), expected);
-    assert!(matches!(h.s().slot(), Slot::Typing { .. }));
+    assert!(h.take());
+    assert_eq!(h.log.drain_notes(), [Note::Late { key: key() }]);
 }
 fn marked(attempt: &str) -> String {
     let ids = serde_json::to_string(&("m", attempt)).unwrap();
-    format!("[ono {ids}]\nprivate prompt")
+    format!("[ono {ids}]\nprivate prompt\n[/ono {ids}]")
 }
 #[test]
 fn only_markers_that_change_nothing_are_noted() {
@@ -760,14 +738,15 @@ fn a_note_is_one_line_with_the_attempt_the_enters_and_the_reason() {
     let mut h = typed(1);
     h.tab.timeout = true;
     h.tick(5000);
+    h.tick(10_000);
     h.take();
     h.hook(&marked("\x1b\nz"));
     let lines: Vec<_> = h.log.drain_notes().iter().map(Note::to_string).collect();
     assert_eq!(
         lines,
         [
-            "session s: abandoned attempt a (Enters: 1): the check before Enter failed after 0 ms: Rex did not answer",
-            "session s: ignored the marker of attempt a (Enters: 1): the attempt was abandoned before",
+            "session s: abandoned attempt a (Enters: 1): the check before Enter failed after 10000 ms: Rex did not answer",
+            "session s: abandoned attempt a was taken after all",
             "session s: ignored the marker of attempt z (Enters: unknown): this session has no such attempt",
         ]
     );
@@ -781,7 +760,6 @@ fn onod_log_tells_of_an_abandoned_attempt_and_of_its_late_hook() {
     h.tab.reporter = Some(agent.pid);
     h.report(Status::Idle);
     assert_eq!(h.send("a"), busy(BusyState::Typing));
-    h.tick(200);
     let state = Directory::create();
     let sessions = state.0.join("sessions");
     std::fs::create_dir(&sessions).unwrap();
@@ -809,7 +787,7 @@ fn onod_log_tells_of_an_abandoned_attempt_and_of_its_late_hook() {
     let log = std::fs::read_to_string(state.0.join("onod.log")).unwrap();
     for line in [
         " session s: abandoned attempt a (Enters: 1): onod restarted\n",
-        " session s: ignored the marker of attempt a (Enters: 1): the attempt was abandoned before\n",
+        " session s: abandoned attempt a was taken after all\n",
     ] {
         assert_eq!(log.matches(line).count(), 1, "{line}{log}");
     }

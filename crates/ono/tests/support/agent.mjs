@@ -5,7 +5,7 @@
 //   HOLD    the turn goes on until the file `finish` exists
 //   ASK     until then it keeps running its prompt hook, and notes how long each took
 //   LATE    the first prompt hook waits for the file `go`, once `got` says so
-//   (a file `swallow` makes it ignore the next Enter once; Ctrl+U empties the line)
+//   (a file `swallow` makes it ignore the next Enter once; Ctrl+U empties the composer)
 //   NESTED  the agent runs another copy of itself in a shell
 // `/compact` and `/clear` start the conversation again, the second one with a new ID.
 import { spawnSync } from "node:child_process";
@@ -71,15 +71,24 @@ if (print) {
   process.exit(0);
 }
 
-process.stdin.setRawMode(true);
-process.stdout.write("\x1b[?2004h");
-appendFileSync("started.txt", hook("SessionStart", { source: "startup" }));
-state("idle");
+// As Claude Code draws its composer, with a sign for a long paste.
+function draw() {
+  const rule = "─".repeat(40);
+  const breaks = typed.split("\n").length - 1;
+  const text = breaks > 10 ? `[Pasted text #1 +${breaks} lines]` : typed.replaceAll("\n", "\r\n  ");
+  process.stdout.write(`\x1b[2J\x1b[H${rule}\r\n❯\xa0${text}\x1b7\r\n${rule}\x1b8`);
+}
 
 let typed = "";
 let pasting = false;
+process.stdin.setRawMode(true);
+process.stdout.write("\x1b[?2004h");
+draw();
+appendFileSync("started.txt", hook("SessionStart", { source: "startup" }));
+state("idle");
+
 for await (const chunk of process.stdin) {
-  for (const part of chunk.toString().split(/(\x1b\[20[01]~|\r|\x03|\x15)/)) {
+  for (const part of chunk.toString().split(/(\x1b\[20[01]~|\r|\x03|\x0b|\x15|\x7f)/)) {
     if (part === "\x1b[200~") pasting = true;
     else if (part === "\x1b[201~") pasting = false;
     else if (part === "\x03") {
@@ -87,14 +96,18 @@ for await (const chunk of process.stdin) {
       process.exit(0);
     }
     else if (part === "\x15") typed = "";
+    else if (part === "\x7f") typed = typed.slice(0, -1);
+    else if (part === "\x0b") continue;
     else if (part !== "\r") typed += part;
     else if (pasting) typed += "\n";
     else if (existsSync("swallow")) renameSync("swallow", "swallowed");
     else if (typed) {
       const prompt = typed;
       typed = "";
+      draw();
       if (prompt === "/compact" || prompt === "/clear") startAgain(prompt);
       else await turn(prompt);
     }
   }
+  draw();
 }

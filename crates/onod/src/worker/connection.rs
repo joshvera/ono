@@ -10,7 +10,7 @@ use crate::{
         wire::{HostMessage, Own, WorkerMessage},
     },
 };
-use ono_harnesses::event::{Clear, DeliveryResult, HostReport, Unresolved};
+use ono_harnesses::event::{DeliveryResult, HostReport, Unresolved};
 use std::{
     collections::{BTreeMap, VecDeque, btree_map::Entry},
     io,
@@ -184,24 +184,8 @@ impl Connection {
                 };
                 Ok(Some(engine.confirm(key)?.unwrap_or(gone)))
             }),
-            WorkerMessage::Settle { settle } => self.answer(|engine| {
-                let gone = HostReport::Settled {
-                    key: Unresolved {
-                        message: settle.message.clone(),
-                        session: settle.session.clone(),
-                        attempt: settle.attempt.clone(),
-                    },
-                    gate_open: false,
-                };
-                Ok(Some(engine.settle(settle)?.unwrap_or(gone)))
-            }),
-            WorkerMessage::Clear { clear } => self.answer(|engine| {
-                let gone = HostReport::Cleared {
-                    key: Clear::clone(&clear),
-                    gate_open: false,
-                };
-                Ok(Some(engine.clear(clear)?.unwrap_or(gone)))
-            }),
+            WorkerMessage::Settle { settle } => self.answer(|engine| engine.settle(settle)),
+            WorkerMessage::Clear { clear } => self.answer(|engine| engine.clear(clear)),
             WorkerMessage::AckEvent { session, id } => {
                 change(&self.shared, |e| e.acknowledge(&session, &id)).map(drop)
             }
@@ -524,7 +508,7 @@ pub(super) fn poll(files: &mut [libc::pollfd], limit: Duration) -> io::Result<()
 mod tests {
     use super::*;
     use crate::{log::Log, worker::link::Approvals};
-    use ono_harnesses::event::{ActiveHold, ClearState, Harness, HostResult};
+    use ono_harnesses::event::{ActiveHold, Clear, ClearState, Harness, HostResult};
     use ono_rex::{Change, RecordId, Report, Status};
 
     /// A command can take so long that its connection is over by then.

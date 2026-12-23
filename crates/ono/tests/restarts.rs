@@ -16,6 +16,7 @@ fn mail(session: &str, attempt: &str) -> Delivery {
         session: session.into(),
         attempt: attempt.into(),
         text: format!("Text of {attempt}."),
+        seen: None,
     }
 }
 

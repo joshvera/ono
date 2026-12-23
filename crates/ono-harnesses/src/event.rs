@@ -38,6 +38,9 @@ pub enum Lifecycle {
         turn: String,
         outcome: SubagentOutcome,
     },
+    // onod lost sight of a tab that may hold an unsent prompt. A turn may have come
+    // and gone. It signals nothing to the orchestrator.
+    Gap,
     Ended {
         reason: EndReason,
         stranded: bool,
@@ -91,6 +94,11 @@ pub struct Delivery {
     pub session: String,
     pub attempt: String,
     pub text: String,
+    /// The sequence number of the last event of this session that the person was shown
+    /// when they decided to send the message again. Without it, nothing was shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub seen: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -116,6 +124,9 @@ pub enum BusyState {
     Submitted,
     Dirty,
     Held,
+    // The composer was not clearly empty, so nothing was typed. onod looks again by
+    // itself and emits Ready once it is.
+    Composer,
     // Final for this attempt only. A different attempt waiting on this tab is blocked.
     Unconfirmed,
 }
@@ -127,7 +138,8 @@ pub struct Unresolved {
     pub attempt: String,
 }
 
-/// Settles the message. The tab remains dirty until a matching clear.
+/// Settles the message. `Read` also frees the tab once its composer is empty. Otherwise
+/// it remains dirty until it frees itself or a matching clear.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct Settle {
     pub message: String,
@@ -185,14 +197,37 @@ pub struct HoldKey {
 pub struct AttemptAndHold {
     pub session: String,
     pub attempt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub state: Option<AttemptState>,
     pub hold: String,
 }
 
+/// Which of the two an attempt was in when the person said to clear it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptState {
+    Submitted,
+    Dirty,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct AttemptClear {
+    pub session: String,
+    pub attempt: String,
+    /// The clear does nothing if the attempt is in the other state by now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub state: Option<AttemptState>,
+}
+
 /// Each named target clears only on a match. Omitting a hold leaves it intact.
+/// The composer of a dirty tab is emptied first, which also deletes a person's draft.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(untagged)]
 pub enum Clear {
-    Attempt(AttemptKey),
+    Attempt(#[ts(inline)] AttemptClear),
     Hold(HoldKey),
     Both(#[ts(inline)] AttemptAndHold),
 }
@@ -264,6 +299,25 @@ pub enum HostReport {
         key: Clear,
         #[serde(rename = "gateOpen")]
         gate_open: bool,
+    },
+    // The composer could not be emptied, or the agent did not rest. The tab stays dirty.
+    ClearFailed {
+        key: Clear,
+    },
+    // The prompt of an abandoned attempt has come after all. Repeated on every
+    // connection until the worker confirms it.
+    Taken {
+        key: Unresolved,
+    },
+    // onod refuses to paste into this session because its composer is not clearly empty.
+    ComposerRefusal {
+        session: String,
+        refused: bool,
+    },
+    // On restart or reconnect, every session that is refused. Replaces the host's list.
+    ComposerRefusals {
+        host: String,
+        sessions: Vec<String>,
     },
     Confirmed {
         key: Unresolved,

@@ -1,7 +1,16 @@
-use super::*;
+use super::{
+    held::LOOK_AGAIN_MS,
+    marker::{closing, is_closed, opening, openings},
+    *,
+};
 use ono_harnesses::assignment_text;
 
-const READ_MS: u64 = 500;
+pub(super) const READ_MS: u64 = 500;
+/// How long a prompt hook may take after an Enter. Codex once needed 4.8 s.
+const HOOK_MS: u64 = 5000;
+/// How long the second Enter waits for a check that tells whether it may be pressed.
+const PATIENCE_MS: u64 = 10_000;
+const CHECK_AGAIN_MS: u64 = 250;
 /// Claude Code reports `idle` first and puts the text back after that: measured up to
 /// 0.4 s later on a busy machine. A Ctrl+C before that would empty nothing.
 const TEXT_IS_BACK_MS: u64 = 2000;
@@ -10,22 +19,69 @@ fn busy(state: BusyState) -> DeliveryResult {
     DeliveryResult::Busy { state }
 }
 
-fn marker(key: &Unresolved) -> io::Result<String> {
-    Ok(format!(
-        "[ono {}]\n",
-        serde_json::to_string(&(&key.message, &key.attempt))?
-    ))
+/// How the second Enter turned out.
+enum Check {
+    /// The text waits in the composer as it was pasted.
+    Unsent,
+    /// The composer is empty, so the first Enter worked.
+    Sent,
+    Changed,
+    Failed(Unread),
 }
 
 impl Session {
+    /// What is known of this attempt, or of another one at the same message. An agent that
+    /// has the message does not get it again.
     fn retry(&self, k: &Unresolved, now: u64) -> Option<DeliveryResult> {
-        match self.receipt(k)? {
-            Receipt::Taken => Some(DeliveryResult::Delivered),
-            Receipt::Confirmed { until } if now < until => Some(DeliveryResult::Delivered),
-            Receipt::Confirmed { .. } => None,
-            Receipt::Abandoned => Some(busy(BusyState::Unconfirmed)),
-            Receipt::Typed => Some(busy(BusyState::Typing)),
+        let known =
+            |r: &&Entry| !matches!(r.result, Receipt::Confirmed { until, .. } if until <= now);
+        let mut same = self.receipts.iter().filter(known);
+        if same.any(|r| r.key.message == k.message && r.result.is_taken()) {
+            return Some(DeliveryResult::Delivered);
         }
+        let entry = self.entry(k).filter(known)?;
+        Some(busy(match entry.result {
+            Receipt::Typed => BusyState::Typing,
+            Receipt::Taken | Receipt::Abandoned | Receipt::Confirmed { .. } => {
+                BusyState::Unconfirmed
+            }
+        }))
+    }
+    /// Whether a turn may have taken an earlier attempt at this message since the person
+    /// decided to send it again.
+    fn is_outrun(&self, key: &Unresolved, seen: Option<u32>) -> bool {
+        self.receipts.iter().any(|r| {
+            r.key.message == key.message
+                && r.result.is_given_up()
+                && r.last_turn
+                    .is_some_and(|turn| seen.is_none_or(|seen| turn > seen))
+        })
+    }
+    /// The attempts whose whole text is in this prompt, as far as onod typed them here.
+    fn texts_in(&self, prompt: &str) -> Vec<Unresolved> {
+        let mut found = vec![];
+        for marker in openings(prompt).filter(|marker| is_closed(prompt, marker)) {
+            let entry = self
+                .receipts
+                .iter()
+                .find(|r| r.typed && marker.names(&r.key));
+            if let Some(Entry { key, .. }) = entry
+                && !found.contains(key)
+            {
+                found.push(key.clone());
+            }
+        }
+        found
+    }
+    /// Those that this prompt settles: the one in progress and any that was given up on.
+    fn credited_by(&self, prompt: &str) -> Vec<Unresolved> {
+        let open = |key: &Unresolved| {
+            self.receipt(key)
+                .is_some_and(|r| r == Receipt::Typed || r.is_given_up())
+        };
+        let mut found = self.texts_in(prompt);
+        found.retain(open);
+        found
     }
     fn hidden(&self) -> Option<Unread> {
         if self.ended {
@@ -33,12 +89,27 @@ impl Session {
         }
         self.closing.then_some(Unread::Closing)
     }
-    /// Whether this prompt has the marker of the attempt in progress.
+    /// Whether this prompt has a text of onod's that nobody has seen taken yet.
     pub(super) fn is_being_sent(&self, prompt: &str) -> bool {
-        let Slot::Typing { key, .. } = &self.slot else {
-            return false;
+        !self.credited_by(prompt).is_empty()
+    }
+    /// The agent has this attempt's text.
+    fn take(&mut self, key: &Unresolved) {
+        let enters = match &self.slot {
+            Slot::Typing { key: k, enters, .. } if k == key => Some(*enters),
+            _ => None,
         };
-        marker(key).is_ok_and(|marker| prompt.starts_with(&marker))
+        self.marked = true;
+        let Some(r) = self.entry_mut(key) else {
+            return;
+        };
+        let late = r.result != Receipt::Typed;
+        r.result = Receipt::Taken;
+        r.late = late;
+        r.enters = enters.or(r.enters);
+        if late {
+            self.notes.push(Note::Late { key: key.clone() });
+        }
     }
     pub fn stop_answer(&self, turn: &str) -> Option<StopResult> {
         if self.lost.contains(turn) {
@@ -74,7 +145,7 @@ impl Session {
 impl Log {
     /// A lagging stream fails closed. The event loop can drain pending
     /// reports within the read budget before the last comparison.
-    fn checked_read(
+    pub(super) fn checked_read(
         &mut self,
         id: &str,
         tab: &mut impl Tab,
@@ -147,21 +218,39 @@ impl Log {
         if let Some(reason) = s.busy() {
             return Ok(busy(reason));
         }
-        let mut text = marker(&key)?;
+        let entry = Entry {
+            key: key.clone(),
+            result: Receipt::Typed,
+            revision: s.assignment.as_ref().map(|a| a.revision),
+            ack: false,
+            typed: true,
+            last_turn: None,
+            late: false,
+            enters: None,
+        };
+        if s.is_outrun(&key, d.seen) {
+            // It has no turn of its own, so the next decision is about the earlier ones.
+            return self.update(id, |s| {
+                s.receipts.push(Entry {
+                    result: Receipt::Abandoned,
+                    typed: false,
+                    ..entry
+                });
+                Ok(busy(BusyState::Unconfirmed))
+            });
+        }
+        let (mut text, closing) = (opening(&key)?, closing(&key)?);
+        text.push('\n');
         self.update(id, |s| {
             s.receipts
-                .retain(|r| !matches!(r.result,Receipt::Confirmed{until} if until<=now));
-            s.receipts.push(Entry {
-                key: key.clone(),
-                result: Receipt::Typed,
-                revision: s.assignment.as_ref().map(|a| a.revision),
-                ack: false,
-                enters: None,
-            });
+                .retain(|r| !matches!(r.result, Receipt::Confirmed { until, .. } if until <= now));
+            s.receipts.push(entry);
             s.slot = Slot::Typing {
                 key: key.clone(),
                 enters: 0,
                 due: u64::MAX,
+                emptied: false,
+                failing: None,
             };
             s.pasted = s.assignment.clone();
             s.full = false;
@@ -169,18 +258,31 @@ impl Log {
         })?;
         let read = self.checked_read(id, tab, clock, clock.awake_ms().saturating_add(READ_MS))?;
         let s = self.session(id)?;
-        if read.is_err()
-            || s.program_busy().is_some()
-            || s.hold.is_some()
-            || s.closing
-            || s.ended
-            || !matches!(s.slot, Slot::Typing { .. })
-        {
+        let stays = read.is_ok()
+            && s.program_busy().is_none()
+            && s.hold.is_none()
+            && !s.closing
+            && !s.ended
+            && matches!(s.slot, Slot::Typing { .. });
+        let full = s.types_in_full();
+        if full && let Some(a) = &s.pasted {
+            text.push_str(&assignment_text(a));
+            text.push('\n');
+        }
+        text.push_str(&d.text);
+        text.push('\n');
+        text.push_str(&closing);
+        // Nothing may come between this look and the write.
+        if !stays || !self.composer_is_empty(id, tab, clock) {
             self.forget_notes_of(&key);
+            let refused_look_at = clock.awake_ms().saturating_add(LOOK_AGAIN_MS);
             return self.update(id, |s| {
                 s.receipts.retain(|r| r.key != key);
                 s.slot = Slot::Free;
+                s.freeing = Freeing::default();
                 s.pasted = None;
+                s.refused = stays;
+                s.refused_look_at = refused_look_at;
                 s.unavailable = read.is_err() && !s.closing;
                 s.refresh()?;
                 if s.ended {
@@ -189,17 +291,13 @@ impl Log {
                 Ok(busy(s.busy().unwrap_or(BusyState::RexUnavailable)))
             });
         }
-        let full = s.types_in_full();
-        if full && let Some(a) = &s.pasted {
-            text.push_str(&assignment_text(a));
-            text.push('\n');
-        }
-        text.push_str(&d.text);
-        tab.paste(&text);
+        tab.send(&text);
         self.update(id, |s| {
             s.full = full;
-            if let Slot::Typing { due, .. } = &mut s.slot {
-                *due = clock.awake_ms().saturating_add(200)
+            s.text = Some(Typed::new(&text, &closing));
+            if let Slot::Typing { due, enters, .. } = &mut s.slot {
+                *enters = 1;
+                *due = clock.awake_ms().saturating_add(HOOK_MS);
             }
             Ok(busy(BusyState::Typing))
         })
@@ -247,7 +345,7 @@ impl Log {
             )
         {
             if let Some(text) = prompt {
-                let ignored = self.session(id)?.ignored(text, false);
+                let ignored = self.session(id)?.ignored(text, &[]);
                 self.note(ignored);
             }
             return Ok(false);
@@ -258,39 +356,41 @@ impl Log {
         };
         let deadline = clock.awake_ms().saturating_add(READ_MS);
         let s = self.session(id)?;
-        let marked = text.starts_with("[ono ");
-        let confirmed = s.is_being_sent(text);
-        let ignored = s.ignored(text, confirmed || !marked);
+        let is_persons = s.texts_in(text).is_empty();
+        let credited = s.credited_by(text);
+        let current = s.unsent().filter(|key| credited.contains(key)).cloned();
+        let confirmed = current.is_some();
+        let ignored = s.ignored(text, &credited);
         self.note(ignored);
         self.update(id, |s| {
             s.expecting = None;
-            if confirmed && let Slot::Typing { key, enters, .. } = &s.slot {
-                if let Some(r) = s.receipts.iter_mut().find(|r| r.key == *key) {
-                    r.result = Receipt::Taken;
-                    r.enters = Some(*enters);
-                }
-                s.marked = true;
+            for key in &credited {
+                s.take(key);
+            }
+            if let Some(key) = current {
+                s.stop_looking();
                 if s.full {
                     s.injected = s.pasted.as_ref().map(|a| a.revision);
                     s.bare = 0;
                 } else if s.pasted.is_some() {
                     s.bare = s.bare.saturating_add(1);
                 }
-                s.slot = Slot::Submitted {
-                    key: key.clone(),
-                    after: None,
-                };
-            } else if !marked {
-                s.abandon(if s.has_marker_in(text) {
-                    Abandoned::MarkerNotFirst
-                } else {
-                    Abandoned::AnotherPrompt
-                });
-                s.pasted = None;
+                s.slot = Slot::Submitted { key, after: None };
+            } else if let Slot::Typing { key, .. } = &s.slot {
+                // The agent has this message already, or the person sent something else.
+                let earlier = credited.iter().any(|taken| taken.message == key.message);
+                if earlier || is_persons {
+                    s.abandon(if earlier {
+                        Abandoned::EarlierTaken
+                    } else {
+                        Abandoned::AnotherPrompt
+                    });
+                    s.pasted = None;
+                }
             }
             Ok(())
         })?;
-        if confirmed || !marked && self.session(id)?.hold.is_some() {
+        if confirmed || is_persons && self.session(id)?.hold.is_some() {
             let prior = self.session(id)?.hold.clone();
             if let Ok(report) = self.checked_read(id, tab, clock, deadline)? {
                 self.update(id, |s| {
@@ -388,39 +488,128 @@ impl Log {
             }
             return Ok(());
         }
-        let Slot::Typing { enters, due, .. } = s.slot else {
+        match s.slot {
+            Slot::Typing { .. } => self.tend_typing(id, tab, clock),
+            Slot::Unconfirmed(_) | Slot::Dirty(_) => self.tend_held(id, tab, clock),
+            Slot::Free => self.tend_refusal(id, tab, clock),
+            Slot::Submitted { .. } => Ok(()),
+        }
+    }
+
+    /// Waits for the hook, and presses Enter once more if the agent swallowed the first.
+    fn tend_typing(&mut self, id: &str, tab: &mut impl Tab, clock: &impl Clock) -> io::Result<()> {
+        let now = clock.awake_ms();
+        let s = self.session(id)?;
+        let Slot::Typing {
+            enters,
+            due,
+            emptied,
+            failing,
+            ..
+        } = s.slot
+        else {
             return Ok(());
         };
+        if s.hold.is_some() {
+            return self.give_up(id, Abandoned::Held);
+        }
         if now < due {
             return Ok(());
         }
-        let why = if enters >= 2 {
-            Abandoned::Unanswered
-        } else if let Err(why) = self.checked_read(id, tab, clock, deadline)? {
-            let ms = clock.awake_ms().saturating_sub(now);
-            Abandoned::Unchecked { why, ms }
-        } else {
-            let s = self.session(id)?;
-            if s.hold.is_some() {
-                Abandoned::Held
-            } else if let Some(state) = s.program_busy() {
-                Abandoned::Busy(state)
-            } else if matches!(s.slot, Slot::Typing { .. }) {
-                tab.enter();
-                return self.update(id, |s| {
-                    if let Slot::Typing { due, enters, .. } = &mut s.slot {
-                        *enters += 1;
-                        *due = clock.awake_ms().saturating_add(5000);
+        if emptied {
+            return self.give_up(id, Abandoned::Gone);
+        }
+        if enters >= 2 {
+            return self.give_up(id, Abandoned::Unanswered);
+        }
+        // The text stays where it is while the agent works or asks, however long that is.
+        if s.program_busy().is_some() {
+            return match failing {
+                Some(_) => self.wait(id, None, due),
+                None => Ok(()),
+            };
+        }
+        let check = self.check_text(id, tab, clock)?;
+        let s = self.session(id)?;
+        if !matches!(s.slot, Slot::Typing { .. }) {
+            return self.update(id, Session::refresh);
+        }
+        if s.hold.is_some() {
+            return self.give_up(id, Abandoned::Held);
+        }
+        if s.program_busy().is_some() {
+            return self.wait(id, None, due);
+        }
+        let later = clock.awake_ms();
+        match check {
+            Check::Failed(why) => {
+                let since = failing.unwrap_or(now);
+                let ms = later.saturating_sub(since);
+                if ms >= PATIENCE_MS {
+                    return self.give_up(id, Abandoned::Unchecked { why, ms });
+                }
+                self.wait(id, Some(since), later.saturating_add(CHECK_AGAIN_MS))
+            }
+            Check::Changed => self.give_up(id, Abandoned::Changed),
+            check @ (Check::Sent | Check::Unsent) => {
+                let presses = matches!(check, Check::Unsent);
+                if presses {
+                    tab.enter();
+                }
+                self.update(id, |s| {
+                    if let Slot::Typing {
+                        due,
+                        enters,
+                        emptied,
+                        ..
+                    } = &mut s.slot
+                    {
+                        *enters += u8::from(presses);
+                        *emptied = !presses;
+                        *due = clock.awake_ms().saturating_add(HOOK_MS);
                     }
                     Ok(())
-                });
-            } else {
-                return self.update(id, Session::refresh);
+                })
             }
+        }
+    }
+    fn check_text(
+        &mut self,
+        id: &str,
+        tab: &mut impl Tab,
+        clock: &impl Clock,
+    ) -> io::Result<Check> {
+        let deadline = clock.awake_ms().saturating_add(READ_MS);
+        if let Err(why) = self.checked_read(id, tab, clock, deadline)? {
+            return Ok(Check::Failed(why));
+        }
+        let s = self.session(id)?;
+        let deadline = clock.awake_ms().saturating_add(READ_MS);
+        let Some(screen) = tab.screen(deadline) else {
+            return Ok(Check::Failed(Unread::NoAnswer));
         };
+        let is_ours = |text| screen.ends_with(text, s.harness);
+        Ok(if screen.is_empty_composer(s.harness) {
+            Check::Sent
+        } else if s.text.as_ref().is_some_and(is_ours) {
+            Check::Unsent
+        } else {
+            Check::Changed
+        })
+    }
+    fn give_up(&mut self, id: &str, why: Abandoned) -> io::Result<()> {
         self.update(id, |s| {
             s.abandon(why);
             s.refresh()
+        })
+    }
+    /// An attempt in progress is given up on after a restart, so this is not on disk.
+    fn wait(&mut self, id: &str, since: Option<u64>, until: u64) -> io::Result<()> {
+        self.remember(id, |s| {
+            if let Slot::Typing { due, failing, .. } = &mut s.slot {
+                *failing = since;
+                *due = until;
+            }
         })
     }
 
