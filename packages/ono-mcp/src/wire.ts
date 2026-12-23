@@ -1,4 +1,5 @@
 import type { Harness, Project, Session, Submission } from "ono-otp/contract";
+import { sessionStatus } from "ono-otp/queries";
 
 export const HARNESSES = ["claude-code", "codex", "agy", "pi"] as const;
 export type WireHarness = (typeof HARNESSES)[number];
@@ -21,17 +22,6 @@ export function parseAddress(raw: string): { host: string; id: string } | null {
   return { host: raw.slice(0, separator), id: raw.slice(separator + 1) };
 }
 
-function status(session: Session): string {
-  if (session.archived) return "archived";
-  if (session.ended) return "unavailable";
-  if (session.blocks.size > 0) return "input_required";
-  // activeTurn may be stale after a host restart, so an open gate wins.
-  if (session.ready) return "idle";
-  if (session.activeTurn !== null) return "working";
-  // Nothing is running. The gate may still be shut, for example by a composer hold.
-  return session.sequence === 0 ? "starting" : "idle";
-}
-
 export function wireAgent(session: Session) {
   const id = address(session.host, session.id);
   return {
@@ -40,7 +30,7 @@ export function wireAgent(session: Session) {
     name: session.name,
     ...(session.emoji === "" ? {} : { emoji: session.emoji }),
     harness: fromHarness(session.harness),
-    status: status(session),
+    status: sessionStatus(session),
     workspace: wireWorkspace(session),
   };
 }

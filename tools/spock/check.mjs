@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Checks every model in specs/ against its expectation. Pass paths to check fewer.
+// Run drive tests and check specs. Pass paths to check only those specs.
 import { execFileSync } from "node:child_process";
+import { globSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkReports } from "./check-spock-reports.mjs";
@@ -9,8 +10,14 @@ import { ensureSpock } from "./ensure-spock.mjs";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const paths = process.argv.slice(2);
 const spock = ensureSpock();
-if (!paths.length) {
-  execFileSync(spock, ["test", "tools/spock/drive/trial.spock"], { cwd: root, stdio: "inherit" });
+const drivesOnly = paths.length === 1 && paths[0] === "--drives-only";
+if (!paths.length || drivesOnly) {
+  const drives = globSync(["crates/*/drive/*.spock", "packages/*/drive/*.spock"], { cwd: root });
+  for (const model of ["tools/spock/drive/trial.spock", ...drives.sort()]) {
+    console.log(`Testing ${model}`);
+    execFileSync(spock, ["test", model], { cwd: root, stdio: "inherit" });
+  }
+  if (drivesOnly) process.exit(0);
 }
 
 let output;

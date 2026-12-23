@@ -18,7 +18,7 @@ jobs:
       - run: cargo test --workspace --locked
       - run: pnpm typecheck
       - run: pnpm test
-      - name: Run drive trials and check every model
+      - name: Prepare swap for Spock
         run: |
           # ono_otp peaks around 17 GiB. Reclaim cold pages before Spock reaches
           # the host RAM reserve, and release each spec's tables before the next.
@@ -26,7 +26,13 @@ jobs:
           sudo chmod 600 /spock.swap
           sudo mkswap /spock.swap
           sudo swapon /spock.swap
-          "$(node tools/spock/ensure-spock.mjs)" test tools/spock/drive/trial.spock
+      - name: Run Spock drive tests
+        timeout-minutes: 15
+        run: |
+          sudo systemd-run --scope -p MemoryHigh=10G -p MemoryMax=11G \
+            sudo -u "$USER" env "PATH=$PATH" node tools/spock/check.mjs --drives-only
+      - name: Check every spec
+        run: |
           shopt -s globstar
           for spec in specs/**/*.spock; do
             sudo systemd-run --scope -p MemoryHigh=10G -p MemoryMax=11G \
