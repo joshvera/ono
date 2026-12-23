@@ -1,0 +1,127 @@
+import type { EndReason, Lifecycle, Session, Supervision } from "./contract";
+import { recipient, sameTarget, without, type Draft, type Mail, type Signal, type Target } from "#otp/draft";
+import { dropOwnMail, forget, place, releaseMisdirected } from "#otp/mailbox";
+import { format } from "#otp/signals";
+
+// ─── The coordinator is a role ───────────────────────────────────────────────
+
+export function isCoordinator(draft: Draft, session: string): boolean {
+  const project = draft.next.sessions.get(session)?.assignment.projectId;
+  if (!project) return false;
+  const coordinator = draft.next.projects.get(project)?.coordinator ?? "vacant";
+  return coordinator !== "vacant" && coordinator.session === session;
+}
+
+export function vacate(draft: Draft, project: string, reason: EndReason | "moved"): void {
+  draft.project(project, { coordinator: "vacant", vacancyReason: reason });
+  releaseMisdirected(draft);
+}
+
+/** Fill the role or hand it over. Waiting mail follows the role, except mail about its new holder. */
+export function promote(draft: Draft, project: string, session: string): void {
+  const old = draft.next.projects.get(project)?.coordinator ?? "vacant";
+  draft.project(project, { coordinator: { session }, vacancyReason: null });
+  draft.assign(session, { role: "coordinator" });
+  if (old !== "vacant") {
+    draft.assign(old.session, { role: "worker" });
+    superviseByRole(draft, old.session, project);
+  }
+  dropOwnMail(draft);
+  releaseMisdirected(draft);
+}
+
+// ─── Supervision ─────────────────────────────────────────────────────────────
+
+export function supervise(
+  draft: Draft, worker: string, target: Target, options: Omit<Supervision, "id" | "worker" | "target">,
+): void {
+  const old = [...draft.next.supervisions.values()]
+    .find(other => other.worker === worker && sameTarget(other.target, target));
+  const id = old?.id ?? draft.id("supervision");
+  draft.next.supervisions = new Map(draft.next.supervisions).set(id, { ...options, id, worker, target });
+}
+
+const isSupervised = (draft: Draft, worker: string, target: Target) =>
+  [...draft.next.supervisions.values()].some(other => other.worker === worker && sameTarget(other.target, target));
+
+export function superviseByRole(draft: Draft, worker: string, project: string): void {
+  const target = { coordinatorOf: project };
+  if (!isSupervised(draft, worker, target)) supervise(draft, worker, target, {});
+}
+
+export function unsupervise(draft: Draft, matches: (supervision: Supervision) => boolean): void {
+  draft.next.supervisions = new Map([...draft.next.supervisions].filter(([, other]) => !matches(other)));
+}
+
+/** Store one event's signal for everyone who asked for it, once per reader. */
+export function signal(
+  draft: Draft, worker: Session, eventId: string, kind: Signal, detail: string, record: string | null,
+): void {
+  const readers = new Set<string>();
+  const interested = [...draft.next.supervisions.values()]
+    .filter(({ worker: id, on }) => id === worker.id && (on ?? [kind]).includes(kind))
+    .sort((a, b) => Number("session" in a.target) - Number("session" in b.target));
+  for (const { id, target, delivery, once } of interested) {
+    const reader = recipient(draft.next, target);
+    if (reader !== null && readers.has(reader)) continue;
+    if (reader !== null) readers.add(reader);
+    const base = { type: "signal" as const, worker: worker.id, eventId };
+    const mail: Mail = {
+      delivery: delivery ?? "followUp",
+      message: `${eventId}.${id}`,
+      target,
+      text: format(kind, worker, detail, id),
+      createdAt: draft.now,
+      source: kind === "blocked" ? { ...base, kind, record } : { ...base, kind },
+    };
+    // A signal nobody got does not use up a one-time supervision.
+    if (place(draft, mail) && once) draft.next.supervisions = without(draft.next.supervisions, id);
+  }
+}
+
+// ─── The end of a session ────────────────────────────────────────────────────
+
+/** Its signals are stored before this. Final: nothing opens the session again. */
+export function end(draft: Draft, id: string, ended: Extract<Lifecycle, { type: "ended" }>): void {
+  const session = draft.next.sessions.get(id);
+  if (!session) return;
+  const project = session.assignment.projectId;
+  const held = isCoordinator(draft, id);
+  draft.session(id, {
+    ended, ready: false, activeTurn: null, awaitingSubagents: new Map(), blocks: new Map(),
+  });
+  draft.next.uncleared = draft.next.uncleared.filter(({ key }) => key.session !== id);
+  draft.next.pendingClears = draft.next.pendingClears.filter(key => key.session !== id);
+  draft.next.stops = draft.next.stops.filter(({ stop }) => stop.session !== id);
+
+  unsupervise(draft, other => other.worker === id);
+  const role = project ? { coordinatorOf: project } : null;
+  for (const { id: supervision, target, worker, ...options } of draft.next.supervisions.values()) {
+    if (!role || !("session" in target) || target.session !== id) continue;
+    draft.next.supervisions = without(draft.next.supervisions, supervision);
+    if (!isSupervised(draft, worker, role)) supervise(draft, worker, role, options);
+  }
+
+  if (project && held) {
+    draft.project(project, { coordinator: "vacant", vacancyReason: ended.reason });
+    draft.next.revision += 1;
+  }
+  releaseMisdirected(draft);
+
+  // Prompts for this session alone have nobody else to go to. One with an attempt may have been read.
+  const attempted = new Map(draft.next.inFlight.filter(({ key }) => key.session === id)
+    .map(({ key }) => [key.message, key]));
+  const own = [
+    ...draft.next.mailbox,
+    ...draft.next.inFlight.map(({ mail }) => mail).filter(({ delivery }) => delivery === "turn"),
+  ].filter(({ target }) => "session" in target && target.session === id);
+  for (const mail of own) {
+    const key = attempted.get(mail.message);
+    forget(draft, mail.message);
+    draft.submission(mail, request => key
+      ? { id: request, status: "unconfirmed", key } : { id: request, status: "cancelled" });
+    place(draft, mail);
+  }
+  // onod answers nothing more for these attempts. The role's mail waits for its next holder.
+  draft.next.inFlight = draft.next.inFlight.filter(({ key }) => key.session !== id);
+}
