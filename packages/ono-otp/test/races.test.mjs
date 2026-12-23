@@ -1,7 +1,7 @@
 // Orders that cross two rules, which each drive model alone cannot reach.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { cancelled } from "#otp/queries";
+import { cancelled, submission } from "#otp/queries";
 import { Account, completed } from "./helpers.mjs";
 
 // ─── Erasing needs both the end and onod's success ───────────────────────────
@@ -180,7 +180,66 @@ test("the link of the old attempt never counts for the one that won", () => {
 test("the link goes with its session", () => {
   const { account, a } = linkedDuringAHandover();
   account.end(a);
+  assert.deepEqual(account.state.inFlight, []);
   assert.deepEqual([...account.state.submissions.keys()], ["m"]);
+});
+
+test("a linked turn that ends during the handover is never stopped", () => {
+  const { account, a, key, turn } = linkedDuringAHandover();
+  account.tell(a, completed(turn));
+  account.promote(account.projectId, a);
+  account.answer(key, { type: "delivered" });
+  account.tell(a, { type: "working" });
+  account.run("agents_cancel", { agentId: a, submissionId: "m" });
+  assert.deepEqual(account.sent("stop"), []);
+  assert.deepEqual(cancelled(account.state, a, "m"),
+    { ok: true, value: { status: "stop", stop: { session: a, turn }, result: "already_over" } });
+});
+
+// Callers choose request IDs, so one can equal any ID that ono-otp allocates.
+for (const order of ["before", "after"]) {
+  const collision = () => {
+    const account = Account.team();
+    const { projectId, coordinator: a, worker: b } = account;
+    account.ready(a);
+    account.prompt(a, "m");
+    const { key } = account.delivery();
+    account.promote(projectId, b);
+    const turn = account.tell(a, { type: "working" });
+    const link = () => account.must({ type: "turn_linked", key, turn });
+    if (order === "after") link();
+    account.prompt(b, key.attempt);
+    if (order === "before") link();
+    return { account, b, key };
+  };
+
+  test(`a prompt named like an attempt and sent ${order} its link is cancelled as itself`, () => {
+    const { account, b, key } = collision();
+    assert.equal(account.status(key.attempt), "queued");
+    assert.equal(account.state.mailbox.length, 2);
+    account.run("agents_cancel", { agentId: b, submissionId: key.attempt });
+    assert.deepEqual(account.sent("stop"), []);
+    assert.equal(account.status(key.attempt), "cancelled");
+    assert.deepEqual(account.texts(), ["m"]);
+  });
+
+  test(`a prompt named like an attempt and sent ${order} its link outlives the message`, () => {
+    const { account, b, key } = collision();
+    account.ready(b);
+    account.answer(account.delivery().key, { type: "delivered" });
+    assert.equal(account.status("m"), "delivered");
+    assert.equal(account.status(key.attempt), "queued");
+    account.ready(b);
+    assert.equal(account.delivery().text, key.attempt);
+  });
+}
+
+test("a link waiting for its attempt is no submission that anyone can look up or cancel", () => {
+  const { account, a, key } = linkedDuringAHandover();
+  const command = { name: "agents_cancel", args: { agentId: a, submissionId: key.attempt } };
+  assert.equal(account.send({ type: "command", command }), false);
+  assert.equal(account.refused, "not_found");
+  assert.equal(submission(account.state, key.attempt).ok, false);
 });
 
 // ─── One reader, two supervisions ────────────────────────────────────────────

@@ -22,8 +22,9 @@ context)` is pure: it returns the next state and the effects, or an error and no
   record the last answer, and a `Busy` can belong to an earlier copy of the same attempt.
 - **`turn_linked` settles an attempt in flight**, as only a confirming hook links a turn. The link often comes before `Delivered`.
 - **A cancel with no open turn answers `not_linked`.**
-- **A link that comes during a handover waits in `submissions`, under its attempt ID.** The state has no other place for it.
-  It counts only if that attempt delivers the message, and goes when the message or its session does.
+- **A link that comes during a handover is stored as `turn` on its `inFlight` attempt**, a field that `Pending` does not
+  declare. The caller has to persist attempts whole. If the field is lost, a cancel presses nothing and answers
+  `not_linked` until onod repeats the link.
 - **An erase needs onod's success and the `ended` event.** The state cannot record that the success came first, so ono-otp
   repeats the request at the end. onod has to answer a repeated request from its stored result, as the contract says.
 - **A clear is sent with only the parts on show.** onod's answer repeats the whole key, also for an attempt it did not free.

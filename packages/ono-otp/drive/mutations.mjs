@@ -6,7 +6,7 @@ export const mutations = {
   // mailbox.spock
   settled_when_busy: ["host", 'const pending = busy(draft, key, state === "typing");', "taken(draft, key, null); const pending = undefined;"],
   receipt_ignores_the_session: ["mailbox", "key.message === mail.message && key.session === session", "key.message === mail.message"],
-  old_coordinator_settles: ["mailbox", "if (!isCurrent(draft.next, pending)) {\n    if (turn", "if (false) {\n    if (turn"],
+  old_coordinator_settles: ["mailbox", "if (!isCurrent(draft.next, pending)) {\n    // The link", "if (false) {\n    // The link"],
   blocked_is_not_reported: ["events", "if (heard) {", 'if (heard && heard.kind !== "blocked") {'],
   blocked_arrives_after_the_outcome: ["events", "if (event.sequence !== expected)", "if (false)"],
   coordinator_supervises_itself: ["mailbox", "&& recipient(state, target) === source.worker", "&& false"],

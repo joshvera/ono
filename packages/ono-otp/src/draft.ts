@@ -1,6 +1,8 @@
 import type { ContractError, Effect, Project, Session, State, Submission, Unresolved } from "./contract";
 
 export type Pending = State["inFlight"][number];
+/** An attempt whose link came during a handover. The contract does not declare the field, but it is stored. */
+export type Linked = Pending & { turn: string };
 export type Mail = Pending["mail"];
 export type Queued = State["mailbox"][number];
 export type Target = Mail["target"];
@@ -18,6 +20,9 @@ export const notFound = (
 
 export const invalid = (field: string, reason: string): ContractError =>
   ({ code: "invalid_argument", field, reason });
+
+export const linkOf = (pending: Pending): string | null =>
+  "turn" in pending && typeof pending.turn === "string" ? pending.turn : null;
 
 export const sameKey = (a: Unresolved, b: Unresolved) =>
   a.message === b.message && a.session === b.session && a.attempt === b.attempt;

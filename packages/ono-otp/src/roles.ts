@@ -1,6 +1,6 @@
 import type { EndReason, Lifecycle, Session, Supervision } from "./contract";
 import { recipient, sameTarget, without, type Draft, type Mail, type Signal, type Target } from "#otp/draft";
-import { dropLinks, dropOwnMail, forget, place, releaseMisdirected } from "#otp/mailbox";
+import { dropOwnMail, forget, place, releaseMisdirected } from "#otp/mailbox";
 import { format } from "#otp/signals";
 
 // ─── The coordinator is a role ───────────────────────────────────────────────
@@ -124,5 +124,4 @@ export function end(draft: Draft, id: string, ended: Extract<Lifecycle, { type: 
   }
   // onod answers nothing more for these attempts. The role's mail waits for its next holder.
   draft.next.inFlight = draft.next.inFlight.filter(({ key }) => key.session !== id);
-  dropLinks(draft, key => key.session === id);
 }

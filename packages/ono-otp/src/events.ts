@@ -1,5 +1,5 @@
 import type { Event, Session, State } from "./contract";
-import { notFound, without, type Draft, type Refusal } from "#otp/draft";
+import { linkOf, notFound, without, type Draft, type Refusal } from "#otp/draft";
 import { eraseEnded } from "#otp/host";
 import { replaceBlocks } from "#otp/mailbox";
 import { end, signal } from "#otp/roles";
@@ -77,7 +77,9 @@ function apply(draft: Draft, session: Session, { id, event }: Event): void {
 function turnIsOver(state: State, session: string, turn: string, now: number): State["stops"] {
   const known = state.stops.find(({ stop }) => stop.session === session && stop.turn === turn);
   const linked = [...state.submissions.values()].some(submission =>
-    submission.status === "delivered" && submission.key.session === session && submission.turn === turn);
+    submission.status === "delivered" && submission.key.session === session && submission.turn === turn)
+    || [...state.inFlight, ...state.unresolved].some(pending =>
+      pending.key.session === session && linkOf(pending) === turn);
   if (!known && !linked) return state.stops;
   return [
     ...state.stops.filter(other => other !== known),
