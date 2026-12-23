@@ -1,0 +1,25 @@
+{"record": "startup/hooks", "state": "blocked", "kind": "permission", "updated_at": 1797987569709366}
+{"record": "startup/hooks", "removed": "clear"}
+{"record": null, "state": "idle", "updated_at": 1797987570623879}
+{"record": null, "state": "working", "updated_at": 1797987570701591}
+{"record": null, "state": "done", "updated_at": 1797987570977188}
+{"record": null, "state": "idle", "updated_at": 1797987571172585}
+{"record": null, "state": "working", "updated_at": 1797987571604430}
+{"record": null, "state": "idle", "updated_at": 1797987572779511}
+{"record": null, "state": "working", "updated_at": 1797987573938051}
+{"record": null, "state": "error", "updated_at": 1797987573998475}
+{"record": null, "state": "idle", "updated_at": 1797987574102757}
+{"record": null, "state": "working", "updated_at": 1797987574554455}
+{"record": null, "state": "done", "updated_at": 1797987575070548}
+{"record": null, "state": "idle", "updated_at": 1797987575301998}
+{"record": null, "state": "working", "updated_at": 1797987575738984}
+{"record": null, "state": "done", "updated_at": 1797987575979318}
+{"record": null, "state": "idle", "updated_at": 1797987576048793}
+{"record": null, "state": "working", "updated_at": 1797987576477537}
+{"record": null, "state": "done", "updated_at": 1797987576689320}
+{"record": null, "state": "idle", "updated_at": 1797987576775947}
+{"record": null, "state": "working", "updated_at": 1797987577206113}
+{"record": null, "state": "done", "updated_at": 1797987577409942}
+{"record": null, "state": "idle", "updated_at": 1797987577506724}
+{"record": null, "state": "working", "updated_at": 1797987577934413}
+{"record": null, "state": "done", "updated_at": 1797987578043739}
