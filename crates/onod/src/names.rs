@@ -172,6 +172,12 @@ impl Names {
         self.stored.window.as_ref().map(|w| w.id.as_str())
     }
 
+    /// Whether the tab is in that window, as far as is known. It keeps the last one it
+    /// was in while it is in none.
+    pub fn is_here(&self) -> bool {
+        self.sight != Sight::Nowhere
+    }
+
     /// Whether another agent was in the window first.
     pub fn is_guest(&self) -> bool {
         self.stored.holds == Holds::Guest
@@ -212,6 +218,11 @@ impl Names {
     /// The tab may be in another window.
     pub fn moved(&mut self) {
         self.sight = Sight::Unread;
+    }
+
+    /// The tab is in no window, and its last one is another agent's now.
+    pub fn lose_window(&mut self) {
+        self.stored.holds = Holds::Guest;
     }
 
     /// Not while a write has no answer: that read could be older or newer.
@@ -265,7 +276,7 @@ impl Names {
             None => !was_guest,
         };
         self.place(&at);
-        if is_same && (!was_guest || taken) {
+        if is_same && was_guest == taken {
             self.look(at.label);
             return;
         }
@@ -487,6 +498,24 @@ mod tests {
         names.told(Some("Asked".into()), 0);
         assert!(names.write(era).is_some());
         names
+    }
+
+    /// Too quick for a real Rex: another agent's pane is moved to a tab that has just
+    /// opened, and is read there before it.
+    #[test]
+    fn a_window_that_another_agent_has_by_the_first_read_gets_no_second_owner() {
+        let mut names = Names::opened(Some("Old".into()), false);
+        let era = era("rex", "boot");
+        let now = Now {
+            awake_ms: 0,
+            era: &era,
+        };
+        names.found(Some(at(Some("Old"), 1)), true, now);
+        assert!(names.is_guest());
+        names.told(Some("New".into()), 0);
+        assert!(!names.wants_write());
+        names.labeled(&at(Some("Renamed"), 2), now);
+        assert_eq!(names.untaken(), None);
     }
 
     /// Nobody can ask Rex to be late, so the clock and the machine are made up here.

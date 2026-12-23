@@ -97,7 +97,7 @@ const rules = {
   lost_write_reaches_another_rex: ["names", "lost.era == *now.era &&", ""],
   name_wins_after_a_gap: ["names", "self.look(at.label);\n            return;", "self.stored.agreed = at.label;\n            return;"],
   crossed_name_undoes_a_rename: ["names", "if taken < self.stored.renames {", "if false {"],
-  move_is_a_rename: ["names", "if is_same && (!was_guest || taken) {", "if true {"],
+  move_is_a_rename: ["names", "if is_same && was_guest == taken {", "if true {"],
   revisions_are_the_same_everywhere: ["names", "self.waits = false;\n        self.seen = at.revision;", "self.waits = false;\n        self.seen = self.seen.max(at.revision);"],
   refused_write_is_repeated: ["names", "Err(_) => self.waits = true,", "Err(_) => {}"],
   older_file_counts_from_zero: ["names", "impl From<Stored> for Names {\n    fn from(stored: Stored) -> Self {", "impl From<Stored> for Names {\n    fn from(mut stored: Stored) -> Self {\n        if stored.stage == Stage::Nothing { stored.stage = Stage::Known; }"],

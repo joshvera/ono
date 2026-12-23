@@ -814,8 +814,8 @@ impl Engine {
         self.log.session(id).is_ok_and(|s| s.names().is_some())
     }
 
-    /// The sessions with a name whose tab is, as far as is known, in this window.
-    fn in_window(&self, window: &str) -> Vec<String> {
+    /// The sessions with a name whose tab was in this window when it was last in one.
+    fn last_in_window(&self, window: &str) -> Vec<String> {
         let is_there = |id: &&String| {
             let names = self.log.session(id).ok().and_then(Session::names);
             names.is_some_and(|names| names.window() == Some(window))
@@ -834,9 +834,9 @@ impl Engine {
 
     /// The agent whose name a window had is in it no longer. Another one takes over.
     fn vacate(&mut self, window: &str) -> io::Result<()> {
-        for id in self.in_window(window) {
+        for id in self.last_in_window(window) {
             let names = self.log.session(&id)?.names();
-            if names.is_some_and(Names::is_guest) {
+            if names.is_some_and(|names| names.is_guest() && names.is_here()) {
                 self.tab_moved(&id)?;
             }
         }
@@ -909,16 +909,26 @@ impl Engine {
         match said {
             Said::Read(Ok(at)) => {
                 let window = at.as_ref().map(|at| at.window.clone());
-                let there = window.as_deref().map(|window| self.in_window(window));
-                let is_owner = |other: &String| {
-                    let names = self.log.session(other).ok().and_then(Session::names);
-                    other != id && names.is_some_and(|names| !names.is_guest())
-                };
-                let taken = there.unwrap_or_default().iter().any(is_owner);
+                let there = window.as_deref().map(|window| self.last_in_window(window));
+                let mut taken = false;
+                let mut away = Vec::new();
+                for other in there.unwrap_or_default() {
+                    let names = self.log.session(&other)?.names();
+                    let owner = names.filter(|names| other != id && !names.is_guest());
+                    match owner.map(Names::is_here) {
+                        Some(true) => taken = true,
+                        Some(false) => away.push(other),
+                        None => {}
+                    }
+                }
+                // On file, since after a restart onod does not know who is away.
+                for other in away.iter().filter(|_| !taken) {
+                    self.log.names(other, Names::lose_window)?;
+                }
                 let names = self.log.session(id)?.names();
                 let left = names.and_then(Names::window).map(str::to_owned);
                 self.log.names(id, |names| names.found(at, taken, now))?;
-                if let Some(left) = left.filter(|left| window.is_some_and(|now| now != *left)) {
+                if let Some(left) = left.filter(|left| window.as_deref() != Some(left.as_str())) {
                     self.vacate(&left)?;
                 }
             }
@@ -989,8 +999,8 @@ impl Engine {
                 }
                 continue;
             };
-            // Closed or not, it can be in another window by now.
-            if matches!(change, Change::Returned) && self.has_names(&id) {
+            // Closed or not, it can be in another window by now, or in none.
+            if matches!(change, Change::Hidden | Change::Returned) && self.has_names(&id) {
                 self.tab_moved(&id)?;
             }
             if held {

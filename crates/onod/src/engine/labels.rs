@@ -89,6 +89,29 @@ impl Rig {
         self.person.rename(&tab, label);
     }
 
+    /// Takes its pane out of the window. The agent goes on in no window.
+    fn detach(&mut self, session: &str) {
+        let tab = self.tab(session);
+        let args = json!({"session_id":tab.session(),"block_id":tab.block()});
+        person(&self.server, "session.detach_block", args);
+        self.settle();
+        assert_eq!(self.person.driver.window(&tab).unwrap(), None);
+    }
+
+    /// Puts its pane beside the other's, wherever it was before.
+    fn put_beside(&mut self, session: &str, other: &str) {
+        let [tab, there] = [session, other].map(|id| self.tab(id));
+        let args = json!({"session_id":tab.session(),"block_id":tab.block(),
+            "anchor_block_id":there.block(),"direction":"horizontal","side":"after"});
+        person(&self.server, "session.move_block", args);
+        self.settle();
+    }
+
+    fn is_guest(&mut self, session: &str) -> bool {
+        let session = self.engine().log.session(session).unwrap();
+        session.names().unwrap().is_guest()
+    }
+
     fn tell(&mut self, session: &str, label: Option<&str>, taken: u32) {
         let label = label.map(str::to_owned);
         self.engine().name(session, label, taken).unwrap();
@@ -455,12 +478,7 @@ fn a_pane_that_leaves_keeps_its_agents_name_and_leaves_the_window_to_the_other()
     rig.settle();
     rig.tell("s", Some("First"), 0);
     rig.settle();
-    let [s, there] = ["s", "elsewhere"].map(|id| rig.tab(id));
-    let session = s.session();
-    let args = json!({"session_id":session,"block_id":s.block(),"anchor_block_id":there.block(),
-        "direction":"horizontal","side":"after"});
-    person(&rig.server, "session.move_block", args);
-    rig.settle();
+    rig.put_beside("s", "elsewhere");
     // Nobody has renamed anything. Each window goes on with the name that it had.
     assert_eq!(rig.label("s").as_deref(), Some("Elsewhere"));
     assert_eq!(rig.label("t").as_deref(), Some("First"));
@@ -471,14 +489,86 @@ fn a_pane_that_leaves_keeps_its_agents_name_and_leaves_the_window_to_the_other()
     rig.tell("t", Some("Left behind"), 1);
 
     // Without a window there is nothing to call by a name, until it is back in one.
-    let args = json!({"session_id":session,"block_id":s.block()});
-    person(&rig.server, "session.detach_block", args);
-    rig.settle();
-    assert_eq!(rig.person.driver.window(&s).unwrap(), None);
+    rig.detach("s");
     rig.tell("s", Some("Detached"), 0);
     rig.settle();
     assert_eq!(rig.label("elsewhere").as_deref(), Some("Elsewhere"));
     assert_eq!(rig.untaken(), []);
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_detached_pane_leaves_its_window_to_the_other_and_comes_back_as_a_guest() {
+    let mut rig = Rig::with(Some("First"));
+    rig.open("t", Some("Second"), Some("s"));
+    rig.settle();
+    assert!(!rig.is_guest("s") && rig.is_guest("t"));
+
+    rig.detach("s");
+    rig.tell("s", Some("Away"), 0);
+    rig.settle();
+    assert_eq!(rig.label("t").as_deref(), Some("First"), "it is not there");
+    assert_eq!(rig.untaken(), []);
+    rig.rename("t", Some("Ours"));
+    rig.settle();
+    assert_eq!(rig.untaken(), [renamed("t", 1, Some("Ours"))]);
+    rig.tell("t", Some("Ours"), 1);
+
+    rig.put_beside("s", "t");
+    assert!(rig.is_guest("s") && !rig.is_guest("t"));
+    rig.tell("s", Some("Back"), 0);
+    rig.settle();
+    assert_eq!(rig.label("s").as_deref(), Some("Ours"));
+    assert_eq!(rig.untaken(), []);
+    rig.rename("s", Some("Still ours"));
+    rig.settle();
+    assert_eq!(rig.untaken(), [renamed("t", 2, Some("Still ours"))]);
+}
+
+/// onod reads the tabs in the order of their blocks. So either agent can be the first
+/// that it hears of, and the one in no window must not pass for the owner until then.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_window_that_was_left_to_another_agent_stays_with_it_after_a_restart() {
+    for is_older in [false, true] {
+        let mut rig = Rig::new();
+        if is_older {
+            rig.open("t", Some("Second"), None);
+        }
+        rig.open("s", Some("First"), None);
+        if is_older {
+            rig.settle();
+            rig.put_beside("t", "s");
+        } else {
+            rig.open("t", Some("Second"), Some("s"));
+        }
+        rig.settle();
+        assert_eq!(rig.tab("t").block() < rig.tab("s").block(), is_older);
+        rig.detach("s");
+        rig.tell("t", Some("Mine"), 0);
+        rig.settle();
+        assert_eq!(rig.label("t").as_deref(), Some("Mine"));
+
+        // Renamed in Rex while onod is away.
+        let tab = rig.tab("t");
+        rig.stop();
+        rig.person.rename(&tab, Some("Ours"));
+        rig.restart();
+        assert!(!rig.is_guest("t"), "older: {is_older}");
+        let report = [renamed("t", 1, Some("Ours"))];
+        assert_eq!(rig.untaken(), report, "older: {is_older}");
+        rig.tell("t", Some("Ours"), 1);
+
+        // Renamed in ono while it is away.
+        rig.start();
+        rig.tell("t", Some("Theirs"), 1);
+        rig.settle();
+        let label = rig.label("t");
+        assert_eq!(label.as_deref(), Some("Theirs"), "older: {is_older}");
+        assert_eq!(rig.untaken(), []);
+        rig.put_beside("s", "t");
+        assert!(rig.is_guest("s") && !rig.is_guest("t"));
+    }
 }
 
 #[test]
