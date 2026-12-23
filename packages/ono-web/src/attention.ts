@@ -1,12 +1,13 @@
 // What needs a person, worked out from one View. The only thing remembered between views is when an
 // entry without a time of its own was first seen.
+import type { Moment } from "#web/clock";
 import type { ProjectView, SessionView, StopView, UnclearedView, View } from "ono-worker/view";
 import { HARNESS, STATUS } from "#web/labels";
 
 export const STUCK_AFTER_MS = 60_000;
 export const STOP_AFTER_MS = 10_000;
 
-/** When each submitted attempt and each stop was first seen, by this viewer's clock. */
+/** The tick at which each submitted attempt and each stop was first seen. */
 export type Sightings = ReadonlyMap<string, number>;
 
 const keyOf = (...parts: readonly string[]) => JSON.stringify(parts);
@@ -15,32 +16,33 @@ const keyOf = (...parts: readonly string[]) => JSON.stringify(parts);
 function submittedKey({ session, states, clear }: UnclearedView): string | null {
   return states.includes("submitted") && "attempt" in clear ? keyOf("submitted", session, clear.attempt) : null;
 }
-// By this clock too, because the worker's may differ by more than the ten seconds that count.
+// Timed here too, because the worker's clock may differ by more than the ten seconds that count.
 const stopKey = ({ session, turn, requestedAt }: StopView) => keyOf("stop", session, turn, String(requestedAt));
 
 /**
  * Keeps the time of whatever is still there, also across a reconnect: an attempt is submitted once, so
  * seeing it again means that it was all along. A new attempt starts at zero.
  */
-export function observe(before: Sightings, view: View, now: number): Sightings {
+export function observe(before: Sightings, view: View, now: Moment): Sightings {
   const keys = [...view.uncleared.map(submittedKey), ...view.stops.map(stopKey)];
-  return new Map(keys.filter(key => key !== null).map(key => [key, before.get(key) ?? now]));
+  return new Map(keys.filter(key => key !== null).map(key => [key, before.get(key) ?? now.tick]));
 }
 
-const left = (seen: Sightings, key: string, limit: number, now: number) =>
-  Math.min(limit, Math.max(0, limit - (now - (seen.get(key) ?? now))));
+const left = (seen: Sightings, key: string, limit: number, { tick }: Moment) =>
+  // The page looks at the clock once a second, so it can be a little behind the sighting.
+  Math.min(limit, Math.max(0, limit - (tick - (seen.get(key) ?? tick))));
 
 /** How long a submitted tab still counts as normal. Zero for a tab that needs a person now. */
-export function settlingMs(tab: UnclearedView, seen: Sightings, now: number): number {
+export function settlingMs(tab: UnclearedView, seen: Sightings, now: Moment): number {
   const key = submittedKey(tab);
   return key === null ? 0 : left(seen, key, STUCK_AFTER_MS, now);
 }
 
-export const isStuck = (tab: UnclearedView, seen: Sightings, now: number) =>
+export const isStuck = (tab: UnclearedView, seen: Sightings, now: Moment) =>
   tab.states.includes("submitted") && settlingMs(tab, seen, now) === 0;
 
 /** A stop that pressed nothing has failed at once. Any other gets ten seconds. */
-export function hasStopFailed(stop: StopView, seen: Sightings, now: number): boolean {
+export function hasStopFailed(stop: StopView, seen: Sightings, now: Moment): boolean {
   switch (stop.result) {
     case "lost":
     case "blocked":
@@ -112,7 +114,7 @@ export function groupSessions(view: View, filter = ""): Group[] {
 export type Counts = { projects: number; sessions: number; deliveries: number; tabs: number; inbox: number };
 
 /** How many things wait for a person, by section. Nothing that is still normal, or already on its way. */
-export function countAttention(view: View, seen: Sightings, now: number): Counts {
+export function countAttention(view: View, seen: Sightings, now: Moment): Counts {
   return {
     projects: view.projects.filter(project => needsCoordinator(project, view)).length,
     sessions: 0,

@@ -4,7 +4,7 @@ import { Unresolved } from "#ui/deliveries";
 import { Approval } from "#ui/inbox";
 import { useLive } from "#ui/live";
 import { Ago, folder, Row, SessionLink, Status } from "#ui/parts";
-import { promotion } from "#ui/projects";
+import { promotion, promotionKey } from "#ui/projects";
 import { Question } from "#ui/question";
 import { Link } from "#ui/router";
 import { Stop, Uncleared } from "#ui/tabs";
@@ -52,7 +52,7 @@ export function Session({ agentId }: { agentId: string }) {
       </dl>
       {canPromote && (
         <ul className="rows"><Row label="Coordinator role">
-          <Decision key={project.coordinator} choices={[{ ...promotion(api, project, session, view.revision), shortcut: "p" }]} />
+          <Decision key={promotionKey(project)} choices={[{ ...promotion(api, project, session, view.revision), shortcut: "p" }]} />
         </Row></ul>
       )}
       <section aria-label="Transcript">

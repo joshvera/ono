@@ -63,6 +63,9 @@ function Led({ project }: { project: ProjectView }) {
   );
 }
 
+/** The key of a Decision about the role: another project or another holder is another question. */
+export const promotionKey = ({ id, coordinator }: ProjectView) => JSON.stringify([id, coordinator]);
+
 /** Fills the role, or hands it over if someone has it. */
 export function promotion(api: Api, project: ProjectView, session: SessionView, revision: number): Choice {
   const isVacant = project.coordinator === null;
@@ -90,7 +93,7 @@ function Vacancy({ project }: { project: ProjectView }) {
     <Row tone="alert" label={`${project.name}, no coordinator`}>
       <div className="line"><strong>{project.name}</strong><span>{reason}</span></div>
       <Facts project={project} />
-      {choices.length > 0 ? <Decision key={project.coordinator} choices={choices} />
+      {choices.length > 0 ? <Decision key={promotionKey(project)} choices={choices} />
         : <p className="hint">No session of this project is open. Open one, and you can promote it here.</p>}
     </Row>
   );

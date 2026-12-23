@@ -230,14 +230,61 @@ test("a submitted tab is stuck after a minute here, and only then can be cleared
   assert.equal(page.find("Clear").disabled, true);
   assert.doesNotMatch(page.document.title, /^\(/);
   page.ahead = 61_000;
-  await page.shows("Stuck");
   await page.shows("over a minute ago");
+  assert.ok(page.row("att-9").querySelector(".stuck"));
   await eventually(() => page.document.title.startsWith("(1) "), "the count in the title");
   await page.press("Clear");
   for (const box of page.document.querySelectorAll("input[type=checkbox]")) box.click();
   await page.press("Clear");
   await page.shows("Every tab can take a prompt.");
   assert.deepEqual(page.requests.find(({ path }) => path === "/api/clear").body, { session: worker.session, attempt: "att-9" });
+});
+
+test("correcting the clock neither ends the stuck minute early nor starts it again", async t => {
+  const { worker: cloud, onod, crew: [worker] } = await team(t);
+  const page = await Page.open(t, cloud, { path: "/tabs" });
+  await page.shows("Live");
+  submit(onod, worker);
+  await page.shows("Normal for a moment.");
+  page.corrected = 60_000;
+  // Long enough for the page to look at the clock again.
+  await new Promise(resolve => setTimeout(resolve, 1_200));
+  assert.equal(page.find("Clear").disabled, true, "no minute has passed");
+  page.corrected = -500_000;
+  page.ahead = 60_000;
+  await page.shows("over a minute ago");
+  assert.equal(page.find("Clear").disabled, false);
+});
+
+test("a promotion being confirmed does not follow its session into another project", async t => {
+  const { worker: cloud, crew: [worker] } = await team(t);
+  const move = async name => {
+    const { project } = await cloud.tool("projects_create", { name });
+    return () => cloud.tool("projects_move", { sessions: [worker.agentId], projectId: project.id });
+  };
+  const [toFirst, toSecond] = [await move("First"), await move("Second")];
+  await toFirst();
+  const page = await Page.open(t, cloud, { path: `/sessions/${encodeURIComponent(worker.agentId)}` });
+  await page.press("Promote worker1");
+  await page.shows("becomes the coordinator of First");
+  await toSecond();
+  await eventually(() => /Project\s*Second/.test(page.document.querySelector(".about").textContent));
+  assert.doesNotMatch(page.text, /becomes the coordinator of/);
+  await page.press("Promote worker1");
+  await page.shows("becomes the coordinator of Second");
+  assert.ok(page.requests.every(({ path }) => path !== "/mcp"));
+});
+
+test("with storage blocked it still connects, and only forgets the token on a reload", async t => {
+  const { worker: cloud } = await team(t);
+  const page = await Page.open(t, cloud, { isStorageBlocked: true });
+  await page.shows("Connect to your ono worker");
+  page.type(page.document.querySelector("[name=endpoint]"), ENDPOINT);
+  page.type(page.document.querySelector("[name=token]"), VIEWER);
+  await page.press("Connect");
+  await page.shows("Live");
+  await page.press("Disconnect");
+  await page.shows("Connect to your ono worker");
 });
 
 test("the inbox shows what is blocked and offers no decision about it", async t => {

@@ -3,11 +3,13 @@ import { createContext, useContext, useEffect, useState } from "react";
 import type { View } from "ono-worker/view";
 import type { Api } from "#web/api";
 import type { Sightings } from "#web/attention";
+import { moment } from "#web/clock";
+import type { Moment } from "#web/clock";
 
 export type Live = {
   view: View;
   seen: Sightings;
-  now: number;
+  now: Moment;
   /** Decisions need a current view, so they wait for the connection. */
   isLive: boolean;
   api: Api;
@@ -22,10 +24,10 @@ export function useLive(): Live {
   return live;
 }
 
-export function useNow(): number {
-  const [now, setNow] = useState(Date.now);
+export function useNow(): Moment {
+  const [now, setNow] = useState(moment);
   useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1_000);
+    const timer = setInterval(() => setNow(moment()), 1_000);
     return () => clearInterval(timer);
   }, []);
   return now;

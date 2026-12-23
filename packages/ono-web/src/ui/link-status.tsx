@@ -16,7 +16,7 @@ function explain(problem: Problem): string {
 type Props = { snapshot: Snapshot; endpoint: string; onRetry: () => void; onLeave: () => void };
 
 export function LinkStatus({ snapshot: { link, view, heardAt }, endpoint, onRetry, onLeave }: Props) {
-  const now = useNow();
+  const { wall } = useNow();
   const problem = link.type === "waiting" || link.type === "connecting" ? link.problem : null;
   const label = link.type === "live" ? "Live" : problem ? "Not connected" : "Connecting…";
   return (
@@ -26,8 +26,8 @@ export function LinkStatus({ snapshot: { link, view, heardAt }, endpoint, onRetr
       {problem && (
         <span className="trouble">
           {explain(problem)}
-          {view && heardAt !== null && ` You see how things were at ${new Date(heardAt).toLocaleTimeString()}.`}
-          {link.type === "waiting" && ` Trying again in ${Math.max(0, Math.ceil((link.retryAt - now) / 1_000))}s.`}
+          {view && heardAt !== null && ` You see how things were at ${new Date(heardAt.wall).toLocaleTimeString()}.`}
+          {link.type === "waiting" && ` Trying again in ${Math.max(0, Math.ceil((link.retryAt - wall) / 1_000))}s.`}
         </span>
       )}
       {link.type === "waiting" && <button onClick={onRetry}>Try now</button>}

@@ -76,17 +76,20 @@ test("a token is only sent over https, or to this machine", () => {
 test("credentials come back from storage, and damaged or blocked storage only asks again", () => {
   const storage = memory();
   const credentials = { endpoint: "https://x.test", token: "secret" };
-  assert.equal(loadCredentials(storage), null);
-  storeCredentials(storage, credentials);
-  assert.deepEqual(loadCredentials(storage), credentials);
-  storeCredentials(storage, null);
+  assert.equal(loadCredentials(() => storage), null);
+  storeCredentials(() => storage, credentials);
+  assert.deepEqual(loadCredentials(() => storage), credentials);
+  storeCredentials(() => storage, null);
   assert.equal(storage.items.size, 0);
   for (const damaged of ["{", "[]", '{"endpoint":"http://evil.test","token":"secret"}']) {
-    assert.equal(loadCredentials({ getItem: () => damaged }), null);
+    assert.equal(loadCredentials(() => ({ getItem: () => damaged })), null);
   }
   const blocked = () => { throw new Error("blocked"); };
-  assert.equal(loadCredentials({ getItem: blocked }), null);
-  storeCredentials({ setItem: blocked, removeItem: blocked }, credentials);
+  for (const open of [blocked, () => ({ getItem: blocked, setItem: blocked, removeItem: blocked })]) {
+    assert.equal(loadCredentials(open), null);
+    storeCredentials(open, credentials);
+    storeCredentials(open, null);
+  }
 });
 
 test("addresses round-trip, and unknown ones show the projects", () => {

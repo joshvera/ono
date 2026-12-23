@@ -5,6 +5,8 @@ export type Credentials = { endpoint: string; token: string };
 type Checked = { ok: true; value: Credentials } | { ok: false; field: "endpoint" | "token"; reason: string };
 
 const KEY = "ono-web.credentials";
+/** Not the storage itself: a browser that blocks it throws as soon as anyone asks for it. */
+type Open = () => Storage;
 const LOCAL = new Set(["localhost", "127.0.0.1"]);
 
 /** The messages never repeat what was typed, since it may be the token in the wrong field. */
@@ -23,9 +25,9 @@ export function checkCredentials(endpoint: string, token: string): Checked {
   return { ok: true, value: { endpoint: url.origin, token: token.trim() } };
 }
 
-export function loadCredentials(storage: Storage): Credentials | null {
+export function loadCredentials(open: Open): Credentials | null {
   try {
-    const get = fields(JSON.parse(storage.getItem(KEY) ?? "null"), "credentials");
+    const get = fields(JSON.parse(open().getItem(KEY) ?? "null"), "credentials");
     const checked = checkCredentials(get("endpoint", text), get("token", text));
     return checked.ok ? checked.value : null;
   } catch {
@@ -34,10 +36,10 @@ export function loadCredentials(storage: Storage): Credentials | null {
   }
 }
 
-export function storeCredentials(storage: Storage, credentials: Credentials | null): void {
+export function storeCredentials(open: Open, credentials: Credentials | null): void {
   try {
-    if (credentials) storage.setItem(KEY, JSON.stringify(credentials));
-    else storage.removeItem(KEY);
+    if (credentials) open().setItem(KEY, JSON.stringify(credentials));
+    else open().removeItem(KEY);
   } catch {
     // Storage is blocked or full. This page still works; a reload asks again.
   }

@@ -7,46 +7,52 @@ import {
 import { project, session, stop, submitted, view } from "./support/views.mjs";
 
 const SEEN_AT = 1_000_000;
+/** Some milliseconds after the first sighting, with the time of day corrected by any amount. */
+const after = (ms, corrected = 0) => ({ tick: SEEN_AT + ms, wall: 5_000_000 + ms + corrected });
 
 test("a submitted tab is normal for a minute after it was first seen, then stuck", () => {
   const tab = submitted("a");
-  const seen = observe(new Map(), view({ uncleared: [tab] }), SEEN_AT);
-  assert.equal(settlingMs(tab, seen, SEEN_AT), 60_000);
-  assert.equal(isStuck(tab, seen, SEEN_AT + 59_999), false);
-  assert.equal(isStuck(tab, seen, SEEN_AT + 60_000), true);
+  const seen = observe(new Map(), view({ uncleared: [tab] }), after(0));
+  assert.equal(settlingMs(tab, seen, after(0)), 60_000);
+  assert.equal(isStuck(tab, seen, after(59_999)), false);
+  assert.equal(isStuck(tab, seen, after(60_000)), true);
 });
 
 test("later views keep the time of the same attempt; a new attempt starts again", () => {
-  const first = observe(new Map(), view({ uncleared: [submitted("a")] }), SEEN_AT);
-  const second = observe(first, view({ uncleared: [submitted("a")] }), SEEN_AT + 50_000);
-  assert.equal(isStuck(submitted("a"), second, SEEN_AT + 60_000), true);
-  const third = observe(second, view({ uncleared: [submitted("b")] }), SEEN_AT + 60_000);
-  assert.equal(isStuck(submitted("b"), third, SEEN_AT + 60_001), false);
+  const first = observe(new Map(), view({ uncleared: [submitted("a")] }), after(0));
+  const second = observe(first, view({ uncleared: [submitted("a")] }), after(50_000));
+  assert.equal(isStuck(submitted("a"), second, after(60_000)), true);
+  const third = observe(second, view({ uncleared: [submitted("b")] }), after(60_000));
+  assert.equal(isStuck(submitted("b"), third, after(60_001)), false);
   assert.equal(third.size, 1, "what is gone is forgotten");
 });
 
-test("a clock that was set back never makes the wait longer than a minute", () => {
-  const seen = observe(new Map(), view({ uncleared: [submitted("a")] }), SEEN_AT);
-  assert.equal(settlingMs(submitted("a"), seen, SEEN_AT - 500_000), 60_000);
+test("the minute is sixty seconds of elapsed time, however the time of day is corrected", () => {
+  const seen = observe(new Map(), view({ uncleared: [submitted("a")] }), after(0));
+  for (const corrected of [60_000, -500_000]) {
+    assert.equal(settlingMs(submitted("a"), seen, after(1_000, corrected)), 59_000);
+    assert.equal(isStuck(submitted("a"), seen, after(59_999, corrected)), false, `${corrected} at 59,999 ms`);
+    assert.equal(isStuck(submitted("a"), seen, after(60_000, corrected)), true, `${corrected} at 60,000 ms`);
+  }
 });
 
 test("held and dirty tabs need a person at once, but not one that also just took a prompt", () => {
   const held = { ...submitted("a"), states: ["held"], clear: { session: "s", hold: "h" } };
   const dirty = { ...submitted("a"), states: ["dirty"] };
   const both = { ...submitted("a"), states: ["submitted", "held"], clear: { session: "s", attempt: "a", hold: "h" } };
-  const seen = observe(new Map(), view({ uncleared: [both] }), SEEN_AT);
-  assert.deepEqual([held, dirty, both].map(tab => settlingMs(tab, seen, SEEN_AT)), [0, 0, 60_000]);
-  assert.equal(isStuck(held, seen, SEEN_AT), false, "stuck is only said of submitted tabs");
+  const seen = observe(new Map(), view({ uncleared: [both] }), after(0));
+  assert.deepEqual([held, dirty, both].map(tab => settlingMs(tab, seen, after(0))), [0, 0, 60_000]);
+  assert.equal(isStuck(held, seen, after(0)), false, "stuck is only said of submitted tabs");
 });
 
 test("a stop has failed at once if nothing was pressed, otherwise after ten seconds of this viewer's clock", () => {
-  const seen = observe(new Map(), view({ stops: [stop()] }), SEEN_AT);
-  for (const result of ["lost", "blocked", "unavailable"]) assert.equal(hasStopFailed(stop({ result }), seen, SEEN_AT), true, result);
+  const seen = observe(new Map(), view({ stops: [stop()] }), after(0));
+  for (const result of ["lost", "blocked", "unavailable"]) assert.equal(hasStopFailed(stop({ result }), seen, after(0)), true, result);
   for (const result of ["sent", "uncertain", null]) {
-    assert.equal(hasStopFailed(stop({ result }), seen, SEEN_AT + 9_999), false, String(result));
-    assert.equal(hasStopFailed(stop({ result }), seen, SEEN_AT + 10_000), true, String(result));
+    assert.equal(hasStopFailed(stop({ result }), seen, after(9_999)), false, String(result));
+    assert.equal(hasStopFailed(stop({ result }), seen, after(10_000)), true, String(result));
   }
-  assert.equal(hasStopFailed(stop({ result: "already_over" }), seen, SEEN_AT + 99_999), false);
+  assert.equal(hasStopFailed(stop({ result: "already_over" }), seen, after(99_999)), false);
 });
 
 test("a project is vacant without a coordinator, and one whose coordinator is not running needs a person too", () => {
@@ -90,7 +96,7 @@ test("the counts leave out what is still normal or already on its way", () => {
     uncleared: [submitted("a"), { ...submitted("b"), states: ["dirty"] }, { ...submitted("c"), states: ["dirty"], clearing: true }],
     stops: [stop()],
   });
-  const seen = observe(new Map(), shown, SEEN_AT);
-  assert.deepEqual(countAttention(shown, seen, SEEN_AT), { projects: 1, sessions: 0, deliveries: 2, tabs: 1, inbox: 2 });
-  assert.equal(countAttention(shown, seen, SEEN_AT + 60_000).tabs, 3);
+  const seen = observe(new Map(), shown, after(0));
+  assert.deepEqual(countAttention(shown, seen, after(0)), { projects: 1, sessions: 0, deliveries: 2, tabs: 1, inbox: 2 });
+  assert.equal(countAttention(shown, seen, after(60_000)).tabs, 3);
 });

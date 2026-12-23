@@ -11,6 +11,14 @@ const START = 1_000_000;
 /** Every request, each with a stream that the test writes to. */
 function network(t) {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: START });
+  // Starts elsewhere, so that the two clocks cannot be confused unnoticed.
+  let elapsed = 500;
+  t.mock.method(performance, "now", () => elapsed);
+  const pass = async ms => {
+    elapsed += ms;
+    t.mock.timers.tick(ms);
+    await settle();
+  };
   const calls = [];
   const plan = [];
   const request = async (url, init) => {
@@ -36,10 +44,9 @@ function network(t) {
   const connection = new Connection(CREDENTIALS, request);
   t.after(() => connection.stop());
   connection.start();
-  return { calls, plan, connection, state: () => connection.snapshot() };
+  return { calls, plan, connection, pass, state: () => connection.snapshot() };
 }
 const settle = async () => { for (let n = 0; n < 30; n++) await new Promise(resolve => setImmediate(resolve)); };
-const tick = async (t, ms) => { t.mock.timers.tick(ms); await settle(); };
 
 test("the token goes in the header, never in the URL, and never along a redirect", async t => {
   const { calls: [call] } = network(t);
@@ -68,15 +75,16 @@ test("each event replaces the view, also when it arrives in pieces", async t => 
 });
 
 test("after a break the old view stays, marked with its time, until the first event replaces it whole", async t => {
-  const { calls, state } = network(t);
+  const { calls, pass, state } = network(t);
   await settle();
   calls[0].show(view({ revision: 1, uncleared: [submitted("a")] }));
   await settle();
-  await tick(t, 5_000);
+  await pass(5_000);
   calls[0].end();
   await settle();
-  assert.deepEqual([state().link.type, state().link.problem.type, state().view.revision, state().heardAt], ["waiting", "ended", 1, START]);
-  await tick(t, 1_000);
+  assert.deepEqual([state().link.type, state().link.problem.type, state().view.revision], ["waiting", "ended", 1]);
+  assert.deepEqual(state().heardAt, { wall: START, tick: 500 });
+  await pass(1_000);
   assert.equal(calls.length, 2);
   assert.equal(state().link.type, "connecting");
   calls[1].show(view({ revision: 9 }));
@@ -85,22 +93,22 @@ test("after a break the old view stays, marked with its time, until the first ev
 });
 
 test("the stuck minute goes on across a reconnect, but does not run out while nothing is heard", async t => {
-  const { calls, state } = network(t);
+  const { calls, pass, state } = network(t);
   await settle();
   calls[0].show(view({ uncleared: [submitted("a")] }));
   await settle();
   calls[0].end();
   await settle();
-  const later = START + 70_000;
+  const later = { wall: START + 70_000, tick: 70_500 };
   assert.equal(isStuck(submitted("a"), state().seen, asOf(state(), later)), false);
-  await tick(t, 70_000);
+  await pass(70_000);
   calls[1].show(view({ uncleared: [submitted("a")] }));
   await settle();
   assert.equal(isStuck(submitted("a"), state().seen, asOf(state(), later)), true);
 });
 
 test("it waits longer after each failure, up to 30 seconds, and starts small again after a view", async t => {
-  const { calls, plan, state } = network(t);
+  const { calls, plan, pass, state } = network(t);
   plan.push(...Array(8).fill("offline"));
   // The first request was made before the plan.
   await settle();
@@ -110,7 +118,7 @@ test("it waits longer after each failure, up to 30 seconds, and starts small aga
   for (let n = 0; n < 9; n++) {
     assert.equal(state().link.type, "waiting");
     waits.push(state().link.retryAt - Date.now());
-    await tick(t, 30_000);
+    await pass(30_000);
   }
   const limits = [2, 4, 8, 16, 30, 30, 30, 30, 30].map(seconds => seconds * 1_000);
   waits.forEach((wait, n) => assert.ok(wait >= limits[n] / 2 && wait <= limits[n], `wait ${n} was ${wait}`));
@@ -122,19 +130,19 @@ test("it waits longer after each failure, up to 30 seconds, and starts small aga
 });
 
 test("a connection that says nothing for a minute is given up; comments keep it", async t => {
-  const { calls, state } = network(t);
+  const { calls, pass, state } = network(t);
   await settle();
   calls[0].show(view());
   await settle();
   for (let n = 0; n < 4; n++) {
-    await tick(t, 25_000);
+    await pass(25_000);
     calls[0].write(": still here\n\n");
     await settle();
   }
   assert.equal(state().link.type, "live");
-  await tick(t, SILENCE_MS);
+  await pass(SILENCE_MS);
   assert.deepEqual([state().link.type, state().link.problem.type, calls[0].aborted], ["waiting", "silent", true]);
-  assert.equal(state().heardAt, START + 100_000);
+  assert.deepEqual(state().heardAt, { wall: START + 100_000, tick: 100_500 });
 });
 
 test("waking up skips the wait, and replaces a connection that slept", async t => {
@@ -145,7 +153,7 @@ test("waking up skips the wait, and replaces a connection that slept", async t =
   connection.wake();
   await settle();
   assert.equal(state().link.type, "live", "a fresh connection is left alone");
-  // The machine slept: the clock moved, but no timer ran.
+  // The machine slept: the time of day moved, but no timer ran and no time was counted.
   t.mock.timers.setTime(START + 40_000);
   connection.wake();
   await settle();
@@ -157,16 +165,16 @@ test("waking up skips the wait, and replaces a connection that slept", async t =
 
 for (const [status, refusal] of [[401, "unauthorized"], [403, "forbidden"]]) {
   test(`${status} ends it, and what was shown is taken away`, async t => {
-    const { calls, plan, state } = network(t);
+    const { calls, plan, pass, state } = network(t);
     await settle();
     calls[0].show(view());
     await settle();
     plan.push(status);
     calls[0].end();
     await settle();
-    await tick(t, 1_000);
+    await pass(1_000);
     assert.deepEqual(state(), { link: { type: "refused", refusal }, view: null, seen: new Map(), heardAt: null });
-    await tick(t, 600_000);
+    await pass(600_000);
     assert.equal(calls.length, 2, "it does not try again");
   });
 }
@@ -183,14 +191,14 @@ test("a view that this viewer cannot read is reported, and the last good one sta
 });
 
 test("a server error is tried again; stopping ends everything", async t => {
-  const { calls, plan, connection, state } = network(t);
+  const { calls, plan, connection, pass, state } = network(t);
   await settle();
   plan.push(503);
   calls[0].end();
   await settle();
-  await tick(t, 2_000);
+  await pass(2_000);
   assert.deepEqual(state().link.problem, { type: "http", status: 503 });
   connection.stop();
-  await tick(t, 600_000);
+  await pass(600_000);
   assert.equal(calls.length, 2);
 });

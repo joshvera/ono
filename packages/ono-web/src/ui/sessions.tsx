@@ -46,7 +46,7 @@ function SessionRow({ session, isOpen }: { session: SessionView; isOpen: boolean
       <span className="name">{emoji} {name}</span>
       <Status session={session} />
       <span className="where">{HARNESS[harness]} on {host}, {folder(session)}</span>
-      <span className="age">{duration(now - createdAt)}</span>
+      <span className="age">{duration(now.wall - createdAt)}</span>
       <span className="tags">
         {role === "coordinator" && <span className="tag role">Coordinator</span>}
         {ended && <span className="tag">{END[ended.reason]}{ended.stranded && " during a turn"}</span>}

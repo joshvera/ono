@@ -5,17 +5,19 @@ import type { Refusal } from "#web/connection";
 import { loadCredentials, storeCredentials } from "#web/settings";
 import type { Credentials } from "#web/settings";
 
+const storage = () => sessionStorage;
+
 export function App() {
-  const [credentials, setCredentials] = useState(() => loadCredentials(sessionStorage));
+  const [credentials, setCredentials] = useState(() => loadCredentials(storage));
   const [last, setLast] = useState<{ endpoint: string; refusal: Refusal | null } | null>(null);
 
   const connect = (next: Credentials) => {
-    storeCredentials(sessionStorage, next);
+    storeCredentials(storage, next);
     setCredentials(next);
   };
   /** Forgets the token, but not the address. */
   const leave = useCallback((endpoint: string, refusal: Refusal | null) => {
-    storeCredentials(sessionStorage, null);
+    storeCredentials(storage, null);
     setLast({ endpoint, refusal });
     setCredentials(null);
   }, []);

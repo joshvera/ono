@@ -2,6 +2,8 @@
 import type { View } from "ono-worker/view";
 import { observe } from "#web/attention";
 import type { Sightings } from "#web/attention";
+import { moment } from "#web/clock";
+import type { Moment } from "#web/clock";
 import { Malformed } from "#web/parse";
 import type { Credentials } from "#web/settings";
 import { EventParser } from "#web/sse";
@@ -30,7 +32,7 @@ export type Snapshot = {
   view: View | null;
   seen: Sightings;
   /** When the worker last said anything. Beyond this, the view may be out of date. */
-  heardAt: number | null;
+  heardAt: Moment | null;
 };
 
 // A comment comes every 25 seconds.
@@ -48,7 +50,7 @@ export class Connection {
   readonly #listeners = new Set<() => void>();
   #snapshot: Snapshot = { link: { type: "connecting", problem: null }, view: null, seen: new Map(), heardAt: null };
   #running: AbortController | null = null;
-  #attempt: { abort: AbortController; heardAt: number } | null = null;
+  #attempt: { abort: AbortController; heardAt: Moment } | null = null;
   #skipWait: (() => void) | null = null;
 
   constructor(credentials: Credentials, request: typeof fetch = (...args) => fetch(...args)) {
@@ -76,7 +78,11 @@ export class Connection {
   /** The page is visible or online again. Do not wait for a timer that may have slept as well. */
   wake(): void {
     this.#skipWait?.();
-    if (this.#attempt && Date.now() - this.#attempt.heardAt > WAKE_SILENCE_MS) this.#attempt.abort.abort();
+    if (!this.#attempt) return;
+    const { abort, heardAt } = this.#attempt;
+    // The time of day as well, since the other clock may have slept too. A wrong guess only reconnects.
+    const now = moment();
+    if (Math.max(now.wall - heardAt.wall, now.tick - heardAt.tick) > WAKE_SILENCE_MS) abort.abort();
   }
 
   #set(change: Partial<Snapshot>): void {
@@ -124,11 +130,11 @@ export class Connection {
   /** One connection, from its start until it ends for whatever reason. */
   async #read(stopped: AbortSignal): Promise<End> {
     const abort = new AbortController();
-    const attempt = { abort, heardAt: Date.now() };
+    const attempt = { abort, heardAt: moment() };
     this.#attempt = attempt;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const heard = () => {
-      attempt.heardAt = Date.now();
+      attempt.heardAt = moment();
       clearTimeout(timer);
       timer = setTimeout(() => abort.abort(), SILENCE_MS);
     };
@@ -171,11 +177,11 @@ export class Connection {
   }
 
   #show(view: View): void {
-    const now = Date.now();
+    const now = moment();
     this.#set({ link: { type: "live" }, view, seen: observe(this.#snapshot.seen, view, now), heardAt: now });
   }
 }
 
 /** The moment that the view stands for. It stops while the connection is down, so nothing turns stuck unseen. */
-export const asOf = ({ link, heardAt }: Snapshot, now: number): number =>
+export const asOf = ({ link, heardAt }: Snapshot, now: Moment): Moment =>
   link.type === "live" || heardAt === null ? now : heardAt;

@@ -22,7 +22,7 @@ export const folder = ({ workspace, host }: SessionView) =>
 
 export function Ago({ at }: { at: number }) {
   const { now } = useLive();
-  return <time dateTime={new Date(at).toISOString()} title={new Date(at).toLocaleString()}>{duration(now - at)} ago</time>;
+  return <time dateTime={new Date(at).toISOString()} title={new Date(at).toLocaleString()}>{duration(now.wall - at)} ago</time>;
 }
 
 /** The machine matters: what a session did last says little if its machine is gone. */

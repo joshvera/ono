@@ -16,14 +16,16 @@ export const ENDPOINT = "https://ono.test";
 export const VIEWER = tokenOf("vera", "viewer");
 
 export class Page {
-  /** Milliseconds that this page's clock is ahead. */
+  /** Milliseconds that have passed for this page beyond the real ones. */
   ahead = 0;
+  /** How far its time of day was corrected, with no time passing. */
+  corrected = 0;
   isOffline = false;
   /** Everything that the page logged, and every request it made. */
   logged = [];
   requests = [];
 
-  static async open(t, cloud, { path = "/projects", token = VIEWER } = {}) {
+  static async open(t, cloud, { path = "/projects", token = VIEWER, isStorageBlocked = false } = {}) {
     const page = new Page();
     const virtualConsole = new VirtualConsole();
     for (const kind of ["log", "info", "warn", "error", "debug", "jsdomError"]) {
@@ -35,8 +37,11 @@ export class Page {
     const { window } = page.dom;
     // What browsers have and jsdom does not.
     Object.assign(window, { AbortController, AbortSignal, TextDecoder, TextEncoder, URL, fetch: page.#fetch(cloud) });
-    window.Date.now = () => Date.now() + page.ahead;
-    if (token) window.sessionStorage.setItem("ono-web.credentials", JSON.stringify({ endpoint: ENDPOINT, token }));
+    window.Date.now = () => Date.now() + page.ahead + page.corrected;
+    Object.defineProperty(window, "performance", { value: { now: () => performance.now() + page.ahead } });
+    if (isStorageBlocked) {
+      Object.defineProperty(window, "sessionStorage", { get() { throw new window.DOMException("blocked", "SecurityError"); } });
+    } else if (token) window.sessionStorage.setItem("ono-web.credentials", JSON.stringify({ endpoint: ENDPOINT, token }));
     window.eval(`(() => {${script}\n})()`);
     t.after(() => window.close());
     return page;

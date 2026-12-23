@@ -32,7 +32,8 @@ the worker's address and a `viewer` token (`pnpm --filter ono-worker token <acco
 - **Nothing is assumed from an answer.** A decision counts as made once a view shows it. Without an answer, the viewer says that it does not know.
 - **A decision names exactly what was on screen.** If the attempt or hold changes meanwhile, the question goes away.
 - **Stuck is timed here**, because the worker's state has no time for it: a minute after this page first saw the attempt as `submitted`.
-  It goes on across reconnects, starts again with a reload, and cannot run out while disconnected. Only then can such a tab be cleared.
+  It counts elapsed time, so correcting the clock changes nothing. It goes on across reconnects, starts again with a reload, and
+  cannot run out while disconnected. Only then can such a tab be cleared.
 - **An unknown shape is an error**, not a guess: a view that does not fit `ono-worker/view` is reported with the place.
 
 ## Not here yet
