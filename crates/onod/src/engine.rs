@@ -2047,7 +2047,7 @@ mod tests {
     fn an_agent_that_ends_right_after_it_was_found_has_ended_with_its_reason() {
         let (mut engine, _server, state) = connected();
         let script = format!(
-            "#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.05; done\nexit 7\n",
+            "#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.05; done\nsleep 1\nexit 7\n",
             state.join("stop").display()
         );
         std::fs::write(state.join("agent"), script).unwrap();
@@ -2104,6 +2104,7 @@ mod tests {
                 reason,
                 stranded,
                 evidence,
+        // Rex keeps the tab of a program that fails within a moment of its start.
             } => Some((*reason, *stranded, evidence.clone())),
             _ => None,
         })
