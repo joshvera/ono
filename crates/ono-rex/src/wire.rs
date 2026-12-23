@@ -33,10 +33,22 @@ pub(crate) fn layout(launch: &Launch, label: Option<&str>) -> Result<Value> {
             .filter(|s| !s.contains('\0'))
             .ok_or_else(|| invalid("Rex launch requires UTF-8 without NUL"))
     }
-    let command = std::iter::once(&launch.program)
-        .chain(&launch.args)
-        .map(|s| text(s))
-        .collect::<Result<Vec<_>>>()?;
+    let mut command = Vec::with_capacity(if launch.env_remove.is_empty() {
+        1 + launch.args.len()
+    } else {
+        2 + 2 * launch.env_remove.len() + launch.args.len()
+    });
+    if !launch.env_remove.is_empty() {
+        command.push("/usr/bin/env");
+        for name in &launch.env_remove {
+            command.push("-u");
+            command.push(text(name)?);
+        }
+    }
+    command.push(text(&launch.program)?);
+    for arg in &launch.args {
+        command.push(text(arg)?);
+    }
     let env = launch
         .env
         .iter()
@@ -186,4 +198,51 @@ pub(crate) fn report(value: Value) -> Result<(RecordId, Report)> {
     let updated_at = u64::try_from(timestamp.unix_timestamp_nanos())
         .map_err(|_| invalid("Rex timestamp outside u64 nanoseconds"))?;
     Ok((record_id(&record.id), Report { status, updated_at }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn sample_launch() -> Launch {
+        Launch {
+            program: "claude".into(),
+            args: vec!["--model".into(), "opus".into()],
+            cwd: "/work".into(),
+            env: BTreeMap::from([("FOO".into(), "bar".into())]),
+            env_remove: BTreeSet::new(),
+            key: "k1".into(),
+        }
+    }
+
+    #[test]
+    fn layout_leaves_command_unchanged_when_env_remove_is_empty() {
+        let value = layout(&sample_launch(), None).unwrap();
+        assert_eq!(
+            value["block"]["options"]["command"],
+            json!(["claude", "--model", "opus"])
+        );
+    }
+
+    #[test]
+    fn layout_prefixes_env_u_when_env_remove_is_non_empty() {
+        let mut launch = sample_launch();
+        launch.env_remove.insert("CLAUDE_CONFIG_DIR".into());
+        launch.env_remove.insert("OTHER_VAR".into());
+        let value = layout(&launch, None).unwrap();
+        assert_eq!(
+            value["block"]["options"]["command"],
+            json!([
+                "/usr/bin/env",
+                "-u",
+                "CLAUDE_CONFIG_DIR",
+                "-u",
+                "OTHER_VAR",
+                "claude",
+                "--model",
+                "opus"
+            ])
+        );
+    }
 }

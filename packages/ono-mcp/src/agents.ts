@@ -76,7 +76,7 @@ export const agentTools = [
   define({
     name: "agents_create",
     description:
-      "Create a new managed agent, or attach compute to an existing session by passing sessionId (<host>:<sessionId>). Pass workspace as file://<host>/<path> to select a machine from hosts_list, prompt to start it working, and projectId to file it into a project, whose coordinator then supervises it.",
+      "Create a new managed agent, or attach compute to an existing session by passing sessionId (<host>:<sessionId>). Pass workspace as file://<host>/<path> to select a machine from hosts_list, prompt to start it working, and projectId to file it into a project, whose orchestrator then supervises it.",
     family: "agents",
     effect: "write",
     input: object({ idempotencyKey: key }, {
@@ -92,7 +92,7 @@ export const agentTools = [
       prompt: describe(text, "First prompt, given to the agent at launch."),
       projectId: describe(id, "Optional project ID. Files the new session into that project atomically."),
       supervisor: describe(nullable(agentId),
-        "Optional supervisor agent ID (<host>:<sessionId>). Defaults to the project's coordinator role when projectId is set; pass null to opt out."),
+        "Optional supervisor agent ID (<host>:<sessionId>). Defaults to the project's orchestrator role when projectId is set; pass null to opt out."),
       superviseOn: describe(signals, 'Optional events for supervisor (default: ["completed", "blocked", "failed"]).'),
       superviseDelivery: describe(signalDelivery, 'Optional delivery mode for supervision signals (default: "followUp").'),
       superviseOnce: describe(boolean, "Remove after the first plain completion known not to be quiet. Blocks, failures and rests keep it. If `superviseOn` omits completed, it lasts until the worker's session ends."),
@@ -117,7 +117,7 @@ export const agentTools = [
       }));
       const filed = rest.projectId === undefined ? {} : { projectId: rest.projectId, projectFiled: true };
       const target = typeof supervisorId === "string" ? { session: supervisorId }
-        : supervisorId === undefined && rest.projectId !== undefined ? { coordinatorOf: rest.projectId } : null;
+        : supervisorId === undefined && rest.projectId !== undefined ? { orchestratorOf: rest.projectId } : null;
       const supervised = target ? await supervisionOf(account, session.id, target) : {};
       return { created, agent: wireAgent(session), ...supervised, ...filed };
     },
@@ -197,7 +197,7 @@ export const agentTools = [
   define({
     name: "agents_delete",
     description:
-      "Archive or erase a managed agent. Refuses to archive or erase a project coordinator. Pass optional projectId to refuse deletion if the agent is not a member of that project.",
+      "Archive or erase a managed agent. Refuses to archive or erase a project orchestrator. Pass optional projectId to refuse deletion if the agent is not a member of that project.",
     family: "agents",
     effect: "destroy",
     input: object({ agentId, mode: oneOf(["archive", "erase"]) }, {
@@ -228,7 +228,7 @@ async function supervisionOf(
 
 function sameTarget(left: Supervision["target"], right: Supervision["target"]): boolean {
   if ("session" in left) return "session" in right && left.session === right.session;
-  return "coordinatorOf" in right && left.coordinatorOf === right.coordinatorOf;
+  return "orchestratorOf" in right && left.orchestratorOf === right.orchestratorOf;
 }
 
 export const extensionTools = [

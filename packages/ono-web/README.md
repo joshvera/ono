@@ -13,9 +13,12 @@ Serve `dist/` from any static host that answers unknown paths with `index.html`,
 origin. Send `frame-ancestors 'none'` as a header there, since the page's own policy cannot say it. Then open it and enter
 the worker's address and a `viewer` token (`pnpm --filter ono-worker token <account> viewer`).
 
+Behind [Cloudflare Access](../ono-worker/README.md#cloudflare-access) nobody needs a token: leave it empty. Where `WORKERS` in
+`src/settings.ts` names the worker for an address, as for `https://ono.joshvera.dev`, there is nothing to enter at all.
+
 | Section | What needs a person |
 |---|---|
-| Projects | A project without a coordinator, why, and who could be promoted |
+| Projects | A project without an orchestrator, why, and who could be promoted |
 | Sessions | Every session by project, with its status, its holds, and a page of its own |
 | Deliveries | Messages that may not have arrived: `read`, `resend` or `release` |
 | Tabs | `held`, `dirty` and stuck `submitted` tabs to `clear`, and stops that did not work |
@@ -25,6 +28,9 @@ the worker's address and a `viewer` token (`pnpm --filter ono-worker token <acco
 
 ## Rules it keeps
 
+- **Without a token** the browser's Access session speaks, as a cookie that this page never reads. When it has ended, what was shown goes away and
+  there is a link to sign in. Access answers in the worker's place in a way that this page may not read, so after a failed request
+  it asks its own address, which is behind Access too.
 - **The token** is in `sessionStorage` and in the `Authorization` header, nowhere else. It is sent only over https or to localhost, never
   along a redirect, and forgotten when the worker refuses it.
 - **Nothing is decided on an old view.** While the connection is down, the last view stays with its time, and every decision is

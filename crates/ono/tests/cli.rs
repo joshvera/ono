@@ -1,7 +1,9 @@
 //! What `ono` does without a daemon.
 use std::{
-    path::Path,
+    fs,
+    path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    sync::atomic::{AtomicU32, Ordering},
 };
 
 fn ono(args: &[&str]) -> Output {
@@ -12,6 +14,54 @@ fn ono(args: &[&str]) -> Output {
         .stdin(Stdio::null())
         .output()
         .unwrap()
+}
+
+struct TempEnv {
+    root: PathBuf,
+    home: PathBuf,
+    state: PathBuf,
+}
+
+impl TempEnv {
+    fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "ono-cli-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let home = root.join("home");
+        let state = root.join("state");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        Self { root, home, state }
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_ono"))
+            .args(args)
+            .env("HOME", &self.home)
+            .env("ONO_STATE", &self.state)
+            .env_remove("ONO_SOCKET")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    fn default_rex_socket(&self) -> PathBuf {
+        let default = if cfg!(target_vendor = "apple") {
+            "Library/Application Support/rex/server.sock"
+        } else {
+            ".local/state/rex/server.sock"
+        };
+        self.home.join(default)
+    }
+}
+
+impl Drop for TempEnv {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
 }
 
 #[test]
@@ -56,4 +106,88 @@ fn the_default_rex_server_is_refused() {
     assert_eq!(output.status.code(), Some(1));
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(error.contains("default Rex server"), "{error}");
+}
+
+#[test]
+fn remembered_default_rex_without_opt_in_is_refused() {
+    let env = TempEnv::new();
+    let socket = env.default_rex_socket();
+    let config = serde_json::json!({ "rex": socket });
+    fs::write(
+        env.state.join("config.json"),
+        serde_json::to_vec_pretty(&config).unwrap(),
+    )
+    .unwrap();
+
+    let output = env.run(&["daemon", "run"]);
+    assert_eq!(output.status.code(), Some(1));
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("default Rex server"), "{error}");
+}
+
+#[test]
+fn conflicting_default_flags_are_refused() {
+    let env = TempEnv::new();
+
+    let output = env.run(&[
+        "daemon",
+        "run",
+        "--default-rex",
+        "--rex",
+        "/tmp/custom.sock",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("not both"), "{error}");
+
+    let output = env.run(&[
+        "hooks",
+        "install",
+        "--harness",
+        "claude",
+        "--default",
+        "--config-dir",
+        "/tmp/claude",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("not both"), "{error}");
+}
+
+#[test]
+fn rejected_daemon_command_leaves_config_unchanged() {
+    let env = TempEnv::new();
+    let config_path = env.state.join("config.json");
+
+    for args in [
+        &["daemon", "run", "--default-rex", "--bogus"][..],
+        &["daemon", "run", "--rex", "/tmp/custom.sock", "--bogus"],
+    ] {
+        let output = env.run(args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(
+            !config_path.exists(),
+            "rejected command {args:?} should not create config.json"
+        );
+    }
+}
+
+#[test]
+fn hooks_install_default_and_remove_round_trip() {
+    let env = TempEnv::new();
+
+    let install = env.run(&["hooks", "install", "--harness", "claude", "--default"]);
+    assert!(
+        install.status.success(),
+        "install failed: {}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    assert!(env.home.join(".claude/settings.json").exists());
+
+    let remove = env.run(&["hooks", "remove", "--harness", "claude"]);
+    assert!(
+        remove.status.success(),
+        "remove failed: {}",
+        String::from_utf8_lossy(&remove.stderr)
+    );
 }

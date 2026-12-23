@@ -42,12 +42,18 @@ pub fn name(harness: Harness) -> &'static str {
 pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rex: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_default_rex: bool,
     #[serde(default)]
     pub harnesses: BTreeMap<String, HarnessConfig>,
     /// The `PATH` of agents that the worker opens. launchd gives onod a bare one, so
     /// `ono link` keeps that of the person's shell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Folders whose agents are not asked whether they trust them, by real path. So are
+    /// the linked worktrees of repositories in them, wherever those are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_roots: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,4 +104,23 @@ pub fn find_program(name: &str, path: &OsStr) -> Option<PathBuf> {
         .find(|file| {
             fs::metadata(file).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_config_without_trusted_roots_reads_and_writes_as_it_always_has() {
+        // As an ono from before `ono trust` wrote it.
+        let old = r#"{"harnesses":{"claude":{"config_dir":"/c","hooks":"/c/settings.json"}},"path":"/bin"}"#;
+        let mut config: Config = serde_json::from_str(old).unwrap();
+        assert_eq!(config.trusted_roots, [] as [PathBuf; 0]);
+        // An old onod refuses fields that it does not know.
+        assert_eq!(serde_json::to_string(&config).unwrap(), old);
+
+        config.trusted_roots = vec!["/repository".into()];
+        let text = serde_json::to_string(&config).unwrap();
+        assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), config);
+    }
 }

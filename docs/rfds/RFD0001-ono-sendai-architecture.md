@@ -15,13 +15,13 @@ Split the part of Axo that runs and supervises coding agents into three pieces t
 
 1. **`ono` / `onod`**, a CLI and LaunchAgent daemon. It opens agents in terminal tabs, reports their
    lifecycle and types prompts into them. It builds with `cargo` alone.
-2. **`ono-worker`**, which owns projects, the coordinator role, supervision and one durable mailbox.
+2. **`ono-worker`**, which owns projects, the orchestrator role, supervision and one durable mailbox.
 3. **`ono-web` / `ono-ios`**, a transcript reader and approval inbox.
 
 Four rules carry the design:
 
 - A tab is a session. When the tab ends, the session ends, for a stated reason.
-- Mail is addressed to a project's coordinator role, not to a session.
+- Mail is addressed to a project's orchestrator role, not to a session.
 - Which project a session belongs to and where its tab sits are separate facts.
 - Prompts wait in one place, and `onod` types one only into an agent that is ready for it.
 
@@ -230,7 +230,7 @@ A hangup and Ctrl+C are how people close these programs, so they count as `norma
 process can send the same signals or exit with 129, so `evidence` keeps what was seen and no text claims that a
 person did it. `stranded` still says whether a turn was cut off, so a hangup during one signals `failed`. In `agy` and Pi it
 looks like Esc followed by a clean exit: `turn_ended { interrupted }`, then `normal` and not stranded. In Claude Code the
-turn ends `unknown` first. Both turn endings signal `failed`, so the coordinator hears of it either way.
+turn ends `unknown` first. Both turn endings signal `failed`, so the orchestrator hears of it either way.
 
 ⌘W in the app ends in `block_closed` with no `child_exited`, like `rex block close`, but only after about a minute.
 
@@ -289,9 +289,9 @@ So a tab that has left Rex's lists is **`closing`**, not ended:
   - **Silence proves nothing.** A stalled stream can hide an Undo and a second close while reads still answer. If `onod` cannot catch up, the tab stays
     `closing`.
 
-The price is time. A coordinator hears of a closed worker about a minute late, or ten seconds late if the tab was closed without Undo, and a closed coordinator keeps its role as long. Its
+The price is time. An orchestrator hears of a closed worker about a minute late, or ten seconds late if the tab was closed without Undo, and a closed orchestrator keeps its role as long. Its
 mail waits in the mailbox meanwhile. If `onod` never keeps its connection to Rex for two minutes, or never catches up with it, a tab that closed during a gap stays
-`closing`, and `ono-web` shows it. A person can still promote another coordinator.
+`closing`, and `ono-web` shows it. A person can still promote another orchestrator.
 
 Two minutes is a margin over Rex's "about a minute", not a measured limit. If it is too short, a tab can come back after
 `ended`. It is then not taken back, since `ended` is final. `onod` logs it, and `ono-web` shows an open tab without a session.
@@ -404,7 +404,7 @@ agent took it.
   moves the message at once, even if the host is offline or the session has ended. It then sends the
   settle to `onod` until that is acknowledged. `onod` moves the tab from `unconfirmed` to `dirty` if the
   attempt matches, and only acknowledges if it is already settled or the session is gone. So after a
-  handover the new coordinator gets the message at once, while the old tab, if it is still open, takes
+  handover the new orchestrator gets the message at once, while the old tab, if it is still open, takes
   nothing until a person has cleared it.
 - `onod` reports the gate with each acknowledgement and with `clear`, so `ono-worker` tries the next
   delivery to that tab at once if it is open.
@@ -415,7 +415,7 @@ from it and is not typed again. `ono-worker` gives up on an attempt that is a da
 person as above.
 
 The session is part of the key because the role can change hands while a reply is lost. The new
-coordinator has not seen the message, so it gets its own delivery. Both coordinators may then have
+orchestrator has not seen the message, so it gets its own delivery. Both orchestrators may then have
 read it, which is better than neither acting on it.
 
 ### Stopping a turn
@@ -497,7 +497,7 @@ leave the composer empty.
     turn has started since, even one that is over, the hold stays. Ctrl+C during a turn would stop that turn.
 - **It is never pressed twice**, because a second one quits Claude Code. If Rex does not confirm it, the hold stays.
 - **After a person's Esc it does not press it**, since they may be editing that text. The hold waits for the person:
-  their next prompt lifts it, or a `clear` in `ono-web`, which names the hold and, if there is one, the attempt. A coordinator gets `Busy { held }`.
+  their next prompt lifts it, or a `clear` in `ono-web`, which names the hold and, if there is one, the attempt. An orchestrator gets `Busy { held }`.
 - **A person's prompt lifts a hold only if it really started a turn:** when its hook arrives, a fresh read says `working`, newer
   than the interruption, and the hook is still waiting for its answer when the hold is lifted. Esc during the hook kills it, and the text may be back.
 - **A turn that Claude Code starts by itself lifts nothing**, since it leaves the composer as it was.
@@ -671,9 +671,9 @@ each time and depends on the agent remembering. Here `onod` adds the text throug
 it has changed.
 
 `ono-otp` gives each session an **assignment**: `{ role, projectId, projectName, instructions, revision }`.
-The revision rises whenever any of it changes: `projects_update`, `projects_move`, `projects_coordinate`,
+The revision rises whenever any of it changes: `projects_update`, `projects_move`, `projects_orchestrate`,
 or losing the role. `ono-worker` sends it to `onod`, always ahead of any prompt for that session, so a
-new coordinator learns its role with its first signal. `onod` stores the assignment and the session's
+new orchestrator learns its role with its first signal. `onod` stores the assignment and the session's
 `last_injected_revision`.
 
 `onod` forgets `last_injected_revision` whenever it cannot be sure the conversation still holds the
@@ -694,7 +694,7 @@ restart, `ono-worker` sends the assignments of the host's sessions before any de
 - **Every prompt that `onod` types carries the assignment itself**, even if no hook was missed. The
   cutoff is the paste: the prompt has the newest revision `onod` knew at that moment. A handover or
   update after it does not recall the prompt, which runs under the old assignment, and the next prompt
-  brings the new one. For that one turn, a replaced coordinator may still act like one. A prompt a
+  brings the new one. For that one turn, a replaced orchestrator may still act like one. A prompt a
   person types relies on the hooks.
 - **Hooks keep to the same cutoff.** From the paste until the turn it starts has ended, hooks use the
   revision that was pasted, not a newer one. `onod` keeps that assignment until then, even if the
@@ -734,7 +734,7 @@ refuses instructions that would not fit in Claude Code's limit.
 
 There is no detached state. `closing` is short and ends by itself. `ended` is final. Reopening old work opens a **new session on the same
 conversation**: a new session id, the harness's own resume argument, and a `resumedFrom` link. The
-new session keeps the project. It does not inherit the coordinator role; someone promotes it.
+new session keeps the project. It does not inherit the orchestrator role; someone promotes it.
 
 Restarting `onod` touches no tab. On start it compares its records with Rex and reports what ended, a missing tab after two minutes.
 
@@ -743,28 +743,28 @@ Restarting `onod` touches no tab. On start it compares its records with Rex and 
 One state machine per account, in one Durable Object, so moving, promoting and deleting are single
 transactions.
 
-### The coordinator is a role
+### The orchestrator is a role
 
-A project has a coordinator or is `vacant`.
+A project has an orchestrator or is `vacant`.
 
-- `agents_delete` refuses the current coordinator. Promote another session first.
-- If the coordinator's tab closes, crashes or is lost to a reboot, the project becomes `vacant`.
-  So does one whose coordinator is moved to another project. Its unresolved deliveries are released, as
+- `agents_delete` refuses the current orchestrator. Promote another session first.
+- If the orchestrator's tab closes, crashes or is lost to a reboot, the project becomes `vacant`.
+  So does one whose orchestrator is moved to another project. Its unresolved deliveries are released, as
   for any session that ends or loses the role (section 2).
-- `projects_coordinate` fills the role or hands it over. The new coordinator receives what is
+- `projects_orchestrate` fills the role or hands it over. The new orchestrator receives what is
   waiting, oldest first. If it is in the middle of a turn, that waits for the turn to end.
 - `ono-web` shows vacancy as something that needs a person, with the reason the last one ended.
-- **A coordinator does not supervise itself.** Signals about the session holding the role are
+- **An orchestrator does not supervise itself.** Signals about the session holding the role are
   acknowledged and dropped, and promoting a worker drops waiting mail about its own turns. Otherwise
   each turn a promoted worker finished would prompt it to start another. `ono-otp` applies this
   rule, since `onod` makes no decisions about roles.
 - Mail dropped this way does not come back if the role changes hands again. The person who moved the
   role can read the session.
-- A coordinator that is replaced while its tab is open becomes an ordinary supervised session.
+- An orchestrator that is replaced while its tab is open becomes an ordinary supervised session.
 
 ### Supervision
 
-`agents_create` in a project registers supervision by the project's coordinator **role**, atomically
+`agents_create` in a project registers supervision by the project's orchestrator **role**, atomically
 with the session (`spawn_monitor`). An explicit `supervisor` still names one session; if that
 session ends, its mail moves to the role, or if it has no project, is kept readable for 7 days.
 
@@ -781,7 +781,7 @@ session ends, its mail moves to the role, or if it has no project, is kept reada
 | `ended`, `normal`, seen by `onod` between turns | none; the session shows as ended |
 
 The `stranded` row goes beyond the original brief, which signals only on a crash. Without it, a person
-closing a worker's tab mid-turn leaves the coordinator waiting for a result that will never come.
+closing a worker's tab mid-turn leaves the orchestrator waiting for a result that will never come.
 This extends the original brief and was confirmed on 2026-12-22.
 
 [RFD 0002](RFD0002-supervision-and-model-selection.md) adds a signal for an agent that rests while its background jobs run on, and says which
@@ -812,7 +812,7 @@ when the target is `Busy`, its host is offline or the role is vacant.
 - **When full**, refuse new `agents_prompt` messages with an error. Signals are always stored. Only
   messages still in the mailbox count. A delivered or settled one frees its place in the same
   transaction, so there is no second list that can disagree. Axo kept one, and on 2026-12-22 it refused
-  every message to an idle coordinator whose real queue was empty.
+  every message to an idle orchestrator whose real queue was empty.
 
 ## 4. Ownership and placement
 
@@ -830,9 +830,13 @@ session (`axo:packages/axo-api-worker/src/http/managed-agents-mcp.ts:1233`, `:23
 
 ## 5. `ono-mcp` and the viewers
 
-`ono-mcp` keeps the names and result shapes of the tools it serves, so existing coordinators need no
-new instructions: `hosts_list`, `agents_*`, `projects_*` and `elicitation_create`. New: `placement`
-on `agents_create`, `prompt` on `agents_create`, and `coordinator: vacant` in project results.
+`ono-mcp` keeps Axo's names and result shapes for the tools it serves: `hosts_list`, `agents_*`, `projects_*` and
+`elicitation_create`. New: `placement` on `agents_create`, `prompt` on `agents_create`, and `orchestrator: vacant` in
+project results.
+
+The role is the exception. Axo calls it the coordinator. Here it is the orchestrator: Axo's `projects_coordinate` with mode
+`coordinate` or `promote` is `projects_orchestrate` with mode `assign` or `promote`, and project results say `orchestrator`. The
+old names are not aliases, so an orchestrator that comes from Axo needs the new ones.
 
 The viewers read transcripts and answer approvals. An approval is a blocking hook: `ono hook` waits,
 the person answers, and the hook returns the decision. If anything fails, the hook prints nothing and
@@ -851,7 +855,7 @@ questions also arrive as `PermissionRequest`; they are not approvals, and stay i
 - `agents_wake.wakeRequested`, `Host.lastSeenAt` and `lastActivityAt` are omitted.
 
 Project reads return the account revision alongside the project or list. Each project's members and
-coordinator come from that same snapshot. Pass the revision on a write to reject intervening changes.
+orchestrator come from that same snapshot. Pass the revision on a write to reject intervening changes.
 
 ### Ways to deliver a prompt
 
@@ -883,7 +887,7 @@ Without a submission it stops the turn that is open when `ono-worker` handles th
 
 | Axo tool | Verdict | Why |
 |---|---|---|
-| Timers | First candidate, in a narrower form | Supervision reports what happened, never that a worker has been silent for an hour. An agent's own timer belongs to its session; this one must outlive a change of coordinator. So: a message to the role with a due time, in the same mailbox. |
+| Timers | First candidate, in a narrower form | Supervision reports what happened, never that a worker has been silent for an hour. An agent's own timer belongs to its session; this one must outlive a change of orchestrator. So: a message to the role with a due time, in the same mailbox. |
 | Files | Not yet | Git moves code. The possible gap is screenshots and logs between machines. |
 | Terminals | No | `rex -S HOST` reaches other machines. A remote shell over MCP adds much more risk than use. |
 | Computer use | No | It acts on an application, not on agents. Claude Code and Codex bring their own. |
@@ -983,7 +987,7 @@ RFD0102 and are not listed. `AxoDaemonManager` (1,802 lines, a separate package)
 | Feature | Files | Lines | What replaces it |
 |---|---|--:|---|
 | Self-update | `AppAutomaticUpdates`, `AppUpdatePresentation`, `AppUpdateReleaseNotes`, `AppUpdateReminder`, `AppUpgradeDownloadProgress`, `AppUpgradeModel`, `AppUpgradeNotifications`, `AppUpdateSettingsSection` | 883 | The package manager upgrades; `ono daemon restart` picks it up and no tab notices. |
-| Ask Axo and dictation | `AskAxoController`, `AskAxoView`, `AssistantDictation`, `AssistantDictationStatus`, `AssistantPCMBuffer`, `AssistantRecording`, `AssistantSpeechEngine`, `AssistantVoiceBridge`, `AssistantShortcut` | 2,596 | No replacement. A web view of the account assistant plus a speech pipeline; talk to the coordinator in its tab. |
+| Ask Axo and dictation | `AskAxoController`, `AskAxoView`, `AssistantDictation`, `AssistantDictationStatus`, `AssistantPCMBuffer`, `AssistantRecording`, `AssistantSpeechEngine`, `AssistantVoiceBridge`, `AssistantShortcut` | 2,596 | No replacement. A web view of the account assistant plus a speech pipeline; talk to the orchestrator in its tab. |
 | Mascot | `AxoMascot`, `SquishyAxoView`, `SquishyBody`, `SquishyMesh`, `SquishyRenderer`, `MascotFramePlayer`, `RiveMascotAnimation`, `RiveMascotPuppet`, `AboutMascotView`, `AboutSquishyView` | 1,294 | No replacement. |
 | Setup windows and permission guides | `AppSetupLayout`, `AppSetupView`, `AppPermissionGuide`, `DeveloperToolsPrompt` | 549 | `ono doctor` covers setup. The guides grant `axod` rights because it was the parent of every agent; Rex is now. |
 | Idle Pi limits | `IdlePiLimitsSection` | 110 | No replacement. A tab is open or the session has ended, so nothing sleeps. |
@@ -997,9 +1001,9 @@ RFD0102 and are not listed. `AxoDaemonManager` (1,802 lines, a separate package)
 | Model | States | Shows |
 |---|--:|---|
 | `ono_otp` | 39,762,664 | Every invariant below, for two sessions and one supervised turn each, with crashes, reboots, `onod` restarts and lost replies |
-| `coordinator_succession` | 1,997,637 | The same with three sessions and at most one supervised turn among them, so a coordinator can end or hand over, with replies lost, and a successor inherit its mail; the host stays up |
-| `turns_while_onod_is_down` | 10,911,797 | One session with up to two supervised turns, and a coordinator's own turns, with `onod` stopping and starting: whenever `onod` runs, a live session with a supervised turn that is resting has a logged end for its current turn, completed or unknown, and one that is blocked has a logged block. Logged includes already ingested. |
-| `signals_arrive` | 156 | Without faults or blocks, if turns end and starting, promotion, ingestion and delivery keep getting their chance, every owed signal is eventually settled. A signal about the coordinator's own turn is dropped instead and is no longer owed. |
+| `orchestrator_succession` | 1,997,637 | The same with three sessions and at most one supervised turn among them, so an orchestrator can end or hand over, with replies lost, and a successor inherit its mail; the host stays up |
+| `turns_while_onod_is_down` | 10,911,797 | One session with up to two supervised turns, and an orchestrator's own turns, with `onod` stopping and starting: whenever `onod` runs, a live session with a supervised turn that is resting has a logged end for its current turn, completed or unknown, and one that is blocked has a logged block. Logged includes already ingested. |
+| `signals_arrive` | 156 | Without faults or blocks, if turns end and starting, promotion, ingestion and delivery keep getting their chance, every owed signal is eventually settled. A signal about the orchestrator's own turn is dropped instead and is no longer owed. |
 | `delivery` | 12,365,840 | One tab with a person at it, two messages and up to three attempts, with `onod` restarts, swallowed Enters, late hooks, status events that lag behind them, lost replies, repeated clears, settling, and a role that leaves and returns: the composer never holds two of our texts, no prompt is pasted while the agent is about to start on the last one, nothing is typed into a dialog that was already open, `Delivered` is true, and a message is taken twice only if every earlier attempt was given up on. It takes for granted that a person clears a tab only when nothing is about to start in it |
 | `stop` | 1,097,131 | Up to three turns, with late events, repeated requests, lost replies and `onod` restarts: Esc reaches only the turn that was named, never a question that was already open, and at most once for each turn id, and the stored result is true. A turn that is working always has an id that `ono-worker` was told. After a gap `onod` does not know which turn it sees. Reading the tab and pressing the key are one step |
 | `composer` | 627,924 | Up to four turns in Claude Code, started by a person, `onod` or the agent itself, with late events, uncertain keys and restarts: no prompt joins an interrupted one, a person's text is not emptied unless `onod` stopped the same turn, Ctrl+C never hits a turn, and it follows only a confirmed Esc with no gap since. Here too, a read and its key are one step. It leaves out drafts, and takes for granted that no interruption is hidden as described in section 2 |
@@ -1021,18 +1025,18 @@ A hundred and five more each remove one rule, or one assumption about the agents
 | Working and blocked are `Busy` | the same |
 | Settle only on `Delivered` | the same |
 | `onod` remembers what it delivered | a prompt is received twice |
-| A receipt names the session | a signal is settled that the new coordinator never saw |
+| A receipt names the session | a signal is settled that the new orchestrator never saw |
 | `blocked` is reported | an owed signal is lost |
 | A session's events are taken in order | `blocked` arrives after the outcome |
-| A coordinator does not supervise itself | it is prompted about its own turn |
+| An orchestrator does not supervise itself | it is prompted about its own turn |
 | Dedup by event id | a prompt is received twice |
 | A stranded turn signals, even on a normal close | an owed signal is lost |
 | Signals are stored before `ended` is shown | a worker is shown as ended with no explanation |
 | Coalesce only `blocked` | an outcome is lost |
 | Buffer while vacant | an owed signal is lost |
-| An ended coordinator leaves the role vacant | the role names a dead session |
+| An ended orchestrator leaves the role vacant | the role names a dead session |
 | Compare boot ids | a reboot is reported as a crash |
-| `agents_delete` refuses the coordinator | a delete vacates the role |
+| `agents_delete` refuses the orchestrator | a delete vacates the role |
 | `ended` is final | an ended session comes back |
 | A taken prompt keeps the tab until its turn is seen | the next prompt is pasted before the agent starts on it |
 | Confirming reads the tab from Rex instead of trusting the last report | the same |
@@ -1121,7 +1125,7 @@ A hundred and five more each remove one rule, or one assumption about the agents
 
 The last seventeen are witnesses. Thirteen show that the case is reached at all: a request that Rex carries out after `failed` opens nothing, a trusted answer is used after the four minutes, a hidden tab is followed once it is back, a message is cancelled, a second hold is shown, a closed tab comes back, a moved one goes on, an Esc is sent, a notice names an
 earlier turn while another runs, a tab `onod` emptied is
-prompted again, a coordinator does end
+prompted again, an orchestrator does end
 with mail waiting, a session spawned, readied and then promoted does receive it, and a message that
 was given up on and released is delivered after the role comes back. The other four show limits: one turn can
 get two Escs after a gap, and, as section 2 says, a turn can pass unseen while `onod` is down, an agent that has ended can be reported as `failed`,
@@ -1151,7 +1155,7 @@ Read on 2026-12-22 from each project's documentation, and for Codex from its sou
 | **Happy** | A per-user daemon that starts sessions and talks to a relay | Phone and web clients | A person | It wraps the agent |
 | **Herdr** | A server that owns the terminals | None needed | Whoever is waiting | Reads the screen; hooks for some agents |
 | **Tailscale** | A system extension in the Mac app; `tailscaled` in the CLI-only build | Recommended; the CLI-only build is for unattended machines | | |
-| **ono** | `onod` reports and types; `ono-worker` decides | Optional client, later | The project's coordinator role | The agent's own status reports, and exit codes |
+| **ono** | `onod` reports and types; `ono-worker` decides | Optional client, later | The project's orchestrator role | The agent's own status reports, and exit codes |
 
 **What they agree on.** The daemon is the product and every interface is a client of it. Installing
 as a user LaunchAgent and running without the app are normal.
@@ -1167,7 +1171,7 @@ section 6.
 **OpenClaw is one trusted process; we have two.** Its Gateway both runs agents and decides what
 happens next, on one machine. Its documentation says approvals reduce accidents and are not a
 security boundary, which matches section 6, and it refuses by default when nobody can answer. We split
-because the coordinator and its workers can be on different machines and a project must outlive any
+because the orchestrator and its workers can be on different machines and a project must outlive any
 of them. The price is a network between the two halves, which is why receipts, dedup and ordering
 exist here at all.
 
@@ -1214,7 +1218,7 @@ Herdr [agents](https://herdr.dev/docs/agents/) and
 - **Fix Axo in place.** Cheapest per bug, and the first four rows of the table above are worth fixing
   there anyway. It leaves the queues and the app coupling.
 - **Keep `Detached`.** It preserves a session id across a closed tab, but every reader then has to
-  handle sessions that are neither running nor over, and a coordinator can hold its role with nobody
+  handle sessions that are neither running nor over, and an orchestrator can hold its role with nobody
   there.
 - **A queue in `onod` as well.** Lower latency when the worker is unreachable, at the price of two
   owners for one message. That is the current problem.

@@ -57,7 +57,7 @@ fn parse<A: HarnessAdapter<Hook = Hook, Error = HarnessError>>(
 
 fn assignment(instructions: &str) -> Assignment {
     Assignment {
-        role: Role::Coordinator,
+        role: Role::Orchestrator,
         project_id: Some("p1".into()),
         project_name: Some("Ono".into()),
         instructions: instructions.into(),
@@ -560,7 +560,7 @@ fn pi_says_in_its_own_payload_whether_it_is_a_start() {
 fn project_context_comes_in_each_harnesss_own_format() {
     let context = assignment("Be kind.");
     let text = ono_harnesses::assignment_text(&context);
-    for part in ["coordinator", "Ono (p1)", "Be kind.", "revision=\"7\""] {
+    for part in ["orchestrator", "Ono (p1)", "Be kind.", "revision=\"7\""] {
         assert!(text.contains(part), "{part}");
     }
 

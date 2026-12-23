@@ -1,4 +1,4 @@
-//! The `ono` command. Everything but `hooks`, `link` and `daemon` asks a running onod.
+//! The `ono` command. Everything but `hooks`, `trust`, `link` and `daemon` asks a running onod.
 mod args;
 mod client;
 mod config;
@@ -9,6 +9,7 @@ mod hooks;
 mod link;
 mod sessions;
 mod settle;
+mod trust;
 
 use args::Args;
 use std::process::ExitCode;
@@ -21,6 +22,7 @@ usage: ono <command>
   watch    follow what the sessions report
   settle   say that an open which Rex never answered has no tab
   hooks    install, check or remove ono's hooks for a harness
+  trust    choose the folders that agents may work in without asking
   link     connect this machine to an ono-worker
   daemon   install, restart, check or remove onod, or run it here
   doctor   check that everything ono needs is in place
@@ -43,6 +45,7 @@ fn main() -> ExitCode {
         Some("watch") => sessions::watch(args),
         Some("settle") => settle::run(args),
         Some("hooks") => hooks::run(args),
+        Some("trust") => trust::run(args),
         Some("link") => link::run(args),
         Some("daemon") => daemon::run(args),
         Some("doctor") => doctor::run(args),

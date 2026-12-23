@@ -87,6 +87,18 @@ fn the_default_directories_are_refused_and_left_alone() {
 }
 
 #[test]
+fn the_default_directories_are_allowed_when_opted_in() {
+    for harness in ALL {
+        let fixture = Fixture::new();
+        let directory = Installer::default_config_dir(harness, &fixture.home);
+        let installer = fixture.installer().allow_default(true);
+        let path = installer.install(harness, &directory).unwrap();
+        assert!(path.exists());
+        installer.uninstall(harness, &directory).unwrap();
+    }
+}
+
+#[test]
 fn a_link_to_a_default_file_or_directory_is_refused() {
     let fixture = Fixture::new();
     let claude = fixture.home.join(".claude");

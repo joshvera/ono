@@ -5,15 +5,15 @@ export const DAY = 86_400_000;
 
 /** A world whose clock and mailbox limit a test can set. */
 export class Account extends World {
-  /** A project with a coordinator and one worker, all on host h. */
+  /** A project with an orchestrator and one worker, all on host h. */
   static team() {
     const account = new Account();
     account.online();
     const project = account.project("Ono");
-    const coordinator = account.open(project);
+    const orchestrator = account.open(project);
     const worker = account.open(project);
-    account.promote(project, coordinator);
-    return Object.assign(account, { projectId: project, coordinator, worker });
+    account.promote(project, orchestrator);
+    return Object.assign(account, { projectId: project, orchestrator, worker });
   }
 
   events = 0;

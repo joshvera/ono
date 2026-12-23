@@ -1,14 +1,15 @@
 //! Installs ono's hooks beside whatever else is configured.
 //!
-//! Until cutover Axo owns the default directories, so they are refused. Only
-//! ono's own entries are ever changed, and a file that cannot be understood is
-//! left alone.
+//! Until cutover Axo owns the default directories, so they are refused unless
+//! `allow_default(true)` is set. Only ono's own entries are ever changed, and a
+//! file that cannot be understood is left alone.
 use crate::{codex, event::Harness};
 use serde_json::{Map, Value, json};
 use std::{
     fmt,
     fs::{self, OpenOptions},
     io::{self, Write},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -87,19 +88,38 @@ impl std::error::Error for InstallError {
 pub struct Installer {
     ono: String,
     user_home: PathBuf,
+    allow_default: bool,
 }
 
 impl Installer {
     /// `user_home` is the person's real home, whose default directories are
-    /// refused, even if this process runs with another `HOME`.
+    /// refused, even if this process runs with another `HOME`, unless
+    /// `allow_default(true)` is set for cutover.
     pub fn new(ono: &Path, user_home: &Path) -> Result<Self, InstallError> {
         let valid = ono.is_absolute() && ono.file_name().is_some_and(|name| name == "ono");
         match ono.to_str().filter(|_| valid) {
             Some(ono) => Ok(Self {
                 ono: ono.to_owned(),
                 user_home: user_home.to_owned(),
+                allow_default: false,
             }),
             None => Err(InstallError::Executable(ono.to_owned())),
+        }
+    }
+
+    /// Opts into installing or removing hooks in the default harness
+    /// directories once Axo no longer owns them.
+    pub fn allow_default(mut self, allow: bool) -> Self {
+        self.allow_default = allow;
+        self
+    }
+
+    /// The default configuration directory for `harness` under `home`.
+    pub fn default_config_dir(harness: Harness, home: &Path) -> PathBuf {
+        match harness {
+            Harness::Claude => home.join(".claude"),
+            Harness::Codex => home.join(".codex"),
+            Harness::Agy | Harness::Pi => home.to_owned(),
         }
     }
 
@@ -121,11 +141,7 @@ impl Installer {
         enabled: bool,
     ) -> Result<PathBuf, InstallError> {
         let path = self.target(harness, config_dir)?;
-        let before = match fs::read_to_string(&path) {
-            Ok(text) => Some(text),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(source) => return Err(InstallError::Io { path, source }),
-        };
+        let before = read(&path)?;
         if harness == Harness::Pi {
             return self.apply_extension(path, before, enabled);
         }
@@ -156,19 +172,21 @@ impl Installer {
             return Err(InstallError::ConfigDirNotAbsolute(config_dir.to_owned()));
         }
         let target = resolve(&config_dir.join(file(harness)))?;
-        for (harness, root) in [
-            (Harness::Claude, ".claude"),
-            (Harness::Codex, ".codex"),
-            (Harness::Agy, ".gemini"),
-            (Harness::Pi, ".pi"),
-        ] {
-            let directory = self.user_home.join(root);
-            let default_file = match harness {
-                Harness::Claude | Harness::Codex => directory.join(file(harness)),
-                Harness::Agy | Harness::Pi => self.user_home.join(file(harness)),
-            };
-            if target.starts_with(resolve(&directory)?) || target == resolve(&default_file)? {
-                return Err(InstallError::DefaultDirectory(target));
+        if !self.allow_default {
+            for (harness, root) in [
+                (Harness::Claude, ".claude"),
+                (Harness::Codex, ".codex"),
+                (Harness::Agy, ".gemini"),
+                (Harness::Pi, ".pi"),
+            ] {
+                let directory = self.user_home.join(root);
+                let default_file = match harness {
+                    Harness::Claude | Harness::Codex => directory.join(file(harness)),
+                    Harness::Agy | Harness::Pi => self.user_home.join(file(harness)),
+                };
+                if target.starts_with(resolve(&directory)?) || target == resolve(&default_file)? {
+                    return Err(InstallError::DefaultDirectory(target));
+                }
             }
         }
         Ok(target)
@@ -430,14 +448,26 @@ fn is_ours(handler: &Value) -> bool {
         })
 }
 
-fn unexpected(path: &Path, reason: &str) -> InstallError {
+pub(crate) fn unexpected(path: &Path, reason: &str) -> InstallError {
     InstallError::Unexpected {
         path: path.to_owned(),
         reason: reason.to_owned(),
     }
 }
 
-fn parse(path: &Path, text: Option<&str>) -> Result<Map<String, Value>, InstallError> {
+/// None if there is no such file.
+pub(crate) fn read(path: &Path) -> Result<Option<String>, InstallError> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(InstallError::Io {
+            path: path.to_owned(),
+            source,
+        }),
+    }
+}
+
+pub(crate) fn parse(path: &Path, text: Option<&str>) -> Result<Map<String, Value>, InstallError> {
     let Some(text) = text.filter(|text| !text.trim().is_empty()) else {
         return Ok(Map::new());
     };
@@ -449,7 +479,7 @@ fn parse(path: &Path, text: Option<&str>) -> Result<Map<String, Value>, InstallE
 }
 
 /// Follows every link in the part of the path that exists.
-fn resolve(path: &Path) -> Result<PathBuf, InstallError> {
+pub(crate) fn resolve(path: &Path) -> Result<PathBuf, InstallError> {
     let error = |source| InstallError::Io {
         path: path.to_owned(),
         source,
@@ -471,7 +501,7 @@ fn resolve(path: &Path) -> Result<PathBuf, InstallError> {
 }
 
 /// Puts the new text in place in one step, if the file is still what it was.
-fn replace(path: &Path, before: Option<&str>, text: &str) -> Result<(), InstallError> {
+pub(crate) fn replace(path: &Path, before: Option<&str>, text: &str) -> Result<(), InstallError> {
     let error = |source| InstallError::Io {
         path: path.to_owned(),
         source,
@@ -484,12 +514,7 @@ fn replace(path: &Path, before: Option<&str>, text: &str) -> Result<(), InstallE
         create_temporary(directory, &name.to_string_lossy()).map_err(error)?;
     // From here on the file is ours to remove.
     let written = fill(&mut file, path, text).map_err(error).and_then(|()| {
-        let now = match fs::read_to_string(path) {
-            Ok(text) => Some(text),
-            Err(source) if source.kind() == io::ErrorKind::NotFound => None,
-            Err(source) => return Err(error(source)),
-        };
-        if now.as_deref() != before {
+        if read(path)?.as_deref() != before {
             return Err(InstallError::ChangedMeanwhile(path.to_owned()));
         }
         fs::rename(&temporary, path).map_err(error)
@@ -509,7 +534,10 @@ fn create_temporary(directory: &Path, name: &str) -> io::Result<(fs::File, PathB
     let process = std::process::id();
     for attempt in 0..TEMPORARY_NAMES {
         let path = directory.join(format!(".{name}.{process}-{attempt}.ono-tmp"));
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
+        // The harness goes on to keep account details in some of these.
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        match options.open(&path) {
             Ok(file) => return Ok((file, path)),
             Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {}
             Err(source) => return Err(source),

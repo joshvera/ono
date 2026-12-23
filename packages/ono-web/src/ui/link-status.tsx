@@ -1,5 +1,7 @@
 import { useNow } from "#ui/live";
 import type { Problem, Snapshot } from "#web/connection";
+import { signInUrl } from "#web/settings";
+import type { Credentials } from "#web/settings";
 
 function explain(problem: Problem): string {
   switch (problem.type) {
@@ -13,11 +15,13 @@ function explain(problem: Problem): string {
   }
 }
 
-type Props = { snapshot: Snapshot; endpoint: string; onRetry: () => void; onLeave: () => void };
+type Props = { snapshot: Snapshot; credentials: Credentials; onRetry: () => void; onLeave: () => void };
 
-export function LinkStatus({ snapshot: { link, view, heardAt }, endpoint, onRetry, onLeave }: Props) {
+export function LinkStatus({ snapshot: { link, view, heardAt }, credentials: { endpoint, token }, onRetry, onLeave }: Props) {
   const { wall } = useNow();
   const problem = link.type === "waiting" || link.type === "connecting" ? link.problem : null;
+  // Access may want a sign-in for the worker's address alone. From here that looks like no network.
+  const mayNeedSignIn = token === null && problem?.type === "unreachable";
   const label = link.type === "live" ? "Live" : problem ? "Not connected" : "Connecting…";
   return (
     <div className="link" data-link={link.type === "live" ? "live" : problem ? "down" : "connecting"}>
@@ -28,6 +32,7 @@ export function LinkStatus({ snapshot: { link, view, heardAt }, endpoint, onRetr
           {explain(problem)}
           {view && heardAt !== null && ` You see how things were at ${new Date(heardAt.wall).toLocaleTimeString()}.`}
           {link.type === "waiting" && ` Trying again in ${Math.max(0, Math.ceil((link.retryAt - wall) / 1_000))}s.`}
+          {mayNeedSignIn && <> Or <a href={signInUrl(endpoint)}>sign in again</a>.</>}
         </span>
       )}
       {link.type === "waiting" && <button onClick={onRetry}>Try now</button>}

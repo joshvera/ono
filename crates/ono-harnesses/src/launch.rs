@@ -1,7 +1,11 @@
 //! What the four command lines have in common.
 use crate::{Conversation, LaunchRequest, event::Effort, hook::HarnessError};
 use ono_rex::Launch;
-use std::{collections::BTreeMap, ffi::OsString, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
+    path::Path,
+};
 
 pub(crate) struct Command {
     launch: Launch,
@@ -24,6 +28,7 @@ impl Command {
                 args: Vec::new(),
                 cwd: request.cwd.to_owned(),
                 env: BTreeMap::new(),
+                env_remove: BTreeSet::new(),
                 // onod knows which session it is for.
                 key: String::new(),
             },
@@ -32,6 +37,11 @@ impl Command {
 
     pub(crate) fn env(mut self, name: &str, value: &Path) -> Self {
         self.launch.env.insert(name.into(), value.into());
+        self
+    }
+
+    pub(crate) fn env_remove(mut self, name: &str) -> Self {
+        self.launch.env_remove.insert(name.into());
         self
     }
 

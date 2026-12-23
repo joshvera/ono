@@ -78,7 +78,7 @@ export class AccountOtp implements Otp {
       return found([...state.projects.values()].find(({ id }) => !before.projects.has(id)), "project", args.name);
     },
     projects_update: args => this.#project(this.#run({ name: "projects_update", args }), args.projectId),
-    projects_coordinate: args => this.#project(this.#run({ name: "projects_coordinate", args }), args.projectId),
+    projects_orchestrate: args => this.#project(this.#run({ name: "projects_orchestrate", args }), args.projectId),
     projects_move: args => {
       const applied = this.#run({ name: "projects_move", args });
       if (!applied.ok) return applied;

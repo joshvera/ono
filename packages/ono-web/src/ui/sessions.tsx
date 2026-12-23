@@ -47,7 +47,7 @@ function SessionRow({ session, isOpen }: { session: SessionView; isOpen: boolean
       <span className="where">{HARNESS[harness]} on {host}, {folder(session)}</span>
       <span className="age">{duration(now.wall - createdAt)}</span>
       <span className="tags">
-        {role === "coordinator" && <span className="tag role">Coordinator</span>}
+        {role === "orchestrator" && <span className="tag role">Orchestrator</span>}
         {ended && <span className="tag">{END[ended.reason]}{ended.stranded && " during a turn"}</span>}
         {tab?.states.map(state => <span key={state} className="tag warn">{state === "submitted" && isStuck(tab, seen, now) ? "Stuck" : TAB[state].label}</span>)}
         {lost > 0 && <span className="tag warn">{lost} unresolved</span>}

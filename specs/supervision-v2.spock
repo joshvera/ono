@@ -1,6 +1,6 @@
 // RFD 0002: which finished turns wake a supervisor, and when a waiting signal can go.
 //
-// One worker, and two sessions that hold the coordinator role in turn. `ono-otp.spock` covers lost and repeated events, restarts and
+// One worker, and two sessions that hold the orchestrator role in turn. `ono-otp.spock` covers lost and repeated events, restarts and
 // vacancies, so here every event arrives once and in order. What is left is what RFD 0002 adds:
 //   - A prompt can say that nobody waits for its turn.
 //   - Completed turns that wait together become one message.
@@ -546,7 +546,7 @@ impl State {
         }
     }
 
-    // Drive the real mailbox while coordinators are busy. Host delivery and
+    // Drive the real mailbox while orchestrators are busy. Host delivery and
     // overlapping attempts have separate drives and integration tests.
     action waiting(self) -> State {
         any {

@@ -323,28 +323,28 @@ it runs long, ship Claude Code and Codex and let the other two follow.
   `crates/ono/tests/cloud.rs` against the real one in `workerd`.
   *Not tested:* the step under `sudo` as root, and a deployed worker.
 - [ ] End to end through MCP:
-  - [ ] Worker completes, blocks and crashes; the coordinator gets each signal once.
+  - [ ] Worker completes, blocks and crashes; the orchestrator gets each signal once.
     *Tested so far:* completes, also when the connection, `onod` or the worker's process breaks off.
-  - [ ] Close the coordinator's tab with a worker running. The project shows `vacant`; promote
+  - [ ] Close the orchestrator's tab with a worker running. The project shows `vacant`; promote
     another session; it receives the signal.
   - [ ] Drop the connection between delivery and reply. The prompt is pasted once. Promote another
-    session before the retry: the new coordinator gets it too.
+    session before the retry: the new orchestrator gets it too.
     *Tested so far:* all but the other session.
   - [ ] Promote a worker, let it finish a turn. It is not prompted about itself, and its first signal
     arrives with its new role.
   - [ ] Paste a delivery, kill `onod` before Enter, restart, then hand over the role. The message goes
-    to the new coordinator at once, and the old tab, with the text still in its composer, takes no
+    to the new orchestrator at once, and the old tab, with the text still in its composer, takes no
     further prompt until a person clears it.
-  - [ ] With the coordinator busy: a worker's other record blocks, then its turn finishes. The
-    coordinator gets both the block and the outcome, and the block goes only when the record clears.
+  - [ ] With the orchestrator busy: a worker's other record blocks, then its turn finishes. The
+    orchestrator gets both the block and the outcome, and the block goes only when the record clears.
   - [ ] Release an unresolved `blocked` after its record was unblocked, or its session ended. It is
     dropped. A block still queued for a session that ended is dropped too.
   - [ ] End a session with an unresolved delivery, and hand over while its host is offline. The message
-    reaches the new coordinator in both cases.
-  - [ ] Release an unconfirmed message, clear the tab, and hand the role back before the other coordinator
+    reaches the new orchestrator in both cases.
+  - [ ] Release an unconfirmed message, clear the tab, and hand the role back before the other orchestrator
     has taken it. The message is still pending and arrives as a new attempt. A late hook, settle or clear
     for the old attempt changes nothing. A message already taken is not sent again.
-  - [ ] Deliver one more message than the mailbox can hold, one at a time, to an idle coordinator. All are
+  - [ ] Deliver one more message than the mailbox can hold, one at a time, to an idle orchestrator. All are
     accepted.
   - [ ] `interrupt` with other mail waiting: the turn ends, then the interrupting prompt comes first. Cancel a
     waiting submission, a delivered one whose turn is over, and an unconfirmed one: only the first is
@@ -364,8 +364,8 @@ it runs long, ship Claude Code and Codex and let the other two follow.
 - [ ] Pick the first of Vrai and Spock with its owner. For that project:
   - [ ] Let its Axo agents reach the end of their turns, and its queues empty.
   - [ ] Recreate the project, its instructions and its placement in `ono`.
-  - [ ] Reopen each conversation with the harness's own resume; promote the coordinator.
-  - [ ] Point the coordinator's MCP configuration at `ono-mcp`.
+  - [ ] Reopen each conversation with the harness's own resume; promote the orchestrator.
+  - [ ] Point the orchestrator's MCP configuration at `ono-mcp`.
   - [ ] Keep the Axo project untouched for two weeks. Going back is reopening the same
     conversations there.
 - [ ] Move the hooks: remove Axo's, install `ono`'s in the default directories. This is

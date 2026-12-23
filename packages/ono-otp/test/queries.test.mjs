@@ -47,11 +47,11 @@ test("an open gate wins over a turn that may be stale", () => {
 
 test("pages are full after filtering, and a cursor survives its session changing status", () => {
   const account = Account.team();
-  const { projectId, coordinator, worker } = account;
+  const { projectId, orchestrator, worker } = account;
   account.open(null);
   const last = account.open(projectId);
   const first = list(account, { projectId, status: ["starting"], limit: 2 });
-  assert.deepEqual(ids(first), [coordinator, worker]);
+  assert.deepEqual(ids(first), [orchestrator, worker]);
   assert.equal(first.cursor, worker);
   account.tell(worker, { type: "working" });
   const rest = list(account, { projectId, status: ["starting"], limit: 2, cursor: first.cursor });
@@ -61,7 +61,7 @@ test("pages are full after filtering, and a cursor survives its session changing
 
 test("project snapshots derive members and invalidate stale writes across the account", () => {
   const account = Account.team();
-  const { projectId, coordinator, worker } = account;
+  const { projectId, orchestrator, worker } = account;
   const other = account.project("Other");
   const read = () => project(account.state, { projectId }).value;
   const check = (change, expected) => {
@@ -78,16 +78,16 @@ test("project snapshots derive members and invalidate stale writes across the ac
     assert.equal(account.refused, "revision_conflict");
   };
   let added;
-  check(() => { added = account.open(projectId); }, () => [coordinator, worker, added]);
+  check(() => { added = account.open(projectId); }, () => [orchestrator, worker, added]);
   account.end(added);
   let wake;
   check(() => {
     account.run("agents_wake", { agentId: added });
     [wake] = account.sent("host_command");
-  }, () => [coordinator, worker, added, wake.session]);
+  }, () => [orchestrator, worker, added, wake.session]);
   check(() => account.must({ type: "host_result", request: wake.request, session: wake.session,
-    result: { type: "failed", reason: "no tab" } }), () => [coordinator, worker, added]);
-  check(() => account.run("agents_delete", { agentId: added, mode: "erase" }), () => [coordinator, worker]);
+    result: { type: "failed", reason: "no tab" } }), () => [orchestrator, worker, added]);
+  check(() => account.run("agents_delete", { agentId: added, mode: "erase" }), () => [orchestrator, worker]);
   check(() => account.run("projects_move", { sessions: [worker], projectId: other, revision: read().revision }),
-    () => [coordinator]);
+    () => [orchestrator]);
 });

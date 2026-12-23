@@ -159,7 +159,7 @@ test("a turn that frees its submitted attempt says nothing about a settle", () =
 
 function linkedDuringAHandover() {
   const account = Account.team();
-  const { projectId, coordinator: a, worker: b } = account;
+  const { projectId, orchestrator: a, worker: b } = account;
   account.ready(a);
   account.prompt(a, "m");
   const { key } = account.delivery();
@@ -223,7 +223,7 @@ test("a linked turn that ends during the handover is never stopped", () => {
 for (const order of ["before", "after"]) {
   const collision = () => {
     const account = Account.team();
-    const { projectId, coordinator: a, worker: b } = account;
+    const { projectId, orchestrator: a, worker: b } = account;
     account.ready(a);
     account.prompt(a, "m");
     const { key } = account.delivery();
@@ -269,7 +269,7 @@ test("a link waiting for its attempt is no submission that anyone can look up or
 
 test("a signal shared with the role uses up the reader's one-time supervision", () => {
   const account = Account.team();
-  const { projectId, coordinator: a, worker } = account;
+  const { projectId, orchestrator: a, worker } = account;
   const c = account.open(projectId);
   account.run("agents_supervise", { supervisor: a, worker, once: true });
   account.tell(worker, completed("t1"));
@@ -277,15 +277,15 @@ test("a signal shared with the role uses up the reader's one-time supervision", 
   account.promote(projectId, c);
   account.tell(worker, completed("t2"));
   assert.match(account.state.mailbox[0].text, /t1 completed.*t2 completed/s);
-  assert.deepEqual(account.state.mailbox.map(({ target }) => target), [{ coordinatorOf: projectId }]);
+  assert.deepEqual(account.state.mailbox.map(({ target }) => target), [{ orchestratorOf: projectId }]);
 });
 
 test("a one-time supervision survives a signal that its filter leaves out or that is dropped", () => {
   const account = Account.team();
-  const { projectId, coordinator, worker } = account;
-  account.run("agents_supervise", { supervisor: coordinator, worker, once: true, on: ["failed"] });
+  const { projectId, orchestrator, worker } = account;
+  account.run("agents_supervise", { supervisor: orchestrator, worker, once: true, on: ["failed"] });
   account.tell(worker, completed("t1"));
-  const role = [...account.state.supervisions.values()].find(({ target, worker: of }) => "coordinatorOf" in target && of === worker);
+  const role = [...account.state.supervisions.values()].find(({ target, worker: of }) => "orchestratorOf" in target && of === worker);
   account.state = { ...account.state, supervisions: new Map(account.state.supervisions).set(role.id, { ...role, once: true }) };
   account.promote(projectId, worker);
   account.tell(worker, completed("t2"));
@@ -295,15 +295,15 @@ test("a one-time supervision survives a signal that its filter leaves out or tha
 
 test("one requestId fans out to two addressed agents with distinct receipts", () => {
   const account = Account.team();
-  const { coordinator, worker } = account;
-  for (const agent of [coordinator, worker]) assert.ok(account.prompt(agent, "shared"));
+  const { orchestrator, worker } = account;
+  for (const agent of [orchestrator, worker]) assert.ok(account.prompt(agent, "shared"));
   assert.equal(account.state.mailbox.length, 2);
   const [first, second] = account.state.mailbox;
   assert.notEqual(first.message, second.message);
   assert.ok(account.run("agents_cancel", { agentId: worker, submissionId: "shared" }));
   assert.deepEqual(account.state.mailbox, [first]);
   assert.equal(submission(account.state, worker, "shared").value.status, "cancelled");
-  assert.equal(submission(account.state, coordinator, "shared").value.status, "queued");
+  assert.equal(submission(account.state, orchestrator, "shared").value.status, "queued");
 });
 
 test("a question dismissed after a gap ends the published turn without a ready event", () => {
@@ -381,7 +381,7 @@ test("a delayed link uses only its own end and releases history after the last l
 
 test("prompt replay compares normalized arguments across handover and keeps the first timestamps", () => {
   const account = Account.team();
-  const { coordinator: agentId, worker, projectId } = account;
+  const { orchestrator: agentId, worker, projectId } = account;
   const args = { agentId, requestId: "one", text: "x".repeat(100_000) };
   assert.ok(account.run("agents_prompt", args));
   const { submission: first, duplicate } = account.response;
@@ -426,7 +426,7 @@ test("create replay detects changes and refuses an erased session deterministica
 
 test("supervision reports insertion, replacement and actual removal by pair", () => {
   const account = Account.team();
-  const pair = { supervisor: account.worker, worker: account.coordinator };
+  const pair = { supervisor: account.worker, worker: account.orchestrator };
   account.run("agents_supervise", pair);
   const { supervision: first, created } = account.response;
   assert.equal(created, true);

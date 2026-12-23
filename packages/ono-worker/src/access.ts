@@ -1,10 +1,10 @@
-// Who may talk to which account. The ONO_ACCESS secret lists the SHA-256 of every token, never a token
-// itself. Taking an entry out revokes its token. `pnpm --filter ono-worker token` makes both halves.
+// Who may talk to which account. A person can also sign in without a token, see cloudflare-access.ts.
+// The ONO_ACCESS secret lists the SHA-256 of every token, never a token itself. Taking an entry out revokes its token. `pnpm --filter ono-worker token` makes both halves.
 import { isRecord, json, list, Malformed, object, oneOf, text } from "#worker/parse";
 import type { Parse } from "#worker/parse";
 
 export type Principal =
-  /** A coordinator's MCP configuration. It cannot do what only a person may. */
+  /** An orchestrator's MCP configuration. It cannot do what only a person may. */
   | { account: string; role: "mcp" }
   /** The person, in ono-web. */
   | { account: string; role: "viewer" }
@@ -14,7 +14,7 @@ export type Principal =
 type Grant = { principal: Principal; sha256: Uint8Array };
 
 // Goes into addresses such as <host>:<session>, workspaces, headers and URLs.
-const name: Parse<string> = (value, at) => {
+export const accountName: Parse<string> = (value, at) => {
   const given = text(value, at);
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(given)) throw new Malformed(`${at} must be letters, digits, ".", "_" or "-"`);
   return given;
@@ -27,9 +27,9 @@ const sha256: Parse<Uint8Array> = (value, at) => {
 };
 
 const principal: Parse<Principal> = (value, at) => {
-  const { account, role } = object({ account: name, role: oneOf("mcp", "viewer", "host") })(value, at);
+  const { account, role } = object({ account: accountName, role: oneOf("mcp", "viewer", "host") })(value, at);
   if (role !== "host") return { account, role };
-  return { account, role, host: name(isRecord(value) ? value.host : undefined, `${at}.host`) };
+  return { account, role, host: accountName(isRecord(value) ? value.host : undefined, `${at}.host`) };
 };
 
 const grant: Parse<Grant> = (value, at) => ({
@@ -61,11 +61,11 @@ function isEqual(a: Uint8Array, b: Uint8Array): boolean {
 
 const HEADER = "ono-principal";
 
-/** Replaces whatever the caller put there. The token itself goes no further. */
+/** Replaces whatever the caller put there. The token or JWT itself goes no further. */
 export function introduce(request: Request, principal: Principal): Request {
   const inner = new Request(request);
   inner.headers.set(HEADER, JSON.stringify(principal));
-  inner.headers.delete("authorization");
+  for (const secret of ["authorization", "cookie", "cf-access-jwt-assertion"]) inner.headers.delete(secret);
   return inner;
 }
 

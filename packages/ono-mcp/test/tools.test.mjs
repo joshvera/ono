@@ -26,7 +26,7 @@ const last = (otp, name) => otp.calls.findLast((call) => call.name === name)?.ar
 
 function account() {
   const otp = new Stub();
-  otp.project({ id: "p1", name: "Ono", icon: "orbit", instructions: "Keep builds green.", pinned: true, coordinator: { session: "boss" } });
+  otp.project({ id: "p1", name: "Ono", icon: "orbit", instructions: "Keep builds green.", pinned: true, orchestrator: { session: "boss" } });
   otp.add({ id: "boss", emoji: "🧭" }, "p1");
   otp.add({ id: "w1", harness: "codex", workspace: "file://mac/work" }, "p1");
   otp.add({ id: "loose" });
@@ -38,8 +38,8 @@ test("serves exactly the tools the RFD keeps", () => {
   assert.deepEqual(toolDefinitions.map(({ name }) => name).sort(), [
     "agents_cancel", "agents_configure", "agents_create", "agents_delete", "agents_get", "agents_history", "agents_list",
     "agents_models", "agents_prompt", "agents_submission", "agents_supervise", "agents_supervisions", "agents_unsupervise",
-    "agents_update", "agents_wake", "elicitation_create", "hosts_list", "projects_coordinate", "projects_create",
-    "projects_get", "projects_list", "projects_move", "projects_update", "projects_usage",
+    "agents_update", "agents_wake", "elicitation_create", "hosts_list", "projects_create", "projects_get",
+    "projects_list", "projects_move", "projects_orchestrate", "projects_update", "projects_usage",
   ]);
 });
 
@@ -297,7 +297,7 @@ test("agents_history rewrites submission IDs and refuses malformed items", async
   assert.deepEqual(await refused(otp, "agents_history", { agentId: "mac:w1" }), ["internal", "unknown"]);
 });
 
-test("agents_delete protects the coordinator, then archives or erases others", async () => {
+test("agents_delete protects the orchestrator, then archives or erases others", async () => {
   const otp = account();
   assert.deepEqual(await refused(otp, "agents_delete", { agentId: "mac:boss", mode: "archive" }), ["forbidden", "never"]);
   assert.equal((await ok(otp, "agents_delete", { agentId: "mac:w1", mode: "archive", projectId: "p1" })).agent.status, "archived");
@@ -319,7 +319,7 @@ test("supervision links round-trip, and unknown agents match nothing", async () 
 test("a link to a vacant role names no session", async () => {
   const otp = account();
   otp.project({ id: "empty" });
-  otp.supervisions.set("s", { id: "s", worker: "w1", target: { coordinatorOf: "empty" } });
+  otp.supervisions.set("s", { id: "s", worker: "w1", target: { orchestratorOf: "empty" } });
   assert.equal((await ok(otp, "agents_supervisions")).supervisions[0].supervisor, "vacant");
 });
 
@@ -327,8 +327,8 @@ test("a project has Axo's shape, with a vacant role spelled out", async () => {
   const otp = account();
   otp.project({ id: "p2", archived: true });
   otp.intercept = name => { if (name === "agents_list") throw new Error("split snapshot"); return null; };
-  const ono = { id: "p1", name: "Ono", icon: "orbit", instructions: "Keep builds green.", pinned: true, archived: false, coordinator: ref("boss"), sessions: [ref("boss"), ref("w1")] };
-  const empty = { id: "p2", name: "p2", icon: "folder", instructions: "", pinned: false, archived: true, coordinator: "vacant", sessions: [] };
+  const ono = { id: "p1", name: "Ono", icon: "orbit", instructions: "Keep builds green.", pinned: true, archived: false, orchestrator: ref("boss"), sessions: [ref("boss"), ref("w1")] };
+  const empty = { id: "p2", name: "p2", icon: "folder", instructions: "", pinned: false, archived: true, orchestrator: "vacant", sessions: [] };
   assert.deepEqual(await ok(otp, "projects_list"), { revision: 0, projects: [ono, empty] });
   assert.deepEqual(await ok(otp, "projects_list", { includeArchived: false }), { revision: 0, projects: [ono] });
   assert.deepEqual(await ok(otp, "projects_get", { name: " ono " }), { revision: 0, project: ono });
@@ -336,15 +336,15 @@ test("a project has Axo's shape, with a vacant role spelled out", async () => {
   assert.deepEqual(await refused(otp, "projects_get", { projectId: "p1", name: "other" }), ["not_found", "never"]);
 });
 
-test("projects_create, move, coordinate and update resolve every selector form", async () => {
+test("projects_create, move, orchestrate and update resolve every selector form", async () => {
   const otp = account();
   const { project } = await ok(otp, "projects_create", { name: "New", sessions: ["mac/loose"] });
-  assert.deepEqual([project.icon, project.pinned, project.coordinator, project.sessions], ["folder", false, "vacant", [ref("loose")]]);
+  assert.deepEqual([project.icon, project.pinned, project.orchestrator, project.sessions], ["folder", false, "vacant", [ref("loose")]]);
   const moved = await ok(otp, "projects_move", { projectId: project.id, sessions: [{ hostId: "mac", sessionId: "w1" }] });
   assert.deepEqual(moved.moved, [ref("w1")]);
   assert.deepEqual(moved.project.sessions, [ref("w1"), ref("loose")]);
-  const led = await ok(otp, "projects_coordinate", { projectId: project.id, session: "mac:w1" });
-  assert.deepEqual(led.project.coordinator, ref("w1"));
+  const led = await ok(otp, "projects_orchestrate", { projectId: project.id, session: "mac:w1" });
+  assert.deepEqual(led.project.orchestrator, ref("w1"));
   assert.equal((await ok(otp, "projects_update", { projectId: project.id, archived: true })).project.archived, true);
   assert.deepEqual(await ok(otp, "projects_move", { projectId: null, sessions: ["mac:loose"] }), { project: null, moved: [ref("loose")] });
 });
@@ -404,7 +404,7 @@ test("every ono-otp error has a code and retry hint in each tool family", async 
     [{ code: "not_found", resource: "session", id: "s" }, ["unknownAgent", "never"], ["not_found", "never"], ["unknownAgent", "never"]],
     [{ code: "not_found", resource: "submission", id: "s" }, ["unknownSubmission", "never"], ["unknownSubmission", "never"], ["unknownSubmission", "never"]],
     [{ code: "not_found", resource: "supervision", id: "s" }, ["unsupported", "never"], ["invalid_argument", "never"], ["invalid_argument", "never"]],
-    [{ code: "coordinator_protected", session: "s" }, ["forbidden", "never"], ["forbidden", "never"], ["forbidden", "never"]],
+    [{ code: "orchestrator_protected", session: "s" }, ["forbidden", "never"], ["forbidden", "never"], ["forbidden", "never"]],
     [{ code: "session_ended", session: "s" }, ["agentUnavailable", "never"], ["unavailable", "never"], ["agentUnavailable", "never"]],
     [{ code: "host_offline", session: "s" }, ["agentUnavailable", "safe"], ["unavailable", "safe"], ["unknownAgent", "never"]],
     [{ code: "mailbox_full", target: { session: "s" } }, ["busy", "safe"], ["unavailable", "safe"], ["agentUnavailable", "afterBackoff"]],

@@ -53,43 +53,43 @@ test("subagents are remembered per turn until their notice or the end", () => {
 
 test("a promoted worker learns its role before its first signal", () => {
   const account = Account.team();
-  const { projectId, coordinator, worker } = account;
-  account.tell(coordinator, completed("own"));
+  const { projectId, orchestrator, worker } = account;
+  account.tell(orchestrator, completed("own"));
   assert.deepEqual(account.state.mailbox, []);
-  account.end(coordinator);
+  account.end(orchestrator);
   const third = account.open(projectId);
   account.tell(third, completed("t"));
   account.ready(worker);
-  account.run("projects_coordinate", { projectId, session: worker });
+  account.run("projects_orchestrate", { projectId, session: worker });
   assert.deepEqual(account.effects.slice(0, 2).map(({ type }) => type), ["assign", "deliver"]);
-  assert.equal(account.sent("assign")[0].assignment.role, "coordinator");
+  assert.equal(account.sent("assign")[0].assignment.role, "orchestrator");
 });
 
-test("a replaced coordinator becomes a supervised worker, and an unresolved message moves on while its host is offline", () => {
+test("a replaced orchestrator becomes a supervised worker, and an unresolved message moves on while its host is offline", () => {
   const account = Account.team();
-  const { projectId, coordinator, worker } = account;
+  const { projectId, orchestrator, worker } = account;
   const third = account.open(projectId);
   account.tell(third, completed("t"));
-  account.ready(coordinator);
+  account.ready(orchestrator);
   const { key } = account.delivery();
   account.must({ type: "unresolved", key });
   account.offline();
   account.promote(projectId, worker);
   assert.equal(account.state.mailbox.length, 1);
   assert.deepEqual(account.state.pendingSettles, [{ ...key, action: "release" }]);
-  assert.equal(account.state.sessions.get(coordinator).assignment.role, "worker");
-  account.tell(coordinator, completed("later"));
+  assert.equal(account.state.sessions.get(orchestrator).assignment.role, "worker");
+  account.tell(orchestrator, completed("later"));
   assert.equal(account.state.mailbox.length, 2);
 });
 
 test("an unresolved message outlives the session that had it", () => {
   const account = Account.team();
   account.tell(account.worker, completed("t"));
-  account.ready(account.coordinator);
+  account.ready(account.orchestrator);
   account.must({ type: "unresolved", key: account.delivery().key });
-  account.end(account.coordinator, "crashed");
-  const { coordinator, vacancyReason } = account.state.projects.get(account.projectId);
-  assert.deepEqual([coordinator, vacancyReason], ["vacant", "crashed"]);
+  account.end(account.orchestrator, "crashed");
+  const { orchestrator, vacancyReason } = account.state.projects.get(account.projectId);
+  assert.deepEqual([orchestrator, vacancyReason], ["vacant", "crashed"]);
   assert.equal(account.state.mailbox.length, 1);
   assert.deepEqual(account.state.unresolved, []);
 });
@@ -97,7 +97,7 @@ test("an unresolved message outlives the session that had it", () => {
 test("an unresolved message about a worker is dropped when that worker gets the role", () => {
   const account = Account.team();
   account.tell(account.worker, completed("t"));
-  account.ready(account.coordinator);
+  account.ready(account.orchestrator);
   account.must({ type: "unresolved", key: account.delivery().key });
   account.promote(account.projectId, account.worker);
   assert.deepEqual([account.state.mailbox, account.state.unresolved, account.state.inFlight], [[], [], []]);
@@ -111,11 +111,11 @@ test("mail for a named supervisor moves to its project's role when it ends", () 
   account.run("agents_supervise", { supervisor: named, worker: watched, on: ["completed"] });
   account.tell(watched, completed("t"));
   account.end(named);
-  assert.deepEqual(account.state.mailbox.map(({ target }) => target), [{ coordinatorOf: projectId }]);
+  assert.deepEqual(account.state.mailbox.map(({ target }) => target), [{ orchestratorOf: projectId }]);
   account.tell(watched, completed("t2"));
   account.tell(watched, turnEnded({ outcome: "errored" }));
   assert.equal(account.state.mailbox.length, 2);
-  assert.equal(supervisions(account.state, { supervisor: account.coordinator, worker: watched }).length, 1);
+  assert.equal(supervisions(account.state, { supervisor: account.orchestrator, worker: watched }).length, 1);
   assert.equal(supervisions(account.state, { worker }).length, 1);
 });
 
@@ -158,13 +158,13 @@ test("a failure-only watch survives repeated failures", () => {
   assert.equal(account.state.mailbox.length, 2);
 });
 
-test("a coordinator that also supervises by name hears each event once", () => {
+test("an orchestrator that also supervises by name hears each event once", () => {
   const account = Account.team();
-  const { coordinator, worker } = account;
-  account.run("agents_supervise", { supervisor: coordinator, worker });
+  const { orchestrator, worker } = account;
+  account.run("agents_supervise", { supervisor: orchestrator, worker });
   account.tell(worker, completed("t"));
   assert.equal(account.state.mailbox.length, 1);
-  account.run("agents_unsupervise", { supervisor: coordinator, worker });
+  account.run("agents_unsupervise", { supervisor: orchestrator, worker });
   account.tell(worker, completed("t2"));
   assert.equal(account.state.mailbox.length, 1);
 });
@@ -202,16 +202,16 @@ test("a tab that never opened leaves nothing behind, and the same request can tr
 
 test("waking opens one new session that keeps the project and not the role", () => {
   const account = Account.team();
-  const { coordinator, projectId } = account;
-  account.run("agents_wake", { agentId: coordinator });
+  const { orchestrator, projectId } = account;
+  account.run("agents_wake", { agentId: orchestrator });
   assert.deepEqual(account.effects, []);
-  account.end(coordinator);
-  account.run("agents_wake", { agentId: coordinator });
+  account.end(orchestrator);
+  account.run("agents_wake", { agentId: orchestrator });
   const [command] = account.sent("host_command");
-  assert.equal(command.resumedFrom, coordinator);
+  assert.equal(command.resumedFrom, orchestrator);
   const { assignment, ended } = account.state.sessions.get(command.session);
   assert.deepEqual([assignment.projectId, assignment.role, ended], [projectId, "worker", null]);
-  account.run("agents_wake", { agentId: coordinator });
+  account.run("agents_wake", { agentId: orchestrator });
   assert.deepEqual(account.sent("host_command"), []);
 });
 
@@ -248,16 +248,16 @@ test("a new instruction reaches every member as a newer revision, and an icon re
   assert.deepEqual(account.sent("assign"), []);
 });
 
-test("moving the coordinator away vacates its project and changes who supervises it", () => {
+test("moving the orchestrator away vacates its project and changes who supervises it", () => {
   const account = Account.team();
-  const { projectId, coordinator, worker } = account;
+  const { projectId, orchestrator, worker } = account;
   const other = account.project("Other");
   account.tell(worker, completed("t"));
-  account.run("projects_move", { sessions: [coordinator], projectId: other });
-  const { coordinator: holder, vacancyReason } = account.state.projects.get(projectId);
+  account.run("projects_move", { sessions: [orchestrator], projectId: other });
+  const { orchestrator: holder, vacancyReason } = account.state.projects.get(projectId);
   assert.deepEqual([holder, vacancyReason], ["vacant", "moved"]);
   assert.equal(account.state.mailbox.length, 1);
-  assert.equal(account.state.sessions.get(coordinator).assignment.projectName, "Other");
-  assert.deepEqual(supervisions(account.state, { worker: coordinator }).map(({ target }) => target), [{ coordinatorOf: other }]);
+  assert.equal(account.state.sessions.get(orchestrator).assignment.projectName, "Other");
+  assert.deepEqual(supervisions(account.state, { worker: orchestrator }).map(({ target }) => target), [{ orchestratorOf: other }]);
   assert.equal(findProject(account.state, { name: "other" }).value.project.id, other);
 });

@@ -527,6 +527,35 @@ fn context_goes_to_each_conversation_once_per_revision() {
 }
 
 #[test]
+fn a_checkpoint_with_the_old_name_of_the_role_opens_and_is_rewritten() {
+    let mut h = Host::new(Harness::Claude);
+    h.report(Status::Idle);
+    let assignment = Assignment {
+        role: Role::Orchestrator,
+        project_id: Some("p".into()),
+        project_name: Some("coordinator".into()),
+        instructions: "The coordinator decides.".into(),
+        revision: 3,
+    };
+    h.log.assign("s", assignment.clone()).unwrap();
+    h.send("a");
+    assert!(h.take());
+    let file = std::fs::read_dir(&h.dir.0).unwrap().next().unwrap();
+    let file = file.unwrap().path();
+    let (new, old) = (r#""role":"orchestrator""#, r#""role":"coordinator""#);
+    let now = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(now.matches(new).count(), 2, "assigned and pasted");
+    std::fs::write(&file, now.replace(new, old)).unwrap();
+
+    let h = h.reopen();
+    assert_eq!(h.s().context(&Moment::Start, false), Some(&assignment));
+    assert_eq!(h.s().pasted_assignment(), Some(&assignment));
+    let rewritten = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(rewritten.matches(new).count(), 2);
+    assert!(!rewritten.contains(old));
+}
+
+#[test]
 fn an_erased_session_stays_until_its_last_event_is_acknowledged() {
     let mut h = Host::new(Harness::Claude);
     h.report(Status::Idle);

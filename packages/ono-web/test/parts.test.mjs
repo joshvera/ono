@@ -54,7 +54,7 @@ test("a view that does not fit is refused, with the place", () => {
     [{ sessions: [session("s", { status: "toString" })] }, /status/],
     [{ uncleared: [submitted("a", { clear: { session: "s" } })] }, /uncleared\[0\]\.clear must name/],
     [{ hosts: null }, /view\.hosts must be a list/],
-    [{ projects: [project("p", { coordinator: undefined })] }, /coordinator must be a string/],
+    [{ projects: [project("p", { orchestrator: undefined })] }, /orchestrator must be a string/],
   ];
   for (const [part, message] of bad) assert.throws(() => parseView({ ...full, ...part }, "view"), message);
 });
@@ -74,7 +74,7 @@ test("a token is only sent over https, or to this machine", () => {
   assert.equal(endpointOf("http://localhost:8787"), "http://localhost:8787");
   for (const bad of ["", "http://ono.example.com", "http://localhost.evil.test", "javascript:alert(1)", "ftp://x", "https://u:p@x.test",
     "https://x.test/path", "https://x.test/?token=1"]) assert.equal(endpointOf(bad), "endpoint", bad);
-  for (const token of ["", "two words", "naïve"]) assert.equal(checkCredentials("https://x.test", token).field, "token");
+  for (const token of ["two words", "naïve"]) assert.equal(checkCredentials("https://x.test", token).field, "token");
   assert.equal(checkCredentials("https://x.test", " secret ").value.token, "secret");
   assert.doesNotMatch(JSON.stringify(checkCredentials("tok en", "secret")), /tok en|secret/, "no message repeats what was typed");
 });

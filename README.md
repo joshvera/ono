@@ -10,11 +10,11 @@ Run coding agents in terminal tabs you own, and let them supervise each other.
 | Piece | Runs | Does |
 |---|---|---|
 | `ono` / `onod` | your machine | Opens agents in [Rex](docs/rfds/RFD0001-ono-sendai-architecture.md#2-ono-and-onod-the-host) tabs, reports when each is ready, working, blocked or ended, and types a prompt only when the agent can take it. |
-| `ono-worker` | Cloudflare | Owns projects, the coordinator role, supervision and the one durable mailbox. Speaks the Managed Agents MCP. |
+| `ono-worker` | Cloudflare | Owns projects, the orchestrator role, supervision and the one durable mailbox. Speaks the Managed Agents MCP. |
 | `ono-web`, `ono-ios` | browser, phone | Read transcripts and answer approvals. Deployed separately. |
 
-A tab is a session: close the tab and the session ends. A project's mail belongs to its coordinator
-*role*, so closing the coordinator's tab loses nothing; the next coordinator gets it.
+A tab is a session: close the tab and the session ends. A project's mail belongs to its orchestrator
+*role*, so closing the orchestrator's tab loses nothing; the next orchestrator gets it.
 
 ## Read
 
@@ -46,6 +46,22 @@ target/debug/ono open --harness claude "Say hello"
 
 `rex -S unix:///tmp/ono-rex/rex.sock` shows its tabs. `crates/ono/tests/first_idle.rs` tests the real
 harnesses and is ignored by default. It says what it needs.
+
+## Trust a repository
+
+Claude Code, Codex and `agy` ask about each folder that they have not seen, and so about every new
+worktree. Trust the repository instead:
+
+```sh
+target/debug/ono trust add ~/github/ono-sendai
+```
+
+An agent that `ono` starts in it, or in a linked worktree of it anywhere, then finds its folder marked
+as trusted in the harness's own settings. Any other folder is still asked about. `ono trust remove`
+stops this for later launches and leaves the marks that are there.
+
+After an upgrade from an `ono` without `trust`, run `ono daemon restart` first. An older `onod` cannot
+read a configuration with trusted folders in it and refuses what the worker asks it to open.
 
 ## Link a machine to a worker
 

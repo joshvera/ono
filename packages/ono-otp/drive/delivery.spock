@@ -1,6 +1,6 @@
 // ono-worker's steps of specs/delivery.spock: attempts, answers, settling, clearing and the role.
 //
-// Two messages for a project's coordinator. `here` means that the session whose tab we follow has the
+// Two messages for a project's orchestrator. `here` means that the session whose tab we follow has the
 // role; otherwise another session has it, whose tab never opens, so mail waits for it. onod and the tab
 // belong to the driver. Attempts are numbered in the order ono-otp first sends them.
 

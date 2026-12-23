@@ -2,6 +2,7 @@
 use crate::{
     caller::{self, Refusal, Roots},
     clock::SystemClock,
+    config::Config,
     delivery::{Clock, Conversation, Place, Session, Slot},
     ipc::{self, DaemonStatus, OpenTab, Placement, SessionView, StrayTab},
     link::{self, Link, Listing, Opened, Purpose, Queue, Target, View},
@@ -17,6 +18,7 @@ use crate::{
 };
 use ono_harnesses::{
     Agy, Claude, Codex, HarnessAdapter, HarnessError, Hook, LaunchRequest, Moment, Pi, event::*,
+    trust::TrustedWorkspace,
 };
 use ono_rex::{Change, Launch, MuxDriver, OpenError, OpenedAs, Program, RexDriver, TabId};
 use std::{
@@ -72,6 +74,7 @@ impl Mux for Asked {
             args: command.collect(),
             cwd: "/".into(),
             env: BTreeMap::from([(placeholder::FILE_VARIABLE.into(), file.into())]),
+            env_remove: Default::default(),
             key: String::new(),
         };
         self.driver.reopen(key, opened_as, &launch)
@@ -1036,6 +1039,7 @@ impl Engine {
                             resumed_from: open.resumed_from.clone(),
                         };
                         self.opens.start(request, session, plan)?;
+                        self.answer_trust(open);
                         (Call::Open { target, launch }, true)
                     }
                     Err(reason) => {
@@ -1237,6 +1241,32 @@ impl Engine {
             },
         };
         Ok(Ok((target, launch)))
+    }
+
+    /// Spares the person the harness's question about the folder, if they trust it. If
+    /// this fails, the harness asks in its tab.
+    fn answer_trust(&mut self, open: &OpenTab) {
+        let cwd = open.cwd.display();
+        match self.trust(open) {
+            Ok(Some(file)) => {
+                self.note(&format!("marked {cwd} as trusted in {}", file.display()));
+            }
+            Ok(None) => {}
+            Err(error) => self.note(&format!("cannot mark {cwd} as trusted: {error}")),
+        }
+    }
+
+    /// The file that this changed, if any.
+    fn trust(&self, open: &OpenTab) -> Result<Option<PathBuf>, String> {
+        let roots = Config::load(&self.settings.state)?.trusted_roots;
+        let workspace = TrustedWorkspace::find(&roots, &open.cwd).map_err(|e| e.to_string())?;
+        let Some(workspace) = workspace else {
+            return Ok(None);
+        };
+        let home = std::env::home_dir().ok_or("there is no home directory")?;
+        workspace
+            .accept(open.harness, &open.config_dir, &home)
+            .map_err(|e| e.to_string())
     }
 
     fn resumed(&self, open: &OpenTab) -> Result<Option<ono_harnesses::Conversation>, String> {
@@ -1734,6 +1764,58 @@ mod tests {
 
     #[test]
     #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+    fn only_a_launch_in_a_trusted_folder_is_marked_and_a_failure_stops_none() {
+        let (mut engine, _server, state) = connected();
+        let state = state.canonicalize().unwrap();
+        let [trusted, other] = ["trusted", "other"].map(|name| state.join(name));
+        let settings = state.join(".claude.json");
+        for folder in [&trusted, &other] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        let config = Config {
+            trusted_roots: vec![trusted.clone()],
+            ..Config::default()
+        };
+        // onod reads it anew for each launch.
+        config.save(&state).unwrap();
+        let mut open = |session: &str, folder: &Path| {
+            let Action::Open(mut open) = sleeper(&state) else {
+                unreachable!();
+            };
+            open.cwd = folder.to_owned();
+            let command = command(session, session, Action::Open(open));
+            let finished = work(&mut engine, &command).run();
+            let report = engine.complete(finished).unwrap();
+            assert!(matches!(
+                report,
+                Some(HostReport::HostResult {
+                    result: HostResult::Ok,
+                    ..
+                })
+            ));
+            std::fs::read_to_string(state.join("onod.log")).unwrap()
+        };
+        let log = open("other", &other);
+        assert!(!settings.exists() && !log.contains("trusted"), "{log}");
+
+        let log = open("trusted", &trusted);
+        assert!(log.contains("trusted as trusted in "), "{log}");
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+        let folder = trusted.to_str().unwrap();
+        assert_eq!(
+            written,
+            serde_json::json!({"projects": {folder: {"hasTrustDialogAccepted": true}}})
+        );
+
+        std::fs::write(&settings, "{ not json").unwrap();
+        let log = open("broken", &trusted);
+        assert!(log.contains("trusted as trusted: "), "{log}");
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), "{ not json");
+    }
+
+    #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
     fn a_deleted_session_is_not_opened_by_a_command_that_comes_again() {
         let (mut engine, _server, state) = connected();
         // Rex was away for the open, which nobody has heard of yet.
@@ -2047,6 +2129,7 @@ mod tests {
             args: vec![],
             cwd: state.clone(),
             env: BTreeMap::new(),
+            env_remove: Default::default(),
             key: "other".into(),
         };
         let driver = Arc::clone(engine.link.as_ref().unwrap().driver());
@@ -2228,6 +2311,7 @@ mod tests {
                 args: vec![],
                 cwd: state.clone(),
                 env: BTreeMap::new(),
+                env_remove: Default::default(),
                 key: "stays".into(),
             };
             let driver = Arc::clone(engine.link.as_ref().unwrap().driver());

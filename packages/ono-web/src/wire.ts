@@ -22,7 +22,7 @@ const project: Parse<ProjectView> = (value, at) => {
   return {
     id: get("id", text), name: get("name", text), icon: get("icon", text), instructions: get("instructions", text),
     pinned: get("pinned", flag), archived: get("archived", flag), harness: get("harness", nullable(keyOf(HARNESS))),
-    placement: get("placement", nullable(placement)), coordinator: get("coordinator", nullable(text)),
+    placement: get("placement", nullable(placement)), orchestrator: get("orchestrator", nullable(text)),
     vacancyReason: get("vacancyReason", nullable(keyOf(VACANCY))), waiting: get("waiting", number),
   };
 };

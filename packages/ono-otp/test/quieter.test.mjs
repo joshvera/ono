@@ -5,7 +5,7 @@ import { Account, completed } from "./helpers.mjs";
 function once() {
   const a = Account.team();
   a.worker = a.open(null);
-  a.command({ name: "agents_supervise", args: { worker: a.worker, supervisor: a.coordinator, once: true } });
+  a.command({ name: "agents_supervise", args: { worker: a.worker, supervisor: a.orchestrator, once: true } });
   return a;
 }
 
@@ -158,7 +158,7 @@ test("only the exact record at the current recipient strikes the named plain lin
   const record = issued(a, "two");
   const receive = (session, record) => a.must({ type: "received", session, record });
   a.promote(a.projectId, next);
-  receive(a.coordinator, record);
+  receive(a.orchestrator, record);
   for (const field of ["worker", "turn", "outcome", "request", "token"])
     receive(next, record.replace(field + "=", field + "=x"));
   for (const bad of ["random", record.slice(0, -1), record + " trailing"]) receive(next, bad);
@@ -174,7 +174,7 @@ test("busy freezes the text through handover, including reads", () => {
   const a = Account.team();
   const next = a.open(a.projectId);
   a.tell(a.worker, completed("one"));
-  a.ready(a.coordinator);
+  a.ready(a.orchestrator);
   const { key, text } = a.delivery();
   a.busy(key, "working");
   a.promote(a.projectId, next);
@@ -188,7 +188,7 @@ test("released groups retain all events and disappear on own promotion", () => {
   const a = Account.team();
   a.tell(a.worker, completed("one"));
   a.tell(a.worker, completed("two"));
-  a.ready(a.coordinator);
+  a.ready(a.orchestrator);
   const { key, text } = a.delivery();
   a.must({ type: "unresolved", key });
   a.tell(a.worker, completed("three"));

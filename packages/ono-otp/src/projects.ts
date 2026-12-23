@@ -1,7 +1,7 @@
 import type { Commands, Project, State } from "./contract";
 import { invalid, notFound, sameTarget, type Draft, type Refusal } from "#otp/draft";
 import { releaseMisdirected } from "#otp/mailbox";
-import { isCoordinator, promote, superviseByRole, unsupervise, vacate } from "#otp/roles";
+import { isOrchestrator, promote, superviseByRole, unsupervise, vacate } from "#otp/roles";
 
 type Args<K extends keyof Commands> = Commands[K]["args"];
 
@@ -30,7 +30,7 @@ export function create(draft: Draft, args: Args<"projects_create">): Refusal {
   const { revision, sessions = [], ...fields } = args;
   const project: Project = {
     id: draft.id("project"), instructions: "", placement: null, harness: null, archived: false,
-    pinned: false, icon: "", coordinator: "vacant", vacancyReason: null, ...fields,
+    pinned: false, icon: "", orchestrator: "vacant", vacancyReason: null, ...fields,
   };
   const refusal = checkRevision(draft, revision) ?? checkText(draft.next, project);
   if (refusal) return refusal;
@@ -69,13 +69,13 @@ function refile(draft: Draft, sessions: readonly string[], projectId: string | n
     if (!session) return notFound("session", id);
     const old = session.assignment.projectId;
     if (old === projectId) continue;
-    const vacates = old !== null && isCoordinator(draft, id);
+    const vacates = old !== null && isOrchestrator(draft, id);
     draft.assign(id, {
       role: "worker", projectId, projectName: project?.name ?? null, instructions: project?.instructions ?? "",
     });
     const watchers = [...draft.next.supervisions.values()].filter(({ worker }) => worker === id);
     if (old !== null) {
-      const role = { coordinatorOf: old };
+      const role = { orchestratorOf: old };
       unsupervise(draft, ({ worker, target }) => worker === id && sameTarget(target, role));
       if (vacates) vacate(draft, old, "moved");
     }
@@ -87,7 +87,7 @@ function refile(draft: Draft, sessions: readonly string[], projectId: string | n
   return undefined;
 }
 
-export function coordinate(draft: Draft, args: Args<"projects_coordinate">): Refusal {
+export function orchestrate(draft: Draft, args: Args<"projects_orchestrate">): Refusal {
   const refusal = checkRevision(draft, args.revision);
   if (refusal) return refusal;
   const { projectId, session: id, mode } = args;
@@ -98,9 +98,9 @@ export function coordinate(draft: Draft, args: Args<"projects_coordinate">): Ref
   if (!session) return notFound("session", id);
   // A session being deleted is archived ahead of its end.
   if (session.ended || session.archived) return { code: "session_ended", session: id };
-  const holder = project.coordinator === "vacant" ? null : project.coordinator.session;
+  const holder = project.orchestrator === "vacant" ? null : project.orchestrator.session;
   if (holder === id) return undefined;
-  if (mode === "coordinate" && holder !== null) return { code: "coordinator_protected", session: holder };
+  if (mode === "assign" && holder !== null) return { code: "orchestrator_protected", session: holder };
   const member = session.assignment.projectId;
   if (member !== projectId) {
     if (mode === "promote") return { code: "not_a_member" };

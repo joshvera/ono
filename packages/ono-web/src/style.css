@@ -27,13 +27,13 @@ code, pre { font: 12px/1.45 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 pre { margin: 6px 0 0; white-space: pre-wrap; }
 :focus-visible { outline: 2px solid var(--act); outline-offset: -2px; }
 
-button, input, select {
+button, .button, input, select {
   font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 5px; padding: 4px 10px;
 }
-button { cursor: pointer; font-weight: 500; }
+button, .button { cursor: pointer; font-weight: 500; text-decoration: none; }
 button:hover:enabled { border-color: var(--act); }
 button:disabled { color: var(--soft); cursor: default; opacity: .7; }
-button.primary { background: var(--act); border-color: var(--act); color: var(--on-act); }
+.primary { background: var(--act); border-color: var(--act); color: var(--on-act); }
 button.plain { background: none; border-color: transparent; color: var(--soft); }
 input[type=checkbox] { width: 16px; height: 16px; margin: 2px 0 0; flex: none; accent-color: var(--act); }
 kbd { font: inherit; color: var(--soft); margin-left: 6px; }

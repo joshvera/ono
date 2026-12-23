@@ -499,3 +499,71 @@ fn a_relative_configuration_directory_is_refused() {
         Err(HarnessError::ConfigDirNotAbsolute(_))
     ));
 }
+
+#[test]
+fn claude_unsets_config_dir_for_default_and_symlink_and_exports_for_custom() {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "ono-claude-home-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let default_dir = root.join(".claude");
+    let link_dir = root.join("claude-link");
+    let custom_dir = root.join("custom-claude");
+    fs::create_dir_all(&default_dir).unwrap();
+    fs::create_dir_all(&custom_dir).unwrap();
+    symlink(&default_dir, &link_dir).unwrap();
+
+    let adapter = Claude::default().with_home(root.clone());
+    let conv = conversation();
+
+    fn make_req(config_dir: &Path) -> LaunchRequest<'_> {
+        LaunchRequest {
+            config_dir,
+            ..request(Some("hi"))
+        }
+    }
+
+    for dir in [&default_dir, &link_dir] {
+        for launch in [
+            adapter.launch(make_req(dir)).unwrap(),
+            adapter.resume(make_req(dir), &conv).unwrap(),
+        ] {
+            assert!(
+                !launch
+                    .env
+                    .contains_key(std::ffi::OsStr::new("CLAUDE_CONFIG_DIR")),
+                "should not export CLAUDE_CONFIG_DIR for {}",
+                dir.display()
+            );
+            assert!(
+                launch
+                    .env_remove
+                    .contains(std::ffi::OsStr::new("CLAUDE_CONFIG_DIR")),
+                "should unset CLAUDE_CONFIG_DIR for {}",
+                dir.display()
+            );
+        }
+    }
+
+    for launch in [
+        adapter.launch(make_req(&custom_dir)).unwrap(),
+        adapter.resume(make_req(&custom_dir), &conv).unwrap(),
+    ] {
+        assert_eq!(
+            launch
+                .env
+                .get(std::ffi::OsStr::new("CLAUDE_CONFIG_DIR"))
+                .map(|v| v.as_os_str()),
+            Some(custom_dir.as_os_str())
+        );
+        assert!(
+            !launch
+                .env_remove
+                .contains(std::ffi::OsStr::new("CLAUDE_CONFIG_DIR"))
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -1,10 +1,10 @@
 // The Phase 3 list of RFD 0001's checklist: MCP on one side, a simulated onod on the other, and the
-// shipped Worker and Durable Object in between. Here: signals and the coordinator role.
+// shipped Worker and Durable Object in between. Here: signals and the orchestrator role.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { acknowledged, eventually, got, quiet, team } from "./support/worker.mjs";
 
-test("a worker completes, blocks and crashes: the coordinator gets each signal once", async t => {
+test("a worker completes, blocks and crashes: the orchestrator gets each signal once", async t => {
   const { boss, crew: [worker], onod } = await team(t);
   worker.work();
   worker.finish();
@@ -43,7 +43,7 @@ test("events that onod sends again after a reconnect are acknowledged and signal
   assert.equal(boss.pasted.length, 1);
 });
 
-test("the coordinator's tab closes while a worker runs: vacant, and the next coordinator gets the signal", async t => {
+test("the orchestrator's tab closes while a worker runs: vacant, and the next orchestrator gets the signal", async t => {
   const { worker: cloud, boss, crew: [worker, next], promote, vacancy } = await team(t, 2);
   worker.work();
   boss.end("normal");
@@ -69,7 +69,7 @@ test("the connection drops between a delivery and its reply: pasted once", async
   assert.deepEqual(await cloud.stored("mailbox"), []);
 });
 
-test("another session is promoted before the retry: the new coordinator gets the message too", async t => {
+test("another session is promoted before the retry: the new orchestrator gets the message too", async t => {
   const { worker: cloud, onod, boss, crew: [worker, next], promote } = await team(t, 2);
   onod.breakBeforeAnswering = ({ type }) => type === "deliver";
   worker.work();
@@ -91,7 +91,7 @@ test("a promoted worker is not prompted about itself, and its first signal comes
   other.work();
   other.finish();
   await got(worker, "completed");
-  assert.equal(worker.pasted[0].role, "coordinator");
+  assert.equal(worker.pasted[0].role, "orchestrator");
 });
 
 test("a completed submission issues a bounded final line, only the current reader can strike it", async t => {

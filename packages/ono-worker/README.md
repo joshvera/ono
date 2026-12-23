@@ -3,7 +3,7 @@
 The Cloudflare Worker of RFD 0001: one Durable Object per account runs `ono-otp`, keeps its state, and talks to
 `onod`, MCP clients and `ono-web`.
 
-| Path | Token | What |
+| Path | Role | What |
 |---|---|---|
 | `POST /mcp` | `mcp`, `viewer` | `ono-mcp`'s tools over MCP's Streamable HTTP, one JSON answer per request |
 | `GET /api/hosts/<host>/ws` | `host`, for that host only | The connection of `onod` |
@@ -12,9 +12,11 @@ The Cloudflare Worker of RFD 0001: one Durable Object per account runs `ono-otp`
 | `POST /api/settle` | `viewer` | `{ message, session, attempt, action }`, action `read`, `resend` or `release` |
 | `POST /api/clear` | `viewer` | A `Clear`, as the view gives it |
 | `POST /api/questions/<request>` | `viewer` | `{ action, content? }`, action `accept`, `decline` or `cancel` |
+| `GET /api/signin` | none | Sends the browser to `WEB_ORIGIN`. A person who is not signed in meets Cloudflare Access on the way |
 
-Send the token as `Authorization: Bearer <token>`, never in the URL. An agent holds the `mcp` token, so settling,
-clearing and answering are closed to it. A viewer may call the MCP tools too, for example `projects_coordinate` to fill a
+Send a token as `Authorization: Bearer <token>`, never in the URL. A person can be a `viewer` without one, through
+[Cloudflare Access](#cloudflare-access). An agent holds the `mcp` token, so settling,
+clearing and answering are closed to it. A viewer may call the MCP tools too, for example `projects_orchestrate` to fill a
 vacant role.
 
 ## Access
@@ -31,12 +33,84 @@ Remove an entry to revoke its token. That stops new requests; a connection that 
 it next reconnects. A list with any mistake in it is refused as a whole, and then nobody gets in. Set the variable `WEB_ORIGIN`
 if `ono-web` is served from another origin. No other origin may call.
 
+## Cloudflare Access
+
+With the secret `CF_ACCESS`, people sign in to `ono-web` through Cloudflare Access (Zero Trust) and need no token:
+
+```json
+{
+  "teamDomain": "your-team.cloudflareaccess.com",
+  "aud": "<the application's AUD tag, 64 hex digits>",
+  "accounts": { "you@example.com": "vera" }
+}
+```
+
+`accounts` says which account each email address belongs to, in any case. The worker checks the JWT from Access itself: its RS256
+signature against the team's keys, `iss`, `aud`, `exp`, `nbf` and `email`.
+
+- It only ever makes a `viewer`. Hosts and agents need their tokens, as before.
+- A request with an `Authorization` header is judged by that alone, whoever is signed in to the browser.
+- Without a valid JWT the answer is 401. Someone who is signed in but not in `accounts` gets 403.
+- With any mistake in `CF_ACCESS` nobody signs in this way (500 `misconfigured`, and the log says what is wrong). Without the
+  team's keys it is 503 `access_unavailable`. Tokens work in both cases.
+- Remove an address to lock someone out. As with a token, a stream that is already open stays open until it next reconnects.
+
+### Set it up
+
+The addresses here are those in the two `wrangler.jsonc` files. In the [dashboard](https://dash.cloudflare.com/), under
+**Zero Trust > Access controls > Applications**:
+
+1. Create one **self-hosted application** with two public hostnames and no path: `ono.joshvera.dev` and `ono-api.joshvera.dev`.
+   One application, so that signing in to the page also sets the cookie for the worker. Do not use **Protect this Worker** on the
+   Worker's own page instead: it refuses every WebSocket, and so every host.
+2. Add an **Allow** policy that includes the **Emails** in `accounts`.
+3. Under **Destinations > Public path overrides > Manage public paths**, add two patterns for `ono-api.joshvera.dev`:
+   `/mcp` and `/api/hosts/*`. Agents and `onod` cannot sign in, and the worker checks their tokens. Where the dashboard does not
+   have this, make a second self-hosted application for `ono-api.joshvera.dev/mcp` and `ono-api.joshvera.dev/api/hosts/*`
+   with one **Bypass** policy that includes **Everyone**. The more specific path wins. Make nothing else public.
+4. Under **Advanced settings > Cross-Origin Resource Sharing (CORS) settings**, turn on **Bypass options requests to origin**.
+   A browser sends no cookie with a preflight, so Access would refuse each one. The worker answers them, for `WEB_ORIGIN` only.
+5. Under **Advanced settings > Cookie settings**, leave **Eager redirect cookie** on and **Cookie Path Attribute** off. The first sets the
+   worker's cookie at sign-in. The second would keep it from `/mcp`, where `ono-web` fills a vacant orchestrator role. **HttpOnly** can
+   be on, and **SameSite** can be `Lax`.
+6. Save, and copy the **Application Audience (AUD) Tag** from **Additional settings**.
+
+Then give the worker its configuration, and deploy both:
+
+```sh
+cd packages/ono-worker
+wrangler secret put CF_ACCESS      # the JSON above, on one line
+wrangler deploy
+cd ../ono-web && pnpm build && wrangler deploy
+```
+
+Until the worker has its secret, `ono-web` cannot connect, but hosts and agents go on working. Check it:
+
+```sh
+curl -si https://ono-api.joshvera.dev/api/view | head -1          # 302, to the login page of Access
+curl -si -X POST https://ono-api.joshvera.dev/mcp | head -1       # 401, from the worker
+curl -si https://ono-api.joshvera.dev/api/hosts/mac/ws | head -1  # 401, from the worker
+curl -si -X OPTIONS -H 'Origin: https://ono.joshvera.dev' https://ono-api.joshvera.dev/api/settle | head -1  # 204, from the worker
+```
+
+If `ono-web` says right after signing in that you are not signed in, compare `teamDomain` and `aud` with the application.
+
+### How the JWT gets here
+
+Access adds the header `Cf-Access-Jwt-Assertion` to each request that it lets through. On a public path it adds nothing, and only the
+browser's `CF_Authorization` cookie has the JWT, so the worker reads that where there is no header. `ono-web` therefore calls with
+`credentials: "include"`, and the answers to `WEB_ORIGIN` have `Access-Control-Allow-Credentials: true`. The browser session is of
+no use to any other origin, because the worker refuses those before it looks at the JWT.
+
+A viewer token does not get past Access: `ono-web` sends it without cookies. It is for a worker without Access in front, such as a
+local one.
+
 ## For ono-web
 
 Types: `import type { View } from "ono-worker/view"`. Each field says there what it means and how to answer it.
 
 - Each session includes its opening `placement` (a group, a split target session ID, or `null`). Only a null placement falls back to the project default in the viewer.
-- `EventSource` cannot send a token. Read `/api/view/stream` with `fetch`. Its events are called `view`, and a comment comes
+- `EventSource` cannot send a token or show why it was refused. Read `/api/view/stream` with `fetch`. Its events are called `view`, and a comment comes
   every 25 seconds. After a break, connect again: the first event has everything.
 - `approvals` only shows what waits. Answer it in the agent's tab: the contract has no message for an approval's decision yet.
 - An `uncleared` tab that is only `submitted` is normal for a moment. Show it as stuck once you have seen it for a minute. The state
@@ -70,6 +144,8 @@ and `Effect` wherever there is one.
 - **Sending is allowed to fail.** The state keeps each request until its answer arrives, and every connection starts by sending them again.
 - **State is stored by entry**, not as one value, because a value may have at most 2 MB and `seenEvents` only grows. The fields come from
   `ono-otp`'s `empty`, so a new one needs no change here. A new field of a session does: `src/store.ts` fills in what older ones lack.
+- **Rows from before the rename to orchestrator are rewritten once**, when the object starts (`src/orchestrator-rename.ts`). An older version of this Worker
+  cannot read them afterwards, so do not roll back past it. The old rows stay in the table `entries_before_rename` until that file is removed.
 - **After a crash or a deploy every host is offline** until it connects again. After hibernation the connections are still there.
 - **A tool call waits for the host**: 30 seconds for an open, a delete or a new configuration, 15 for a `turn`, 10 for a stop. After that it answers with what is
   known: the session as `starting`, the submission as queued, the stop as `uncertain`. The request itself stays in force.
@@ -81,4 +157,4 @@ All three answer `unsupported`.
 ## Tests
 
 `pnpm --filter ono-worker test` runs the bundled Worker in `workerd` on this machine, with real storage, alarms, hibernation and restarts, against
-a simulated `onod` (`test/support/onod.ts`). It needs no Cloudflare account and no network.
+a simulated `onod` (`test/support/onod.ts`) and a simulated Cloudflare Access team with keys of its own (`test/support/cloudflare-access.mjs`). It needs no Cloudflare account and no network.

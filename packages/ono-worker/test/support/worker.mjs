@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { Miniflare } from "miniflare";
+import { Miniflare, Response } from "miniflare";
+import { CF_ACCESS, Signer, TEAM } from "./cloudflare-access.mjs";
 import { Onod } from "./onod.ts";
 
 const { outputFiles: [bundle] } = await build({
@@ -44,8 +45,16 @@ export async function eventually(look, what = "the expected state", ms = 5_000) 
 export const acknowledged = onod => eventually(() => onod.unacknowledged.length === 0, "every event to be acknowledged");
 
 export class Worker {
-  static async start(t) {
+  /** What signs for Cloudflare Access unless a test says otherwise. */
+  static signer = new Signer("key-1");
+  /** The keys that Access lists, or a status to answer with instead. */
+  certs = [Worker.signer.jwk];
+  /** Every address that the worker itself asked. */
+  asked = [];
+
+  static async start(t, { cfAccess = CF_ACCESS } = {}) {
     const worker = new Worker();
+    worker.#cfAccess = cfAccess;
     worker.directory = await mkdtemp(join(tmpdir(), "ono-worker-"));
     await worker.#boot();
     t.after(async () => {
@@ -56,6 +65,7 @@ export class Worker {
   }
 
   #flare;
+  #cfAccess;
   #calls = 0;
 
   async #boot() {
@@ -69,11 +79,19 @@ export class Worker {
           ACCOUNTS: { type: "durable-object", worker: "ono", exportName: "Account" },
           ONO_ACCESS: { type: "text", value: ACCESS },
           WEB_ORIGIN: { type: "text", value: WEB },
+          ...(this.#cfAccess === null ? {} : { CF_ACCESS: { type: "text", value: this.#cfAccess } }),
         },
         exports: { Account: { type: "durable-object", storage: "sqlite" } },
-      } }],
+      }, dev: { outboundService: { type: "fetcher", handler: request => this.#answerWorker(request) } } }],
     });
     await this.#flare.ready;
+  }
+
+  /** The only network that the worker can reach. */
+  #answerWorker({ url }) {
+    this.asked.push(url);
+    if (url !== `https://${TEAM}/cdn-cgi/access/certs`) return new Response(null, { status: 404 });
+    return Array.isArray(this.certs) ? Response.json({ keys: this.certs, public_certs: [] }) : new Response(null, { status: this.certs });
   }
 
   /** The process is gone, with every connection. Only what is on disk comes back. */
@@ -92,6 +110,12 @@ export class Worker {
     const storage = await this.#flare.unsafeGetDurableObjectStorage("ono", "Account", { name: account });
     const rows = await storage.exec("SELECT value FROM entries WHERE field = ? ORDER BY position", field);
     return rows.map(({ value }) => JSON.parse(value));
+  }
+
+  /** Runs SQL on the account's storage. */
+  async sql(query, ...params) {
+    const storage = await this.#flare.unsafeGetDurableObjectStorage("ono", "Account", { name: "vera" });
+    return storage.exec(query, ...params);
   }
 
   fetch(path, { token, headers, ...init } = {}) {
@@ -162,7 +186,7 @@ export class Worker {
   }
 }
 
-/** A project with a coordinator and workers, all at rest on one host. */
+/** A project with an orchestrator and workers, all at rest on one host. */
 export async function team(t, workers = 1) {
   const worker = await Worker.start(t);
   const onod = await worker.host();
@@ -182,14 +206,14 @@ export async function team(t, workers = 1) {
     await acknowledged(onod);
     return turn;
   };
-  const promote = tab => worker.tool("projects_coordinate", { projectId: project.id, session: tab.agentId });
+  const promote = tab => worker.tool("projects_orchestrate", { projectId: project.id, session: tab.agentId });
   const boss = await open("boss");
   await promote(boss);
   const crew = [];
   for (let n = 1; n <= workers; n++) crew.push(await open(`worker${n}`));
   const vacancy = async () => {
     const found = (await worker.view()).projects.find(({ id }) => id === project.id);
-    return found.coordinator === null ? found.vacancyReason : null;
+    return found.orchestrator === null ? found.vacancyReason : null;
   };
   let requests = 0;
   const prompt = (tab, text, delivery) => worker.tool("agents_prompt", {

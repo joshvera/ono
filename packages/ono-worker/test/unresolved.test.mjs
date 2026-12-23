@@ -37,7 +37,7 @@ test("onod dies between the paste and Enter, then the role moves: the old tab st
   assert.deepEqual((await cloud.view()).uncleared, []);
 });
 
-test("another record's block and the turn's outcome both reach a busy coordinator", async t => {
+test("another record's block and the turn's outcome both reach a busy orchestrator", async t => {
   const { worker: cloud, boss, crew: [worker] } = await team(t);
   boss.work();
   worker.work();
@@ -109,7 +109,7 @@ test("a block still waiting for a session that ended is dropped", async t => {
   assert.deepEqual(boss.texts, []);
 });
 
-test("a session ends with an unresolved delivery: the next coordinator gets the message", async t => {
+test("a session ends with an unresolved delivery: the next orchestrator gets the message", async t => {
   const { worker: cloud, onod, boss, crew: [worker, next], promote, vacancy } = await team(t, 2);
   boss.takes = false;
   worker.work();
@@ -126,7 +126,7 @@ test("a session ends with an unresolved delivery: the next coordinator gets the 
   await got(next, "completed");
 });
 
-test("a handover while the host is offline: the message reaches the new coordinator on another host", async t => {
+test("a handover while the host is offline: the message reaches the new orchestrator on another host", async t => {
   const { worker: cloud, onod, project, boss, crew: [worker], promote } = await team(t);
   const linux = await cloud.host("linux");
   const { agent } = await cloud.tool("agents_create", {
