@@ -523,6 +523,7 @@ impl World {
             && self.trusted
             && self.old
             && self.same_rex
+            && self.answer_is_listed()
             && self.answer_proved_itself()
             && after.report == Failed
         )
