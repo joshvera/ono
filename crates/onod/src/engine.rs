@@ -3,22 +3,25 @@ use crate::{
     caller::{self, Refusal, Roots},
     clock::SystemClock,
     delivery::{Clock, Conversation, Place, Session, Slot},
-    ipc::{self, DaemonStatus, OpenTab, Placement, SessionView},
+    ipc::{self, DaemonStatus, OpenTab, Placement, SessionView, StrayTab},
     link::{self, Link, Listing, Opened, Purpose, Queue, Target, View},
     log::Log,
+    opens::{Mux, Now, Opens, Reply, Verdict},
+    placeholder,
     process::ProcessIdentity,
-    requests::{Plan, Requests},
+    requests::Plan,
 };
 use ono_harnesses::{
     Agy, Claude, Codex, HarnessAdapter, HarnessError, Hook, LaunchRequest, Moment, Pi, event::*,
 };
-use ono_rex::{Launch, MuxDriver, OpenError, OpenedAs, RexDriver, Settled, TabId};
+use ono_rex::{Launch, MuxDriver, OpenError, OpenedAs, Program, RexDriver, TabId};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
     fs::{File, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::OpenOptionsExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, mpsc},
     thread,
     time::Duration,
@@ -37,6 +40,39 @@ const CATCH_UP_MS: u64 = 300;
 pub struct Settings {
     pub state: PathBuf,
     pub rex: PathBuf,
+    /// The command that runs `placeholder::run`.
+    pub placeholder: Vec<OsString>,
+}
+
+/// This program itself as a placeholder. Its `main` has to know the argument.
+pub fn own_placeholder() -> io::Result<Vec<OsString>> {
+    Ok(vec![std::env::current_exe()?.into(), "placeholder".into()])
+}
+
+/// Rex, as far as `opens` has to ask it.
+struct Asked {
+    driver: Arc<RexDriver>,
+    placeholder: Vec<OsString>,
+}
+impl Mux for Asked {
+    fn reopen(&self, key: &str, opened_as: OpenedAs, file: &Path) -> io::Result<String> {
+        let mut command = self.placeholder.iter().cloned();
+        let launch = Launch {
+            program: command.next().ok_or(io::ErrorKind::InvalidInput)?,
+            args: command.collect(),
+            cwd: "/".into(),
+            env: BTreeMap::from([(placeholder::FILE_VARIABLE.into(), file.into())]),
+            key: String::new(),
+        };
+        self.driver.reopen(key, opened_as, &launch)
+    }
+    fn tabs(&self) -> io::Result<(u64, Vec<TabId>)> {
+        let tabs = self.driver.tabs()?;
+        Ok((tabs.seq, tabs.labels.into_keys().collect()))
+    }
+    fn program(&self, tab: &TabId) -> io::Result<Option<String>> {
+        Ok(self.driver.program(tab)?.map(|program| program.name))
+    }
 }
 
 /// The worker's `host_command`, as far as onod carries it out itself.
@@ -129,14 +165,10 @@ struct Look {
     answer: mpsc::Receiver<io::Result<Found>>,
 }
 struct Found {
-    /// What became of each unanswered open, by request.
-    settled: Vec<(String, Outcome)>,
+    /// What Rex says about each open that it never answered, by request, with the
+    /// first read of a tab that turned up.
+    replies: Vec<(String, Reply, Option<Opened>)>,
     listing: Listing,
-}
-enum Outcome {
-    Opened(Opened),
-    Never,
-    Ambiguous,
 }
 
 struct Running {
@@ -208,7 +240,7 @@ impl Work {
 pub struct Engine {
     settings: Settings,
     log: Log,
-    requests: Requests,
+    opens: Opens,
     journal: File,
     boot: String,
     clock: SystemClock,
@@ -222,10 +254,6 @@ pub struct Engine {
     look_wait: u64,
     /// The commands that wait for Rex, by request.
     running: BTreeMap<String, Running>,
-    /// The requests whose open Rex never answered.
-    unanswered: BTreeSet<String>,
-    /// Those of them for which several tabs could be the one.
-    unclear: BTreeSet<String>,
     rex_error: Option<String>,
     connect_at: u64,
     /// Live sessions by tab, and the root process of each one's tab.
@@ -248,7 +276,9 @@ impl Engine {
             ),
             _ => e,
         })?;
-        let requests = Requests::open(&settings.state, &log)?;
+        let own = settings.placeholder.first().map(Path::new);
+        let own = own.and_then(|p| p.file_name()).unwrap_or_default();
+        let opens = Opens::open(&settings.state, &own.to_string_lossy(), &log)?;
         let journal = OpenOptions::new()
             .create(true)
             .append(true)
@@ -259,12 +289,10 @@ impl Engine {
             .filter(|s| !s.ended())
             .filter_map(|s| Some((TabId(s.place()?.tab.clone()), s.id().to_owned())))
             .collect();
-        // onod stopped before it knew what became of these.
-        let unanswered = requests.opening().map(|(r, _)| r.to_owned()).collect();
         let mut engine = Self {
             settings,
             log,
-            requests,
+            opens,
             journal,
             boot: crate::clock::boot_id()?,
             clock: SystemClock,
@@ -280,8 +308,6 @@ impl Engine {
             look_at: 0,
             look_wait: RETRY_MS,
             running: BTreeMap::new(),
-            unanswered,
-            unclear: BTreeSet::new(),
             rex_error: Some("not connected yet".into()),
             connect_at: 0,
             tabs,
@@ -373,14 +399,14 @@ impl Engine {
             self.looking = None;
             let link = self.link.as_ref();
             let current = link.is_some_and(|l| Arc::ptr_eq(l.driver(), &driver));
-            if let Some(Found { settled, listing }) = found.filter(|_| current) {
-                for (request, outcome) in settled {
-                    self.settle_open(&request, outcome, &listing, &driver)?;
+            if let Some(Found { replies, listing }) = found.filter(|_| current) {
+                for (request, reply, opened) in replies {
+                    self.hear(&request, reply, opened, &listing, &driver)?;
                 }
                 self.learn(listing);
             }
         }
-        if !self.lacks_root() && self.unanswered.is_empty() {
+        if !self.lacks_root() && !self.opens.any_unanswered() {
             self.look_wait = RETRY_MS;
             return Ok(());
         }
@@ -391,30 +417,32 @@ impl Engine {
         self.look_at = now + self.look_wait;
         self.look_wait = (self.look_wait * 2).min(MAX_LOOK_MS);
         let driver = Arc::clone(link.driver());
-        let asked = Arc::clone(&driver);
-        // Not the ones that still run: their requests are meant to open a tab.
-        let unsettled = self.unanswered.iter().filter_map(|request| {
-            let Plan {
-                mark, opened_as, ..
-            } = self.requests.plan(request)?;
-            Some((request.clone(), mark.clone(), *opened_as, self.proof(mark)))
-        });
-        let unsettled: Vec<_> = unsettled.collect();
+        let questions = self.opens.questions()?;
+        let asked = Asked {
+            driver: Arc::clone(&driver),
+            placeholder: self.settings.placeholder.clone(),
+        };
         let (done, answer) = mpsc::channel();
         thread::spawn(move || {
-            let settle =
-                |(request, mark, opened_as, proof): (String, String, OpenedAs, PathBuf)| {
-                    let outcome = match asked.settle(&mark, opened_as, &proof)? {
-                        Settled::Opened(tab) => Outcome::Opened(link::read(&asked, tab)?),
-                        Settled::Never => Outcome::Never,
-                        Settled::Ambiguous => Outcome::Ambiguous,
-                    };
-                    Ok((request, outcome))
+            let mut replies = Vec::new();
+            for question in questions {
+                // Whatever fails here is asked again, and holds up nothing else.
+                let Ok(reply) = question.ask(&asked, || SystemClock.since_boot_ms()) else {
+                    continue;
                 };
-            // Whatever fails here is asked again, and holds up nothing else.
-            let settled = unsettled.into_iter().map(settle);
-            let settled = settled.filter_map(io::Result::ok).collect();
-            let found = link::list(&asked).map(|listing| Found { settled, listing });
+                let opened = match &reply {
+                    Reply::Seen {
+                        tab: Some((tab, true)),
+                        ..
+                    } => match link::read(&asked.driver, tab.clone()) {
+                        Ok(opened) => Some(opened),
+                        Err(_) => continue,
+                    },
+                    _ => None,
+                };
+                replies.push((question.request, reply, opened));
+            }
+            let found = link::list(&asked.driver).map(|listing| Found { replies, listing });
             // The link may have broken meanwhile.
             let _ = done.send(found);
         });
@@ -422,55 +450,54 @@ impl Engine {
         Ok(())
     }
 
-    /// Where a placeholder proves that this open can open nothing any more.
-    fn proof(&self, mark: &str) -> PathBuf {
-        self.settings.state.join(format!("{mark}.proof"))
-    }
-
-    /// Takes in what became of an open that Rex never answered.
-    fn settle_open(
+    /// Takes in what Rex says about an open that it never answered.
+    fn hear(
         &mut self,
         request: &str,
-        outcome: Outcome,
+        reply: Reply,
+        opened: Option<Opened>,
         listing: &Listing,
         driver: &Arc<RexDriver>,
     ) -> io::Result<()> {
-        let mut opening = self.requests.opening();
+        let Some(link) = &self.link else {
+            return Ok(());
+        };
+        let mut opening = self.opens.opening();
         let Some((_, session)) = opening.find(|(r, _)| *r == request) else {
             return Ok(());
         };
         let session = session.to_owned();
         drop(opening);
-        let result = match outcome {
-            Outcome::Opened(opened) if !self.tabs.contains_key(&opened.tab) => {
+        let heard = matches!(reply, Reply::Heard { .. });
+        let block = self.opens.answer(request).map(|(block, _)| block);
+        let now = Now {
+            instance: link.instance(),
+            awake_ms: self.clock.awake_ms(),
+            handled: link.taken(),
+            news: block.and_then(|block| link.news(block)),
+        };
+        let result = match (self.opens.take(request, reply, now), opened) {
+            (Verdict::Opened(_), Some(opened)) => {
                 let root = listing.get(&opened.tab).and_then(|l| l.root);
                 self.follow(request, &session, opened, root, driver)?;
                 HostResult::Ok
             }
-            Outcome::Never => {
-                self.note(&format!("session {session} never got a tab"));
+            (Verdict::NoTab, _) => {
+                self.note(&format!("session {session} has no tab"));
                 HostResult::Failed {
-                    reason: "Rex did not answer, and opened no tab".into(),
+                    reason: "Rex did not answer, and there is no tab".into(),
                 }
             }
-            // Following the wrong tab could later close it. A person has to
-            // close the copy.
-            Outcome::Opened(_) | Outcome::Ambiguous => {
-                if self.unclear.insert(request.to_owned()) {
-                    self.note(&format!("it is not clear which tab is session {session}"));
+            _ => {
+                if heard {
+                    // The next question is another one, and as urgent.
+                    self.look_wait = RETRY_MS;
+                    self.look_at = 0;
                 }
                 return Ok(());
             }
         };
-        let proof = self.requests.plan(request).map(|p| self.proof(&p.mark));
-        self.requests.finish(request, &session, &result)?;
-        // Only now, or a restart could not tell any more. There may be none.
-        if let Some(proof) = proof {
-            let _ = std::fs::remove_file(proof);
-        }
-        self.unanswered.remove(request);
-        self.unclear.remove(request);
-        Ok(())
+        self.opens.finish(request, &session, &result)
     }
 
     /// Whether some open tab cannot be matched with its hooks yet.
@@ -551,6 +578,7 @@ impl Engine {
         self.link = None;
         self.looking = None;
         self.look_at = 0;
+        self.opens.gap();
         self.rex_error = Some(error.to_string());
         self.connect_at = self.clock.awake_ms();
         for id in self.tabs.values() {
@@ -561,11 +589,15 @@ impl Engine {
 
     /// Handles every event that has arrived.
     fn pump(&mut self) -> io::Result<()> {
-        let opening = !self.unanswered.is_empty() || self.running.values().any(|r| r.opens);
+        let opening = self.running.values().any(|r| r.opens);
+        let watched = self.opens.watched();
         while let Some(link) = &mut self.link {
             // An unknown tab may turn out to be the one that is being opened.
             let tabs = &self.tabs;
-            let next = link.next(|tab| opening && !tabs.contains_key(tab));
+            let next = link.next(|tab| {
+                let wanted = opening || watched.iter().any(|block| tab.block() == block);
+                wanted && !tabs.contains_key(tab)
+            });
             let Some((tab, change, held)) = next else {
                 if let Some(error) = link.broken() {
                     self.disconnect(&error)?;
@@ -723,7 +755,7 @@ impl Engine {
         } = command;
         // Whether Rex is there has to be known before anything is written down.
         self.pump()?;
-        if let Some((session, result)) = self.requests.answer(request) {
+        if let Some((session, result)) = self.opens.outcome(request) {
             return Ok(done(request, &session, result));
         }
         let busy = |(id, r): (&String, &Running)| id == request || r.session == *session;
@@ -731,19 +763,22 @@ impl Engine {
             return Ok(Next::Wait);
         }
         let unknown = |(r, s): (&str, &str)| r == request || s == session;
-        if self.requests.opening().any(unknown) {
+        if self.opens.opening().any(unknown) {
             return Ok(Next::Unknown);
         }
         let failed = |reason: String| done(request, session, HostResult::Failed { reason });
         let (call, opens) = match &command.action {
             Action::Open(open) => {
-                if self.link.is_none() {
+                let Some(link) = &self.link else {
                     return Ok(failed(NOT_CONNECTED.into()));
-                }
+                };
+                let instance = link.instance().to_owned();
                 match self.opening(session, open)? {
                     Ok((target, launch)) => {
                         let plan = Plan {
-                            mark: launch.mark.clone(),
+                            key: launch.key.clone(),
+                            sent_ms: self.clock.since_boot_ms(),
+                            instance,
                             opened_as: match target {
                                 Target::Group(_) => OpenedAs::Tab,
                                 Target::Beside(_) => OpenedAs::Split,
@@ -753,12 +788,12 @@ impl Engine {
                             config_dir: open.config_dir.clone(),
                             resumed_from: open.resumed_from.clone(),
                         };
-                        self.requests.start(request, session, plan)?;
+                        self.opens.start(request, session, plan)?;
                         (Call::Open { target, launch }, true)
                     }
                     Err(reason) => {
                         let result = HostResult::Failed { reason };
-                        self.requests.finish(request, session, &result)?;
+                        self.opens.finish(request, session, &result)?;
                         return Ok(done(request, session, result));
                     }
                 }
@@ -804,14 +839,13 @@ impl Engine {
                 self.follow(&request, &session, opened, root, &driver)?;
                 HostResult::Ok
             }
-            Answer::Open(Err(OpenError::Refused(error))) => HostResult::Failed {
-                reason: format!("Rex did not open the tab: {error}"),
-            },
-            Answer::Open(Err(OpenError::Unanswered(error))) => {
-                self.note(&format!("it is not known if {session} has a tab: {error}"));
-                self.unanswered.insert(request);
-                self.look_wait = RETRY_MS;
-                return Ok(None);
+            Answer::Open(Err(error)) => {
+                if let OpenError::Unanswered(error) = &error {
+                    self.note(&format!("it is not known if {session} has a tab: {error}"));
+                    self.look_wait = RETRY_MS;
+                }
+                let result = self.opens.failed(&request, &session, error)?;
+                return Ok(result.map(|result| report(&request, &session, result)));
             }
             Answer::Close { erase, closed } => {
                 let gone = !self.known(&session) || {
@@ -833,7 +867,7 @@ impl Engine {
                 return Ok(Some(report(&request, &session, HostResult::Ok)));
             }
         };
-        self.requests.finish(&request, &session, &result)?;
+        self.opens.finish(&request, &session, &result)?;
         Ok(Some(report(&request, &session, result)))
     }
 
@@ -846,7 +880,7 @@ impl Engine {
         root: Option<ProcessIdentity>,
         driver: &Arc<RexDriver>,
     ) -> io::Result<()> {
-        let plan = self.requests.plan(request).ok_or(io::ErrorKind::NotFound)?;
+        let plan = self.opens.plan(request).ok_or(io::ErrorKind::NotFound)?;
         let Plan {
             harness,
             cwd,
@@ -883,7 +917,7 @@ impl Engine {
         if erase && self.known(session) {
             self.log.erase(session)?;
         }
-        self.requests.finish(request, session, &HostResult::Ok)
+        self.opens.finish(request, session, &HostResult::Ok)
     }
 
     /// What to ask of Rex, or why nothing can be.
@@ -915,7 +949,7 @@ impl Engine {
             Ok(launch) => launch,
             Err(error) => return failed(error.to_string()),
         };
-        launch.mark = format!("ono {}", new_id()?);
+        launch.key = new_id()?;
         if let Some(program) = &open.program {
             launch.program = program.into();
         }
@@ -1087,7 +1121,64 @@ impl Engine {
     }
 
     pub fn sessions(&self) -> Vec<SessionView> {
-        self.log.sessions().map(view).collect()
+        let opens = self.opens.opening();
+        // One that still runs is about to be answered.
+        let unanswered = opens.filter(|(request, _)| !self.running.contains_key(*request));
+        let unanswered = unanswered.filter_map(|(request, session)| {
+            let plan = self.opens.plan(request)?;
+            Some(SessionView {
+                id: session.into(),
+                harness: plan.harness,
+                tab: None,
+                cwd: Some(plan.cwd.clone()),
+                conversation: None,
+                resumed_from: plan.resumed_from.clone(),
+                turn: None,
+                hold: None,
+                waiting_for: Some(BusyState::Starting),
+                ended: false,
+                unanswered: true,
+            })
+        });
+        self.log.sessions().map(view).chain(unanswered).collect()
+    }
+
+    /// The request of an open that only a person can settle, and Rex to look for
+    /// its tab.
+    fn left_to_a_person(&self, id: &str) -> Result<(String, &Link), String> {
+        let mut opening = self.opens.opening();
+        let found = opening.find(|(_, session)| *session == id);
+        let (request, _) =
+            found.ok_or_else(|| format!("no open for a session {id} is unanswered"))?;
+        let link = self.link.as_ref().ok_or(NOT_CONNECTED)?;
+        let now = self.clock.since_boot_ms();
+        match self.opens.refuses_a_person(request, now, link.instance()) {
+            Some(reason) => Err(reason.into()),
+            None => Ok((request.to_owned(), link)),
+        }
+    }
+
+    /// What `Strays::list` needs, to be called without the engine's lock.
+    pub fn strays(&self, id: &str) -> Result<Strays, String> {
+        let (_, link) = self.left_to_a_person(id)?;
+        Ok(Strays {
+            driver: Arc::clone(link.driver()),
+            tabs: self.tabs.keys().cloned().collect(),
+        })
+    }
+
+    /// A person says that this session has no tab. onod cannot check that.
+    pub fn settle_without_tab(&mut self, id: &str) -> io::Result<Result<(), String>> {
+        let request = match self.left_to_a_person(id) {
+            Ok((request, _)) => request,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        self.note(&format!("a person says that session {id} has no tab"));
+        let result = HostResult::Failed {
+            reason: "Rex did not answer, and a person found no tab".into(),
+        };
+        self.opens.finish(&request, id, &result)?;
+        Ok(Ok(()))
     }
 
     pub fn status(&self) -> DaemonStatus {
@@ -1098,6 +1189,43 @@ impl Engine {
             rex_error: self.rex_error.clone(),
             sessions: self.tabs.len(),
         }
+    }
+}
+
+/// Tabs that belong to no session.
+pub struct Strays {
+    driver: Arc<RexDriver>,
+    /// Those that do.
+    tabs: BTreeSet<TabId>,
+}
+impl Strays {
+    pub fn list(&self) -> io::Result<Vec<StrayTab>> {
+        // Any tab that opens meanwhile interrupts it.
+        let mut listed = self.driver.tabs();
+        for _ in 0..5 {
+            match &listed {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => listed = self.driver.tabs(),
+                _ => break,
+            }
+        }
+        let tabs = listed?.labels.into_iter();
+        tabs.filter(|(tab, _)| !self.tabs.contains(tab))
+            .map(|(tab, label)| {
+                let (program, cwd) = match self.driver.program(&tab) {
+                    Ok(Some(Program { name, cwd })) => (Some(name), cwd),
+                    Ok(None) => (None, None),
+                    // It closed just now, perhaps only for a while.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => (None, None),
+                    Err(e) => return Err(e),
+                };
+                Ok(StrayTab {
+                    tab: tab.0,
+                    label,
+                    program,
+                    cwd,
+                })
+            })
+            .collect()
     }
 }
 
@@ -1130,6 +1258,7 @@ fn view(session: &Session) -> SessionView {
             session.waiting_for()
         },
         ended: session.ended(),
+        unanswered: false,
     }
 }
 
@@ -1199,20 +1328,30 @@ mod tests {
         }))
     }
 
+    fn settings(state: &Path, rex: &Path) -> Settings {
+        let test = std::env::current_exe().unwrap();
+        let args = ["--exact", "placeholder::tests::as_a_placeholder"];
+        let args = args.map(OsString::from);
+        Settings {
+            state: state.to_owned(),
+            rex: rex.to_owned(),
+            placeholder: std::iter::once(test.into()).chain(args).collect(),
+        }
+    }
+
     /// An engine on a Rex server of its own.
     fn connected() -> (Engine, Server, PathBuf) {
-        let server = Server::start();
+        connected_to(Server::start())
+    }
+
+    fn connected_to(server: Server) -> (Engine, Server, PathBuf) {
         let state = server.socket.with_file_name("onod");
         std::fs::create_dir(&state).unwrap();
         let agent = state.join("agent");
         std::fs::write(&agent, "#!/bin/sh\nwhile :; do sleep 1; done\n").unwrap();
         let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
         std::fs::set_permissions(&agent, mode).unwrap();
-        let mut engine = Engine::open(Settings {
-            state: state.clone(),
-            rex: server.socket.clone(),
-        })
-        .unwrap();
+        let mut engine = Engine::open(settings(&state, &server.socket)).unwrap();
         until(&mut engine, "Rex", |e| e.link.is_some());
         (engine, server, state)
     }
@@ -1419,11 +1558,7 @@ mod tests {
             engine.disconnect(&io::Error::other("test")).unwrap();
             if restarted {
                 drop(engine);
-                engine = Engine::open(Settings {
-                    state: state.clone(),
-                    rex: server.socket.clone(),
-                })
-                .unwrap();
+                engine = Engine::open(settings(&state, &server.socket)).unwrap();
                 assert!(matches!(engine.begin(&open).unwrap(), Next::Unknown));
             }
             until(&mut engine, "the turn", |e| {
@@ -1453,7 +1588,7 @@ mod tests {
             args: vec![],
             cwd: state.clone(),
             env: BTreeMap::new(),
-            mark: "ono s".into(),
+            key: "other".into(),
         };
         let driver = Arc::clone(engine.link.as_ref().unwrap().driver());
         driver.open("tests", &other).unwrap();
@@ -1474,11 +1609,7 @@ mod tests {
         };
         assert_eq!(engine.complete(finished).unwrap(), None);
         drop(engine);
-        let mut engine = Engine::open(Settings {
-            state,
-            rex: server.socket.clone(),
-        })
-        .unwrap();
+        let mut engine = Engine::open(settings(&state, &server.socket)).unwrap();
         until(&mut engine, "Rex again", |e| e.link.is_some());
         let deadline = Instant::now() + Duration::from_secs(20);
         while matches!(engine.begin(&open).unwrap(), Next::Unknown) {
@@ -1491,32 +1622,163 @@ mod tests {
         assert!(!engine.known("s"));
         assert!(engine.tabs.is_empty());
         // Nothing keeps onod looking, and only the other tab stays.
-        assert!(engine.unanswered.is_empty());
+        assert!(engine.opens.questions().unwrap().is_empty());
         let files = std::fs::read_dir(&engine.settings.state).unwrap();
         let mut names = files.map(|f| f.unwrap().file_name().into_string().unwrap());
-        assert!(!names.any(|name| name.ends_with(".proof")));
+        assert!(!names.any(|name| name.ends_with(".placeholders")));
         until(&mut engine, "the placeholder to go", |e| tab_count(e) == 1);
+    }
+
+    /// What a person does with a Rex app, on the test's own server.
+    fn person(server: &Server, method: &str, args: serde_json::Value) -> serde_json::Value {
+        let output = std::process::Command::new("rex")
+            .env("HOME", server.socket.parent().unwrap())
+            .arg("--autostart=false")
+            .arg("-S")
+            .arg(format!("unix://{}", server.socket.display()))
+            .args(["api", "call", method, &args.to_string()])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{method}: {output:?}");
+        serde_json::from_slice(&output.stdout).unwrap_or_default()
     }
 
     #[test]
     #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
-    fn an_open_whose_tab_is_unclear_stays_unanswered() {
-        let (mut engine, _server, state) = connected();
-        let first = work(&mut engine, &command("s", "r", sleeper(&state))).run();
-        engine.complete(first).unwrap();
-        let (tab, _) = engine.tabs.first_key_value().unwrap();
-        let tab = tab.clone();
-        let open = command("t", "q", sleeper(&state));
-        unanswered(&mut engine, &open);
-        let driver = Arc::clone(engine.link.as_ref().unwrap().driver());
-        let taken = Outcome::Opened(link::read(&driver, tab.clone()).unwrap());
-        for outcome in [Outcome::Ambiguous, taken] {
-            let listing = link::list(&driver).unwrap();
-            engine.settle_open("q", outcome, &listing, &driver).unwrap();
-            assert!(matches!(engine.begin(&open).unwrap(), Next::Unknown));
-            assert_eq!(engine.tabs.get(&tab).map(String::as_str), Some("s"));
-            assert!(!engine.known("t"));
+    fn an_unanswered_tab_is_found_whatever_a_person_did_to_it() {
+        use serde_json::json;
+        for (split, change) in [
+            (false, "rename"),
+            (true, "rename"),
+            (false, "move"),
+            (true, "move"),
+            (false, "detach"),
+            (true, "detach"),
+        ] {
+            let what = format!("{change}, split: {split}");
+            let (mut engine, server, state) = connected();
+            let first = work(&mut engine, &command("first", "q", sleeper(&state))).run();
+            engine.complete(first).unwrap();
+            let mut action = sleeper(&state);
+            if let (true, Action::Open(open)) = (split, &mut action) {
+                open.placement = Placement::SplitWith("first".into());
+            }
+            let open = command("s", "r", action);
+            let mut finished = work(&mut engine, &open).run();
+            let Answer::Open(Ok((opened, _))) = finished.answer else {
+                panic!("the tab did not open");
+            };
+            let error = OpenError::Unanswered(io::ErrorKind::TimedOut.into());
+            finished.answer = Answer::Open(Err(error));
+            let (session, block) = opened.tab.0.split_once('/').unwrap();
+            let at = json!({"session_id":session,"block_id":block});
+            match change {
+                "rename" => {
+                    let label = "ono placeholder";
+                    let args = json!({"session_id":session,"block_id":block,"label":label});
+                    person(&server, "session.set_block_label", args);
+                }
+                "detach" => drop(person(&server, "session.detach_block", at)),
+                _ => drop(move_away(&server, session, block)),
+            }
+            assert_eq!(engine.complete(finished).unwrap(), None);
+            until(&mut engine, &what, |e| e.opens.outcome("r").is_some());
+            assert_eq!(answer(&mut engine, &open), HostResult::Ok, "{what}");
+            let mut tabs = engine.tabs.iter().filter(|(_, s)| *s == "s");
+            let (tab, _) = tabs.next().unwrap();
+            assert_eq!(tab.block(), block, "{what}");
+            assert_eq!(*tab == opened.tab, change != "move", "{what}");
+            assert!(!engine.log.session("s").unwrap().ended(), "{what}");
         }
+    }
+
+    /// Moves the window of `block` to a new session, whose id it gives back.
+    fn move_away(server: &Server, session: &str, block: &str) -> String {
+        use serde_json::json;
+        let to = person(server, "session.create", json!({"label":"elsewhere"}));
+        let blocks = person(server, "session.list_blocks", json!({"session_id":session}));
+        let blocks = blocks["blocks"].as_array().unwrap();
+        let ours = blocks.iter().find(|b| b["block_id"] == block).unwrap();
+        let to = to["session_id"].as_str().unwrap();
+        let args = json!({"session_id":session,"window_id":ours["window_id"],"to_session_id":to});
+        person(server, "session.transfer_window", args);
+        to.to_owned()
+    }
+
+    /// Rex lets go of a tab that Undo could bring back after one minute.
+    #[test]
+    #[ignore = "takes two minutes, and needs rex"]
+    fn a_missing_tab_counts_as_gone_only_after_two_minutes() {
+        use serde_json::json;
+        let case = |moved: bool, undoable: bool| {
+            let what = format!("moved {moved}, undoable {undoable}");
+            let (mut engine, server, state) = connected();
+            let open = command("s", "r", sleeper(&state));
+            let mut finished = work(&mut engine, &open).run();
+            let Answer::Open(Ok((opened, _))) = &finished.answer else {
+                panic!("the tab did not open");
+            };
+            let (session, block) = opened.tab.0.split_once('/').unwrap();
+            let (mut session, block) = (session.to_owned(), block.to_owned());
+            if moved {
+                session = move_away(&server, &session, &block);
+            }
+            let args = json!({"session_id":session,"block_id":block,"undoable":undoable});
+            person(&server, "block.close", args);
+            let error = OpenError::Unanswered(io::ErrorKind::TimedOut.into());
+            finished.answer = Answer::Open(Err(error));
+            engine.complete(finished).unwrap();
+            let start = Instant::now();
+            while engine.opens.outcome("r").is_none() {
+                engine.step().unwrap();
+                thread::sleep(Duration::from_millis(10));
+                assert!(start.elapsed() < Duration::from_secs(200), "{what}");
+            }
+            let result = answer(&mut engine, &open);
+            assert!(matches!(result, HostResult::Failed { .. }), "{what}");
+            let waited = start.elapsed().as_secs();
+            assert!(waited >= 119, "{what}: after {waited} s");
+        };
+        let cases = [(false, false), (false, true), (true, true)];
+        thread::scope(|scope| {
+            for (moved, undoable) in cases {
+                scope.spawn(move || case(moved, undoable));
+            }
+        });
+    }
+
+    /// Rex has brought the tab back but forgotten its key.
+    #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+    fn after_rex_restarts_only_a_person_can_settle_an_open() {
+        let (mut engine, mut server, state) = connected_to(Server::start_to_restore());
+        let open = command("s", "r", sleeper(&state));
+        unanswered(&mut engine, &open);
+        assert!(engine.strays("s").is_err(), "onod can still find out");
+        server.restart();
+        until(&mut engine, "the other Rex", |e| {
+            let answer = e.opens.answer("r");
+            answer.is_some_and(|(_, trusted)| !trusted)
+        });
+        // Its placeholder signs, but proves nothing.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            engine.step().unwrap();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(engine.begin(&open).unwrap(), Next::Unknown));
+        let views = engine.sessions();
+        let view = views.iter().find(|view| view.id == "s").unwrap();
+        assert!(view.unanswered && view.tab.is_none());
+        let strays = engine.strays("s").unwrap();
+        let tabs = strays.list().unwrap();
+        assert!(tabs.iter().any(|t| t.label != "ono placeholder"));
+        assert!(engine.settle_without_tab("other").unwrap().is_err());
+        engine.settle_without_tab("s").unwrap().unwrap();
+        let result = answer(&mut engine, &open);
+        assert!(matches!(result, HostResult::Failed { .. }), "{result:?}");
+        assert!(engine.sessions().is_empty());
+        assert!(engine.settle_without_tab("s").unwrap().is_err());
     }
 
     /// The listing already tells of the exit while the end of the turn still waits.
@@ -1560,7 +1822,7 @@ mod tests {
     #[test]
     #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
     fn an_agent_that_fails_at_launch_unseen_has_still_ended() {
-        for answered in [true, false] {
+        {
             let (mut engine, _server, state) = connected();
             std::fs::write(state.join("agent"), "#!/bin/sh\nexit 7\n").unwrap();
             // If it took a moment longer to fail, Rex closed the tab.
@@ -1586,14 +1848,7 @@ mod tests {
                 .expect("Rex kept no tab");
             // The event of the exit is lost with this connection.
             engine.disconnect(&io::Error::other("test")).unwrap();
-            if answered {
-                engine.complete(finished).unwrap();
-            } else {
-                let error = OpenError::Unanswered(io::ErrorKind::TimedOut.into());
-                let answer = Answer::Open(Err(error));
-                let finished = Finished { answer, ..finished };
-                assert_eq!(engine.complete(finished).unwrap(), None);
-            }
+            engine.complete(finished).unwrap();
             until(&mut engine, "the end", |e| {
                 e.log.session(&id).is_ok_and(Session::ended)
             });

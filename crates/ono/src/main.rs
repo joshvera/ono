@@ -7,6 +7,7 @@ mod doctor;
 mod hook;
 mod hooks;
 mod sessions;
+mod settle;
 
 use args::Args;
 use std::process::ExitCode;
@@ -17,6 +18,7 @@ usage: ono <command>
   open     start an agent in a new tab, or go to an open one
   ls       list the sessions on this machine
   watch    follow what the sessions report
+  settle   say that an open which Rex never answered has no tab
   hooks    install, check or remove ono's hooks for a harness
   daemon   install, restart, check or remove onod, or run it here
   doctor   check that everything ono needs is in place
@@ -32,9 +34,12 @@ fn main() -> ExitCode {
     let outcome = match command.as_deref() {
         // Before anything that could print or fail: a harness reads the output.
         Some("hook") => return hook::run(args),
+        // onod runs this in a tab of its own, see `onod::placeholder`.
+        Some("placeholder") => return onod::placeholder::run(),
         Some("open") => sessions::open(args),
         Some("ls") => sessions::list(args),
         Some("watch") => sessions::watch(args),
+        Some("settle") => settle::run(args),
         Some("hooks") => hooks::run(args),
         Some("daemon") => daemon::run(args),
         Some("doctor") => doctor::run(args),

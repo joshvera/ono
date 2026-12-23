@@ -30,7 +30,12 @@ fn a_hook_without_onod_stays_silent_and_only_pi_is_told() {
 
 #[test]
 fn commands_that_need_onod_say_that_it_is_missing() {
-    for args in [&["ls"][..], &["watch"], &["open", "some-session"]] {
+    for args in [
+        &["ls"][..],
+        &["watch"],
+        &["open", "some-session"],
+        &["settle", "some-session", "--no-tab"],
+    ] {
         let output = ono(args);
         assert_eq!(output.status.code(), Some(1), "{args:?}");
         let error = String::from_utf8(output.stderr).unwrap();

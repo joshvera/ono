@@ -25,7 +25,7 @@ impl Command {
                 cwd: request.cwd.to_owned(),
                 env: BTreeMap::new(),
                 // onod knows which session it is for.
-                mark: String::new(),
+                key: String::new(),
             },
         })
     }

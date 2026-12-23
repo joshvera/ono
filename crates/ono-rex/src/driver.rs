@@ -1,6 +1,6 @@
 use crate::{
-    Launch, MuxDriver, MuxEvent, OpenError, OpenedAs, Settled, Snapshot, TabId, TabRead,
-    TabSnapshot,
+    Launch, MuxDriver, MuxEvent, OpenError, OpenedAs, Program, Snapshot, TabId, TabRead,
+    TabSnapshot, Tabs,
     control::{Control, Result, invalid},
     wire::{self, Locations, Session, field, ids, tab},
 };
@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     io,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, Weak},
     time::Duration,
 };
@@ -41,7 +41,7 @@ fn lock<T>(m: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
         .map_err(|_| io::Error::other("Rex connection lock poisoned"))
 }
 
-/// The label of the tab, and of the session, on which `settle` spends a key.
+/// The label of a tab that is only there to use up a key, and of its session.
 const PLACEHOLDER: &str = "ono placeholder";
 
 impl From<io::Error> for OpenError<io::Error> {
@@ -194,16 +194,13 @@ impl Connection {
         Ok(Snapshot { seq, tabs })
     }
 
-    /// Finds or creates the session. An empty one is no tab yet.
+    /// Finds or creates the session. An empty one is no tab yet. If the answer to
+    /// an earlier creation was lost, there can be two, and either will do.
     fn group(&mut self, group: &str) -> Result<String> {
         let (_, sessions) = self.sessions()?;
-        let mut matches = sessions
-            .into_iter()
-            .filter(|s| s.session_id == group || s.label == group);
-        if let Some(session) = matches.next() {
-            if matches.next().is_some() {
-                return Err(invalid("ambiguous Rex group"));
-            }
+        let mut sessions = sessions.into_iter();
+        let found = sessions.find(|s| s.session_id == group || s.label == group);
+        if let Some(session) = found {
             return Ok(session.session_id);
         }
         let reply = self
@@ -212,87 +209,75 @@ impl Connection {
         Ok(field(&reply.payload, "session_id")?.into())
     }
 
-    /// Every tab there is, with its label.
-    fn labels(&mut self) -> Result<Vec<(TabId, String)>> {
-        let (_, sessions) = self.sessions()?;
-        let mut labels = vec![];
-        for session in sessions {
-            match self.view(&session.session_id) {
-                Ok((_, tabs)) => labels.extend(tabs.into_iter().map(|(id, at)| (id, at.label))),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(labels)
-    }
-
-    /// The mark is also the open's idempotency key. Using it again gives back the
-    /// tab that it opened, even if that is only just being opened. If there was
-    /// none, the key is spent on a placeholder, and the open can only get that
-    /// placeholder as its answer if Rex should still come to it.
-    ///
-    /// Which of the two came back is not to be seen in Rex: a person can rename
-    /// a tab, and one that Undo can bring back looks like one that is gone. So
-    /// the placeholder writes its own id into `proof`.
-    ///
-    /// Rex does not say how long it knows a key. Measured, it did after
-    /// 330 seconds but not after 620.
-    fn spend(
-        &mut self,
-        mark: &str,
-        opened_as: OpenedAs,
-        proof: &Path,
-        before: &[(TabId, String)],
-    ) -> Result<Settled> {
-        let layout = |command: &str| {
-            wire::layout(&Launch {
-                program: "/bin/sh".into(),
-                args: vec!["-c".into(), command.into(), "sh".into(), proof.into()],
-                cwd: "/".into(),
-                env: BTreeMap::new(),
-                mark: PLACEHOLDER.into(),
-            })
-        };
-        // Rex closes a tab whose program has succeeded. One that is gone before the
-        // event stream has looked at it would break the stream.
-        let placeholder = layout(r#"printf %s "$REX_BLOCK" > "$1"; exec sleep 5"#)?;
+    fn reopen(&mut self, key: &str, opened_as: OpenedAs, placeholder: Value) -> Result<String> {
         let session = self.group(PLACEHOLDER)?;
         self.view(&session)?;
-        let window = |layout: Value| json!({"session_id":session,"layout":layout,"focus":false});
+        let mut window = json!({"session_id":session,"layout":placeholder,"focus":false});
         let reply = match opened_as {
             OpenedAs::Tab => {
-                let mut window = window(placeholder);
-                window["idempotency_key"] = json!(mark);
+                window["idempotency_key"] = json!(key);
                 self.control.call("session.new_window", window)?
             }
             OpenedAs::Split => {
-                let beside = window(layout("exec sleep 5")?);
-                let beside = self.control.call("session.new_window", beside)?;
+                // It needs a tab to stand beside. This one gets no key.
+                let beside = self.control.call("session.new_window", window)?;
                 let split = json!({"session_id":session,"anchor_id":beside.payload["block_ids"][0],
                     "direction":"horizontal","side":"after","layout":placeholder,"focus":false,
-                    "idempotency_key":mark});
+                    "idempotency_key":key});
                 self.control.call("session.new_split", split)?
             }
         };
-        let block = reply.payload["block_ids"][0]
-            .as_str()
-            .ok_or_else(|| invalid("missing launched block"))?;
-        // Usually it is written by the next attempt.
-        if std::fs::read(proof).is_ok_and(|id| id == block.as_bytes()) {
-            return Ok(Settled::Never);
+        let block = reply.payload["block_ids"][0].as_str();
+        Ok(block
+            .ok_or_else(|| invalid("missing launched block"))?
+            .into())
+    }
+
+    fn tabs(&mut self) -> Result<Tabs> {
+        let (began, sessions) = self.sessions()?;
+        let mut tabs = Tabs {
+            seq: began,
+            labels: BTreeMap::new(),
+        };
+        for session in sessions {
+            let id = session.session_id;
+            let listed = self.view(&id).and_then(|_| {
+                self.control
+                    .call("session.list_blocks", json!({"session_id":id}))
+            });
+            let reply = match listed {
+                // The whole session has gone. What was moved out of it before shows
+                // in the events.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                other => other?,
+            };
+            tabs.seq = tabs.seq.max(reply.seq);
+            let blocks = reply.payload["blocks"].clone();
+            let blocks: Option<Vec<wire::Listed>> = serde_json::from_value(blocks)?;
+            tabs.labels.extend(
+                blocks
+                    .into_iter()
+                    .flatten()
+                    .filter(|b| b.creator_name == wire::TERMINAL)
+                    .map(|b| (tab(&id, &b.block_id), b.label)),
+            );
         }
-        // No placeholder of this attempt is among these, and none of an earlier
-        // one outside of that session.
-        let opened = before
-            .iter()
-            .find(|(tab, _)| ids(tab).is_ok_and(|(s, b)| b == block && s != session));
-        match opened {
-            Some((tab, _)) => Ok(Settled::Opened(tab.clone())),
-            None => Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "it is not known yet what the request opened",
-            )),
+        let appeared = |event: &Value| {
+            let kind = match &event["type"] {
+                kind if kind == "session_event" => &event["payload"]["event"]["type"],
+                kind => kind,
+            };
+            ["session_created", "window_created", "block_created"]
+                .iter()
+                .any(|created| kind == created)
+        };
+        if self.control.since(began).any(appeared) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "a tab appeared while Rex listed them",
+            ));
         }
+        Ok(tabs)
     }
 
     /// Sends the one request that opens a tab.
@@ -361,7 +346,7 @@ impl MuxDriver for RexDriver {
     }
 
     fn open(&self, group: &str, launch: &Launch) -> Result<TabId, OpenError<io::Error>> {
-        let layout = wire::layout(launch)?;
+        let layout = wire::layout(launch, None)?;
         self.connected(|c| {
             // Under load Rex sends nothing of a tab's first moments if the session
             // was created together with it.
@@ -369,7 +354,7 @@ impl MuxDriver for RexDriver {
             // already use it, and the next open in this group does.
             let id = c.group(group)?;
             c.view(&id)?;
-            let args = json!({"session_id":id,"layout":layout,"idempotency_key":launch.mark});
+            let args = json!({"session_id":id,"layout":layout,"idempotency_key":launch.key});
             Ok(c.launch(&id, "session.new_window", args, |reply| {
                 reply["window_id"].as_str().map(str::to_owned)
             }))
@@ -378,25 +363,36 @@ impl MuxDriver for RexDriver {
 
     fn split(&self, beside: &TabId, launch: &Launch) -> Result<TabId, OpenError<io::Error>> {
         let (session, block) = ids(beside)?;
-        let layout = wire::layout(launch)?;
+        let layout = wire::layout(launch, None)?;
         self.connected(|c| {
             let window = c.known.get(beside).cloned().flatten();
             let args = json!({"session_id":session,"anchor_id":block,
                 "direction":"horizontal","side":"after","layout":layout,"focus":true,
-                "idempotency_key":launch.mark});
+                "idempotency_key":launch.key});
             Ok(c.launch(session, "session.new_split", args, |_| window))
         })?
     }
 
-    fn settle(&self, mark: &str, opened_as: OpenedAs, proof: &Path) -> Result<Settled> {
+    fn reopen(&self, key: &str, opened_as: OpenedAs, placeholder: &Launch) -> Result<String> {
+        let layout = wire::layout(placeholder, Some(PLACEHOLDER))?;
+        self.connected(|c| c.reopen(key, opened_as, layout))
+    }
+    fn instance(&self) -> Result<String> {
         self.connected(|c| {
-            let labels = c.labels()?;
-            let mut marked = labels.iter().filter(|(_, label)| label == mark);
-            match (marked.next(), marked.next()) {
-                (Some((tab, _)), None) => Ok(Settled::Opened(tab.clone())),
-                (Some(_), Some(_)) => Ok(Settled::Ambiguous),
-                (None, _) => c.spend(mark, opened_as, proof, &labels),
-            }
+            let status = c.control.call("server.status", json!({}))?;
+            Ok(field(&status.payload, "instance_id")?.into())
+        })
+    }
+    fn tabs(&self) -> Result<Tabs> {
+        self.connected(Connection::tabs)
+    }
+    fn program(&self, target: &TabId) -> Result<Option<Program>> {
+        let (session, block) = ids(target)?;
+        let args = json!({"session_id":session,"block_id":block,"args":{}});
+        self.connected(|c| {
+            c.view(session)?;
+            let process = c.control.call("com.superlogical.terminal.process", args)?;
+            Ok(serde_json::from_value(process.payload["child"].clone())?)
         })
     }
 

@@ -233,7 +233,7 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
                 },
                 None => Response::Error {
                     message: format!(
-                        "Rex did not say whether the tab opened. If it did, `ono ls` soon shows {}",
+                        "Rex did not say whether the tab opened. onod is finding out: see {} in `ono ls`",
                         command.session
                     ),
                 },
@@ -245,6 +245,32 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
             let focused =
                 found.and_then(|(driver, tab)| driver.focus(&tab).map_err(|e| e.to_string()));
             let response = match focused {
+                Ok(()) => Response::Done,
+                Err(message) => Response::Error { message },
+            };
+            ipc::send(stream, &response)
+        }
+        Request::Strays { session } => {
+            let strays = shared.engine()?.strays(&session);
+            let tabs = strays.and_then(|s| s.list().map_err(|e| e.to_string()));
+            let response = match tabs {
+                Ok(tabs) => Response::Strays { tabs },
+                Err(message) => Response::Error { message },
+            };
+            ipc::send(stream, &response)
+        }
+        Request::NoTab { session, shown } => {
+            let strays = shared.engine()?.strays(&session);
+            let tabs = strays.and_then(|s| s.list().map_err(|e| e.to_string()));
+            let known = |tab: &str| shown.iter().any(|s| s.tab == tab);
+            let settled = match tabs {
+                Ok(tabs) if tabs.iter().any(|t| !known(&t.tab)) => {
+                    Err("another tab has appeared, so look again".into())
+                }
+                Ok(_) => change(shared, |engine| engine.settle_without_tab(&session))?,
+                Err(message) => Err(message),
+            };
+            let response = match settled {
                 Ok(()) => Response::Done,
                 Err(message) => Response::Error { message },
             };

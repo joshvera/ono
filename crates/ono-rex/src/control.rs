@@ -108,6 +108,12 @@ impl Control {
         Ok(event)
     }
 
+    /// The events after `seq` that nobody has polled yet.
+    pub fn since(&self, seq: u64) -> impl Iterator<Item = &Value> {
+        let later = self.pending.iter().filter(move |event| event.seq > seq);
+        later.map(|event| &event.payload)
+    }
+
     pub fn poll(&mut self) -> Result<Option<Reply>> {
         if let Some(event) = self.pending.pop_front() {
             return Ok(Some(event));

@@ -272,6 +272,7 @@ impl Rig {
         Settings {
             state: self.root.0.join("state"),
             rex: self.rex.clone(),
+            placeholder: vec![ONO.into(), "placeholder".into()],
         }
     }
 
@@ -361,7 +362,7 @@ impl Rig {
         log.lines().filter(|line| line.contains(text)).count()
     }
 
-    fn rex(&self, args: &[&str]) -> Output {
+    pub fn rex(&self, args: &[&str]) -> Output {
         Command::new("rex")
             .env_clear()
             .env("PATH", &self.path)

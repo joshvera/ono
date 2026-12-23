@@ -11,6 +11,8 @@ use onod::{
     delivery::Slot,
     engine::{Action, Engine, HostCommand, Next},
     ipc::{OpenTab, Placement, SessionView},
+    log::Log,
+    requests::{Plan, Requests},
 };
 use serde::Deserialize;
 use std::{
@@ -461,4 +463,119 @@ fn doctor_tells_when_onod_or_the_hooks_are_missing() {
     let output = String::from_utf8(output.stdout).unwrap();
     assert!(output.contains("FAIL onod does not run"), "{output}");
     assert!(output.contains("FAIL no hooks are installed"), "{output}");
+}
+
+/// An open from before onod and Rex were started again.
+fn lost_open(rig: &mut Rig, session: &str) {
+    rig.stop_daemon();
+    let state = rig.settings().state;
+    let log = Log::open(state.join("sessions")).unwrap();
+    let plan = Plan {
+        harness: Harness::Claude,
+        cwd: rig.file(""),
+        config_dir: rig.config(),
+        resumed_from: None,
+        key: "key".into(),
+        opened_as: ono_rex::OpenedAs::Tab,
+        sent_ms: 0,
+        instance: "an earlier one".into(),
+    };
+    let mut requests = Requests::open(&state, &log).unwrap();
+    requests
+        .start(&format!("r-{session}"), session, plan)
+        .unwrap();
+    drop(log);
+    rig.start_daemon();
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn an_open_that_rex_never_answered_is_listed_and_not_settled_lightly() {
+    let mut rig = Rig::scripted();
+    let known = rig.open();
+    lost_open(&mut rig, "lost-one");
+    let list = rig.ono_ok(&["ls"]);
+    let line = list.lines().find(|l| l.starts_with("lost-one")).unwrap();
+    assert!(line.contains("unanswered"), "{list}");
+    for (args, error) in [
+        (&["settle", "lost-one"][..], "usage"),
+        (&["settle", "--no-tab"], "usage"),
+        (&["settle", &known, "--no-tab"], "is unanswered"),
+    ] {
+        let output = rig.ono(args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let text = String::from_utf8(output.stderr).unwrap();
+        assert!(text.contains(error), "{args:?}: {text}");
+    }
+    assert!(rig.ono_ok(&["ls"]).contains("lost-one"));
+}
+
+#[test]
+#[ignore = "takes two minutes, and needs rex"]
+fn a_person_settles_an_open_after_seeing_every_other_tab_twice() {
+    let mut rig = Rig::scripted();
+    let known = rig.open();
+    let own = rig.session(&known, |s| s.place().unwrap().tab.clone());
+    lost_open(&mut rig, "lost-one");
+    lost_open(&mut rig, "lost-two");
+    lost_open(&mut rig, "lost-three");
+    let call = |method: &str, args: serde_json::Value| -> serde_json::Value {
+        let output = rig.rex(&["api", "call", method, &args.to_string()]);
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let group = call("session.create", serde_json::json!({"label":"mine"}));
+    let open = || {
+        call(
+            "session.new_window",
+            serde_json::json!({"session_id":group["session_id"],"layout":{"block":{
+                "flavor":"com.superlogical.terminal.shell","options":{
+                    "command":["/bin/sleep","600"],"shell":"none","login":false}}}}),
+        )
+    };
+    let stray = open()["block_ids"][0].as_str().unwrap().to_owned();
+    let settle = |session: &str, answer: &'static str| {
+        let mut command = rig.command(&["settle", session, "--no-tab"]);
+        let command = command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = command.stderr(Stdio::piped()).spawn().unwrap();
+        let input = child.stdin.take().unwrap();
+        (child, input, answer)
+    };
+    let running = [
+        settle("lost-one", "no"),
+        settle("lost-two", "yes"),
+        settle("lost-three", "yes"),
+    ];
+    let mut outputs = vec![];
+    for (n, (mut child, mut input, answer)) in running.into_iter().enumerate() {
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut text = String::new();
+        // The second list is there once its heading is.
+        while text.matches("These tabs belong to no session").count() < 2 {
+            text += &lines.next().unwrap().unwrap();
+            text += "\n";
+        }
+        if n == 2 {
+            // Nobody was shown this one.
+            open();
+        }
+        writeln!(input, "{answer}").unwrap();
+        text.extend(lines.map(|l| l.unwrap() + "\n"));
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(text.matches(&stray).count(), 2, "{text}");
+        assert!(!text.contains(&own), "{text}");
+        let error = String::from_utf8(output.stderr).unwrap();
+        outputs.push((output.status.success(), error));
+    }
+    assert!(!outputs[0].0 && outputs[0].1.contains("nothing was settled"));
+    assert!(outputs[1].0, "{outputs:?}");
+    assert!(!outputs[2].0 && outputs[2].1.contains("another tab"));
+    let list = rig.ono_ok(&["ls", "--all"]);
+    for (session, listed) in [
+        ("lost-one", true),
+        ("lost-two", false),
+        ("lost-three", true),
+    ] {
+        assert_eq!(list.contains(session), listed, "{session}: {list}");
+    }
 }

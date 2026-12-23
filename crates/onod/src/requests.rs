@@ -21,16 +21,21 @@ pub struct Plan {
     pub cwd: PathBuf,
     pub config_dir: PathBuf,
     pub resumed_from: Option<String>,
-    /// These two find the tab if Rex does not answer.
-    pub mark: String,
+    // The rest tells what became of the open if Rex does not answer.
+    /// Rex's `idempotency_key`.
+    pub key: String,
     pub opened_as: OpenedAs,
+    /// When it was sent, on a clock that goes on while the machine sleeps.
+    pub sent_ms: u64,
+    /// The Rex server that it was sent to.
+    pub instance: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum State {
     /// Written down before Rex is asked. If the answer is lost, or onod stops,
-    /// a tab may be there, and only Rex's list of tabs can tell.
+    /// a tab may be there. `opens` finds out.
     Opening(Plan),
     Answered(HostResult),
 }
@@ -135,8 +140,10 @@ mod tests {
             cwd: state.clone(),
             config_dir: state.clone(),
             resumed_from: Some("other".into()),
-            mark: "mark".into(),
+            key: "key".into(),
             opened_as: OpenedAs::Split,
+            sent_ms: 1,
+            instance: "rex".into(),
         };
         requests.start("stored", "s", plan.clone()).unwrap();
         requests.start("lost", "t", plan.clone()).unwrap();

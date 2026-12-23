@@ -126,6 +126,8 @@ struct Item {
 
 pub struct Link {
     driver: Arc<RexDriver>,
+    /// The Rex server at the other end.
+    instance: String,
     reads: Lane,
     keys: Lane,
     queue: Arc<Queue>,
@@ -171,12 +173,14 @@ impl Link {
             Ok(Arc::new(driver))
         };
         let driver = subscribe(true)?;
+        let instance = driver.instance()?;
         // Its events are the same ones. They have to be read all the same.
         let input = subscribe(false)?;
         Ok(Self {
             reads: Lane::new(Arc::clone(&driver)),
             keys: Lane::new(input),
             driver,
+            instance,
             queue,
             closed,
             items: VecDeque::new(),
@@ -200,9 +204,19 @@ impl Link {
         &self.driver
     }
 
-    #[cfg(test)]
+    pub fn instance(&self) -> &str {
+        &self.instance
+    }
+
+    /// Every event up to here has been handled, or left by `next`.
     pub fn taken(&self) -> u64 {
         self.taken
+    }
+
+    /// The last event about this block that `next` has left.
+    pub fn news(&self, block: &str) -> Option<u64> {
+        let about = self.items.iter().rev().find(|i| i.tab.block() == block);
+        about.map(|item| item.seq)
     }
 
     /// As if Rex had just sent this.
@@ -513,7 +527,7 @@ mod tests {
             args: vec!["60".into()],
             cwd: "/tmp".into(),
             env: BTreeMap::new(),
-            mark: "test".into(),
+            key: "test".into(),
         };
         let first = open(&driver, &Target::Group("tests".into()), &launch).unwrap();
         let second = open(&driver, &Target::Beside(first.tab.clone()), &launch).unwrap();
@@ -585,7 +599,7 @@ mod tests {
             args: vec!["60".into()],
             cwd: "/tmp".into(),
             env: BTreeMap::new(),
-            mark: "test".into(),
+            key: "test".into(),
         };
         let opened = open(link.driver(), &Target::Group("tests".into()), &launch).unwrap();
         let clock = crate::clock::SystemClock;

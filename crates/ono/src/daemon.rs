@@ -7,7 +7,7 @@ use crate::{
 };
 use onod::{
     daemon,
-    engine::Settings,
+    engine::{Settings, own_placeholder},
     ipc::{Request, Response},
 };
 use std::{
@@ -41,6 +41,7 @@ pub fn run(mut args: Args) -> Outcome {
             let settings = Settings {
                 state: state.0,
                 rex,
+                placeholder: own_placeholder().map_err(|e| e.to_string())?,
             };
             daemon::run(settings, &config::home()?).map_err(|e| format!("onod: {e}"))?;
         }
