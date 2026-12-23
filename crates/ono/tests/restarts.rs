@@ -118,6 +118,10 @@ fn stopped(harness: Harness) {
     let ends = until_ended(&rig, &id, 1);
     assert_eq!(ends, [(turn, Outcome::Interrupted)], "{}", rig.explain(&id));
 
+    // A restart before onod has emptied Claude Code's composer would leave the hold.
+    rig.wait(&id, "the composer to be empty", || {
+        rig.session(&id, |s| s.gate_open()).then_some(())
+    });
     // Repeating the request does not stop the next turn in its place.
     rig.stop_daemon();
     rig.start_daemon();
