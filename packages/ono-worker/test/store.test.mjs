@@ -1,0 +1,204 @@
+// The shipped Store over a real SQLite database, fed by the shipped ono-otp.
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { inspect } from "node:util";
+import { empty } from "ono-otp/transition";
+import { Account, completed } from "../../ono-otp/test/helpers.mjs";
+import { decode, encode, Store } from "../src/store.ts";
+
+/** Durable Object storage as far as Store uses it. test/restart.test.mjs has the real one. */
+class Storage {
+  db = new DatabaseSync(":memory:");
+  alarm = null;
+  writes = 0;
+  failAt = Infinity;
+  sql = { exec: (query, ...params) => {
+    if (/^\s*CREATE/.test(query)) {
+      this.db.exec(query);
+      return [];
+    }
+    if (/^INSERT/.test(query) && ++this.writes >= this.failAt) throw new Error("disk full");
+    const rows = this.db.prepare(query).all(...params);
+    return Object.assign(rows, { toArray: () => rows });
+  } };
+  transactionSync(work) {
+    const { alarm } = this;
+    this.db.exec("BEGIN");
+    try {
+      work();
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      this.alarm = alarm;
+      throw error;
+    }
+  }
+  setAlarm(at) { this.alarm = at; }
+}
+
+/** Shows order, null keys and undefined fields, which deepEqual on a Map does not. */
+const shown = state => inspect(state, { depth: Infinity, maxArrayLength: null, maxStringLength: null, breakLength: 120 });
+const same = (actual, expected) => {
+  assert.deepStrictEqual(actual, expected);
+  assert.equal(shown(actual), shown(expected));
+};
+const NO_ALARM = { fired: false, asked: [] };
+
+/** Commits every state and reads all of it back with a new Store. */
+function persisted(account) {
+  const storage = new Storage();
+  const store = new Store(storage);
+  store.commit(empty, account.state, NO_ALARM);
+  const send = account.send.bind(account);
+  account.send = input => {
+    const before = account.state;
+    const isDone = send(input);
+    store.commit(before, account.state, NO_ALARM);
+    same(new Store(storage).load(), account.state);
+    return isDone;
+  };
+  return storage;
+}
+
+test("a new account starts empty", () => {
+  same(new Store(new Storage()).load(), empty);
+});
+
+test("every field of a busy account is read back as it was, after every input", () => {
+  const account = Account.team();
+  persisted(account);
+  const { projectId, coordinator, worker } = account;
+  const other = account.open(projectId);
+  const seen = new Set();
+  const note = () => {
+    for (const [field, value] of Object.entries(account.state)) {
+      if ((value.size ?? value.length ?? value) > 0) seen.add(field);
+    }
+  };
+  const send = account.send;
+  account.send = input => {
+    const isDone = send(input);
+    note();
+    return isDone;
+  };
+
+  // An attempt with a link and an outcome that waits out a handover.
+  account.ready(coordinator);
+  account.prompt(coordinator, "linked");
+  const { key } = account.state.inFlight.at(-1);
+  account.promote(projectId, other);
+  const turn = account.tell(coordinator, { type: "working" });
+  account.must({ type: "turn_linked", key, turn });
+  assert.equal(account.state.inFlight.find(pending => pending.key.attempt === key.attempt).turn, turn);
+  account.tell(coordinator, completed(turn));
+
+  // A block on the main record has null as its key, next to one with a name.
+  account.tell(worker, { type: "working" });
+  account.tell(worker, { type: "blocked", on: "permission", record: null });
+  account.tell(worker, { type: "blocked", on: "review", record: "sub/1" });
+  assert.deepEqual([...account.state.sessions.get(worker).blocks.keys()], [null, "sub/1"]);
+
+  // A turn that ends before anyone links it.
+  account.ready(worker);
+  account.prompt(worker, "short");
+  const short = account.state.inFlight.at(-1).key;
+  const early = account.tell(worker, { type: "working" });
+  account.tell(worker, { type: "turn_ended", turn: early, outcome: "errored", subagents: 2, asked: true });
+  assert.equal(account.state.endedTurns.get(worker).get(early), "errored");
+  assert.equal(account.state.sessions.get(worker).awaitingSubagents.get(early), 2);
+
+  // An unresolved delivery, its settle, a dirty tab, a hold and a clear.
+  account.must({ type: "unresolved", key: short });
+  account.must({ type: "settle", settle: { ...short, action: "resend" } });
+  account.must({ type: "tab_hold", state: "dirty", key: { session: worker, attempt: short.attempt } });
+  account.must({ type: "tab_hold", state: "held", key: { session: worker, hold: "h1" } });
+  account.must({ type: "clear", clear: { session: worker, attempt: short.attempt, hold: "h1" } });
+  account.tell(other, { type: "working" });
+  account.run("agents_cancel", { agentId: other });
+
+  // A confirmed erase that waits for the end, and mail that nobody is left to get.
+  const loose = account.open(null);
+  account.prompt(loose, "for nobody");
+  account.run("agents_delete", { agentId: loose, mode: "erase" });
+  const [{ request }] = account.sent("host_command");
+  account.must({ type: "host_result", request, session: loose, result: { type: "ok" } });
+  assert.equal(account.state.pendingHostCommands.get(request).confirmed, true);
+  account.end(loose);
+
+  const lost = account.open(null);
+  account.ready(lost);
+  account.prompt(lost, "unconfirmed");
+  account.must({ type: "unresolved", key: account.state.inFlight.at(-1).key });
+  assert.deepEqual(Object.keys(empty).filter(field => !seen.has(field)), [], "fields this test never filled");
+});
+
+test("lists shrink from the front and maps keep their order", () => {
+  const account = Account.team();
+  persisted(account);
+  for (const id of ["a", "b", "c"]) account.prompt(account.worker, id);
+  account.run("agents_cancel", { agentId: account.worker, submissionId: "a" });
+  account.prompt(account.worker, "d", "interrupt");
+  assert.deepEqual(account.state.mailbox.map(({ text }) => text), ["d", "b", "c"]);
+});
+
+test("a map entry that is removed and added again in one step moves to the end", () => {
+  const storage = new Storage();
+  const store = new Store(storage);
+  const host = id => [id, { id, online: true }];
+  const before = { ...empty, hosts: new Map([host("a"), host("b"), host("c")]) };
+  const after = { ...empty, hosts: new Map([host("b"), host("c"), host("a")]) };
+  store.commit(empty, before, NO_ALARM);
+  store.commit(before, after, NO_ALARM);
+  same(new Store(storage).load(), after);
+});
+
+test("a write that fails half way changes nothing, the alarm included", () => {
+  const account = Account.team();
+  const storage = persisted(account);
+  const store = new Store(storage);
+  store.commit(account.state, account.state, { fired: false, asked: [500] });
+  const before = account.state;
+  account.send = Account.prototype.send;
+  account.prompt(account.worker, "x");
+  storage.writes = 0;
+  storage.failAt = 2;
+  assert.throws(() => store.commit(before, account.state, { fired: false, asked: [100] }), /disk full/);
+  same(new Store(storage).load(), before);
+  assert.equal(storage.alarm, 500);
+  storage.failAt = Infinity;
+  store.commit(before, account.state, { fired: false, asked: [100] });
+  same(new Store(storage).load(), account.state);
+  assert.equal(storage.alarm, 100);
+});
+
+test("the earliest alarm is kept, also by a new Store, until it fires", () => {
+  const storage = new Storage();
+  const commit = (store, alarm) => {
+    store.commit(empty, empty, alarm);
+    return storage.alarm;
+  };
+  const store = new Store(storage);
+  assert.equal(commit(store, { fired: false, asked: [300] }), 300);
+  assert.equal(commit(store, { fired: false, asked: [400] }), 300);
+  assert.equal(commit(new Store(storage), { fired: false, asked: [400] }), 300);
+  assert.equal(commit(store, { fired: false, asked: [200, 250] }), 200);
+  assert.equal(commit(store, { fired: true, asked: [900] }), 900);
+  // Used up, and none asked for: a later one must not be measured against it.
+  store.commit(empty, empty, { fired: true, asked: [] });
+  assert.equal(commit(store, { fired: false, asked: [5_000] }), 5_000);
+});
+
+test("only what changed is written", () => {
+  const account = Account.team();
+  const storage = persisted(account);
+  for (let n = 0; n < 20; n++) account.prompt(account.worker, `m${n}`);
+  storage.writes = 0;
+  account.run("agents_update", { agentId: account.worker, name: "new" });
+  assert.equal(storage.writes, 1);
+});
+
+test("maps and sets survive at any depth", () => {
+  const value = new Map([["a", { inner: new Map([[null, new Set([1, "2"])]]), list: [new Map()] }]]);
+  same(decode(encode(value)), value);
+});

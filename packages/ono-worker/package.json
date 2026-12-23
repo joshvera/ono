@@ -2,7 +2,23 @@
   "name": "ono-worker",
   "private": true,
   "type": "module",
+  "exports": {
+    "./protocol": "./src/protocol.ts",
+    "./view": "./src/view.ts"
+  },
+  "imports": { "#worker/*": "./src/*.ts" },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "token": "node scripts/token.mjs"
+  },
   "dependencies": {
+    "ono-mcp": "workspace:*",
     "ono-otp": "workspace:*"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261217.1",
+    "esbuild": "0.28.2",
+    "miniflare": "5.20261217.1",
+    "wrangler": "4.177.0"
   }
 }

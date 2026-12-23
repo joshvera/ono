@@ -1,0 +1,153 @@
+// What onod and ono-worker say to each other on the host connection, one JSON object per text message.
+// Everything but the three elicitation messages and `refused` is ono-otp's own Input and Effect.
+import type {
+  ActiveHold, AttemptKey, BusyState, Clear, Commands, ContractError, DeliveryResult, Effect, Event, HoldKey, HostReport,
+  HostResult, Lifecycle, StopResult, Unresolved,
+} from "ono-otp/contract";
+import { count, flag, integer, isRecord, json, list, Malformed, nullable, object, oneOf, record, text } from "#worker/parse";
+import type { Parse } from "#worker/parse";
+
+export type Answer = Commands["elicitation_create"]["value"];
+
+/** From onod. */
+export type HostMessage =
+  | HostReport
+  | { type: "event"; event: Event }
+  | { type: "reply"; key: Unresolved; result: DeliveryResult }
+  | { type: "unresolved"; key: Unresolved }
+  | { type: "elicit_result"; request: string; answer: Answer };
+
+/** To onod. */
+export type WorkerMessage =
+  | Exclude<Effect, { type: "alarm" | "elicit" }>
+  | Extract<Effect, { type: "elicit" }> & { request: string }
+  // Answered elsewhere or timed out. The question can be taken down.
+  | { type: "elicit_closed"; request: string }
+  // This event was not stored. After sequence_gap, send again from `expected`. After not_found the
+  // session does not exist here, and no repeat will change that.
+  | { type: "refused"; session: string; id: string; error: ContractError };
+
+/** Why ono-worker closed a host connection. */
+export const CLOSE = {
+  /** onod said something ono-worker does not understand. The reason says what. */
+  malformed: 4400,
+  /** onod spoke for a session of another host. */
+  forbidden: 4403,
+  /** No ping for SILENCE_MS. */
+  silent: 4408,
+  /** The same host connected again. Do not reconnect from here. */
+  replaced: 4409,
+} as const;
+
+/** onod sends the text "ping" at least every PING_MS and gets "pong". It costs the worker nothing. */
+export const PING_MS = 30_000;
+export const SILENCE_MS = 90_000;
+
+// ─── Parsing ─────────────────────────────────────────────────────────────────
+
+const unresolved = object<Unresolved>({ message: text, session: text, attempt: text });
+const attemptKey = object<AttemptKey>({ session: text, attempt: text });
+const holdKey = object<HoldKey>({ session: text, hold: text });
+
+export const clear: Parse<Clear> = (value, at) => {
+  const { attempt, hold } = record(value, at);
+  if (attempt === undefined) return holdKey(value, at);
+  return hold === undefined ? attemptKey(value, at)
+    : object<AttemptKey & HoldKey>({ session: text, attempt: text, hold: text })(value, at);
+};
+
+const activeHold: Parse<ActiveHold> = (value, at) => {
+  const { state, key } = record(value, at);
+  switch (oneOf("dirty", "submitted", "held")(state, `${at}.state`)) {
+    case "dirty": return { state: "dirty", key: attemptKey(key, `${at}.key`) };
+    case "submitted": return { state: "submitted", key: attemptKey(key, `${at}.key`) };
+    case "held": return { state: "held", key: holdKey(key, `${at}.key`) };
+  }
+};
+
+const busyState = oneOf<BusyState>(
+  "rex_unavailable", "closing", "starting", "working", "blocked", "typing", "submitted", "dirty", "held", "unconfirmed");
+
+const deliveryResult: Parse<DeliveryResult> = (value, at) => {
+  const { type, state } = record(value, at);
+  const kind = oneOf("delivered", "busy", "session_ended")(type, `${at}.type`);
+  return kind === "busy" ? { type: kind, state: busyState(state, `${at}.state`) } : { type: kind };
+};
+
+const stopResult = oneOf<StopResult>("sent", "uncertain", "already_over", "lost", "blocked", "unavailable");
+
+const hostResult: Parse<HostResult> = (value, at) => {
+  const { type, reason } = record(value, at);
+  const kind = oneOf("ok", "failed")(type, `${at}.type`);
+  return kind === "ok" ? { type: kind } : { type: kind, reason: text(reason, `${at}.reason`) };
+};
+
+const lifecycle: Parse<Lifecycle> = (value, at) => {
+  const from = record(value, at);
+  const type = oneOf("ready", "working", "blocked", "unblocked", "turn_ended", "subagents_ended", "ended")(from.type, `${at}.type`);
+  switch (type) {
+    case "ready":
+    case "working": return { type };
+    case "blocked": return { type, ...object({ on: text, record: nullable(text) })(value, at) };
+    case "unblocked": return { type, ...object({ record: nullable(text) })(value, at) };
+    case "turn_ended": return { type, ...object({
+      turn: text,
+      outcome: oneOf("completed", "errored", "interrupted", "unknown"),
+      subagents: (left: unknown, where: string) => left === "unknown" ? left : count(left, where),
+      asked: flag,
+    })(value, at) };
+    case "subagents_ended": return { type, ...object({ turn: text, outcome: oneOf("finished", "unknown") })(value, at) };
+    case "ended": return { type, ...object({
+      reason: oneOf("normal", "crashed", "host_rebooted"), stranded: flag, evidence: nullable(evidence),
+    })(value, at) };
+  }
+};
+
+const evidence: Parse<{ exit_code: number } | { signal: string }> = (value, at) =>
+  isRecord(value) && "signal" in value ? object({ signal: text })(value, at) : object({ exit_code: integer })(value, at);
+
+const event = object<Event>({ id: text, session: text, sequence: count, event: lifecycle });
+
+export const answer: Parse<Answer> = (value, at) => {
+  const { action, content } = record(value, at);
+  return {
+    action: oneOf("accept", "decline", "cancel")(action, `${at}.action`),
+    ...(content === undefined ? {} : { content: record(content, `${at}.content`) }),
+  };
+};
+
+export function parseHostMessage(source: string): HostMessage {
+  const value = json(source);
+  const from = record(value, "message");
+  const at = "message";
+  switch (from.type) {
+    case "event": return { type: from.type, event: event(from.event, "event") };
+    case "reply": return { type: from.type, ...object({ key: unresolved, result: deliveryResult })(value, at) };
+    case "unresolved": return { type: from.type, key: unresolved(from.key, "key") };
+    case "settled":
+    case "confirmed": return { type: from.type, ...object({ key: unresolved, gateOpen: flag })(value, at) };
+    case "cleared": return { type: from.type, ...object({ key: clear, gateOpen: flag })(value, at) };
+    case "turn_linked": return { type: from.type, ...object({ key: unresolved, turn: text })(value, at) };
+    case "stop_result": return { type: from.type, ...object({
+      stop: object({ session: text, turn: text }), result: stopResult,
+    })(value, at) };
+    case "tab_holds": return { type: from.type, ...object({ host: text, holds: list(activeHold) })(value, at) };
+    case "tab_hold": return from.state === "freed"
+      ? { type: from.type, state: from.state, key: clear(from.key, "key") } : { type: from.type, ...activeHold(value, at) };
+    case "host_result": return { type: from.type, ...object({ request: text, session: text, result: hostResult })(value, at) };
+    case "elicit_result": return { type: from.type, ...object({ request: text, answer })(value, at) };
+    default: throw new Malformed(`unknown message type ${JSON.stringify(from.type)}`);
+  }
+}
+
+/** The sessions a message speaks for. A host may only name its own. tab_holds is filtered by ono-otp. */
+export function sessionsOf(message: HostMessage): readonly string[] {
+  switch (message.type) {
+    case "event": return [message.event.session];
+    case "stop_result": return [message.stop.session];
+    case "host_result": return [message.session];
+    case "tab_holds":
+    case "elicit_result": return [];
+    default: return [message.key.session];
+  }
+}
