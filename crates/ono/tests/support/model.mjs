@@ -1,11 +1,15 @@
 // A model for all four harnesses that answers every request with "ok reply":
 // Anthropic Messages, OpenAI Responses and Gemini. Prints its port, then appends
-// each request it understands to the file it is given.
-import { appendFileSync } from "node:fs";
+// each request it understands to the file it is given. While there is a file
+// `hold` beside that one, it gives no answer.
+import { appendFileSync, existsSync } from "node:fs";
 import { createServer } from "node:http";
+import { dirname, join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 
 const log = process.argv[2];
 const REPLY = "ok reply";
+const hold = join(dirname(log), "hold");
 
 function json(res, body) {
   res.writeHead(200, { "content-type": "application/json" });
@@ -97,6 +101,10 @@ const server = createServer(async (req, res) => {
   const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
   appendFileSync(log, `${JSON.stringify(body)}\n`);
   count += 1;
+  while (existsSync(hold)) {
+    if (res.destroyed) return;
+    await sleep(20);
+  }
   if (path.endsWith("/messages")) return anthropic(res, body, count);
   if (path.endsWith("/responses")) return openai(res, count);
   return gemini(res, path.includes("stream"));

@@ -160,13 +160,13 @@ it runs long, ship Claude Code and Codex and let the other two follow.
     after the reconnect it is gone from `ono-web`.
   - [ ] `/clear` in Claude Code, then a prompt and Esc before any output, with the `SessionStart` hook slowed down. The tab is held.
   - [ ] Finish a turn and exit at once. `turn_ended { completed }` comes before `ended`.
-  - [ ] Restart `onod` in the middle of a turn. The agent keeps running and its `turn_ended` arrives.
+  - [x] Restart `onod` in the middle of a turn. The agent keeps running and its `turn_ended` arrives.
   - [ ] Stop `onod`, let a turn finish, start it. `turn_ended { completed }` arrives; for a failed
     turn `errored`, for an interrupted one `unknown`. For a turn stopped at a permission dialog,
     `blocked` arrives, and pressing Esc then gives `turn_ended { unknown }`.
   - [ ] Stop `onod`, let a turn finish, type a letter in the tab, start it. Codex and `agy` give
     `turn_ended { unknown }`; Claude Code and Pi, whose `done` stays, give `completed`.
-  - [ ] Stop `onod`, run a whole turn, start it. Its outcome arrives.
+  - [x] Stop `onod`, run a whole turn, start it. Its outcome arrives.
   - [ ] Stop `onod` while a second record is `blocked`, clear that record, start `onod`. The session is no
     longer blocked, both with the main record `working` and with it `done`.
   - [ ] Live: let another record block, then let the turn finish. `turn_ended { completed }` arrives at

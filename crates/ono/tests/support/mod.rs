@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 //! Agents on a Rex server of their own, with private homes and a model
 //! that runs here. Nothing reaches the default Rex server or anyone's settings.
-use ono_harnesses::event::{Event, Harness, HostReport};
+use ono_harnesses::event::{BusyState, Delivery, DeliveryResult, Event, Harness, HostReport};
 use onod::{
     daemon::Daemon,
     delivery::Session,
@@ -9,6 +9,8 @@ use onod::{
 };
 use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
+    collections::BTreeMap,
     fs::{self, DirBuilder, File},
     io::{self, BufRead, BufReader},
     os::unix::{
@@ -53,6 +55,8 @@ pub struct Rig {
     harness: Harness,
     path: String,
     rex: PathBuf,
+    /// Where each session's tab is, for when onod does not run.
+    panes: RefCell<BTreeMap<String, (String, String)>>,
     // In this order: what runs goes before the files it uses.
     server: Program,
     _model: Program,
@@ -241,6 +245,7 @@ impl Rig {
             harness,
             path,
             rex,
+            panes: RefCell::default(),
             server,
             _model: model,
             root,
@@ -343,7 +348,74 @@ impl Rig {
     }
 
     pub fn open(&self) -> String {
-        self.ono_ok(&["open", "--harness", name(self.harness)])
+        let id = self.ono_ok(&["open", "--harness", name(self.harness)]);
+        self.pane(&id);
+        id
+    }
+
+    /// The model answers nothing from now on, so a turn goes on until it may.
+    pub fn hold_model(&self) {
+        fs::write(self.root.0.join("hold"), "").unwrap();
+    }
+    pub fn release_model(&self) {
+        fs::remove_file(self.root.0.join("hold")).unwrap();
+    }
+
+    /// Repeats the delivery, as the worker does, until it is taken.
+    pub fn deliver(&self, delivery: &Delivery) {
+        let id = &delivery.session;
+        let mut trusted = false;
+        self.wait(id, "Delivered", || {
+            match self.with(|e| e.deliver(delivery)) {
+                DeliveryResult::Delivered => return Some(()),
+                DeliveryResult::Busy {
+                    state: BusyState::Unconfirmed | BusyState::Dirty,
+                }
+                | DeliveryResult::SessionEnded => panic!("{}", self.explain(id)),
+                DeliveryResult::Busy {
+                    state: BusyState::Blocked,
+                } if self.harness == Harness::Codex && !trusted => {
+                    trusted = true;
+                    self.trust_hooks(id);
+                }
+                DeliveryResult::Busy { .. } => {}
+            }
+            None
+        });
+    }
+
+    /// Codex asks the person about hooks that it has not seen before.
+    pub fn trust_hooks(&self, id: &str) {
+        assert!(self.screen(id).contains("2. Trust all and continue"));
+        self.press(id, "down");
+        self.press(id, "enter");
+    }
+
+    /// The state of the main record according to Rex, whether or not onod runs.
+    pub fn status(&self, id: &str) -> String {
+        let (session, block) = self.pane(id);
+        let args = [
+            "block",
+            "call",
+            "-s",
+            &session,
+            "-b",
+            &block,
+            "program_status",
+            "{}",
+        ];
+        let output = self.rex(&args);
+        assert!(output.status.success(), "{output:?}");
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let records = reply["records"].as_array().unwrap();
+        let main = records.iter().find(|r| r["id"].is_null());
+        main.map_or_else(String::new, |r| r["state"].as_str().unwrap().to_owned())
+    }
+
+    pub fn until_status(&self, id: &str, state: &str) {
+        until(state, Duration::from_secs(30), || {
+            (self.status(id) == state).then_some(())
+        });
     }
 
     pub fn session<T>(&self, id: &str, f: impl FnOnce(&Session) -> T) -> T {
@@ -374,9 +446,13 @@ impl Rig {
     }
 
     fn pane(&self, id: &str) -> (String, String) {
-        let tab = self.session(id, |s| s.place().unwrap().tab.clone());
-        let (session, block) = tab.split_once('/').unwrap();
-        (session.to_owned(), block.to_owned())
+        let mut panes = self.panes.borrow_mut();
+        let pane = panes.entry(id.to_owned()).or_insert_with(|| {
+            let tab = self.session(id, |s| s.place().unwrap().tab.clone());
+            let (session, block) = tab.split_once('/').unwrap();
+            (session.to_owned(), block.to_owned())
+        });
+        pane.clone()
     }
 
     pub fn screen(&self, id: &str) -> String {
@@ -397,6 +473,8 @@ impl Rig {
         let (session, block) = self.pane(id);
         let output = self.rex(&["send", "-s", &session, "-b", &block, text]);
         assert!(output.status.success(), "{output:?}");
+        // Codex takes an Enter right behind fast typing for a part of a paste.
+        std::thread::sleep(Duration::from_millis(500));
         self.press(id, "enter");
     }
 

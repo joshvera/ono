@@ -32,9 +32,7 @@ fn first_idle(harness: Harness) {
             state: BusyState::Blocked,
         } if harness == Harness::Codex && !trusted => {
             trusted = true;
-            assert!(rig.screen(&id).contains("2. Trust all and continue"));
-            rig.press(&id, "down");
-            rig.press(&id, "enter");
+            rig.trust_hooks(&id);
             None
         }
         DeliveryResult::Busy { .. } => None,
