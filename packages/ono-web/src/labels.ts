@@ -9,7 +9,7 @@ export const STATUS: Record<SessionStatus, string> = {
 };
 
 export const HARNESS: Record<Harness, string> = { claude: "Claude Code", codex: "Codex", agy: "agy", pi: "Pi" };
-export const ROLE: Record<Role, string> = { coordinator: "Coordinator", worker: "Worker" };
+export const ROLE: Record<Role, string> = { orchestrator: "Orchestrator", worker: "Worker" };
 
 export const END: Record<EndReason, string> = {
   normal: "closed", crashed: "crashed", host_rebooted: "lost when its machine restarted",
@@ -17,10 +17,10 @@ export const END: Record<EndReason, string> = {
 
 type Vacancy = NonNullable<ProjectView["vacancyReason"]>;
 export const VACANCY: Record<Vacancy, string> = {
-  normal: "The last coordinator’s tab was closed.",
-  crashed: "The last coordinator crashed.",
-  host_rebooted: "The last coordinator was lost when its machine restarted.",
-  moved: "The last coordinator was moved to another project.",
+  normal: "The last orchestrator’s tab was closed.",
+  crashed: "The last orchestrator crashed.",
+  host_rebooted: "The last orchestrator was lost when its machine restarted.",
+  moved: "The last orchestrator was moved to another project.",
 };
 
 type TabState = UnclearedView["states"][number];
@@ -50,7 +50,7 @@ export const SETTLE: Record<SettleAction, { label: string; when: string; does: s
   },
   release: {
     label: "Release", when: "It should go to whoever is responsible now.",
-    does: "Puts it back in the mailbox for its current target, such as a new coordinator. If the first agent did get it, both may act on it.",
+    does: "Puts it back in the mailbox for its current target, such as a new orchestrator. If the first agent did get it, both may act on it.",
   },
 };
 

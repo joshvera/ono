@@ -95,9 +95,9 @@ fn context(harness: Harness) {
         "missed clear"
     );
 
-    rig.assign_role(&id, 4, Role::Coordinator);
+    rig.assign_role(&id, 4, Role::Orchestrator);
     ask(&rig, &id, "Prompt nine.");
-    assert_eq!(rig.in_request_of("Prompt nine.", "Role: coordinator"), 1);
+    assert_eq!(rig.in_request_of("Prompt nine.", "Role: orchestrator"), 1);
     let last = rig.assign_role(&id, 5, Role::Worker);
     ask(&rig, &id, "Prompt ten.");
     assert_eq!(rig.in_request_of("Prompt ten.", &last), 1, "after demotion");

@@ -36,10 +36,10 @@ test("an event of an unknown session is refused", () => {
     missing("session", "nobody"));
 });
 
-test("deleting the coordinator, or a session of another project, is refused", () => {
+test("deleting the orchestrator, or a session of another project, is refused", () => {
   const account = Account.team();
-  refuses(account, command("agents_delete", { agentId: account.coordinator, mode: "erase" }),
-    { code: "coordinator_protected", session: account.coordinator });
+  refuses(account, command("agents_delete", { agentId: account.orchestrator, mode: "erase" }),
+    { code: "orchestrator_protected", session: account.orchestrator });
   refuses(account, command("agents_delete", { agentId: account.worker, mode: "erase", projectId: "other" }),
     { code: "forbidden" });
 });
@@ -48,16 +48,16 @@ test("the role is refused to a session that ended, is being deleted or works els
   const account = Account.team();
   const { projectId, worker } = account;
   const elsewhere = account.open(account.project("Other"));
-  refuses(account, command("projects_coordinate", { projectId, session: elsewhere }),
+  refuses(account, command("projects_orchestrate", { projectId, session: elsewhere }),
     { code: "session_in_other_project" });
-  refuses(account, command("projects_coordinate", { projectId, session: account.open(null), mode: "promote" }),
+  refuses(account, command("projects_orchestrate", { projectId, session: account.open(null), mode: "promote" }),
     { code: "not_a_member" });
-  refuses(account, command("projects_coordinate", { projectId, session: worker, mode: "coordinate" }),
-    { code: "coordinator_protected", session: account.coordinator });
+  refuses(account, command("projects_orchestrate", { projectId, session: worker, mode: "assign" }),
+    { code: "orchestrator_protected", session: account.orchestrator });
   account.run("agents_delete", { agentId: worker, mode: "archive" });
-  refuses(account, command("projects_coordinate", { projectId, session: worker }), { code: "session_ended", session: worker });
+  refuses(account, command("projects_orchestrate", { projectId, session: worker }), { code: "session_ended", session: worker });
   account.end(worker);
-  refuses(account, command("projects_coordinate", { projectId, session: worker }), { code: "session_ended", session: worker });
+  refuses(account, command("projects_orchestrate", { projectId, session: worker }), { code: "session_ended", session: worker });
 });
 
 test("a settle that names no unresolved attempt changes nothing", () => {
@@ -76,11 +76,11 @@ test("a settle that names no unresolved attempt changes nothing", () => {
 
 test("a clear that names nothing shown is refused, for an attempt, a hold or another session", () => {
   const account = Account.team();
-  const { worker: session, coordinator } = account;
+  const { worker: session, orchestrator } = account;
   account.must({ type: "tab_hold", state: "held", key: { session, hold: "new" } });
   account.must({ type: "tab_hold", state: "dirty", key: { session, attempt: "new" } });
   for (const key of [{ session, hold: "old" }, { session, attempt: "old" }, { session, attempt: "old", hold: "old" },
-    { session: coordinator, hold: "new" }]) {
+    { session: orchestrator, hold: "new" }]) {
     refuses(account, { type: "clear", clear: key }, { code: "stale_clear", key });
   }
   refuses(account, { type: "clear", clear: { session: "nobody", hold: "new" } }, missing("session", "nobody"));
@@ -103,10 +103,10 @@ test("prompts are refused for a session that is unknown, ended or unreachable ri
 
 test("a full mailbox refuses prompts and still stores signals", () => {
   const account = Account.team();
-  const { coordinator, worker, projectId } = account;
-  account.prompt(coordinator, "one");
-  refuses(account, command("agents_prompt", { agentId: coordinator, requestId: "two", text: "t" }),
-    { code: "mailbox_full", target: { coordinatorOf: projectId } }, { mailboxLimit: 1 });
+  const { orchestrator, worker, projectId } = account;
+  account.prompt(orchestrator, "one");
+  refuses(account, command("agents_prompt", { agentId: orchestrator, requestId: "two", text: "t" }),
+    { code: "mailbox_full", target: { orchestratorOf: projectId } }, { mailboxLimit: 1 });
   const signal = transition(account.state, { type: "event", event: account.event(worker, "e", completed("t")) },
     { now: 1e6, inputId: "i", mailboxLimit: 1 });
   assert.equal(signal.ok && signal.value.state.mailbox.length, 2);
@@ -119,7 +119,7 @@ test("a stale revision is refused before anything changes", () => {
     command("projects_create", { name: "New", revision: 0 }),
     command("projects_update", { projectId: account.projectId, name: "New", revision: 0 }),
     command("projects_move", { sessions: [account.worker], projectId: null, revision: 0 }),
-    command("projects_coordinate", { projectId: account.projectId, session: account.worker, revision: 0 }),
+    command("projects_orchestrate", { projectId: account.projectId, session: account.worker, revision: 0 }),
   ]) refuses(account, input, { code: "revision_conflict", current });
 });
 
@@ -144,7 +144,7 @@ test("an archived project takes no sessions", () => {
   account.run("projects_update", { projectId, archived: true });
   const error = { code: "archived" };
   refuses(account, command("projects_move", { sessions: [free], projectId }), error);
-  refuses(account, command("projects_coordinate", { projectId, session: free }), error);
+  refuses(account, command("projects_orchestrate", { projectId, session: free }), error);
 });
 
 test("one bad session refuses a whole move", () => {

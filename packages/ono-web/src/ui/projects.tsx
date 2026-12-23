@@ -4,26 +4,26 @@ import type { Choice } from "#ui/decision";
 import { useLive } from "#ui/live";
 import { Empty, Row, SessionLink, Status } from "#ui/parts";
 import type { Api } from "#web/api";
-import { candidates, coordination, needsCoordinator, shownProjects } from "#web/attention";
+import { candidates, orchestration, needsOrchestrator, shownProjects } from "#web/attention";
 import { HARNESS, VACANCY } from "#web/labels";
 
 export function Projects() {
   const { view } = useLive();
   const projects = shownProjects(view);
-  if (projects.length === 0) return <Empty>No projects yet. A coordinator creates one with projects_create.</Empty>;
-  // Those without a coordinator are listed once, where they need a decision.
-  const vacant = projects.filter(project => needsCoordinator(project, view));
-  const led = projects.filter(project => !needsCoordinator(project, view));
+  if (projects.length === 0) return <Empty>No projects yet. An orchestrator creates one with projects_create.</Empty>;
+  // Those without an orchestrator are listed once, where they need a decision.
+  const vacant = projects.filter(project => needsOrchestrator(project, view));
+  const led = projects.filter(project => !needsOrchestrator(project, view));
   return (
     <>
       {vacant.length > 0 && (
-        <section aria-label="Without a coordinator">
-          <h2>{vacant.length === 1 ? "A project has no coordinator" : `${vacant.length} projects have no coordinator`}</h2>
+        <section aria-label="Without an orchestrator">
+          <h2>{vacant.length === 1 ? "A project has no orchestrator" : `${vacant.length} projects have no orchestrator`}</h2>
           <ul className="rows">{vacant.map(project => <Vacancy key={project.id} project={project} />)}</ul>
         </section>
       )}
       {led.length > 0 && (
-        <section aria-label="With a coordinator">
+        <section aria-label="With an orchestrator">
           <ul className="rows">{led.map(project => <Led key={project.id} project={project} />)}</ul>
         </section>
       )}
@@ -38,7 +38,7 @@ function Facts({ project: { id, harness, placement, waiting } }: { project: Proj
   return (
     <p className="facts">
       <span>{members.length === 1 ? "1 session" : `${members.length} sessions`}{working > 0 && `, ${working} working`}</span>
-      {waiting > 0 && <span>{waiting === 1 ? "1 message waits" : `${waiting} messages wait`} for the coordinator</span>}
+      {waiting > 0 && <span>{waiting === 1 ? "1 message waits" : `${waiting} messages wait`} for the orchestrator</span>}
       {harness && <span>{HARNESS[harness]}</span>}
       <Placement placement={placement} />
     </p>
@@ -52,7 +52,7 @@ export function Placement({ placement }: { placement: ProjectView["placement"] }
 
 function Led({ project }: { project: ProjectView }) {
   const { view } = useLive();
-  const role = coordination(project, view);
+  const role = orchestration(project, view);
   return (
     <Row label={project.name}>
       <div className="line"><strong>{project.name}</strong>
@@ -64,19 +64,19 @@ function Led({ project }: { project: ProjectView }) {
 }
 
 /** The key of a Decision about the role: another project or another holder is another question. */
-export const promotionKey = ({ id, coordinator }: ProjectView) => JSON.stringify([id, coordinator]);
+export const promotionKey = ({ id, orchestrator }: ProjectView) => JSON.stringify([id, orchestrator]);
 
 /** Fills the role, or hands it over if someone has it. */
 export function promotion(api: Api, project: ProjectView, session: SessionView, revision: number): Choice {
-  const isVacant = project.coordinator === null;
+  const isVacant = project.orchestrator === null;
   return {
     id: session.id,
     label: `Promote ${session.name}`,
-    explain: `${session.name} becomes the coordinator of ${project.name} and gets ${
+    explain: `${session.name} becomes the orchestrator of ${project.name} and gets ${
       project.waiting === 0 ? "its future messages" : `the ${project.waiting === 1 ? "message" : `${project.waiting} messages`} waiting for it`
-    }.${isVacant ? "" : " The current coordinator becomes a worker."}`,
-    run: () => api.coordinate({
-      projectId: project.id, session: session.agentId, mode: isVacant ? "coordinate" : "promote", revision,
+    }.${isVacant ? "" : " The current orchestrator becomes a worker."}`,
+    run: () => api.orchestrate({
+      projectId: project.id, session: session.agentId, mode: isVacant ? "assign" : "promote", revision,
     }),
   };
 }
@@ -87,10 +87,10 @@ function Vacancy({ project }: { project: ProjectView }) {
   const choices = members.map(session => ({
     ...promotion(api, project, session, view.revision), ...(members.length === 1 ? { shortcut: "p" } : {}),
   }));
-  const reason = project.coordinator !== null ? "Its coordinator is no longer running."
+  const reason = project.orchestrator !== null ? "Its orchestrator is no longer running."
     : project.vacancyReason === null ? "It never had one." : VACANCY[project.vacancyReason];
   return (
-    <Row tone="alert" label={`${project.name}, no coordinator`}>
+    <Row tone="alert" label={`${project.name}, no orchestrator`}>
       <div className="line"><strong>{project.name}</strong><span>{reason}</span></div>
       <Facts project={project} />
       {choices.length > 0 ? <Decision key={promotionKey(project)} choices={choices} />

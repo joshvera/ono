@@ -54,7 +54,7 @@ test("a view that does not fit is refused, with the place", () => {
     [{ sessions: [session("s", { status: "toString" })] }, /status/],
     [{ uncleared: [submitted("a", { clear: { session: "s" } })] }, /uncleared\[0\]\.clear must name/],
     [{ hosts: null }, /view\.hosts must be a list/],
-    [{ projects: [project("p", { coordinator: undefined })] }, /coordinator must be a string/],
+    [{ projects: [project("p", { orchestrator: undefined })] }, /orchestrator must be a string/],
   ];
   for (const [part, message] of bad) assert.throws(() => parseView({ ...full, ...part }, "view"), message);
 });

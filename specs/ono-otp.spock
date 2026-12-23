@@ -6,7 +6,7 @@
 //     agent reports while it is down is gone, except the last report, which Rex keeps: `boot_onod`
 //     asks for it.
 //     An offline network needs no variable: it is `ingest_*` and `deliver` not happening yet.
-//   - `ono-otp`: the coordinator slot, the durable project mailbox, the dedup ledger (`seen`),
+//   - `ono-otp`: the orchestrator slot, the durable project mailbox, the dedup ledger (`seen`),
 //     and the sessions it knows have ended.
 //
 // Every invariant reads that state. Each negative control flips one rule (a `const`) and names
@@ -40,8 +40,8 @@ const ROLE_SKIPS_ITSELF: Bool;
 const COALESCE_ONLY_BLOCKED: Bool;
 const BUFFER_WHILE_VACANT: Bool;
 const SETTLE_ONLY_WHEN_DELIVERED: Bool;
-const VACATE_WHEN_COORDINATOR_ENDS: Bool;
-const DELETE_REFUSES_COORDINATOR: Bool;
+const VACATE_WHEN_ORCHESTRATOR_ENDS: Bool;
+const DELETE_REFUSES_ORCHESTRATOR: Bool;
 
 type Reason =
     | Normal
@@ -50,7 +50,7 @@ type Reason =
 
 // The states an agent reports. `Done` turns into `Idle` when a person types in the tab, so `Idle`
 // alone says nothing about how the last turn went.
-// `Coordinating` is a turn run as coordinator: nobody supervises it, so it owes no signal.
+// `Orchestrating` is a turn run as orchestrator: nobody supervises it, so it owes no signal.
 // `Ended` carries why, and whether it stranded a supervised turn.
 type Tab =
     | Absent
@@ -59,7 +59,7 @@ type Tab =
     | Done
     | Working
     | Blocked
-    | Coordinating
+    | Orchestrating
     | Ended(Reason, Bool)
 
 type Kind =
@@ -90,7 +90,7 @@ struct State {
     // Why `onod` recorded that a tab ended; `None` until it has.
     recorded: Map<Session, Option<Reason>>,
     outbox: Set<Signal>,
-    coordinator: Option<Session>,
+    orchestrator: Option<Session>,
     mailbox: Set<Signal>,
     seen: Set<Signal>,
     settled: Set<Signal>,
@@ -109,7 +109,7 @@ impl State {
             boot_changed: false,
             recorded: {s -> None for s: Session},
             outbox: {},
-            coordinator: None,
+            orchestrator: None,
             mailbox: {},
             seen: {},
             settled: {},
@@ -124,7 +124,7 @@ impl State {
         State::empty()
     }
 
-    // A project whose worker crashed after its coordinator's tab was closed. `vacant_with_mail`
+    // A project whose worker crashed after its orchestrator's tab was closed. `vacant_with_mail`
     // below shows the ordinary model reaches such a state; starting here makes the recovery
     // witness take the whole path: spawn, become ready, be promoted, take the signal.
     action init_vacant_with_mail() -> State {
@@ -198,7 +198,7 @@ impl State {
     }
 
     action start_turn(self, s: Session) -> State {
-        require State::resting(self.tab[s]) && self.coordinator != Some(s);
+        require State::resting(self.tab[s]) && self.orchestrator != Some(s);
         require self.turn[s] < MAX_TURNS;
         Self {
             ..self,
@@ -207,19 +207,19 @@ impl State {
         }
     }
 
-    // The person talks to the coordinator directly, so a delivery can find it busy.
-    action person_prompts_coordinator(self, s: Session) -> State {
-        require State::resting(self.tab[s]) && self.coordinator == Some(s);
+    // The person talks to the orchestrator directly, so a delivery can find it busy.
+    action person_prompts_orchestrator(self, s: Session) -> State {
+        require State::resting(self.tab[s]) && self.orchestrator == Some(s);
         Self {
             ..self,
-            tab: self.tab.update(s, Coordinating),
+            tab: self.tab.update(s, Orchestrating),
         }
     }
 
     // If `onod` missed the end of this session's supervised turn, the end of this one is the first
     // it hears of either, and it reports that.
-    action finish_coordinating(self, s: Session) -> State {
-        require self.tab[s] == Coordinating;
+    action finish_orchestrating(self, s: Session) -> State {
+        require self.tab[s] == Orchestrating;
         let m = Signal { worker: s, turn: self.turn[s], kind: Completed };
         let late = self.onod_up && m.turn > 0 && !self.end_logged(s);
         Self {
@@ -312,7 +312,7 @@ impl State {
     }
 
     // One tab ends. A stranded turn always owes `Failed`; so does any crash `onod` observes.
-    // The host does not know who holds the role; `ono-otp` drops a coordinator's own signals.
+    // The host does not know who holds the role; `ono-otp` drops an orchestrator's own signals.
     // Rex's event is only seen by a running `onod`; otherwise `boot_onod` finds the tab missing.
     fn end_tab(self, s: Session, reason: Reason) -> State {
         let stranded = self.tab[s] == Working || self.tab[s] == Blocked;
@@ -406,7 +406,7 @@ impl State {
         } else {
             {q for q in self.mailbox if q.worker == m.worker}
         };
-        if self.coordinator == None && !BUFFER_WHILE_VACANT {
+        if self.orchestrator == None && !BUFFER_WHILE_VACANT {
             self.mailbox
         } else {
             (self.mailbox - superseded) | {m}
@@ -420,7 +420,7 @@ impl State {
         || all q in self.outbox {
             q.worker == m.worker ==> State::position(q) >= State::position(m)
         };
-        let own = ROLE_SKIPS_ITSELF && self.coordinator == Some(m.worker);
+        let own = ROLE_SKIPS_ITSELF && self.orchestrator == Some(m.worker);
         Self {
             ..self,
             outbox: if acked { self.outbox - {m} } else { self.outbox },
@@ -445,26 +445,26 @@ impl State {
         Self {
             ..self,
             known_ended: self.known_ended | {s},
-            coordinator:
-                if self.coordinator == Some(s) && VACATE_WHEN_COORDINATOR_ENDS {
+            orchestrator:
+                if self.orchestrator == Some(s) && VACATE_WHEN_ORCHESTRATOR_ENDS {
                     None
                 } else {
-                    self.coordinator
+                    self.orchestrator
                 },
         }
     }
 
-    // ─── `ono-otp`: the coordinator role ─────────────────────────────────────
+    // ─── `ono-otp`: the orchestrator role ─────────────────────────────────────
 
-    // `projects_coordinate`: fill the vacant role or hand it over. A session never supervises
-    // itself, so mail about the new coordinator's own work goes.
+    // `projects_orchestrate`: fill the vacant role or hand it over. A session never supervises
+    // itself, so mail about the new orchestrator's own work goes.
     action promote(self, s: Session) -> State {
-        require self.coordinator != Some(s);
+        require self.orchestrator != Some(s);
         require self.tab[s] != Absent && !(s in self.known_ended);
         let own = {q for q in self.mailbox if ROLE_SKIPS_ITSELF && q.worker == s};
         Self {
             ..self,
-            coordinator: Some(s),
+            orchestrator: Some(s),
             mailbox: self.mailbox - own,
             owed: self.owed - own,
         }
@@ -473,7 +473,7 @@ impl State {
     // `agents_delete`: a normal end, refused for the session holding the role.
     action delete_agent(self, s: Session) -> State {
         require self.onod_up && State::live(self.tab[s]);
-        require !DELETE_REFUSES_COORDINATOR || self.coordinator != Some(s);
+        require !DELETE_REFUSES_ORCHESTRATOR || self.orchestrator != Some(s);
         let next = self.end_tab(s, Normal);
         Self {
             ..next,
@@ -490,7 +490,7 @@ impl State {
             let r = Receipt { signal: m, to: c };
             State {
                 ..self,
-                tab: self.tab.update(c, Coordinating),
+                tab: self.tab.update(c, Orchestrating),
                 received: self.received.update(r, self.times_received(m, c) + 1),
             }
         } else {
@@ -506,18 +506,18 @@ impl State {
             Starting => !STARTING_IS_BUSY,
             Working => !WORKING_IS_BUSY,
             Blocked => !WORKING_IS_BUSY,
-            Coordinating => !WORKING_IS_BUSY,
+            Orchestrating => !WORKING_IS_BUSY,
             _ => false,
         }
     }
 
     action deliver(self, m: Signal, acked: Bool) -> State {
         require self.onod_up && m in self.mailbox;
-        require let Some(c) = self.coordinator;
+        require let Some(c) = self.orchestrator;
         require State::live(self.tab[c]);
         // `onod` keeps the ids it delivered until `ono-otp` settles them, so a retry after a lost
         // reply is answered `Delivered` without pasting again. A receipt names the session that took
-        // the prompt: after a handover the new coordinator has not seen it.
+        // the prompt: after a handover the new orchestrator has not seen it.
         let taken = if RECEIPT_NAMES_SESSION {
             self.times_received(m, c) > 0
         } else {
@@ -544,8 +544,8 @@ impl State {
                 self.spawn(s),
                 self.become_ready(s),
                 self.start_turn(s),
-                self.person_prompts_coordinator(s),
-                self.finish_coordinating(s),
+                self.person_prompts_orchestrator(s),
+                self.finish_orchestrating(s),
                 self.block_on_person(s),
                 self.person_answers(s),
                 self.finish_turn(s),
@@ -571,7 +571,7 @@ impl State {
                 self.spawn(s),
                 self.become_ready(s),
                 self.start_turn(s),
-                self.finish_coordinating(s),
+                self.finish_orchestrating(s),
                 self.block_on_person(s),
                 self.person_answers(s),
                 self.finish_turn(s),
@@ -596,7 +596,7 @@ impl State {
                 self.spawn(s),
                 self.become_ready(s),
                 self.start_turn(s),
-                self.finish_coordinating(s),
+                self.finish_orchestrating(s),
                 self.block_on_person(s),
                 self.person_answers(s),
                 self.finish_turn(s),
@@ -682,7 +682,7 @@ impl State {
         }
     }
 
-    // Per session: after a handover with the reply lost, both coordinators see it once.
+    // Per session: after a handover with the reply lost, both orchestrators see it once.
     fn never_received_twice(self) -> Bool {
         all r in self.received.keys() {
             self.received[r] <= 1
@@ -715,8 +715,8 @@ impl State {
     }
 
     // The slot never names a session `ono-otp` knows has ended: the project is vacant instead.
-    fn ended_coordinator_leaves_vacancy(self) -> Bool {
-        match self.coordinator {
+    fn ended_orchestrator_leaves_vacancy(self) -> Bool {
+        match self.orchestrator {
             Some(c) => !(c in self.known_ended),
             None => true,
         }
@@ -731,16 +731,16 @@ impl State {
     }
 
     fn delete_never_vacates(self, next: State) -> Bool {
-        match self.coordinator {
+        match self.orchestrator {
             Some(c) => c in next.deleted ==> c in self.deleted,
             None => true,
         }
     }
 
-    // A signal is settled only by the coordinator that took it.
+    // A signal is settled only by the orchestrator that took it.
     fn settled_by_its_reader(self, next: State) -> Bool {
         all m in next.settled - self.settled {
-            match next.coordinator {
+            match next.orchestrator {
                 Some(c) => next.times_received(m, c) >= 1,
                 None => false,
             }
@@ -750,7 +750,7 @@ impl State {
     // ─── Witnesses: each is false somewhere, and the counterexample is the point ─
 
     fn never_vacated_with_mail(self, next: State) -> Bool {
-        !(self.coordinator != None && next.coordinator == None && next.mailbox != {})
+        !(self.orchestrator != None && next.orchestrator == None && next.mailbox != {})
     }
 
     // A turn that ended while `onod` was down is never reported if a later one has replaced it.
@@ -775,8 +775,8 @@ impl State {
                 self.spawn(s),
                 self.become_ready(s),
                 self.start_turn(s),
-                self.person_prompts_coordinator(s),
-                self.finish_coordinating(s),
+                self.person_prompts_orchestrator(s),
+                self.finish_orchestrating(s),
                 self.finish_turn(s),
             },
             self.fill_vacancy(),
@@ -790,7 +790,7 @@ impl State {
     }
 
     action fill_vacancy(self) -> State {
-        require self.coordinator == None;
+        require self.orchestrator == None;
         let s = one_of({s for s: Session if State::live(self.tab[s])});
         self.promote(s)
     }
@@ -832,8 +832,8 @@ model ono_otp {
     const COALESCE_ONLY_BLOCKED = true;
     const BUFFER_WHILE_VACANT = true;
     const SETTLE_ONLY_WHEN_DELIVERED = true;
-    const VACATE_WHEN_COORDINATOR_ENDS = true;
-    const DELETE_REFUSES_COORDINATOR = true;
+    const VACATE_WHEN_ORCHESTRATOR_ENDS = true;
+    const DELETE_REFUSES_ORCHESTRATOR = true;
     init = State::init;
     next = State::next;
     invariants = [
@@ -844,7 +844,7 @@ model ono_otp {
         State::signals_precede_ended,
         State::no_zombie_sessions,
         State::reboot_is_not_a_crash,
-        State::ended_coordinator_leaves_vacancy,
+        State::ended_orchestrator_leaves_vacancy,
         State::no_stale_blocked,
         State::no_self_supervision,
     ];
@@ -857,16 +857,16 @@ model ono_otp {
     deadlock = false;
 }
 
-// Three sessions, at most one of them with a supervised turn, so a coordinator can end and a
+// Three sessions, at most one of them with a supervised turn, so an orchestrator can end and a
 // successor inherit its worker's signals.
-model coordinator_succession {
+model orchestrator_succession {
     ..ono_otp;
     type Session = {s1, s2, s3};
     next = State::next_without_host_faults;
     constraints = [State::one_supervised_turn];
 }
 
-// One session with up to two supervised turns, plus a coordinator's own turns, and a host that
+// One session with up to two supervised turns, plus an orchestrator's own turns, and a host that
 // fails, so a whole turn can pass while `onod` is down.
 model turns_while_onod_is_down {
     ..ono_otp;
@@ -878,7 +878,7 @@ model turns_while_onod_is_down {
 // Without faults or blocks, every owed signal is eventually settled. This assumes turns end, and
 // that starting, filling the role, ingestion and delivery keep getting their chance. A session
 // promoted in the middle of a turn gets its mail when that turn is over. Promotion drops mail about
-// the new coordinator's own turns, which then is no longer owed.
+// the new orchestrator's own turns, which then is no longer owed.
 model signals_arrive {
     ..ono_otp;
     next = State::next_without_faults;
@@ -891,7 +891,7 @@ model signals_arrive {
             weakly_fair(fn(x: State) { x.become_ready(s) })
         },
         all s: Session {
-            weakly_fair(fn(x: State) { x.finish_coordinating(s) })
+            weakly_fair(fn(x: State) { x.finish_orchestrating(s) })
         },
         all s: Session {
             weakly_fair(fn(x: State) { x.finish_turn(s) })
@@ -948,9 +948,9 @@ model retry_pastes_again {
     expect = invariant(State::never_received_twice);
 }
 
-// The coordinator takes a signal, the reply is lost, and its successor is never shown it.
+// The orchestrator takes a signal, the reply is lost, and its successor is never shown it.
 model receipt_ignores_the_session {
-    ..coordinator_succession;
+    ..orchestrator_succession;
     const RECEIPT_NAMES_SESSION = false;
     expect = step_property(State::settled_by_its_reader);
 }
@@ -967,7 +967,7 @@ model blocked_arrives_after_the_outcome {
     expect = invariant(State::no_stale_blocked);
 }
 
-model coordinator_supervises_itself {
+model orchestrator_supervises_itself {
     ..ono_otp;
     const ROLE_SKIPS_ITSELF = false;
     expect = invariant(State::no_self_supervision);
@@ -1004,10 +1004,10 @@ model vacant_project_drops_signals {
     expect = invariant(State::no_owed_signal_lost);
 }
 
-model ended_coordinator_keeps_role {
+model ended_orchestrator_keeps_role {
     ..ono_otp;
-    const VACATE_WHEN_COORDINATOR_ENDS = false;
-    expect = invariant(State::ended_coordinator_leaves_vacancy);
+    const VACATE_WHEN_ORCHESTRATOR_ENDS = false;
+    expect = invariant(State::ended_orchestrator_leaves_vacancy);
 }
 
 model reboot_reported_as_crash {
@@ -1018,7 +1018,7 @@ model reboot_reported_as_crash {
 
 model delete_vacates_the_role {
     ..ono_otp;
-    const DELETE_REFUSES_COORDINATOR = false;
+    const DELETE_REFUSES_ORCHESTRATOR = false;
     expect = step_property(State::delete_never_vacates);
 }
 

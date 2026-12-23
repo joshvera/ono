@@ -50,4 +50,4 @@ effort is the smallest. In each, `ono-worker` is deployed before `onod`, so that
 - [ ] `ono-otp`: strike the named turn if the record matches what was issued and the session is the recipient now. Tests: a changed worker, turn, outcome, request or token; a record replayed by another session.
 - [ ] A drive model that runs `ono-otp` against `specs/supervision-v2.spock`, as for the other specs.
 - [ ] Tests: each control in the spec has a test that fails without its rule.
-- [ ] With real agents: a busy Claude Code coordinator gets one message for three turns, and none for a turn that it polled. Then with a lost connection, and with a handover in between: the signal arrives.
+- [ ] With real agents: a busy Claude Code orchestrator gets one message for three turns, and none for a turn that it polled. Then with a lost connection, and with a handover in between: the signal arrives.

@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  candidates, coordination, countAttention, groupSessions, hasStopFailed, isStuck, needsCoordinator, observe, settlingMs, shownProjects,
+  candidates, orchestration, countAttention, groupSessions, hasStopFailed, isStuck, needsOrchestrator, observe, settlingMs, shownProjects,
 } from "../src/attention.ts";
 import { project, session, stop, submitted, view } from "./support/views.mjs";
 
@@ -55,12 +55,12 @@ test("a stop has failed at once if nothing was pressed, otherwise after ten seco
   assert.equal(hasStopFailed(stop({ result: "already_over" }), seen, after(99_999)), false);
 });
 
-test("a project is vacant without a coordinator, and one whose coordinator is not running needs a person too", () => {
-  const boss = session("boss", { role: "coordinator" });
+test("a project is vacant without an orchestrator, and one whose orchestrator is not running needs a person too", () => {
+  const boss = session("boss", { role: "orchestrator" });
   const shown = view({ sessions: [boss, session("dead", { ended: { reason: "crashed", stranded: false } })] });
-  const kinds = [null, "boss", "dead", "missing"].map(coordinator => coordination(project("p", { coordinator }), shown).type);
+  const kinds = [null, "boss", "dead", "missing"].map(orchestrator => orchestration(project("p", { orchestrator }), shown).type);
   assert.deepEqual(kinds, ["vacant", "live", "gone", "gone"]);
-  assert.equal(needsCoordinator(project("p", { archived: true }), shown), false, "nobody has to staff an archived project");
+  assert.equal(needsOrchestrator(project("p", { archived: true }), shown), false, "nobody has to staff an archived project");
 });
 
 test("only open members can be promoted", () => {
@@ -68,16 +68,16 @@ test("only open members can be promoted", () => {
     session("boss"), session("open"), session("ended", { ended: { reason: "normal", stranded: false } }),
     session("other", { projectId: "q" }), session("loose", { projectId: null }),
   ];
-  assert.deepEqual(candidates(project("p", { coordinator: "boss" }), view({ sessions })).map(({ id }) => id), ["open"]);
+  assert.deepEqual(candidates(project("p", { orchestrator: "boss" }), view({ sessions })).map(({ id }) => id), ["open"]);
 });
 
-test("sessions are grouped by project: pinned, by name, archived, none; coordinator first, ended last, newest first", () => {
+test("sessions are grouped by project: pinned, by name, archived, none; orchestrator first, ended last, newest first", () => {
   const shown = view({
     projects: [project("b"), project("a"), project("z", { pinned: true }), project("old", { archived: true }), project("empty")],
     sessions: [
       session("a1", { projectId: "a", createdAt: 1 }), session("a2", { projectId: "a", createdAt: 2 }),
       session("a3", { projectId: "a", createdAt: 9, ended: { reason: "normal", stranded: false } }),
-      session("a0", { projectId: "a", createdAt: 0, role: "coordinator" }),
+      session("a0", { projectId: "a", createdAt: 0, role: "orchestrator" }),
       session("b1", { projectId: "b" }), session("z1", { projectId: "z" }), session("o1", { projectId: "old" }),
       session("l1", { projectId: null }), session("u1", { projectId: "unknown" }),
     ],
@@ -105,7 +105,7 @@ test("tabs group by placement within a project, using its default only for missi
   const shown = view({
     projects: [project("p", { placement: { group: "main" } })],
     sessions: [
-      session("boss", { role: "coordinator" }),
+      session("boss", { role: "orchestrator" }),
       session("same", { placement: { group: "main" } }),
       session("other", { placement: { group: "side" } }),
       session("split", { placement: { splitWith: "side" } }),

@@ -76,7 +76,7 @@ export class World {
   }
 
   promote(projectId: string, session: string): void {
-    this.command({ name: "projects_coordinate", args: { projectId, session } });
+    this.command({ name: "projects_orchestrate", args: { projectId, session } });
   }
 
   /** The next event of a session, as onod numbers them. */

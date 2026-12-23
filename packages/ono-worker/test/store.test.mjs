@@ -74,7 +74,7 @@ test("every field of a busy account is read back as it was, after every input", 
   assert.ok(record);
   account.state = machine.state;
   same(new Store(storage).load(), account.state);
-  const { projectId, coordinator, worker } = account;
+  const { projectId, orchestrator, worker } = account;
   const other = account.open(projectId);
   const seen = new Set();
   const note = () => {
@@ -90,14 +90,14 @@ test("every field of a busy account is read back as it was, after every input", 
   };
 
   // An attempt with a link and an outcome that waits out a handover.
-  account.ready(coordinator);
-  account.prompt(coordinator, "linked");
+  account.ready(orchestrator);
+  account.prompt(orchestrator, "linked");
   const { key } = account.state.inFlight.at(-1);
   account.promote(projectId, other);
-  const turn = account.tell(coordinator, { type: "working" });
+  const turn = account.tell(orchestrator, { type: "working" });
   account.must({ type: "turn_linked", key, turn });
   assert.equal(account.state.inFlight.find(pending => pending.key.attempt === key.attempt).turn, turn);
-  account.tell(coordinator, completed(turn));
+  account.tell(orchestrator, completed(turn));
 
   // A block on the main record has null as its key, next to one with a name.
   account.tell(worker, { type: "working" });

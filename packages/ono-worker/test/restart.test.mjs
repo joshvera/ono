@@ -28,7 +28,7 @@ test("a link made before a handover survives a restart and still names its turn 
   await promote(boss);
   await eventually(async () => (await submission(boss, sent)).state === "completed", "the outcome of that turn");
   assert.equal(boss.pasted.length, 1);
-  assert.equal((await cloud.tool("projects_get", { projectId: project.id })).project.coordinator.id, boss.agentId);
+  assert.equal((await cloud.tool("projects_get", { projectId: project.id })).project.orchestrator.id, boss.agentId);
 });
 
 test("a turn that ended before its link survives a restart: the late link finds the outcome", async t => {

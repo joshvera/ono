@@ -14,7 +14,7 @@ The Cloudflare Worker of RFD 0001: one Durable Object per account runs `ono-otp`
 | `POST /api/questions/<request>` | `viewer` | `{ action, content? }`, action `accept`, `decline` or `cancel` |
 
 Send the token as `Authorization: Bearer <token>`, never in the URL. An agent holds the `mcp` token, so settling,
-clearing and answering are closed to it. A viewer may call the MCP tools too, for example `projects_coordinate` to fill a
+clearing and answering are closed to it. A viewer may call the MCP tools too, for example `projects_orchestrate` to fill a
 vacant role.
 
 ## Access

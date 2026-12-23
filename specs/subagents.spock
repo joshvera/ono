@@ -1,4 +1,4 @@
-// RFD 0001, "Codex says `done` too early": what the coordinator hears about subagents that outlive
+// RFD 0001, "Codex says `done` too early": what the orchestrator hears about subagents that outlive
 // their turn.
 //
 // `turn`, `open`, `parent` and `finished` are what really happens. The rest is on disk. A turn and its

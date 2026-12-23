@@ -46,7 +46,7 @@ fn lifecycle_preserves_record_and_exit_evidence() {
 #[test]
 fn assignment_uses_worker_field_names() {
     let wire = round_trip(Assignment {
-        role: Role::Coordinator,
+        role: Role::Orchestrator,
         project_id: Some("p1".into()),
         project_name: Some("Ono".into()),
         instructions: "Review".into(),

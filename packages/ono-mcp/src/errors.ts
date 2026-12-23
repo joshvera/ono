@@ -1,7 +1,7 @@
 import type { ContractError } from "ono-otp/contract";
 import type { Issue } from "#src/schema";
 
-// Axo's tool families spell the same failure differently. Coordinators match on these codes.
+// Axo's tool families spell the same failure differently. Orchestrators match on these codes.
 export type Family = "agents" | "projects" | "extension" | "elicitation";
 export type Retry = "safe" | "never" | "unknown" | "afterBackoff";
 export type ToolError = { code: string; message: string; retry: Retry; data?: Record<string, unknown>; details?: Record<string, unknown> };
@@ -98,10 +98,10 @@ function contractError(tool: string, family: Family, error: ContractError): Tool
           return { code: codes.invalid, message: "Unknown supervision.", retry: "never" };
       }
     // Every resource above returns.
-    case "coordinator_protected":
+    case "orchestrator_protected":
       return {
         code: codes.forbidden, retry: "never",
-        message: "This session coordinates a project. Choose another coordinator with projects_coordinate first.",
+        message: "This session orchestrates a project. Choose another orchestrator with projects_orchestrate first.",
       };
     case "session_ended":
       return { code: codes.unavailable, message: "The agent has ended. Reopen it with agents_wake.", retry: "never" };

@@ -42,7 +42,7 @@ function isReplaced(state: State, { source }: Mail): boolean {
 }
 
 function isAboutItsReader(state: State, { source, target }: Mail): boolean {
-  return source.type === "signal" && "coordinatorOf" in target
+  return source.type === "signal" && "orchestratorOf" in target
     && recipient(state, target) === source.worker;
 }
 
@@ -93,7 +93,7 @@ function retain(draft: Draft, mail: Mail): void {
 
 /**
  * Put mail where its target can take it: the mailbox, or for 7 days on the shelf.
- * False if nobody should get it: a coordinator does not supervise itself, or each of its turns
+ * False if nobody should get it: an orchestrator does not supervise itself, or each of its turns
  * would prompt the next, and a replaced block is old news.
  */
 export function place(draft: Draft, mail: Mail, fresh = false): boolean {
@@ -104,7 +104,7 @@ export function place(draft: Draft, mail: Mail, fresh = false): boolean {
       retain(draft, mail);
       return true;
     }
-    target = { coordinatorOf: project };
+    target = { orchestratorOf: project };
   }
   let queued: Queued = { ...mail, target, delivery: mail.delivery === "turn" ? "followUp" : mail.delivery };
   if (isReplaced(draft.next, queued) || isAboutItsReader(draft.next, queued)) return false;
@@ -160,7 +160,7 @@ export function taken(draft: Draft, key: Unresolved, turn: string | null): void 
     return;
   }
   confirm(draft, key);
-  // After a handover the new coordinator has not seen it. The attempt stays, so that if the role
+  // After a handover the new orchestrator has not seen it. The attempt stays, so that if the role
   // returns before anyone else takes the message, onod answers from its receipt.
   if (!isCurrent(draft.next, pending)) {
     // The link waits on its attempt, and counts only if that attempt delivers the message.

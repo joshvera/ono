@@ -61,7 +61,7 @@ function readProject(account: Account, projectId: string) {
 export const projectTools = [
   define({
     name: "projects_list",
-    description: "List all projects on this account with their instructions, coordinator and member sessions (<host>:<sessionId>).",
+    description: "List all projects on this account with their instructions, orchestrator and member sessions (<host>:<sessionId>).",
     family: "projects",
     effect: "read",
     input: object({}, { includeArchived: describe(boolean, "Include archived projects (default: true).") }),
@@ -72,7 +72,7 @@ export const projectTools = [
   }),
   define({
     name: "projects_get",
-    description: "Fetch one project by projectId or case-insensitive name, including its current member sessions and coordinator.",
+    description: "Fetch one project by projectId or case-insensitive name, including its current member sessions and orchestrator.",
     family: "projects",
     effect: "read",
     input: object({}, { projectId, name: describe(name, "Case-insensitive project name.") }),
@@ -138,18 +138,18 @@ export const projectTools = [
     },
   }),
   define({
-    name: "projects_coordinate",
+    name: "projects_orchestrate",
     description:
-      "Assign a project's initial coordinator (mode='coordinate') or hand off coordination to an existing member session without moving either session (mode='promote'). When mode is omitted, assigns if vacant or promotes if a coordinator already exists.",
+      "Assign a project's initial orchestrator (mode='assign') or hand off the role to an existing member session without moving either session (mode='promote'). When mode is omitted, assigns if vacant or promotes if an orchestrator already exists.",
     family: "projects",
     effect: "write",
     input: object({ projectId, session: selector }, {
-      mode: describe(oneOf(["coordinate", "promote"]), "Optional explicit operation mode."), revision,
+      mode: describe(oneOf(["assign", "promote"]), "Optional explicit operation mode."), revision,
     }),
     async run(account, args) {
       const { host, id: sessionId } = parseSelector(args.session, "session");
       const session = await account.session(`${host}:${sessionId}`);
-      const project = await account.command("projects_coordinate", { ...args, session: session.id });
+      const project = await account.command("projects_orchestrate", { ...args, session: session.id });
       return readProject(account, project.id);
     },
   }),

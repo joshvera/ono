@@ -51,7 +51,7 @@ function run(draft: Draft, command: Command): Refusal {
     case "projects_create": return projects.create(draft, command.args);
     case "projects_update": return projects.update(draft, command.args);
     case "projects_move": return projects.move(draft, command.args);
-    case "projects_coordinate": return projects.coordinate(draft, command.args);
+    case "projects_orchestrate": return projects.orchestrate(draft, command.args);
     case "agents_create": return agents.create(draft, command);
     case "agents_update": return agents.update(draft, command.args);
     case "agents_configure": return agents.configure(draft, command);

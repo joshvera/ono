@@ -56,24 +56,24 @@ export function hasStopFailed(stop: StopView, seen: Sightings, now: Moment): boo
 
 // ─── Projects ────────────────────────────────────────────────────────────────
 
-export type Coordination =
+export type Orchestration =
   | { type: "live"; session: SessionView }
   | { type: "vacant" }
   /** It has the role but cannot do anything: it ended or is not in the view. */
   | { type: "gone"; id: string };
 
-export function coordination({ coordinator }: ProjectView, { sessions }: View): Coordination {
-  if (coordinator === null) return { type: "vacant" };
-  const session = sessions.find(({ id }) => id === coordinator);
-  return session && session.ended === null ? { type: "live", session } : { type: "gone", id: coordinator };
+export function orchestration({ orchestrator }: ProjectView, { sessions }: View): Orchestration {
+  if (orchestrator === null) return { type: "vacant" };
+  const session = sessions.find(({ id }) => id === orchestrator);
+  return session && session.ended === null ? { type: "live", session } : { type: "gone", id: orchestrator };
 }
 
-export const needsCoordinator = (project: ProjectView, view: View) =>
-  !project.archived && coordination(project, view).type !== "live";
+export const needsOrchestrator = (project: ProjectView, view: View) =>
+  !project.archived && orchestration(project, view).type !== "live";
 
 /** Members that could take the role. */
-export const candidates = ({ id, coordinator }: ProjectView, { sessions }: View) =>
-  sessions.filter(session => session.projectId === id && session.ended === null && session.id !== coordinator);
+export const candidates = ({ id, orchestrator }: ProjectView, { sessions }: View) =>
+  sessions.filter(session => session.projectId === id && session.ended === null && session.id !== orchestrator);
 
 export const isOnline = ({ hosts }: View, id: string) => hosts.some(host => host.id === id && host.online);
 
@@ -96,7 +96,7 @@ export function placementLabel(placement: SessionView["placement"]) {
   return placement.group === undefined ? `Split with ${placement.splitWith}` : `Group ${placement.group}`;
 }
 
-/** Within each project, list placements in order of their first matching tab (coordinator first). */
+/** Within each project, list placements in order of their first matching tab (orchestrator first). */
 export function groupSessions(view: View, filter = ""): Group[] {
   const words = filter.toLowerCase().split(/\s+/).filter(Boolean);
   const groups = new Map<string, { project: ProjectView | null; sessions: SessionView[] }>();
@@ -112,7 +112,7 @@ export function groupSessions(view: View, filter = ""): Group[] {
     if (words.every(word => haystack.includes(word))) group.sessions.push(session);
   }
   groups.set("", loose);
-  const rank = ({ role, ended }: SessionView) => ended ? 2 : role === "coordinator" ? 0 : 1;
+  const rank = ({ role, ended }: SessionView) => ended ? 2 : role === "orchestrator" ? 0 : 1;
   return [...groups].flatMap(([id, { project, sessions }]) => {
     const placements = new Map<string, Group>();
     sessions.sort((a, b) => rank(a) - rank(b) || b.createdAt - a.createdAt || a.id.localeCompare(b.id));
@@ -134,7 +134,7 @@ export type Counts = { projects: number; sessions: number; deliveries: number; t
 /** How many things wait for a person, by section. Nothing that is still normal, or already on its way. */
 export function countAttention(view: View, seen: Sightings, now: Moment): Counts {
   return {
-    projects: view.projects.filter(project => needsCoordinator(project, view)).length,
+    projects: view.projects.filter(project => needsOrchestrator(project, view)).length,
     sessions: 0,
     deliveries: view.unresolved.length,
     tabs: view.uncleared.filter(tab => !tab.clearing && settlingMs(tab, seen, now) === 0).length

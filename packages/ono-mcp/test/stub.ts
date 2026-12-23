@@ -61,7 +61,7 @@ export class Stub implements Otp {
   project(fields: Partial<Project> & { id: string }): Project {
     const project: Project = {
       name: fields.id, instructions: "", placement: null, harness: null, archived: false, pinned: false,
-      icon: "folder", coordinator: "vacant", vacancyReason: null, ...fields,
+      icon: "folder", orchestrator: "vacant", vacancyReason: null, ...fields,
     };
     this.projects.set(project.id, project);
     return project;
@@ -145,9 +145,9 @@ export class Stub implements Otp {
       this.revision += 1;
       return ok(sessions.map((id) => this.#file(session({ ...this.sessions.get(id), id }), projectId)));
     },
-    projects_coordinate: ({ projectId, session: id }) => {
+    projects_orchestrate: ({ projectId, session: id }) => {
       const found = this.projects.get(projectId);
-      return found ? ok(this.project({ ...found, coordinator: { session: id } })) : missing("project", projectId);
+      return found ? ok(this.project({ ...found, orchestrator: { session: id } })) : missing("project", projectId);
     },
     agents_create: ({ idempotencyKey, projectId, supervisor, superviseOn, ...args }) => {
       const replay = this.sessions.get(this.#created.get(idempotencyKey) ?? "");
@@ -155,7 +155,7 @@ export class Stub implements Otp {
       const id = `new-${this.#next++}`;
       this.#created.set(idempotencyKey, id);
       const target = typeof supervisor === "string" ? { session: supervisor }
-        : supervisor === undefined && projectId !== undefined ? { coordinatorOf: projectId } : null;
+        : supervisor === undefined && projectId !== undefined ? { orchestratorOf: projectId } : null;
       if (target) this.supervisions.set(`sup-${id}`, { createdAt: 1, updatedAt: 1, id: `sup-${id}`, worker: id, target, ...(superviseOn ? { on: superviseOn } : {}) });
       return ok({ created: true, session: this.add({
         id, name: args.name ?? id, emoji: args.emoji ?? "", harness: args.harness ?? "claude",
@@ -202,9 +202,9 @@ export class Stub implements Otp {
       return ok({ status: "cancelled" });
     },
     agents_delete: ({ agentId, mode }) => {
-      const held = [...this.projects.values()].some(({ coordinator }) =>
-        coordinator !== "vacant" && coordinator.session === agentId);
-      if (held) return no({ code: "coordinator_protected", session: agentId });
+      const held = [...this.projects.values()].some(({ orchestrator }) =>
+        orchestrator !== "vacant" && orchestrator.session === agentId);
+      if (held) return no({ code: "orchestrator_protected", session: agentId });
       if (mode === "erase") this.sessions.delete(agentId);
       else this.#update(agentId, { archived: true });
       return ok(undefined);

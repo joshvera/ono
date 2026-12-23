@@ -27,7 +27,7 @@ export const sameKey = (a: Unresolved, b: Unresolved) =>
 
 export const sameTarget = (a: Target, b: Target) =>
   "session" in a ? "session" in b && a.session === b.session
-    : "coordinatorOf" in b && a.coordinatorOf === b.coordinatorOf;
+    : "orchestratorOf" in b && a.orchestratorOf === b.orchestratorOf;
 
 export const without = <K, V>(map: ReadonlyMap<K, V>, key: K): ReadonlyMap<K, V> => {
   const next = new Map(map);
@@ -40,9 +40,9 @@ export function recipient(state: Pick<State, "projects" | "sessions">, target: T
   let id: string;
   if ("session" in target) id = target.session;
   else {
-    const coordinator = state.projects.get(target.coordinatorOf)?.coordinator ?? "vacant";
-    if (coordinator === "vacant") return null;
-    id = coordinator.session;
+    const orchestrator = state.projects.get(target.orchestratorOf)?.orchestrator ?? "vacant";
+    if (orchestrator === "vacant") return null;
+    id = orchestrator.session;
   }
   const session = state.sessions.get(id);
   return session && !session.ended ? id : null;

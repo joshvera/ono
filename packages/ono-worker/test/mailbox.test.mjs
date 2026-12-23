@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { eventually, got, team } from "./support/worker.mjs";
 
-test("more messages than the mailbox holds, one at a time, to an idle coordinator: all accepted", async t => {
+test("more messages than the mailbox holds, one at a time, to an idle orchestrator: all accepted", async t => {
   const { boss, prompt, submission } = await team(t);
   const LIMIT = 50;
   for (let n = 1; n <= LIMIT + 1; n++) {

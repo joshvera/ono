@@ -30,7 +30,7 @@ export function Session({ agentId }: { agentId: string }) {
     ...own(view.uncleared).map(tab => <Uncleared key={tab.session} tab={tab} />),
     ...own(view.stops).map(stop => <Stop key={stop.turn} stop={stop} />),
   ];
-  const canPromote = project && !project.archived && !ended && project.coordinator !== id;
+  const canPromote = project && !project.archived && !ended && project.orchestrator !== id;
   return (
     <article className="detail" aria-label={name}>
       {back}
@@ -54,7 +54,7 @@ export function Session({ agentId }: { agentId: string }) {
         <Fact name="Address"><code>{agentId}</code></Fact>
       </dl>
       {canPromote && (
-        <ul className="rows"><Row label="Coordinator role">
+        <ul className="rows"><Row label="Orchestrator role">
           <Decision key={promotionKey(project)} choices={[{ ...promotion(api, project, session, view.revision), shortcut: "p" }]} />
         </Row></ul>
       )}
