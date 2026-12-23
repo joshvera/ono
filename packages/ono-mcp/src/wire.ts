@@ -27,6 +27,7 @@ export function wireAgent(session: Session) {
   return {
     id,
     sessionId: id,
+    createdAt: session.createdAt,
     name: session.name,
     ...(session.emoji === "" ? {} : { emoji: session.emoji }),
     harness: fromHarness(session.harness),
@@ -55,16 +56,14 @@ export function wireProject(project: Project, members: readonly Session[]) {
     instructions: project.instructions,
     pinned: project.pinned,
     archived: project.archived,
-    // The role can be lost between the two reads. A coordinator that is gone is a vacancy.
     coordinator: holder ? wireRef(holder) : "vacant",
     sessions: members.map(wireRef),
   };
 }
 
-export function wireSubmission(
-  host: string, agentId: string, submission: Submission, sent: { requestId?: string; delivery?: string } = {},
-) {
-  return { id: address(host, submission.id), agentId, ...sent, ...submissionState(submission) };
+export function wireSubmission(host: string, agentId: string, submission: Submission) {
+  const { id, requestId, delivery, createdAt, updatedAt } = submission;
+  return { id: address(host, id), agentId, requestId, delivery, createdAt, updatedAt, ...submissionState(submission) };
 }
 
 function submissionState(submission: Submission) {
@@ -73,6 +72,15 @@ function submissionState(submission: Submission) {
     case "cancelled":
       return { state: submission.status };
     case "delivered":
+      if (submission.outcome === "completed") return { state: "completed" };
+      if (submission.outcome !== null) {
+        return { state: "failed", error: {
+          code: submission.outcome, message: "the prompt was taken; do not resend blindly",
+        } };
+      }
+      if (submission.turn === null) {
+        return { state: "running", error: { code: "not_linked", message: "No turn has been linked yet." } };
+      }
       return { state: "running" };
     case "busy":
       return { state: "failed", error: { code: "busy", message: `The agent could not take a turn (${submission.state}).` } };

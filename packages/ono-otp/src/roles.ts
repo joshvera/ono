@@ -1,6 +1,7 @@
-import type { EndReason, Lifecycle, Session, Supervision } from "./contract";
+import type { EndReason, Lifecycle, MonitorOptions, Session, Supervision } from "./contract";
 import { recipient, sameTarget, without, type Draft, type Mail, type Signal, type Target } from "#otp/draft";
 import { dropOwnMail, forget, place, releaseMisdirected } from "#otp/mailbox";
+import { finish } from "#otp/outcomes";
 import { format } from "#otp/signals";
 
 // ─── The coordinator is a role ───────────────────────────────────────────────
@@ -33,12 +34,14 @@ export function promote(draft: Draft, project: string, session: string): void {
 // ─── Supervision ─────────────────────────────────────────────────────────────
 
 export function supervise(
-  draft: Draft, worker: string, target: Target, options: Omit<Supervision, "id" | "worker" | "target">,
-): void {
+  draft: Draft, worker: string, target: Target, options: MonitorOptions,
+) {
   const old = [...draft.next.supervisions.values()]
     .find(other => other.worker === worker && sameTarget(other.target, target));
   const id = old?.id ?? draft.id("supervision");
-  draft.next.supervisions = new Map(draft.next.supervisions).set(id, { ...options, id, worker, target });
+  const supervision = { ...options, id, worker, target, createdAt: old?.createdAt ?? draft.now, updatedAt: draft.now };
+  draft.next.supervisions = new Map(draft.next.supervisions).set(id, supervision);
+  return { supervision, created: !old };
 }
 
 const isSupervised = (draft: Draft, worker: string, target: Target) =>
@@ -85,6 +88,7 @@ export function signal(
 export function end(draft: Draft, id: string, ended: Extract<Lifecycle, { type: "ended" }>): void {
   const session = draft.next.sessions.get(id);
   if (!session) return;
+  finish(draft, id, null, "unknown");
   const project = session.assignment.projectId;
   const held = isCoordinator(draft, id);
   draft.session(id, {
@@ -118,8 +122,8 @@ export function end(draft: Draft, id: string, ended: Extract<Lifecycle, { type: 
   for (const mail of own) {
     const key = attempted.get(mail.message);
     forget(draft, mail.message);
-    draft.submission(mail, request => key
-      ? { id: request, status: "unconfirmed", key } : { id: request, status: "cancelled" });
+    draft.submission(mail, key
+      ? { status: "unconfirmed", key } : { status: "cancelled" });
     place(draft, mail);
   }
   // onod answers nothing more for these attempts. The role's mail waits for its next holder.

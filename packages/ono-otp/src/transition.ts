@@ -4,11 +4,13 @@ import { Draft, notFound, type Refusal } from "#otp/draft";
 import { ingest } from "#otp/events";
 import * as host from "#otp/host";
 import { dispatch, schedule } from "#otp/mailbox";
+import { pruneTurns } from "#otp/outcomes";
+import { submission } from "#otp/queries";
 import * as projects from "#otp/projects";
 
 export const empty: State = {
   revision: 0, hosts: new Map(), projects: new Map(), sessions: new Map(), supervisions: new Map(),
-  seenEvents: new Set(), submissions: new Map(), creations: new Map(), mailbox: [], inFlight: [],
+  endedTurns: new Map(), seenEvents: new Set(), submissions: new Map(), creations: new Map(), mailbox: [], inFlight: [],
   unresolved: [], uncleared: [], stops: [], pendingHostCommands: new Map(), pendingSettles: [],
   pendingClears: [], pendingConfirmations: [], retained: [],
 };
@@ -19,8 +21,15 @@ export const transition: Transition = (state, input, context) => {
   const error = apply(draft, input);
   if (error) return { ok: false, error };
   dispatch(draft);
+  pruneTurns(draft);
+  if (input.type === "command" && input.command.name === "agents_prompt") {
+    const { agentId, requestId } = input.command.args;
+    const found = submission(draft.next, agentId, requestId);
+    if (!found.ok) return found;
+    draft.response = { submission: found.value, duplicate: submission(state, agentId, requestId).ok };
+  }
   schedule(draft, input.type === "alarm");
-  return { ok: true, value: { state: draft.next, effects: draft.effects } };
+  return { ok: true, value: { state: draft.next, effects: draft.effects, ...(draft.response && { response: draft.response }) } };
 };
 
 function apply(draft: Draft, input: Input): Refusal {

@@ -2,6 +2,7 @@ import type { ActiveHold, Clear, DeliveryResult, Host, HostReport, Settle, State
 import { notFound, sameKey, without, type Draft, type Refusal } from "#otp/draft";
 import { replaceHostHolds } from "#otp/holds";
 import { abandoned, busy, forget, resolve, taken } from "#otp/mailbox";
+import { linkedOutcome } from "#otp/outcomes";
 import { end } from "#otp/roles";
 
 // ─── Answers to deliveries ───────────────────────────────────────────────────
@@ -17,7 +18,7 @@ export function reply(draft: Draft, key: Unresolved, result: DeliveryResult): Re
       const pending = draft.next.inFlight.find(other => sameKey(other.key, key));
       draft.next.inFlight = draft.next.inFlight.filter(other => other !== pending);
       if (pending?.mail.delivery === "turn") {
-        draft.submission(pending.mail, id => ({ id, status: "cancelled" }));
+        draft.submission(pending.mail, { status: "cancelled" });
       }
       return undefined;
     }
@@ -32,7 +33,7 @@ export function reply(draft: Draft, key: Unresolved, result: DeliveryResult): Re
       const pending = busy(draft, key, state === "typing");
       if (pending?.mail.delivery === "turn" && state !== "typing") {
         forget(draft, key.message);
-        draft.submission(pending.mail, id => ({ id, status: "busy", state }));
+        draft.submission(pending.mail, { status: "busy", state });
       }
       return undefined;
     }
@@ -155,10 +156,14 @@ export function report(draft: Draft, input: HostReport): Refusal {
       const { key, turn } = input;
       // Only a confirming hook links a turn, so for an attempt in flight this is also its answer.
       if (draft.next.inFlight.some(other => sameKey(other.key, key))) taken(draft, key, turn);
-      for (const [id, submission] of draft.next.submissions) {
-        if (submission.status !== "delivered" || !sameKey(submission.key, key) || submission.turn !== null) continue;
-        draft.next.submissions = new Map(draft.next.submissions).set(id, { ...submission, turn });
+      const item = draft.next.submissions.get(key.message);
+      if (item?.status === "delivered" && sameKey(item.key, key) && item.turn === null) {
+        draft.next.submissions = new Map(draft.next.submissions).set(key.message, {
+          ...item, turn, outcome: item.outcome ?? linkedOutcome(draft.next, key, turn), updatedAt: draft.now,
+        });
       }
+      draft.next.unresolved = draft.next.unresolved.map(p => sameKey(p.key, key) && p.turn === null
+        ? { ...p, turn, outcome: linkedOutcome(draft.next, key, turn) } : p);
       return undefined;
     }
     case "stop_result":
@@ -189,7 +194,7 @@ export function report(draft: Draft, input: HostReport): Refusal {
 function hostResult(draft: Draft, input: Extract<HostReport, { type: "host_result" }>): Refusal {
   const { request, session, result } = input;
   const pending = draft.next.pendingHostCommands.get(request);
-  if (!pending) return undefined;
+  if (!pending || pending.confirmed || pending.session !== session) return undefined;
   draft.next.pendingHostCommands = without(draft.next.pendingHostCommands, request);
   const { command } = pending;
   switch (command.name) {
@@ -206,10 +211,8 @@ function hostResult(draft: Draft, input: Extract<HostReport, { type: "host_resul
     case "agents_delete":
       if (result.type === "failed") draft.session(session, { archived: false });
       else if (command.args.mode === "erase") {
-        // The ended event is still on its way, and its signals need the session. Keep the request:
-        // eraseEnded asks again then, and onod repeats its stored answer.
         if (draft.next.sessions.get(session)?.ended) erase(draft, session);
-        else draft.next.pendingHostCommands = new Map(draft.next.pendingHostCommands).set(request, pending);
+        else draft.next.pendingHostCommands = new Map(draft.next.pendingHostCommands).set(request, { ...pending, confirmed: true });
       }
       return undefined;
     case "agents_configure":
@@ -218,19 +221,20 @@ function hostResult(draft: Draft, input: Extract<HostReport, { type: "host_resul
 }
 
 export function erase(draft: Draft, session: string): void {
+  if (draft.next.sessions.has(session)) draft.next.revision = draft.before.revision + 1;
   draft.next.sessions = without(draft.next.sessions, session);
   draft.next.pendingSettles = draft.next.pendingSettles.filter(key => key.session !== session);
   draft.next.pendingConfirmations = draft.next.pendingConfirmations.filter(key => key.session !== session);
 }
 
-/**
- * An ended session is erased only once onod reports success. A pending request does not say whether a
- * success came before the end, so ask again. onod deduplicates by request and repeats its answer.
- */
+/** Consume a successful erase once the final signals have been stored. */
 export function eraseEnded(draft: Draft, session: string): void {
   for (const pending of draft.next.pendingHostCommands.values()) {
     if (pending.session !== session || pending.command.name !== "agents_delete") continue;
-    if (pending.command.args.mode === "erase") draft.send(session, pending);
+    if (pending.confirmed && pending.command.args.mode === "erase") {
+      draft.next.pendingHostCommands = without(draft.next.pendingHostCommands, pending.request);
+      erase(draft, session);
+    }
   }
 }
 
@@ -246,8 +250,8 @@ export function connect(draft: Draft, host: Host): Refusal {
     draft.effects.push({ type: "assign", session: id, assignment });
     draft.retries.add(id);
   }
-  for (const command of draft.next.pendingHostCommands.values()) {
-    if (command.host === host.id) draft.effects.push(command);
+  for (const { confirmed, ...command } of draft.next.pendingHostCommands.values()) {
+    if (!confirmed && command.host === host.id) draft.effects.push(command);
   }
   for (const settle of draft.next.pendingSettles) {
     if (here(settle.session)) draft.effects.push({ type: "settle", settle });

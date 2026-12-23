@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { callTool, toolDefinitions } from "../src/index.ts";
+import { withDigest } from "ono-otp/request";
 import { Stub } from "./stub.ts";
 
 async function raw(otp, name, args = {}) {
@@ -59,7 +60,7 @@ test("hosts_list keeps Axo's names for what ono-otp knows", async () => {
 
 test("an agent has Axo's shape, address, harness name and workspace URI", async () => {
   assert.deepEqual(await ok(account(), "agents_get", { agentId: "mac:boss" }), { agent: {
-    id: "mac:boss", sessionId: "mac:boss", name: "boss", emoji: "🧭", harness: "claude-code", status: "idle", workspace: "file://mac/work",
+    id: "mac:boss", sessionId: "mac:boss", createdAt: 1, name: "boss", emoji: "🧭", harness: "claude-code", status: "idle", workspace: "file://mac/work",
   } });
 });
 
@@ -161,11 +162,11 @@ test("agents_create passes prompt and placement on, and reports the role's super
   const args = { idempotencyKey: "create-01", harness: "claude-code", projectId: "p1", name: "lane", workspace: "file://mac:/work/x", prompt: "Review", placement: { splitWith: "mac:boss" } };
   const created = await ok(otp, "agents_create", args);
   assert.deepEqual(created, {
-    agent: { id: "mac:new-1", sessionId: "mac:new-1", name: "lane", harness: "claude-code", status: "starting", workspace: "file://mac/work/x" },
-    supervision: { id: "sup-new-1", supervisor: "mac:boss", worker: "mac:new-1", on: ["completed", "blocked", "failed"], delivery: "followUp", once: false },
+    created: true, agent: { createdAt: 1, id: "mac:new-1", sessionId: "mac:new-1", name: "lane", harness: "claude-code", status: "starting", workspace: "file://mac/work/x" },
+    supervision: { createdAt: 1, updatedAt: 1, id: "sup-new-1", supervisor: "mac:boss", worker: "mac:new-1", on: ["completed", "blocked", "failed"], delivery: "followUp", once: false },
     projectId: "p1", projectFiled: true,
   });
-  assert.deepEqual(last(otp, "agents_create"), { ...args, harness: "claude", workspace: "file://mac/work/x", placement: { splitWith: "boss" } });
+  assert.deepEqual(last(otp, "agents_create"), await withDigest({ ...args, harness: "claude", workspace: "file://mac/work/x", placement: { splitWith: "boss" } }));
   assert.equal((await ok(otp, "agents_create", args)).agent.id, "mac:new-1");
 });
 
@@ -202,8 +203,8 @@ test("a failed read after agents_create does not hide the new agent", async () =
 test("agents_prompt defaults to followUp and reports a queued submission", async () => {
   const otp = account();
   const { submission } = await ok(otp, "agents_prompt", { agentId: "mac:w1", requestId: "request-1", text: "go" });
-  assert.deepEqual(submission, { id: "mac:request-1", agentId: "mac:w1", requestId: "request-1", delivery: "followUp", state: "queued" });
-  assert.deepEqual(last(otp, "agents_prompt"), { agentId: "w1", requestId: "request-1", text: "go", delivery: "followUp" });
+  assert.deepEqual(submission, { id: "mac:request-1", agentId: "mac:w1", requestId: "request-1", delivery: "followUp", createdAt: 1, updatedAt: 1, state: "queued" });
+  assert.deepEqual(last(otp, "agents_prompt"), await withDigest({ agentId: "w1", requestId: "request-1", text: "go", delivery: "followUp" }));
 });
 
 test("a refused turn and a full mailbox are busy and safe to retry", async () => {
@@ -220,17 +221,27 @@ test("a refused turn and a full mailbox are busy and safe to retry", async () =>
 test("each submission status maps to an Axo state, and unconfirmed says so", async () => {
   const key = { message: "m", session: "w1", attempt: "a" };
   const cases = [
-    [{ status: "queued" }, "queued"], [{ status: "cancelled" }, "cancelled"], [{ status: "delivered", key, turn: null }, "running"],
+    [{ status: "queued" }, "queued"], [{ status: "cancelled" }, "cancelled"], [{ status: "delivered", key, turn: null }, "running", "not_linked"],
+    [{ status: "delivered", key, turn: "t" }, "running"],
+    [{ status: "delivered", key, turn: "t", outcome: "completed" }, "completed"],
+    [{ status: "delivered", key, turn: null, outcome: "unknown" }, "failed", "unknown"],
+    [{ status: "delivered", key, turn: "t", outcome: "interrupted" }, "failed", "interrupted"],
+    [{ status: "delivered", key, turn: "t", outcome: "errored" }, "failed", "errored"],
     [{ status: "busy", state: "held" }, "failed", "busy"], [{ status: "unconfirmed", key }, "running", "unconfirmed"],
   ];
   for (const [fields, state, error] of cases) {
     const otp = account();
-    otp.submissions.set("m", { id: "m", ...fields });
+    otp.submissions.set(JSON.stringify(["w1", "m"]), {
+      id: "m", agentId: "w1", requestId: "m", delivery: "followUp", createdAt: 1, updatedAt: 1, outcome: null, ...fields,
+    });
     for (const submissionId of ["mac:m", "m"]) {
       const { submission } = await ok(otp, "agents_submission", { agentId: "mac:w1", submissionId });
       assert.equal(submission.id, "mac:m");
       assert.equal(submission.state, state);
       assert.equal(submission.error?.code, error);
+      if (state === "failed" && fields.status === "delivered") {
+        assert.equal(submission.error.message, "the prompt was taken; do not resend blindly");
+      }
     }
     assert.deepEqual(await refused(otp, "agents_submission", { agentId: "mac:w1", submissionId: "linux:m" }), ["unknownSubmission", "never"]);
   }
@@ -244,7 +255,9 @@ test("agents_cancel reports stopped only for removed mail or a confirmed stop", 
   ];
   for (const [fields, stopped, status] of cases) {
     const otp = account();
-    otp.submissions.set("m", { id: "m", ...fields });
+    otp.submissions.set(JSON.stringify(["w1", "m"]), {
+      id: "m", agentId: "w1", requestId: "m", delivery: "followUp", createdAt: 1, updatedAt: 1, outcome: null, ...fields,
+    });
     const result = await ok(otp, "agents_cancel", { agentId: "mac:w1", submissionId: "mac:m" });
     assert.deepEqual([result.stopped, result.status, result.submission.id], [stopped, status, "mac:m"]);
   }
@@ -272,7 +285,7 @@ test("agents_delete protects the coordinator, then archives or erases others", a
 test("supervision links round-trip, and unknown agents match nothing", async () => {
   const otp = account();
   const { supervision } = await ok(otp, "agents_supervise", { supervisor: "mac:boss", worker: "mac:w1", once: true });
-  assert.deepEqual(supervision, { id: "sup-1", supervisor: "mac:boss", worker: "mac:w1", on: ["completed", "blocked", "failed"], delivery: "followUp", once: true });
+  assert.deepEqual(supervision, { createdAt: 1, updatedAt: 1, id: "sup-1", supervisor: "mac:boss", worker: "mac:w1", on: ["completed", "blocked", "failed"], delivery: "followUp", once: true });
   assert.deepEqual(await ok(otp, "agents_supervisions", { supervisor: "mac:boss" }), { supervisions: [supervision] });
   assert.deepEqual(await ok(otp, "agents_supervisions", { worker: "mac:nobody" }), { supervisions: [] });
   assert.deepEqual(await ok(otp, "agents_unsupervise", { supervisor: "mac:nobody", worker: "mac:w1" }), { removed: false });
@@ -290,13 +303,13 @@ test("a link to a vacant role names no session", async () => {
 test("a project has Axo's shape, with a vacant role spelled out", async () => {
   const otp = account();
   otp.project({ id: "p2", archived: true });
-  otp.pageSize = 1;
+  otp.intercept = name => { if (name === "agents_list") throw new Error("split snapshot"); return null; };
   const ono = { id: "p1", name: "Ono", icon: "orbit", instructions: "Keep builds green.", pinned: true, archived: false, coordinator: ref("boss"), sessions: [ref("boss"), ref("w1")] };
   const empty = { id: "p2", name: "p2", icon: "folder", instructions: "", pinned: false, archived: true, coordinator: "vacant", sessions: [] };
-  assert.deepEqual(await ok(otp, "projects_list"), { projects: [ono, empty] });
-  assert.deepEqual(await ok(otp, "projects_list", { includeArchived: false }), { projects: [ono] });
-  assert.deepEqual(await ok(otp, "projects_get", { name: " ono " }), { project: ono });
-  assert.deepEqual(await ok(otp, "projects_get", { projectId: "p1", name: "ONO" }), { project: ono });
+  assert.deepEqual(await ok(otp, "projects_list"), { revision: 0, projects: [ono, empty] });
+  assert.deepEqual(await ok(otp, "projects_list", { includeArchived: false }), { revision: 0, projects: [ono] });
+  assert.deepEqual(await ok(otp, "projects_get", { name: " ono " }), { revision: 0, project: ono });
+  assert.deepEqual(await ok(otp, "projects_get", { projectId: "p1", name: "ONO" }), { revision: 0, project: ono });
   assert.deepEqual(await refused(otp, "projects_get", { projectId: "p1", name: "other" }), ["not_found", "never"]);
 });
 
@@ -355,6 +368,8 @@ test("elicitation_create asks on the session's machine, or the only one online",
 test("every ono-otp error has a code and retry hint in each tool family", async () => {
   const key = { session: "w1", attempt: "a" };
   const errors = [
+    ...["already_exists", "archived", "not_a_member", "session_in_other_project", "forbidden", "idempotencyConflict"]
+      .map(code => [{ code }, ...Array(3).fill([code, "never"])]),
     [{ code: "not_found", resource: "host", id: "h" }, ["agentUnavailable", "never"], ["invalid_argument", "never"], ["invalid_argument", "never"]],
     [{ code: "not_found", resource: "project", id: "p" }, ["unsupported", "never"], ["not_found", "never"], ["invalid_argument", "never"]],
     [{ code: "not_found", resource: "session", id: "s" }, ["unknownAgent", "never"], ["not_found", "never"], ["unknownAgent", "never"]],
@@ -395,7 +410,7 @@ test("a lost command is unknown, a lost query is safe, and a lost read-back is n
   const prompt = { agentId: "mac:w1", requestId: "request-1", text: "x" };
   assert.deepEqual(await refused(losing("agents_prompt"), "agents_prompt", prompt), ["internal", "unknown"]);
   assert.deepEqual(await refused(losing("agents_get"), "agents_prompt", prompt), ["agentUnavailable", "safe"]);
-  assert.deepEqual(await refused(losing("agents_list"), "projects_update", { projectId: "p1", pinned: true }), ["internal", "unknown"]);
+  assert.deepEqual(await refused(losing("projects_get"), "projects_update", { projectId: "p1", pinned: true }), ["internal", "unknown"]);
 });
 
 test("a fault in ono-mcp is not reported as a tool error", async () => {
@@ -488,4 +503,47 @@ test("an offline machine is a target when chosen, and hides the agent when addre
   otp.hosts = [{ id: "mac", online: false }];
   assert.deepEqual(await refused(otp, "agents_models"), ["target_unavailable", "afterBackoff"]);
   assert.deepEqual(await refused(otp, "elicitation_create", { message: "m", sessionId: "mac:w1" }), ["target_unavailable", "afterBackoff"]);
+});
+
+test("MCP retries use the same digest and addressed agent through the real transition", async () => {
+  const { empty, transition } = await import("ono-otp/transition");
+  const { submission } = await import("ono-otp/queries");
+  let state = empty;
+  let index = 0;
+  function apply(input) {
+    const result = transition(state, input, { now: ++index, inputId: String(index), mailboxLimit: 5 });
+    if (!result.ok) return result;
+    state = result.value.state;
+    return { ok: true, value: result.value.response };
+  }
+  apply({ type: "connection", host: { id: "mac", online: true } });
+  const otp = {
+    async command(name, args) { return apply({ type: "command", command: { name, args } }); },
+    async query(name, args) {
+      if (name === "hosts_list") return { ok: true, value: [...state.hosts.values()] };
+      if (name === "agents_submission") return submission(state, args.agentId, args.submissionId);
+      assert.equal(name, "agents_get");
+      return { ok: true, value: state.sessions.get(args.agentId) };
+    },
+  };
+  const create = { idempotencyKey: "create-01", harness: "pi", workspace: "file://mac/work" };
+  const first = await ok(otp, "agents_create", create);
+  assert.equal(first.created, true);
+  assert.equal((await ok(otp, "agents_create", { ...create, workspace: "file://mac:/work" })).created, false);
+  assert.deepEqual(await refused(otp, "agents_create", { ...create, name: "other" }), ["idempotencyConflict", "never"]);
+  const second = await ok(otp, "agents_create", { ...create, idempotencyKey: "create-02" });
+  for (const agentId of [first.agent.id, second.agent.id]) {
+    const args = { agentId, requestId: "shared-01", text: "go" };
+    const sent = await ok(otp, "agents_prompt", args);
+    assert.equal(sent.duplicate, false);
+    assert.equal((await ok(otp, "agents_prompt", { ...args, delivery: "followUp" })).duplicate, true);
+    assert.deepEqual(await refused(otp, "agents_prompt", { ...args, text: "stop" }), ["idempotencyConflict", "never"]);
+    const polled = await ok(otp, "agents_submission", { agentId, submissionId: sent.submission.id });
+    assert.deepEqual(polled.submission, sent.submission);
+  }
+  const pair = { supervisor: first.agent.id, worker: second.agent.id };
+  assert.equal((await ok(otp, "agents_supervise", pair)).created, true);
+  assert.equal((await ok(otp, "agents_supervise", pair)).created, false);
+  assert.deepEqual(await ok(otp, "agents_unsupervise", pair), { removed: true });
+  assert.deepEqual(await ok(otp, "agents_unsupervise", pair), { removed: false });
 });

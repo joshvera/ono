@@ -1,3 +1,4 @@
+import { withDigest } from "ono-otp/request";
 import type { CancelResult, Placement, Supervision } from "ono-otp/contract";
 import { OPEN_STATUSES, optional, STATUSES } from "#src/account";
 import type { Account } from "#src/account";
@@ -104,19 +105,19 @@ export const agentTools = [
         throw invalid("harness", "is required without a projectId");
       }
       const supervisorId = typeof supervisor === "string" ? (await account.session(supervisor)).id : supervisor;
-      const session = await account.command("agents_create", {
+      const { session, created } = await account.command("agents_create", await withDigest({
         ...rest,
         ...(chosen === undefined ? {} : { harness: toHarness(chosen) }),
         ...(sessionId === undefined ? {} : { sessionId: (await account.session(sessionId)).id }),
         ...(workspace === undefined ? {} : { workspace: await parseWorkspace(account, workspace) }),
         ...(place === undefined ? {} : { placement: await resolvePlacement(account, place) }),
         ...(supervisorId === undefined ? {} : { supervisor: supervisorId }),
-      });
+      }));
       const filed = rest.projectId === undefined ? {} : { projectId: rest.projectId, projectFiled: true };
       const target = typeof supervisorId === "string" ? { session: supervisorId }
         : supervisorId === undefined && rest.projectId !== undefined ? { coordinatorOf: rest.projectId } : null;
       const supervised = target ? await supervisionOf(account, session.id, target) : {};
-      return { agent: wireAgent(session), ...supervised, ...filed };
+      return { created, agent: wireAgent(session), ...supervised, ...filed };
     },
   }),
   define({
@@ -128,18 +129,18 @@ export const agentTools = [
     input: object({ agentId, requestId: key, text }, { delivery: oneOf(["followUp", "steer", "turn", "interrupt"]) }),
     async run(account, { delivery = "followUp", requestId, ...args }) {
       const session = await account.session(args.agentId);
-      const submission = await account.command("agents_prompt", {
+      const { submission, duplicate } = await account.command("agents_prompt", await withDigest({
         agentId: session.id, requestId, text: args.text, delivery,
-      });
+      }));
       if (submission.status === "busy") {
         throw new ToolFailure({ type: "contract", error: { code: "busy", state: submission.state } });
       }
-      return { submission: wireSubmission(session.host, args.agentId, submission, { requestId, delivery }) };
+      return { duplicate, submission: wireSubmission(session.host, args.agentId, submission) };
     },
   }),
   define({
     name: "agents_submission",
-    description: "Poll or long-poll (waitMs up to 30000) the status of a prompt submission.",
+    description: "Poll or long-poll (waitMs up to 30000) the status of a prompt submission. completed means the turn ended normally. The task or its subagents may still be unfinished.",
     family: "agents",
     effect: "read",
     input: object({ agentId, submissionId: id }, { waitMs: integer(0, 30_000) }),

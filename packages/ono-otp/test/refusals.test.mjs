@@ -1,4 +1,5 @@
 // disabled_every samples refusals in the drive models. Each one that a rule depends on is tried here.
+import { prepare } from "#drive/world";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { transition } from "#otp/transition";
@@ -6,7 +7,7 @@ import { Account, completed } from "./helpers.mjs";
 
 function refuses(account, input, error, context = {}) {
   const before = structuredClone(account.state);
-  const result = transition(account.state, input, { now: 1e6, inputId: "refused", mailboxLimit: 50, ...context });
+  const result = transition(account.state, prepare(input), { now: 1e6, inputId: "refused", mailboxLimit: 50, ...context });
   assert.deepEqual(result, { ok: false, error });
   assert.deepEqual(account.state, before);
 }
@@ -40,7 +41,7 @@ test("deleting the coordinator, or a session of another project, is refused", ()
   refuses(account, command("agents_delete", { agentId: account.coordinator, mode: "erase" }),
     { code: "coordinator_protected", session: account.coordinator });
   refuses(account, command("agents_delete", { agentId: account.worker, mode: "erase", projectId: "other" }),
-    { code: "invalid_argument", field: "projectId", reason: "The session belongs to another project." });
+    { code: "forbidden" });
 });
 
 test("the role is refused to a session that ended, is being deleted or works elsewhere", () => {
@@ -48,9 +49,9 @@ test("the role is refused to a session that ended, is being deleted or works els
   const { projectId, worker } = account;
   const elsewhere = account.open(account.project("Other"));
   refuses(account, command("projects_coordinate", { projectId, session: elsewhere }),
-    { code: "invalid_argument", field: "session", reason: "The session belongs to another project." });
+    { code: "session_in_other_project" });
   refuses(account, command("projects_coordinate", { projectId, session: account.open(null), mode: "promote" }),
-    { code: "invalid_argument", field: "session", reason: "Only a member of this project can be promoted." });
+    { code: "not_a_member" });
   refuses(account, command("projects_coordinate", { projectId, session: worker, mode: "coordinate" }),
     { code: "coordinator_protected", session: account.coordinator });
   account.run("agents_delete", { agentId: worker, mode: "archive" });
@@ -125,7 +126,7 @@ test("a stale revision is refused before anything changes", () => {
 test("projects refuse a taken name and instructions that hooks could not carry", () => {
   const account = Account.team();
   const { projectId } = account;
-  const taken = { code: "invalid_argument", field: "name", reason: "A project with this name already exists." };
+  const taken = { code: "already_exists" };
   refuses(account, command("projects_create", { name: "ONO" }), taken);
   account.project("Other");
   refuses(account, command("projects_update", { projectId, name: "other" }), taken);
@@ -141,9 +142,9 @@ test("an archived project takes no sessions", () => {
   const { projectId } = account;
   const free = account.open(null);
   account.run("projects_update", { projectId, archived: true });
-  const error = reason => ({ code: "invalid_argument", field: "projectId", reason });
-  refuses(account, command("projects_move", { sessions: [free], projectId }), error("Restore this project before adding sessions."));
-  refuses(account, command("projects_coordinate", { projectId, session: free }), error("Restore this project first."));
+  const error = { code: "archived" };
+  refuses(account, command("projects_move", { sessions: [free], projectId }), error);
+  refuses(account, command("projects_coordinate", { projectId, session: free }), error);
 });
 
 test("one bad session refuses a whole move", () => {

@@ -1,8 +1,6 @@
-import type { ContractError, Effect, Project, Session, State, Submission, Unresolved } from "./contract";
+import type { ContractError, Effect, Project, Session, State, SubmissionStatus, CommandResponse, Unresolved } from "./contract";
 
 export type Pending = State["inFlight"][number];
-/** An attempt whose link came during a handover. The contract does not declare the field, but it is stored. */
-export type Linked = Pending & { turn: string };
 export type Mail = Pending["mail"];
 export type Queued = State["mailbox"][number];
 export type Target = Mail["target"];
@@ -21,8 +19,8 @@ export const notFound = (
 export const invalid = (field: string, reason: string): ContractError =>
   ({ code: "invalid_argument", field, reason });
 
-export const linkOf = (pending: Pending): string | null =>
-  "turn" in pending && typeof pending.turn === "string" ? pending.turn : null;
+export const submissionKey = (agentId: string, requestId: string) =>
+  `prompt.${JSON.stringify([agentId, requestId])}`;
 
 export const sameKey = (a: Unresolved, b: Unresolved) =>
   a.message === b.message && a.session === b.session && a.attempt === b.attempt;
@@ -53,6 +51,7 @@ export function recipient(state: Pick<State, "projects" | "sessions">, target: T
 /** One transition's copy of the state. Collections are replaced, never changed in place. */
 export class Draft {
   readonly next: Mutable<State>;
+  response?: CommandResponse;
   readonly effects: Effect[] = [];
   /** Sessions whose attempts without a final answer are asked about again. */
   readonly retries = new Set<string>();
@@ -79,6 +78,9 @@ export class Draft {
 
   session(id: string, patch: Partial<Session>): void {
     const old = this.next.sessions.get(id);
+    if (old && patch.archived !== undefined && old.archived !== patch.archived) {
+      this.next.revision = this.before.revision + 1;
+    }
     if (old) this.next.sessions = new Map(this.next.sessions).set(id, { ...old, ...patch });
   }
 
@@ -87,10 +89,13 @@ export class Draft {
     if (old) this.next.projects = new Map(this.next.projects).set(id, { ...old, ...patch });
   }
 
-  submission(mail: Mail, status: (id: string) => Submission): void {
+  submission(mail: Mail, status: SubmissionStatus): void {
     if (mail.source.type !== "prompt") return;
-    const id = mail.source.requestId;
-    this.next.submissions = new Map(this.next.submissions).set(id, status(id));
+    const { agentId, requestId, digest } = mail.source;
+    const delivery = this.next.submissions.get(mail.message)?.delivery ?? mail.delivery;
+    this.next.submissions = new Map(this.next.submissions).set(mail.message, {
+      id: requestId, agentId, requestId, digest, delivery, createdAt: mail.createdAt, updatedAt: this.now, ...status,
+    });
   }
 
   online(session: string): boolean {

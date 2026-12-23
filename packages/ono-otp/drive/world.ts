@@ -1,5 +1,26 @@
-import type { Command, Effect, Event, Input, Lifecycle, State } from "../src/contract";
+import { digest } from "./digest.mjs";
+import type { CommandResponse, Command, Effect, Event, Input, Lifecycle, State } from "../src/contract";
 import { empty, transition } from "#otp/transition";
+
+type Request = Extract<Command, { name: "agents_prompt" | "agents_create" }>;
+type RawCommand = Exclude<Command, Request> | {
+  [K in Request["name"]]: { name: K; args: Omit<Extract<Request, { name: K }>["args"], "digest"> }
+}[Request["name"]];
+type RawInput = Exclude<Input, { type: "command" }> | { type: "command"; command: RawCommand };
+
+function withSyncDigest<T extends Parameters<typeof digest>[0]>(args: T) {
+  return { ...args, digest: digest(args) };
+}
+
+export function prepare(input: RawInput): Input {
+  if (input.type !== "command") return input;
+  const { command } = input;
+  switch (command.name) {
+    case "agents_prompt": return { type: "command", command: { name: command.name, args: withSyncDigest(command.args) } };
+    case "agents_create": return { type: "command", command: { name: command.name, args: withSyncDigest(command.args) } };
+    default: return { type: "command", command };
+  }
+}
 
 export const HOST = "h";
 
@@ -9,22 +30,24 @@ export class World {
   effects: readonly Effect[] = [];
   /** The last input's error code, or null. */
   refused: string | null = null;
+  response: CommandResponse | undefined;
   private inputs = 0;
 
-  send(input: Input): boolean {
+  send(input: RawInput): boolean {
     const n = ++this.inputs;
-    const result = transition(this.state, input, { now: n * 1000, inputId: `i${n}`, mailboxLimit: 50 });
+    const result = transition(this.state, prepare(input), { now: n * 1000, inputId: `i${n}`, mailboxLimit: 50 });
+    this.response = result.ok ? result.value.response : undefined;
     this.refused = result.ok ? null : result.error.code;
     this.effects = result.ok ? result.value.effects : [];
     if (result.ok) this.state = result.value.state;
     return result.ok;
   }
 
-  must(input: Input): void {
+  must(input: RawInput): void {
     if (!this.send(input)) throw new Error(`${input.type} refused: ${this.refused}`);
   }
 
-  command(command: Command): void {
+  command(command: RawCommand): void {
     this.must({ type: "command", command });
   }
 

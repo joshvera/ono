@@ -6,6 +6,10 @@ context)` is pure: it returns the next state and the effects, or an error and no
 ## What the caller does
 
 - Give every input its own `inputId`. IDs are derived from it, so replaying an input allocates the same ones.
+- Call `withDigest` from `ono-otp/request` on normalized create and prompt arguments before entering the synchronous
+  transition. Retry with the original addressed agent. A create replay after erasure returns `not_found`.
+- Read `response` for create, prompt, supervise and unsupervise flags. A prompt's status can change while waiting
+  for a host reply. Read it again by agent and submission ID after the reply.
 - Persist the state, then carry out the effects in order.
 - Keep the earliest `alarm` asked for. Each alarm input asks for the next one.
 - Send a `connection` input on every connect, before anything the host reports. Everything without an answer is sent
@@ -22,11 +26,8 @@ context)` is pure: it returns the next state and the effects, or an error and no
   record the last answer, and a `Busy` can belong to an earlier copy of the same attempt.
 - **`turn_linked` settles an attempt in flight**, as only a confirming hook links a turn. The link often comes before `Delivered`.
 - **A cancel with no open turn answers `not_linked`.**
-- **A link that comes during a handover is stored as `turn` on its `inFlight` attempt**, a field that `Pending` does not
-  declare. The caller has to persist attempts whole. If the field is lost, a cancel presses nothing and answers
-  `not_linked` until onod repeats the link.
-- **An erase needs onod's success and the `ended` event.** The state cannot record that the success came first, so ono-otp
-  repeats the request at the end. onod has to answer a repeated request from its stored result, as the contract says.
+- **A link during handover belongs to its attempt.** Persist `Pending.turn` and `Pending.outcome` until an attempt wins.
+- **An erase needs onod's success and the ended event.** A confirmed request waits for the end without being sent again.
 - **A clear is sent with only the parts on show.** onod's answer repeats the whole key, also for an attempt it did not free.
 - `seenEvents` only grows. Resent events of an erased session need it.
 

@@ -1,5 +1,5 @@
-import type { Project, Session } from "ono-otp/contract";
-import { OPEN_STATUSES, readBack, STATUSES } from "#src/account";
+import type { ProjectSnapshot, Session } from "ono-otp/contract";
+import { readBack, STATUSES } from "#src/account";
 import type { Account } from "#src/account";
 import { invalid, ToolFailure } from "#src/errors";
 import { array, boolean, describe, either, id, integer, nullable, object, oneOf, string } from "#src/schema";
@@ -50,8 +50,12 @@ async function resolve(account: Account, selectors: readonly Selector[], path: s
   return [...found.values()];
 }
 
-async function withMembers(account: Account, project: Project) {
-  return wireProject(project, await account.sessions({ projectId: project.id, status: OPEN_STATUSES }));
+function snapshot({ project, members, revision }: ProjectSnapshot) {
+  return { revision, project: wireProject(project, members) };
+}
+
+function readProject(account: Account, projectId: string) {
+  return readBack(async () => snapshot(await account.query("projects_get", { projectId })));
 }
 
 export const projectTools = [
@@ -62,16 +66,8 @@ export const projectTools = [
     effect: "read",
     input: object({}, { includeArchived: describe(boolean, "Include archived projects (default: true).") }),
     async run(account, { includeArchived = true }) {
-      const [projects, sessions] = await Promise.all([
-        account.query("projects_list", { includeArchived }), account.sessions({ status: OPEN_STATUSES }),
-      ]);
-      const members = new Map<string | null, Session[]>();
-      for (const session of sessions) {
-        const filed = members.get(session.assignment.projectId);
-        if (filed) filed.push(session);
-        else members.set(session.assignment.projectId, [session]);
-      }
-      return { projects: projects.map((project) => wireProject(project, members.get(project.id) ?? [])) };
+      const { projects, revision } = await account.query("projects_list", { includeArchived });
+      return { revision, projects: projects.map(({ project, members }) => wireProject(project, members)) };
     },
   }),
   define({
@@ -83,14 +79,14 @@ export const projectTools = [
     async run(account, args) {
       if (args.projectId === undefined) {
         if (args.name === undefined) throw invalid("projectId", "or name is required");
-        return { project: await withMembers(account, await account.query("projects_get", { name: args.name.trim() })) };
+        return snapshot(await account.query("projects_get", { name: args.name.trim() }));
       }
-      const project = await account.query("projects_get", { projectId: args.projectId });
+      const found = await account.query("projects_get", { projectId: args.projectId });
       // With both given, both must match.
-      if (args.name !== undefined && fold(args.name) !== fold(project.name)) {
+      if (args.name !== undefined && fold(args.name) !== fold(found.project.name)) {
         throw new ToolFailure({ type: "contract", error: { code: "not_found", resource: "project", id: args.projectId } });
       }
-      return { project: await withMembers(account, project) };
+      return snapshot(found);
     },
   }),
   define({
@@ -107,7 +103,7 @@ export const projectTools = [
       const project = await account.command("projects_create", {
         icon: "folder", instructions: "", pinned: false, ...fields, sessions: members.map((session) => session.id),
       });
-      return { project: await readBack(() => withMembers(account, project)) };
+      return readProject(account, project.id);
     },
   }),
   define({
@@ -120,7 +116,7 @@ export const projectTools = [
       const { projectId: _project, revision: _revision, ...changes } = args;
       if (Object.keys(changes).length === 0) throw invalid("", "must include at least one field to update");
       const project = await account.command("projects_update", args);
-      return { project: await readBack(() => withMembers(account, project)) };
+      return readProject(account, project.id);
     },
   }),
   define({
@@ -137,9 +133,8 @@ export const projectTools = [
       const members = await resolve(account, args.sessions, "sessions");
       await account.command("projects_move", { ...args, sessions: members.map((session) => session.id) });
       const target = args.projectId;
-      const project = target === null ? null : await readBack(async () =>
-        withMembers(account, await account.query("projects_get", { projectId: target })));
-      return { project, moved: members.map(wireRef) };
+      const result = target === null ? { project: null } : await readProject(account, target);
+      return { ...result, moved: members.map(wireRef) };
     },
   }),
   define({
@@ -155,7 +150,7 @@ export const projectTools = [
       const { host, id: sessionId } = parseSelector(args.session, "session");
       const session = await account.session(`${host}:${sessionId}`);
       const project = await account.command("projects_coordinate", { ...args, session: session.id });
-      return { project: await readBack(() => withMembers(account, project)) };
+      return readProject(account, project.id);
     },
   }),
   define({

@@ -7,6 +7,11 @@ const TURNS: Int;
 
 type Turn = 1..=TURNS;
 
+type Outcome =
+    | Open
+    | Completed
+    | Unknown
+
 type Message =
     | Queued
     | Out
@@ -38,6 +43,8 @@ struct Cancel {
     current: 0..=TURNS,
     message: Message,
     link: 0..=TURNS,
+    outcome: Outcome,
+    ended: Map<Turn, Outcome>,
     stops: Map<Turn, Stop>,
     // The turns this step asked onod to stop.
     sent: Set<Turn>,
@@ -51,6 +58,8 @@ impl Cancel {
             current: 0,
             message: Queued,
             link: 0,
+            outcome: Open,
+            ended: {t -> Open for t: Turn},
             stops: {t -> Never for t: Turn},
             sent: {},
             answer: Nothing,
@@ -95,6 +104,8 @@ impl Cancel {
         Self {
             ..self.quiet(),
             message: Delivered,
+            outcome: if self.link == 0 { self.ended[t] } else { self.outcome },
+            ended: {i -> Open for i: Turn},
             link: if self.link == 0 { t } else { self.link },
         }
     }
@@ -106,6 +117,11 @@ impl Cancel {
             ..self.quiet(),
             turns: self.turns + 1,
             current: self.turns + 1,
+            outcome: if self.current != 0 && self.link == self.current { Unknown } else { self.outcome },
+            ended: if self.current != 0 && self.link == 0 &&
+                (self.message == Out || self.message == Delivered || self.message == Unconfirmed) {
+                self.ended.update(self.current, Unknown)
+            } else { self.ended },
         }
     }
 
@@ -115,6 +131,11 @@ impl Cancel {
         Self {
             ..self.quiet(),
             current: 0,
+            outcome: if self.link == t { Completed } else { self.outcome },
+            ended: if self.link == 0 &&
+                (self.message == Out || self.message == Delivered || self.message == Unconfirmed) {
+                self.ended.update(t, Completed)
+            } else { self.ended },
             stops:
                 if self.stops[t] != Never || self.link == t {
                     self.stops.update(t, Over)
@@ -284,5 +305,23 @@ test finished_turn_is_stopped {
 test attempt_in_progress_is_cancelled {
     ..cancel_drive;
     args = ["cancel", "attempt_in_progress_is_cancelled"];
+    expect = diverges;
+}
+
+test unlinked_submission_settles_on_the_next_turn_ended {
+    ..cancel_drive;
+    args = ["cancel", "unlinked_submission_settles_on_the_next_turn_ended"];
+    expect = diverges;
+}
+
+test a_replaced_turn_takes_the_new_turns_outcome {
+    ..cancel_drive;
+    args = ["cancel", "a_replaced_turn_takes_the_new_turns_outcome"];
+    expect = diverges;
+}
+
+test a_link_after_the_end_is_ignored {
+    ..cancel_drive;
+    args = ["cancel", "a_link_after_the_end_is_ignored"];
     expect = diverges;
 }

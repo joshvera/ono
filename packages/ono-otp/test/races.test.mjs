@@ -41,14 +41,16 @@ test("an end before a failed erase keeps the session for good", () => {
   assert.equal(account.waits(), false);
 });
 
-test("a confirmed erase waits for the end, then asks onod for its stored answer", () => {
+test("a confirmed erase waits for the end, without resending on reconnect", () => {
   const account = erasing();
   account.result("ok");
   assert.equal(account.kept().ended, null);
+  assert.equal(account.state.pendingHostCommands.get(account.command.request).confirmed, true);
+  account.offline();
+  account.online();
+  assert.deepEqual(account.sent("host_command"), []);
   account.end(account.session);
-  assert.ok(account.kept().ended);
-  assert.deepEqual(account.sent("host_command"), [account.command]);
-  account.result("ok");
+  assert.deepEqual(account.sent("host_command"), []);
   assert.equal(account.kept(), undefined);
   assert.equal(account.waits(), false);
 });
@@ -160,28 +162,36 @@ test("the link counts if the role returns and that attempt is the one delivered"
   const { account, a, key, turn } = linkedDuringAHandover();
   account.promote(account.projectId, a);
   account.answer(key, { type: "delivered" });
-  assert.deepEqual(account.state.submissions.get("m"), { id: "m", status: "delivered", key, turn });
+  assert.partialDeepStrictEqual(submission(account.state, a, "m").value, { id: "m", status: "delivered", key, turn, outcome: null });
   assert.equal(account.state.submissions.size, 1);
   account.run("agents_cancel", { agentId: a, submissionId: "m" });
   assert.deepEqual(account.sent("stop"), [{ type: "stop", stop: { session: a, turn } }]);
 });
 
 test("the link of the old attempt never counts for the one that won", () => {
-  const { account, b } = linkedDuringAHandover();
+  const { account, a, b, turn } = linkedDuringAHandover();
   account.ready(b);
   const won = account.delivery().key;
   account.answer(won, { type: "delivered" });
-  assert.deepEqual([...account.state.submissions.values()], [{ id: "m", status: "delivered", key: won, turn: null }]);
-  account.run("agents_cancel", { agentId: b, submissionId: "m" });
+  const current = () => submission(account.state, a, "m").value;
+  assert.partialDeepStrictEqual(current(), { id: "m", status: "delivered", key: won, turn: null, outcome: null });
+  assert.equal(account.run("agents_cancel", { agentId: b, submissionId: "m" }), false);
+  assert.equal(submission(account.state, b, "m").error.code, "not_found");
+  account.run("agents_cancel", { agentId: a, submissionId: "m" });
   assert.deepEqual(account.sent("stop"), []);
-  assert.deepEqual(cancelled(account.state, b, "m"), { ok: true, value: { status: "not_linked" } });
+  assert.deepEqual(cancelled(account.state, a, "m"), { ok: true, value: { status: "not_linked" } });
+  account.tell(a, completed(turn));
+  account.must({ type: "turn_linked", key: won, turn });
+  assert.equal(current().outcome, null);
+  account.tell(b, { ...completed(turn), outcome: "interrupted" });
+  assert.equal(current().outcome, "interrupted");
 });
 
 test("the link goes with its session", () => {
   const { account, a } = linkedDuringAHandover();
   account.end(a);
   assert.deepEqual(account.state.inFlight, []);
-  assert.deepEqual([...account.state.submissions.keys()], ["m"]);
+  assert.equal(submission(account.state, a, "m").value.status, "queued");
 });
 
 test("a linked turn that ends during the handover is never stopped", () => {
@@ -189,6 +199,7 @@ test("a linked turn that ends during the handover is never stopped", () => {
   account.tell(a, completed(turn));
   account.promote(account.projectId, a);
   account.answer(key, { type: "delivered" });
+  assert.equal(submission(account.state, a, "m").value.outcome, "completed");
   account.tell(a, { type: "working" });
   account.run("agents_cancel", { agentId: a, submissionId: "m" });
   assert.deepEqual(account.sent("stop"), []);
@@ -239,7 +250,7 @@ test("a link waiting for its attempt is no submission that anyone can look up or
   const command = { name: "agents_cancel", args: { agentId: a, submissionId: key.attempt } };
   assert.equal(account.send({ type: "command", command }), false);
   assert.equal(account.refused, "not_found");
-  assert.equal(submission(account.state, key.attempt).ok, false);
+  assert.equal(submission(account.state, a, key.attempt).ok, false);
 });
 
 // ─── One reader, two supervisions ────────────────────────────────────────────
@@ -267,4 +278,117 @@ test("a one-time supervision survives a signal that its filter leaves out or tha
   account.tell(worker, completed("t2"));
   assert.ok(account.state.supervisions.has(role.id));
   assert.equal([...account.state.supervisions.values()].filter(({ target, once }) => once && "session" in target).length, 1);
+});
+
+test("one requestId fans out to two addressed agents with distinct receipts", () => {
+  const account = Account.team();
+  const { coordinator, worker } = account;
+  for (const agent of [coordinator, worker]) assert.ok(account.prompt(agent, "shared"));
+  assert.equal(account.state.mailbox.length, 2);
+  const [first, second] = account.state.mailbox;
+  assert.notEqual(first.message, second.message);
+  assert.ok(account.run("agents_cancel", { agentId: worker, submissionId: "shared" }));
+  assert.deepEqual(account.state.mailbox, [first]);
+  assert.equal(submission(account.state, worker, "shared").value.status, "cancelled");
+  assert.equal(submission(account.state, coordinator, "shared").value.status, "queued");
+});
+
+test("a delayed link uses only its own end and releases history after the last link", () => {
+  const account = Account.team();
+  const { worker } = account;
+  const read = id => submission(account.state, worker, id).value;
+  const send = id => {
+    account.prompt(worker, id, "turn");
+    const { key } = account.delivery();
+    account.answer(key, { type: "delivered" });
+    return key;
+  };
+  account.tell(worker, completed("before"));
+  const first = send("one");
+  const second = send("two");
+  const turn = account.tell(worker, { type: "working" });
+  account.hears(worker, "other", { type: "working" });
+  account.tell(worker, completed(turn));
+  assert.equal(account.state.sessions.get(worker).activeTurn, "other");
+  account.tell(worker, { ...completed("other"), outcome: "errored" });
+  account.ready(worker);
+  assert.equal(read("one").outcome, null);
+  assert.equal(account.state.endedTurns.get(worker).has("before"), false);
+  account.must({ type: "turn_linked", key: first, turn });
+  assert.equal(read("one").outcome, "unknown");
+  account.must({ type: "turn_linked", key: second, turn: "other" });
+  assert.equal(read("two").outcome, "errored");
+  assert.equal(account.state.endedTurns.size, 0);
+  account.tell(worker, completed(turn));
+  account.tell(worker, completed("other"));
+  const third = send("three");
+  account.must({ type: "turn_linked", key: third, turn: "open" });
+  send("four");
+  account.end(worker);
+  assert.deepEqual(["one", "two", "three", "four"].map(id => read(id).outcome),
+    ["unknown", "errored", "unknown", "unknown"]);
+  assert.equal(account.state.endedTurns.size, 0);
+});
+
+test("prompt replay compares normalized arguments across handover and keeps the first timestamps", () => {
+  const account = Account.team();
+  const { coordinator: agentId, worker, projectId } = account;
+  const args = { agentId, requestId: "one", text: "x".repeat(100_000) };
+  assert.ok(account.run("agents_prompt", args));
+  const { submission: first, duplicate } = account.response;
+  assert.equal(duplicate, false);
+  assert.equal(first.createdAt, first.updatedAt);
+  account.promote(projectId, worker);
+  assert.ok(account.run("agents_prompt", { ...args, delivery: "followUp" }));
+  assert.deepEqual(account.response, { submission: first, duplicate: true });
+  assert.equal(account.state.mailbox.length, 1);
+  for (const change of [{ delivery: "turn" }, { text: "different" }]) {
+    assert.equal(account.run("agents_prompt", { ...args, ...change }), false);
+    assert.equal(account.refused, "idempotencyConflict");
+  }
+  account.ready(worker);
+  const { key } = account.delivery();
+  account.answer(key, { type: "delivered" });
+  const stored = account.state.submissions.get(key.message);
+  assert.equal(stored.digest.length, 64);
+  assert.equal(JSON.stringify(stored).includes(args.text), false);
+  assert.equal(stored.createdAt, first.createdAt);
+  assert.ok(stored.updatedAt > first.updatedAt);
+});
+
+test("create replay detects changes and refuses an erased session deterministically", () => {
+  const account = Account.team();
+  const args = { idempotencyKey: "one", harness: "claude", workspace: "file://h/w", prompt: "go" };
+  assert.ok(account.run("agents_create", args));
+  const { session, created } = account.response;
+  assert.ok(created && session.createdAt > 0);
+  const [{ request }] = account.sent("host_command");
+  account.must({ type: "host_result", request, session: session.id, result: { type: "ok" } });
+  assert.ok(account.run("agents_create", args));
+  assert.deepEqual(account.response, { session, created: false });
+  assert.equal(account.run("agents_create", { ...args, prompt: "stop" }), false);
+  assert.equal(account.refused, "idempotencyConflict");
+  account.end(session.id);
+  account.run("agents_delete", { agentId: session.id, mode: "erase" });
+  assert.equal(account.run("agents_create", args), false);
+  assert.equal(account.refused, "not_found");
+  assert.deepEqual(account.effects, []);
+});
+
+test("supervision reports insertion, replacement and actual removal by pair", () => {
+  const account = Account.team();
+  const pair = { supervisor: account.worker, worker: account.coordinator };
+  account.run("agents_supervise", pair);
+  const { supervision: first, created } = account.response;
+  assert.equal(created, true);
+  assert.equal(first.createdAt, first.updatedAt);
+  account.run("agents_supervise", { ...pair, once: true });
+  const { supervision } = account.response;
+  assert.equal(account.response.created, false);
+  assert.equal(supervision.createdAt, first.createdAt);
+  assert.ok(supervision.updatedAt > first.updatedAt);
+  for (const removed of [true, false]) {
+    assert.ok(account.run("agents_unsupervise", pair));
+    assert.deepEqual(account.response, { removed });
+  }
 });

@@ -1,7 +1,7 @@
 // Account-local domain interface. MCP owns external schemas and result formatting.
 import type {
   ActiveHold, Assignment, AttemptKey, BusyState, Clear, Delivery, DeliveryResult, EndReason, Event, Harness,
-  HostReport, Lifecycle, Settle, Stop, StopResult, Unresolved,
+  HostReport, Lifecycle, Outcome, Settle, Stop, StopResult, Unresolved,
 } from "./generated/event";
 
 export type * from "./generated/event";
@@ -24,7 +24,11 @@ export type Project = {
   vacancyReason: EndReason | "moved" | null;
 };
 
+export type ProjectMembers = { project: Project; members: readonly Session[] };
+export type ProjectSnapshot = ProjectMembers & { revision: number };
+
 export type Session = {
+  createdAt: number;
   id: string;
   host: string;
   name: string;
@@ -49,8 +53,8 @@ export type Session = {
 
 type Target = { session: string } | { coordinatorOf: string };
 type Signal = "completed" | "failed" | "blocked";
-type MonitorOptions = { on?: readonly Signal[]; once?: boolean; delivery?: "followUp" | "steer" };
-export type Supervision = MonitorOptions & { id: string; worker: string; target: Target };
+export type MonitorOptions = { on?: readonly Signal[]; once?: boolean; delivery?: "followUp" | "steer" };
+export type Supervision = MonitorOptions & { id: string; worker: string; target: Target; createdAt: number; updatedAt: number };
 
 export type DeliveryMode = "turn" | "followUp" | "steer" | "interrupt";
 
@@ -62,19 +66,23 @@ export type Mail = {
   text: string;
   createdAt: number;
   source:
-    | { type: "prompt"; requestId: string }
+    | { type: "prompt"; agentId: string; requestId: string; digest: string }
     | { type: "signal"; worker: string; eventId: string; kind: Exclude<Signal, "blocked"> }
     | { type: "signal"; worker: string; eventId: string; kind: "blocked"; record: string | null };
 };
 
-type Pending = { mail: Mail; key: Unresolved; startedAt: number };
-export type Submission = { id: string } & (
+type Pending = { mail: Mail; key: Unresolved; startedAt: number; turn: string | null; outcome: TurnOutcome | null };
+export type TurnOutcome = Outcome;
+export type SubmissionMeta = {
+  id: string; agentId: string; requestId: string; delivery: DeliveryMode; createdAt: number; updatedAt: number;
+};
+export type Submission = SubmissionMeta & SubmissionStatus;
+export type SubmissionStatus =
   | { status: "queued" | "cancelled" }
   | { status: "busy"; state: Exclude<BusyState, "unconfirmed"> }
   | { status: "unconfirmed"; key: Unresolved }
   // Until linked, cancellation must never guess from the session's current turn.
-  | { status: "delivered"; key: Unresolved; turn: string | null }
-);
+  | { status: "delivered"; key: Unresolved; turn: string | null; outcome: TurnOutcome | null };
 
 export type CancelResult =
   // Delivered without a known turn. Press nothing. A later cancel may find a link.
@@ -90,8 +98,9 @@ export type State = {
   readonly sessions: ReadonlyMap<string, Session>;
   readonly supervisions: ReadonlyMap<string, Supervision>;
   readonly seenEvents: ReadonlySet<string>;
-  readonly submissions: ReadonlyMap<string, Submission>;
-  readonly creations: ReadonlyMap<string, string>;
+  readonly submissions: ReadonlyMap<string, Submission & { digest: string }>;
+  readonly endedTurns: ReadonlyMap<string, ReadonlyMap<string, TurnOutcome>>;
+  readonly creations: ReadonlyMap<string, { session: string; digest: string }>;
   // Oldest first except interrupt, which goes ahead of that session's mail.
   // Queued mail stays counted while in flight until the final answer.
   // Immediate turns never queue. Busy refuses one without typing. A pasted
@@ -111,7 +120,7 @@ export type State = {
   // Sent and uncertain prohibit another Esc for this ID. Lost retires the ID
   // without redirecting the request to the new active turn.
   readonly stops: readonly { stop: Stop; requestedAt: number; result: StopResult | null }[];
-  readonly pendingHostCommands: ReadonlyMap<string, HostCommand>;
+  readonly pendingHostCommands: ReadonlyMap<string, HostCommand & { confirmed: boolean }>;
   readonly pendingSettles: readonly Settle[];
   readonly pendingClears: readonly Clear[];
   readonly pendingConfirmations: readonly Unresolved[];
@@ -119,6 +128,7 @@ export type State = {
 };
 
 export type ContractError =
+  | { code: "already_exists" | "archived" | "not_a_member" | "session_in_other_project" | "forbidden" | "idempotencyConflict" }
   | { code: "not_found"; resource: "host" | "project" | "session" | "submission" | "supervision"; id: string }
   | { code: "coordinator_protected" | "session_ended" | "host_offline"; session: string }
   | { code: "mailbox_full"; target: Target }
@@ -144,8 +154,8 @@ type Operation<Args, Value> = { args: Args; value: Value };
 
 export type Queries = {
   hosts_list: Operation<void, readonly Host[]>;
-  projects_list: Operation<{ includeArchived?: boolean }, readonly Project[]>;
-  projects_get: Operation<ProjectId | { name: string }, Project>;
+  projects_list: Operation<{ includeArchived?: boolean }, { revision: number; projects: readonly ProjectMembers[] }>;
+  projects_get: Operation<ProjectId | { name: string }, ProjectSnapshot>;
   projects_usage: Operation<ProjectId & { sessions?: readonly string[] }, readonly { session: string; tokens: number }[]>;
   agents_list: Operation<Page & { projectId?: string; status?: readonly string[] }, List<Session>>;
   agents_get: Operation<Agent, Session>;
@@ -161,6 +171,7 @@ export type Commands = {
   projects_move: Operation<Revision & { sessions: readonly string[]; projectId: string | null }, readonly Session[]>;
   projects_coordinate: Operation<Revision & ProjectId & { session: string; mode?: "coordinate" | "promote" }, Project>;
   agents_create: Operation<AgentFields & {
+    digest: string;
     idempotencyKey: string;
     harness?: Harness;
     workspace?: string;
@@ -174,17 +185,17 @@ export type Commands = {
     superviseOn?: readonly Signal[];
     superviseOnce?: boolean;
     superviseDelivery?: "followUp" | "steer";
-  }, Session>;
+  }, { session: Session; created: boolean }>;
   agents_update: Operation<Agent & AgentFields, Session>;
   agents_configure: Operation<Agent & { modelId?: string; provider?: string; thinkingLevel?: string }, Session>;
   agents_prompt: Operation<Agent & {
-    requestId: string; text: string; delivery?: DeliveryMode;
-  }, Submission>;
+    digest: string; requestId: string; text: string; delivery?: DeliveryMode;
+  }, { submission: Submission; duplicate: boolean }>;
   agents_cancel: Operation<Agent & { submissionId?: string }, CancelResult>;
   agents_delete: Operation<Agent & { mode: "archive" | "erase"; projectId?: string }, void>;
   agents_wake: Operation<Agent, Session>;
-  agents_supervise: Operation<MonitorOptions & { supervisor: string; worker: string }, Supervision>;
-  agents_unsupervise: Operation<MonitorFilter & { supervisionId?: string }, void>;
+  agents_supervise: Operation<MonitorOptions & { supervisor: string; worker: string }, { supervision: Supervision; created: boolean }>;
+  agents_unsupervise: Operation<MonitorFilter & { supervisionId?: string }, { removed: boolean }>;
   elicitation_create: Operation<{
     message: string; host?: string; sessionId?: string; title?: string; timeoutMs?: number;
   } & ({ mode: "url"; url: string } | { mode?: "form"; requestedSchema?: Record<string, unknown> }),
@@ -248,6 +259,7 @@ export type Effect =
   | { type: "alarm"; at: number };
 
 // Time in Unix milliseconds. Allocate IDs deterministically from the supplied input ID.
+export type CommandResponse = Commands["agents_create" | "agents_prompt" | "agents_supervise" | "agents_unsupervise"]["value"];
 export type Transition = (
   state: State, input: Input, context: { now: number; inputId: string; mailboxLimit: number },
-) => Result<{ state: State; effects: readonly Effect[] }>;
+) => Result<{ state: State; effects: readonly Effect[]; response?: CommandResponse }>;

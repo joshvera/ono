@@ -1,7 +1,8 @@
+import { linkedOutcome } from "#otp/outcomes";
 import type { SettleAction, State, Unresolved } from "./contract";
 import {
-  DAY, linkOf, recipient, sameKey, sameTarget,
-  type Draft, type Linked, type Mail, type Pending, type Queued,
+  DAY, recipient, sameKey, sameTarget,
+  type Draft, type Mail, type Pending, type Queued,
 } from "#otp/draft";
 
 const RETAIN = 7 * DAY;
@@ -16,7 +17,9 @@ export const isCurrent = (state: State, pending: Pending) =>
 function delivered(draft: Draft, pending: Pending, turn: string | null): void {
   const { mail, key } = pending;
   forget(draft, key.message);
-  draft.submission(mail, id => ({ id, status: "delivered", key, turn: turn ?? linkOf(pending) }));
+  const link = pending.turn ?? turn;
+  const outcome = pending.outcome ?? (link === null ? null : linkedOutcome(draft.next, key, link));
+  draft.submission(mail, { status: "delivered", key, turn: link, outcome });
 }
 
 /** Forget a message and every attempt at it. Late answers then match nothing. */
@@ -72,7 +75,7 @@ export function place(draft: Draft, mail: Mail): boolean {
     && (queued.delivery === "interrupt" ? sameTarget(other.target, target) : other.createdAt > queued.createdAt));
   const at = later < 0 ? draft.next.mailbox.length : later;
   draft.next.mailbox = [...draft.next.mailbox.slice(0, at), queued, ...draft.next.mailbox.slice(at)];
-  draft.submission(queued, id => ({ id, status: "queued" }));
+  draft.submission(queued, { status: "queued" });
   return true;
 }
 
@@ -107,8 +110,8 @@ export function taken(draft: Draft, key: Unresolved, turn: string | null): void 
   // returns before anyone else takes the message, onod answers from its receipt.
   if (!isCurrent(draft.next, pending)) {
     // The link waits on its attempt, and counts only if that attempt delivers the message.
-    if (turn !== null && pending.mail.source.type === "prompt") {
-      const linked: Linked = { ...pending, turn };
+    if (turn !== null && pending.turn === null && pending.mail.source.type === "prompt") {
+      const linked: Pending = { ...pending, turn, outcome: linkedOutcome(draft.next, key, turn) };
       draft.next.inFlight = draft.next.inFlight.map(other => other === pending ? linked : other);
     }
     return;
@@ -133,7 +136,7 @@ export function abandoned(draft: Draft, key: Unresolved): void {
   }
   draft.next.mailbox = draft.next.mailbox.filter(mail => mail.message !== key.message);
   draft.next.unresolved = [...draft.next.unresolved, pending];
-  draft.submission(pending.mail, id => ({ id, status: "unconfirmed", key }));
+  draft.submission(pending.mail, { status: "unconfirmed", key });
 }
 
 /** Moves the message. The tab stays closed until onod reports its gate open. */
@@ -177,7 +180,7 @@ export function deliver(draft: Draft, mail: Mail, session: string): void {
   let pending = draft.next.inFlight.find(({ key }) => key.message === mail.message && key.session === session);
   if (!pending) {
     pending = {
-      mail, key: { message: mail.message, session, attempt: draft.id("attempt") }, startedAt: draft.now,
+      mail, turn: null, outcome: null, key: { message: mail.message, session, attempt: draft.id("attempt") }, startedAt: draft.now,
     };
     draft.next.inFlight = [...draft.next.inFlight, pending];
   }
