@@ -150,6 +150,7 @@ it runs long, ship Claude Code and Codex and let the other two follow.
 
 - [x] `onod`: event log, delivery, reconcile on start, caller checks.
 - [x] `ono`: `daemon`, `hooks`, `open`, `ls`, `watch`, `doctor`, `hook`.
+- [ ] `ono settle <session> --no-tab`, for an open whose key `onod` can no longer trust, and such opens in `ono ls`.
 - [ ] End to end on the second Rex server, with real harnesses:
   - [x] For each harness, a paste sent on the first `idle` is received and answered `Delivered`.
     This needs both P1-rex
@@ -281,6 +282,13 @@ it runs long, ship Claude Code and Codex and let the other two follow.
     has caught up. A tab that comes back meanwhile is open again.
   - [ ] Retry a taken attempt while its tab is closing. The answer is `Delivered`.
   - [ ] Reboot the machine once, by hand, with a turn open.
+  - [ ] Lose the answer to an open ("An open without an answer"), once for a new tab and once for a split. Each case ends with one agent running, or none and `failed`:
+    - [ ] Rex carries it out before `onod` asks again, and only after `onod` has said `failed`.
+    - [ ] Rename the tab, also to the placeholder's name. Give another tab its label. Move it to another session, and detach it. `ok` each time.
+    - [ ] Close it with Undo. No answer until Undo brings it back (`ok`) or Rex lets go of it (`failed`).
+    - [ ] Kill the placeholder before it writes its file, and rename it while it runs. It is never followed.
+    - [ ] Stop `onod` for five minutes, and restart Rex with the tab restored. `onod` does not say `failed`, and `ono settle` ends it.
+  - [ ] Refuse an open, and break the connection before it is sent. `failed` at once, and a retry opens a tab.
 
 ## Phase 3: the worker
 

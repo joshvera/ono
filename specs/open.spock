@@ -1,0 +1,646 @@
+// RFD 0001, "An open without an answer": `onod` asked Rex for a tab and never heard back. `failed` lets `ono-otp` open
+// another one, so it may be said only if there is no tab and the request can no longer open one.
+//
+// `req`, `tab`, `holders`, `key` and `copy` are what really happens. Rex can carry out a request after its connection is
+// gone. A key belongs to the first request that uses it, and every later one gets the same block as its answer, even if that
+// block is hidden or gone. `onod` uses the key again to open a placeholder: a program of its own that adds its block's id to
+// a file and exits soon after. `answer` is what the key gave.
+//
+// `old` means that more time has passed since the request was sent than `onod` trusts a key for. That Rex remembers a key for
+// longer than that, and that no request is carried out later than that, are assumptions about time.
+
+const PLACEHOLDERS: Int;
+// The rules.
+const FAILED_ONLY_IF_NOT_SENT: Bool;
+const WRITTEN_DOWN_FIRST: Bool;
+const KEY_IS_SPENT: Bool;
+const SAME_METHOD: Bool;
+const LABEL_IS_NO_PROOF: Bool;
+const NAME_IS_NO_PROOF: Bool;
+const MISSING_IS_NO_PROOF: Bool;
+const PROGRAM_IS_CHECKED: Bool;
+const FILE_MUST_NAME_THE_ANSWER: Bool;
+const OLD_KEY_PROVES_NOTHING: Bool;
+const NEW_REX_PROVES_NOTHING: Bool;
+// The assumptions.
+const KEY_OUTLASTS_TRUST: Bool;
+const REQUEST_DIES_IN_TIME: Bool;
+
+type Holder = 1..=PLACEHOLDERS;
+
+type Req =
+    | Unsent
+    | Sent
+    | Over
+
+type Place =
+    | Unborn
+    | Shown
+    | Hidden
+    | Gone
+
+type Label =
+    | Mark
+    | Placeholder
+    | Other
+
+type Block =
+    | Nothing
+    | Tab
+    | Held(Holder)
+
+type Report =
+    | Pending
+    | Failed
+    | Follows(Block)
+    | FollowsCopy
+
+struct World {
+    req: Req,
+    tab: Place,
+    label: Label,
+    key: Block,
+    // Placeholders opened so far, and those still there.
+    opened: 0..=PLACEHOLDERS,
+    holders: Set<Holder>,
+    // The placeholders that wrote their id down. None overwrites another's.
+    proofs: Set<Holder>,
+    // Another tab has the mark as its label.
+    copy: Bool,
+    old: Bool,
+    same_rex: Bool,
+    // What `onod` knows.
+    line: Bool,
+    written: Bool,
+    answer: Block,
+    // The answer came while the key could be trusted.
+    trusted: Bool,
+    report: Report,
+    // History.
+    was_hidden: Bool,
+    came_late: Bool,
+}
+
+impl World {
+    action init() -> World {
+        any copy: Bool {
+            World {
+                req: Unsent,
+                tab: Unborn,
+                label: Mark,
+                key: Nothing,
+                opened: 0,
+                holders: {},
+                proofs: {},
+                copy,
+                old: false,
+                same_rex: true,
+                line: true,
+                written: WRITTEN_DOWN_FIRST,
+                answer: Nothing,
+                trusted: false,
+                report: Pending,
+                was_hidden: false,
+                came_late: false,
+            }
+        }
+    }
+
+    fn there(self) -> Bool {
+        self.tab == Shown || self.tab == Hidden
+    }
+
+    // ─── The first request ─────────────────────────────────────────────────
+
+    action send(self) -> World {
+        require self.line && self.req == Unsent && self.report == Pending;
+        Self {
+            ..self,
+            req: Sent,
+        }
+    }
+
+    // Rex opens the tab, or gives back the block that has the key.
+    action rex_carries_it_out(self) -> World {
+        require self.req == Sent;
+        require REQUEST_DIES_IN_TIME ==> !self.old;
+        let first = self.key == Nothing;
+        Self {
+            ..self,
+            req: Over,
+            tab: if first { Shown } else { self.tab },
+            key: if first { Tab } else { self.key },
+            report: if self.line { Follows(Tab) } else { self.report },
+            came_late: !self.line,
+        }
+    }
+
+    // Rex opens nothing and does not use up the key.
+    action rex_refuses(self) -> World {
+        require self.req == Sent && self.key == Nothing;
+        Self {
+            ..self,
+            req: Over,
+            report: if self.line { Failed } else { self.report },
+        }
+    }
+
+    action connection_breaks(self) -> World {
+        require self.line && self.report == Pending;
+        let final_here = self.req == Unsent || !FAILED_ONLY_IF_NOT_SENT;
+        Self {
+            ..self,
+            line: false,
+            report: if final_here { Failed } else { Pending },
+        }
+    }
+
+    // ─── Settling it ───────────────────────────────────────────────────────
+
+    fn settles(self) -> Bool {
+        !self.line && self.report == Pending
+    }
+
+    fn may_trust(self) -> Bool {
+        (!self.old || !OLD_KEY_PROVES_NOTHING) && (self.same_rex || !NEW_REX_PROVES_NOTHING)
+    }
+
+    // The key is used for a placeholder. The answer to that can be lost too.
+    action spend(self, heard: Bool) -> World {
+        require self.settles() && KEY_IS_SPENT;
+        let fresh = self.key == Nothing || !SAME_METHOD;
+        require fresh ==> self.opened < PLACEHOLDERS;
+        let n = self.opened + 1;
+        let block = if fresh { Held(n) } else { self.key };
+        Self {
+            ..self,
+            key: if SAME_METHOD { block } else { self.key },
+            opened: if fresh { n } else { self.opened },
+            holders: if fresh { self.holders | {n} } else { self.holders },
+            answer: if heard { block } else { self.answer },
+            trusted: if heard { self.may_trust() } else { self.trusted },
+        }
+    }
+
+    // Rex starts the placeholder and then fails the request, so the key is still unused. It does not go on doing so:
+    // one placeholder is always left for a later try.
+    action spend_fails_late(self) -> World {
+        require self.settles()
+        && KEY_IS_SPENT
+        && self.key == Nothing
+        && self.opened + 1 < PLACEHOLDERS;
+        let n = self.opened + 1;
+        Self {
+            ..self,
+            opened: n,
+            holders: self.holders | {n},
+        }
+    }
+
+    action placeholder_writes_its_id(self, n: Holder) -> World {
+        require n in self.holders && !(n in self.proofs);
+        Self {
+            ..self,
+            proofs: self.proofs | {n},
+        }
+    }
+
+    // By itself, or because someone closes it, even before it has written its id.
+    action placeholder_ends(self, n: Holder) -> World {
+        require n in self.holders;
+        Self {
+            ..self,
+            holders: self.holders - {n},
+        }
+    }
+
+    fn answer_is_listed(self) -> Bool {
+        match self.answer {
+            Nothing => false,
+            Tab => self.tab == Shown,
+            Held(n) => n in self.holders,
+        }
+    }
+
+    fn answer_is_gone(self) -> Bool {
+        match self.answer {
+            Nothing => false,
+            Tab => self.tab == Gone,
+            Held(n) => !(n in self.holders),
+        }
+    }
+
+    // Rex says which program a tab runs. `ono` runs in a placeholder and in no agent's tab. While it is still `rex`, `onod` waits.
+    action follow_the_answer(self) -> World {
+        require self.settles() && self.answer_is_listed();
+        require PROGRAM_IS_CHECKED ==> self.answer == Tab;
+        Self {
+            ..self,
+            report: Follows(self.answer),
+        }
+    }
+
+    fn answer_proved_itself(self) -> Bool {
+        match self.answer {
+            Held(n) => n in self.proofs,
+            _ => false,
+        }
+    }
+
+    // The placeholder itself says that it got the key.
+    action fail_by_proof(self) -> World {
+        require self.settles() && self.trusted;
+        require if FILE_MUST_NAME_THE_ANSWER {
+            self.answer_proved_itself()
+        } else {
+            self.answer != Nothing && self.proofs != {}
+        };
+        Self {
+            ..self,
+            report: Failed,
+        }
+    }
+
+    // Rex sent `block_closed`, or the block was missing for the whole wait. Whichever of the two it was, no tab is left.
+    action fail_because_it_is_gone(self) -> World {
+        require self.settles() && self.trusted;
+        require if MISSING_IS_NO_PROOF {
+            self.answer_is_gone()
+        } else {
+            self.answer != Nothing && !self.answer_is_listed()
+        };
+        Self {
+            ..self,
+            report: Failed,
+        }
+    }
+
+    // Broken rules: what a label or a name would say.
+    action trust_the_label(self) -> World {
+        require !LABEL_IS_NO_PROOF && self.settles();
+        let ours = self.tab == Shown && self.label == Mark;
+        require ours != self.copy;
+        Self {
+            ..self,
+            report: if ours { Follows(Tab) } else { FollowsCopy },
+        }
+    }
+
+    action trust_the_name(self) -> World {
+        require !NAME_IS_NO_PROOF && self.settles() && self.trusted;
+        require self.answer == Tab && self.tab == Shown && self.label == Placeholder;
+        Self {
+            ..self,
+            report: Failed,
+        }
+    }
+
+    // Broken rule: an open that finds no tab with its label counts as failed.
+    action look_only_once(self) -> World {
+        require !KEY_IS_SPENT && self.settles();
+        require !(self.tab == Shown && self.label == Mark);
+        Self {
+            ..self,
+            report: Failed,
+        }
+    }
+
+    // ─── The person, and faults ────────────────────────────────────────────
+
+    action person_renames(self, label: Label) -> World {
+        require self.tab == Shown && label != Mark && label != self.label;
+        Self {
+            ..self,
+            label,
+        }
+    }
+
+    action person_closes(self) -> World {
+        require self.tab == Shown;
+        Self {
+            ..self,
+            tab: Hidden,
+            was_hidden: self.report == Pending || self.was_hidden,
+        }
+    }
+
+    action person_undoes(self) -> World {
+        require self.tab == Hidden;
+        Self {
+            ..self,
+            tab: Shown,
+        }
+    }
+
+    action undo_runs_out(self) -> World {
+        require self.tab == Hidden;
+        Self {
+            ..self,
+            tab: Gone,
+        }
+    }
+
+    // Its program ended, or someone closed it for good.
+    action tab_ends(self) -> World {
+        require self.tab == Shown;
+        Self {
+            ..self,
+            tab: Gone,
+        }
+    }
+
+    action onod_restarts(self) -> World {
+        require self.report == Pending;
+        Self {
+            ..self,
+            line: false,
+            answer: Nothing,
+            trusted: false,
+            // The repeated command opens another tab if nothing is known of the first.
+            report: if self.written || self.req == Unsent { Pending } else { Failed },
+        }
+    }
+
+    // Requests on their way are lost. Tabs may come back, keys do not.
+    action rex_restarts(self, restored: Bool) -> World {
+        require self.same_rex;
+        Self {
+            ..self,
+            same_rex: false,
+            line: false,
+            req: if self.req == Sent { Over } else { self.req },
+            tab: if self.there() && !restored { Gone } else { self.tab },
+            key: Nothing,
+            holders: if restored { self.holders } else { {} },
+            report: if self.req == Unsent && self.line { Failed } else { self.report },
+        }
+    }
+
+    action time_passes(self) -> World {
+        require !self.old && self.req != Unsent;
+        Self {
+            ..self,
+            old: true,
+        }
+    }
+
+    action rex_forgets_the_key(self) -> World {
+        require self.key != Nothing;
+        require KEY_OUTLASTS_TRUST ==> self.old;
+        Self {
+            ..self,
+            key: Nothing,
+        }
+    }
+
+    action works(self) -> World {
+        any {
+            self.send(),
+            self.rex_carries_it_out(),
+            self.rex_refuses(),
+            self.connection_breaks(),
+            any heard: Bool {
+                self.spend(heard)
+            },
+            self.spend_fails_late(),
+            any n: Holder {
+                self.placeholder_writes_its_id(n)
+            },
+            any n: Holder {
+                self.placeholder_ends(n)
+            },
+            self.follow_the_answer(),
+            self.fail_by_proof(),
+            self.fail_because_it_is_gone(),
+            self.trust_the_label(),
+            self.trust_the_name(),
+            self.look_only_once(),
+            any label: Label {
+                self.person_renames(label)
+            },
+            self.person_closes(),
+            self.person_undoes(),
+            self.undo_runs_out(),
+            self.tab_ends(),
+        }
+    }
+
+    action next(self) -> World {
+        any {
+            self.works(),
+            self.onod_restarts(),
+            self.rex_restarts(true),
+            self.rex_restarts(false),
+            self.time_passes(),
+            self.rex_forgets_the_key(),
+        }
+    }
+
+    // `failed` lets a second tab open, so the first must not be there, now or later.
+    fn failed_means_no_tab(self) -> Bool {
+        self.report == Failed ==> !self.there()
+    }
+
+    fn only_its_own_tab_is_followed(self) -> Bool {
+        match self.report {
+            Follows(b) => b == Tab,
+            FollowsCopy => false,
+            _ => true,
+        }
+    }
+
+    // While the key can be trusted, its answer never changes.
+    fn a_trusted_answer_is_the_key(self) -> Bool {
+        self.trusted
+        && self.answer != Nothing
+        && !self.old
+        && self.same_rex
+        ==> self.answer == self.key
+    }
+
+    fn an_outcome_is_final(self, after: World) -> Bool {
+        self.report != Pending ==> after.report == self.report
+    }
+
+    fn a_lost_answer_is_settled() -> Temporal {
+        leads_to(fn(w: World) { !w.line }, fn(w: World) { w.report != Pending })
+    }
+
+    // Witnesses.
+    fn no_late_request_is_stopped(self) -> Bool {
+        !(
+            self.report == Failed && self.came_late && self.tab == Unborn && self.req == Over
+            && self.key != Nothing
+        )
+    }
+
+    fn no_hidden_tab_is_followed(self) -> Bool {
+        !(self.report == Follows(Tab) && self.was_hidden)
+    }
+
+    fn no_finished_agent_is_reported_failed(self) -> Bool {
+        !(self.report == Failed && self.tab == Gone)
+    }
+
+    fn no_open_is_left_to_a_person(self) -> Bool {
+        !(self.settles() && self.old && self.answer_proved_itself() && self.tab == Shown)
+    }
+}
+
+model open_without_answer {
+    const PLACEHOLDERS = 3;
+    const FAILED_ONLY_IF_NOT_SENT = true;
+    const WRITTEN_DOWN_FIRST = true;
+    const KEY_IS_SPENT = true;
+    const SAME_METHOD = true;
+    const LABEL_IS_NO_PROOF = true;
+    const NAME_IS_NO_PROOF = true;
+    const MISSING_IS_NO_PROOF = true;
+    const PROGRAM_IS_CHECKED = true;
+    const FILE_MUST_NAME_THE_ANSWER = true;
+    const OLD_KEY_PROVES_NOTHING = true;
+    const NEW_REX_PROVES_NOTHING = true;
+    const KEY_OUTLASTS_TRUST = true;
+    const REQUEST_DIES_IN_TIME = true;
+    init = World::init;
+    next = World::next;
+    invariants = [
+        World::failed_means_no_tab,
+        World::only_its_own_tab_is_followed,
+        World::a_trusted_answer_is_the_key,
+    ];
+    step_properties = [World::an_outcome_is_final];
+    deadlock = false;
+}
+
+// In time and without a restart, every lost answer is settled, if Rex, `onod` and the placeholder keep getting their chance.
+model lost_answers_are_settled {
+    ..open_without_answer;
+    next = World::works;
+    properties = [World::a_lost_answer_is_settled];
+    fairness = [
+        weakly_fair(fn(w: World) { w.spend(true) }),
+        all n: Holder {
+            weakly_fair(fn(w: World) { w.placeholder_writes_its_id(n) })
+        },
+        weakly_fair(fn(w: World) { w.undo_runs_out() }),
+        strongly_fair(fn(w: World) { w.follow_the_answer() }),
+        weakly_fair(fn(w: World) { w.fail_by_proof() }),
+        weakly_fair(fn(w: World) { w.fail_because_it_is_gone() }),
+    ];
+}
+
+model a_lost_answer_counts_as_failed {
+    ..open_without_answer;
+    const FAILED_ONLY_IF_NOT_SENT = false;
+    invariants = [World::failed_means_no_tab];
+    expect = invariant(World::failed_means_no_tab);
+}
+
+model open_is_not_written_down {
+    ..open_without_answer;
+    const WRITTEN_DOWN_FIRST = false;
+    invariants = [World::failed_means_no_tab];
+    expect = invariant(World::failed_means_no_tab);
+}
+
+model looks_for_the_label_only {
+    ..open_without_answer;
+    const KEY_IS_SPENT = false;
+    invariants = [World::failed_means_no_tab];
+    expect = invariant(World::failed_means_no_tab);
+}
+
+model placeholder_opens_another_way {
+    ..open_without_answer;
+    const SAME_METHOD = false;
+    invariants = [World::failed_means_no_tab];
+    expect = invariant(World::failed_means_no_tab);
+}
+
+model label_is_trusted {
+    ..open_without_answer;
+    const LABEL_IS_NO_PROOF = false;
+    invariants = [World::only_its_own_tab_is_followed];
+    expect = invariant(World::only_its_own_tab_is_followed);
+}
+
+model name_is_trusted {
+    ..open_without_answer;
+    const NAME_IS_NO_PROOF = false;
+    invariants = [World::failed_means_no_tab];
+    expect = invariant(World::failed_means_no_tab);
+}
+
+model missing_counts_as_gone {
+    ..open_without_answer;
+    const MISSING_IS_NO_PROOF = false;
+    invariants = [World::failed_means_no_tab];
+    expect = invariant(World::failed_means_no_tab);
+}
+
+model placeholder_is_followed {
+    ..open_without_answer;
+    const PROGRAM_IS_CHECKED = false;
+    invariants = [World::only_its_own_tab_is_followed];
+    expect = invariant(World::only_its_own_tab_is_followed);
+}
+
+model any_file_is_trusted {
+    ..open_without_answer;
+    const FILE_MUST_NAME_THE_ANSWER = false;
+    invariants = [World::failed_means_no_tab];
+    expect = invariant(World::failed_means_no_tab);
+}
+
+model old_key_is_trusted {
+    ..open_without_answer;
+    const OLD_KEY_PROVES_NOTHING = false;
+    invariants = [World::failed_means_no_tab];
+    expect = invariant(World::failed_means_no_tab);
+}
+
+model key_is_trusted_after_rex_restarts {
+    ..open_without_answer;
+    const NEW_REX_PROVES_NOTHING = false;
+    invariants = [World::failed_means_no_tab];
+    expect = invariant(World::failed_means_no_tab);
+}
+
+model rex_forgets_a_key_early {
+    ..open_without_answer;
+    const KEY_OUTLASTS_TRUST = false;
+    invariants = [World::failed_means_no_tab];
+    expect = invariant(World::failed_means_no_tab);
+}
+
+model rex_carries_out_an_old_request {
+    ..open_without_answer;
+    const REQUEST_DIES_IN_TIME = false;
+    invariants = [World::failed_means_no_tab];
+    expect = invariant(World::failed_means_no_tab);
+}
+
+model a_late_request_opens_nothing {
+    ..open_without_answer;
+    invariants = [World::no_late_request_is_stopped];
+    expect = invariant(World::no_late_request_is_stopped);
+}
+
+model a_hidden_tab_is_followed_later {
+    ..open_without_answer;
+    invariants = [World::no_hidden_tab_is_followed];
+    expect = invariant(World::no_hidden_tab_is_followed);
+}
+
+model a_finished_agent_is_reported_failed {
+    ..open_without_answer;
+    invariants = [World::no_finished_agent_is_reported_failed];
+    expect = invariant(World::no_finished_agent_is_reported_failed);
+}
+
+model an_old_open_waits_for_a_person {
+    ..open_without_answer;
+    invariants = [World::no_open_is_left_to_a_person];
+    expect = invariant(World::no_open_is_left_to_a_person);
+}
