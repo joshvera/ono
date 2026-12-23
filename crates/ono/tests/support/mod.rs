@@ -260,16 +260,19 @@ impl Rig {
     }
 
     pub fn start_daemon(&mut self) {
-        let settings = Settings {
-            state: self.root.0.join("state"),
-            rex: self.rex.clone(),
-        };
-        self.daemon = Some(Daemon::start(settings).unwrap());
+        self.daemon = Some(Daemon::start(self.settings()).unwrap());
         // Until then every command is told that Rex is not connected.
         until("onod to connect", Duration::from_secs(10), || {
             let status = self.with(|e| Ok(e.status()));
             status.rex_error.is_none().then_some(())
         });
+    }
+
+    pub fn settings(&self) -> Settings {
+        Settings {
+            state: self.root.0.join("state"),
+            rex: self.rex.clone(),
+        }
     }
 
     pub fn stop_daemon(&mut self) {

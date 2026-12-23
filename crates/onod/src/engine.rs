@@ -7,7 +7,7 @@ use crate::{
     link::{Link, Purpose, Queue, Target, View},
     log::Log,
     process::ProcessIdentity,
-    requests::{Requests, Start},
+    requests::Requests,
 };
 use ono_harnesses::{
     Agy, Claude, Codex, HarnessAdapter, HarnessError, Hook, LaunchRequest, Moment, Pi, event::*,
@@ -490,18 +490,35 @@ impl Engine {
     }
 
     /// Carries out a command once. A repeated request gets the stored answer.
+    /// A failure is stored only if repeating the command could do harm or no good.
     pub fn command(&mut self, command: &HostCommand) -> io::Result<HostReport> {
         let HostCommand {
             request, session, ..
         } = command;
-        let (session, result) = match self.requests.start(request, session)? {
-            Start::Answered { session, result } => (session, result),
-            Start::New => {
-                let result = match &command.action {
-                    Action::Open(open) => self.open_tab(session, open)?,
-                    Action::Delete { erase } => self.delete(session, *erase)?,
-                };
-                self.requests.finish(request, &result)?;
+        // Whether Rex is there has to be known before anything is written down.
+        self.pump()?;
+        let (session, result) = match (self.requests.answer(request), &command.action) {
+            (Some(stored), _) => stored,
+            (None, Action::Open(_)) if self.link.is_none() => (
+                session.clone(),
+                HostResult::Failed {
+                    reason: "Rex is not connected".into(),
+                },
+            ),
+            (None, Action::Open(open)) => {
+                self.requests.start(request, session)?;
+                // Even if Rex gave no answer, a tab may have opened. Another
+                // attempt could open a second one.
+                let result = self.open_tab(session, open)?;
+                self.requests.finish(request, session, &result)?;
+                (session.clone(), result)
+            }
+            (None, Action::Delete { erase }) => {
+                // Closing twice does no harm, so only success is final.
+                let result = self.delete(session, *erase)?;
+                if result == HostResult::Ok {
+                    self.requests.finish(request, session, &result)?;
+                }
                 (session.clone(), result)
             }
         };
@@ -565,7 +582,6 @@ impl Engine {
             (_, Some(tab)) => Target::Beside(tab),
             (Placement::Group(group) | Placement::SplitWith(group), None) => Target::Group(group),
         };
-        self.pump()?;
         let Some(link) = &mut self.link else {
             return failed("Rex is not connected".into());
         };

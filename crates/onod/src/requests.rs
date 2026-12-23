@@ -16,7 +16,7 @@ use std::{
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Request {
     session: String,
-    /// None while the command runs.
+    /// None while the tab opens. Only an open is written down before it is done.
     result: Option<HostResult>,
 }
 
@@ -24,11 +24,6 @@ pub struct Requests {
     directory: File,
     file: PathBuf,
     known: BTreeMap<String, Request>,
-}
-
-pub enum Start {
-    New,
-    Answered { session: String, result: HostResult },
 }
 
 impl Requests {
@@ -45,7 +40,7 @@ impl Requests {
             file,
             known,
         };
-        // onod stopped while these ran. A session is stored right after its tab
+        // onod stopped while it opened these. A session is stored right after its tab
         // opens. Without one, a tab may have opened, but nothing would follow it.
         let interrupted: Vec<_> = requests
             .known
@@ -60,49 +55,66 @@ impl Requests {
                     reason: "onod stopped while it opened the tab".into(),
                 },
             };
-            requests.finish(&request, &result)?;
+            requests.finish(&request, &session, &result)?;
         }
         Ok(requests)
     }
 
-    /// Writes the request down before anything happens for it.
-    pub fn start(&mut self, request: &str, session: &str) -> io::Result<Start> {
-        if let Some(Request {
-            session,
-            result: Some(result),
-        }) = self.known.get(request)
-        {
-            return Ok(Start::Answered {
-                session: session.clone(),
-                result: result.clone(),
-            });
-        }
-        self.store(
-            request,
-            Request {
-                session: session.into(),
-                result: None,
-            },
-        )?;
-        Ok(Start::New)
+    /// The stored answer, with the session that the first request named.
+    pub fn answer(&self, request: &str) -> Option<(String, HostResult)> {
+        let known = self.known.get(request)?;
+        Some((known.session.clone(), known.result.clone()?))
     }
 
-    pub fn finish(&mut self, request: &str, result: &HostResult) -> io::Result<()> {
-        let mut known = self
-            .known
-            .get(request)
-            .cloned()
-            .ok_or(io::ErrorKind::NotFound)?;
-        known.result = Some(result.clone());
-        self.store(request, known)
+    /// Writes an open down before anything happens for it.
+    pub fn start(&mut self, request: &str, session: &str) -> io::Result<()> {
+        self.store(request, session, None)
     }
 
-    fn store(&mut self, id: &str, request: Request) -> io::Result<()> {
-        self.known.insert(id.into(), request);
+    pub fn finish(&mut self, request: &str, session: &str, result: &HostResult) -> io::Result<()> {
+        self.store(request, session, Some(result.clone()))
+    }
+
+    fn store(&mut self, id: &str, session: &str, result: Option<HostResult>) -> io::Result<()> {
+        let session = session.to_owned();
+        self.known.insert(id.into(), Request { session, result });
         replace(
             &self.directory,
             &self.file,
             &serde_json::to_vec(&self.known)?,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ono_harnesses::event::Harness;
+
+    #[test]
+    fn an_interrupted_open_succeeded_if_its_session_was_stored() {
+        let state = std::env::temp_dir().join(format!("onod-requests-{}", std::process::id()));
+        let sessions = state.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let mut log = Log::open(&sessions).unwrap();
+        let mut requests = Requests::open(&state, &log).unwrap();
+        requests.start("stored", "s").unwrap();
+        requests.start("lost", "t").unwrap();
+        assert_eq!(requests.answer("stored"), None);
+        log.register("s", Harness::Pi, "boot").unwrap();
+
+        for _ in 0..2 {
+            let requests = Requests::open(&state, &log).unwrap();
+            assert_eq!(
+                requests.answer("stored"),
+                Some(("s".into(), HostResult::Ok))
+            );
+            let lost = requests.answer("lost");
+            assert!(
+                matches!(lost, Some((_, HostResult::Failed { .. }))),
+                "{lost:?}"
+            );
+        }
+        fs::remove_dir_all(state).unwrap();
     }
 }

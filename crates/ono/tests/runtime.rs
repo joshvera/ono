@@ -8,7 +8,7 @@ use ono_harnesses::event::{
     Lifecycle, Outcome, Role, Stop, StopResult,
 };
 use onod::{
-    engine::{Action, HostCommand},
+    engine::{Action, Engine, HostCommand},
     ipc::{OpenTab, Placement, SessionView},
 };
 use serde::Deserialize;
@@ -283,6 +283,49 @@ fn command(rig: &Rig, request: &str, session: &str, action: Action) -> (String, 
         } => (session, result),
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_command_that_failed_without_rex_can_be_repeated() {
+    let mut rig = Rig::scripted();
+    let open = HostCommand {
+        request: "open".into(),
+        session: "s".into(),
+        action: Action::Open(Box::new(tab(&rig))),
+    };
+    let delete = HostCommand {
+        request: "delete".into(),
+        session: "s".into(),
+        action: Action::Delete { erase: false },
+    };
+    for command in [&open, &delete] {
+        rig.stop_daemon();
+        // An engine connects in its first step, which this one never takes.
+        let mut engine = Engine::open(rig.settings()).unwrap();
+        let report = engine.command(command).unwrap();
+        assert!(
+            matches!(&report, HostReport::HostResult { result: HostResult::Failed { reason }, .. }
+                if reason == "Rex is not connected"),
+            "{report:?}"
+        );
+        drop(engine);
+        rig.start_daemon();
+        let report = rig.with(|e| e.command(command));
+        assert!(
+            matches!(
+                report,
+                HostReport::HostResult {
+                    result: HostResult::Ok,
+                    ..
+                }
+            ),
+            "{report:?}"
+        );
+    }
+    rig.wait("s", "the tab to end", || {
+        rig.session("s", |s| s.ended()).then_some(())
+    });
 }
 
 fn listed(rig: &Rig) -> Vec<SessionView> {
