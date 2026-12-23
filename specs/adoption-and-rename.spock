@@ -1,0 +1,1594 @@
+// RFD 0003: a tab that a person opened joins `ono`, and an agent and its tab share one name.
+//
+// Two models that share no state. `World` is one tab in which two agents run one after the other, and how one is adopted. `Tab` is one agent that
+// `ono` has, and its name. `ono-otp.spock` covers events that are lost or repeated, so here `onod`'s outbox is read in order and each event once.
+
+// ─── Adoption ────────────────────────────────────────────────────────────────
+
+// Each stands for a process, as `onod`'s session id does. A2 starts in the same shell after A1 has gone.
+type Agent =
+    A1
+    | A2;
+
+const TURNS: Int;
+const BREAKS: Int;
+const NAMES_THE_AGENT: Bool;
+const STARTS_AT_THE_LINE: Bool;
+const LINE_IS_DRAWN_ONCE: Bool;
+const OPEN_TURN_IS_TOLD: Bool;
+const GONE_IS_SAID: Bool;
+const SECOND_ADOPTION_CHANGES_NOTHING: Bool;
+const ROLE_COMES_WITH_IT: Bool;
+const HIDDEN_IS_NOT_GONE: Bool;
+const WORKER_SAYS_WHAT_IT_HAS: Bool;
+
+type Turn = 0..=TURNS;
+
+type Kind =
+    Began
+    | Finished
+    | Quit;
+
+struct News {
+    turn: Turn,
+    kind: Kind,
+}
+
+struct Answer {
+    agent: Agent,
+    ok: Bool,
+}
+
+struct Due {
+    agent: Agent,
+    turn: Turn,
+}
+
+struct World {
+    // The tab.
+    running: Option<Agent>,
+    started: Set<Agent>,
+    turn: Turn,
+    open: Bool,
+    // Closed with Undo, or not read yet since a gap. `onod` cannot tell whether it comes back.
+    hidden: Bool,
+    has_been_hidden: Bool,
+    // `onod`, on disk. An `old` one is from before this RFD: it loses `adopted` and follows every agent.
+    old: Bool,
+    adopted: Set<Agent>,
+    outbox: Map<Agent, Seq<News>>,
+    // The connection.
+    connected: Bool,
+    breaks: 0..=BREAKS,
+    answers: Set<Answer>,
+    // `ono-worker`. `listed` is what `onod` said last, so it can be old.
+    listed: Set<Agent>,
+    managed: Set<Agent>,
+    over: Set<Agent>,
+    pending: Set<Agent>,
+    holder: Option<Agent>,
+    active: Map<Agent, Option<Turn>>,
+    signalled: Set<Turn>,
+    // History.
+    adoptions: Map<Agent, 0..=2>,
+    asked_to_lead: Set<Agent>,
+    lined: Set<Agent>,
+    before: Set<Turn>,
+    owed: Set<Due>,
+}
+
+impl World {
+    action init() -> World {
+        World {
+            running: None,
+            started: {},
+            turn: 0,
+            open: false,
+            hidden: false,
+            has_been_hidden: false,
+            old: false,
+            adopted: {},
+            outbox: {a -> [] for a: Agent},
+            connected: true,
+            breaks: 0,
+            answers: {},
+            listed: {},
+            managed: {},
+            over: {},
+            pending: {},
+            holder: None,
+            active: {a -> None for a: Agent},
+            signalled: {},
+            adoptions: {a -> 0 for a: Agent},
+            asked_to_lead: {},
+            lined: {},
+            before: {},
+            owed: {},
+        }
+    }
+
+    // ─── The tab ─────────────────────────────────────────────────────────────
+
+    fn tell(self, a: Agent, kind: Kind) -> World {
+        if a in self.adopted || self.old && a in self.managed || !STARTS_AT_THE_LINE {
+            World {
+                ..self,
+                outbox: self.outbox.update(a, self.outbox[a].push(News { turn: self.turn, kind })),
+            }
+        } else {
+            self
+        }
+    }
+
+    action agent_starts(self, a: Agent) -> World {
+        require self.running == None && !(a in self.started) && (a == A2 ==> A1 in self.started);
+        World {
+            ..self,
+            running: Some(a),
+            started: self.started | {a},
+        }
+    }
+
+    action turn_begins(self) -> World {
+        require let Some(a) = self.running;
+        require !self.open && !self.hidden && self.turn < TURNS;
+        let now = World {
+            ..self,
+            turn: self.turn + 1,
+            open: true,
+        };
+        now.tell(a, Began)
+    }
+
+    action turn_finishes(self) -> World {
+        require let Some(a) = self.running;
+        require self.open && !self.hidden;
+        let now = World {
+            ..self,
+            open: false,
+            before: if a in self.lined { self.before } else { self.before | {self.turn} },
+            owed:
+                if a in self.lined {
+                    self.owed | {Due { agent: a, turn: self.turn }}
+                } else {
+                    self.owed
+                },
+        };
+        now.tell(a, Finished)
+    }
+
+    // The agent ends, or its tab is closed.
+    action agent_goes(self) -> World {
+        require let Some(a) = self.running;
+        let now = World {
+            ..self,
+            running: None,
+            open: false,
+            hidden: false,
+        };
+        now.tell(a, Quit)
+    }
+
+    action tab_is_hidden(self) -> World {
+        require self.running != None && !self.has_been_hidden;
+        World {
+            ..self,
+            hidden: true,
+            has_been_hidden: true,
+        }
+    }
+
+    action tab_is_back(self) -> World {
+        require self.hidden;
+        World {
+            ..self,
+            hidden: false,
+        }
+    }
+
+    // ─── `ono-worker` ─────────────────────────────────────────────────────────
+
+    // The whole list, some time after it was true.
+    action list_arrives(self) -> World {
+        require self.connected && !self.old;
+        let now = {
+            a for a: Agent if self.running == Some(a) && !(a in self.adopted) && !self.hidden
+        };
+        require now != self.listed;
+        World {
+            ..self,
+            listed: now,
+        }
+    }
+
+    // One step: the session, its project and its role, or nothing. The list may be old, and somebody else may have been first.
+    action adopt(self, a: Agent, leads: Bool) -> World {
+        require self.connected
+        && !self.old
+        && a in self.listed
+        && !(a in self.over)
+        && self.adoptions[a] < 2;
+        require !(SECOND_ADOPTION_CHANGES_NOTHING && a in self.managed);
+        // A project that has a coordinator refuses the whole adoption.
+        require leads ==> self.holder == None;
+        World {
+            ..self,
+            managed: self.managed | {a},
+            pending: self.pending | {a},
+            adoptions: self.adoptions.update(a, self.adoptions[a] + 1),
+            asked_to_lead: if leads { self.asked_to_lead | {a} } else { self.asked_to_lead },
+            holder: if leads && ROLE_COMES_WITH_IT { Some(a) } else { self.holder },
+        }
+    }
+
+    // The way without it: a second command.
+    action promote(self, a: Agent) -> World {
+        require !ROLE_COMES_WITH_IT
+        && a in self.asked_to_lead
+        && self.holder == None
+        && !(a in self.over);
+        World {
+            ..self,
+            holder: Some(a),
+        }
+    }
+
+    fn is_over(self, a: Agent) -> World {
+        World {
+            ..self,
+            over: self.over | {a},
+            active: self.active.update(a, None),
+            holder: if self.holder == Some(a) { None } else { self.holder },
+        }
+    }
+
+    // As after a failed open: the session is forgotten, so it can be tried again.
+    fn forget(self, a: Agent) -> World {
+        World {
+            ..self,
+            listed: self.listed - {a},
+            managed: self.managed - {a},
+            pending: self.pending - {a},
+            active: self.active.update(a, None),
+            holder: if self.holder == Some(a) { None } else { self.holder },
+            adoptions: self.adoptions.update(a, 0),
+            asked_to_lead: self.asked_to_lead - {a},
+            lined: self.lined - {a},
+            owed: {d for d in self.owed if d.agent != a},
+        }
+    }
+
+    action answer_arrives(self, a: Answer) -> World {
+        require self.connected && a in self.answers;
+        let now = World {
+            ..self,
+            answers: self.answers - {a},
+            pending: self.pending - {a.agent},
+        };
+        if a.ok { now } else { now.forget(a.agent) }
+    }
+
+    action news_arrives(self, a: Agent) -> World {
+        // `onod` sends nothing about an agent that is not adopted. An old one tries, and hears that `ono-worker` does not know it.
+        require self.connected
+        && (a in self.adopted || self.old)
+        && a in self.managed
+        && self.outbox[a].len() > 0;
+        let n = self.outbox[a].head();
+        let now = World {
+            ..self,
+            outbox: self.outbox.update(a, self.outbox[a].tail()),
+        };
+        match n.kind {
+            Began => World {
+                ..now,
+                active: now.active.update(a, Some(n.turn)),
+            },
+            Finished => World {
+                ..now,
+                active: now.active.update(a, None),
+                signalled: now.signalled | {n.turn},
+            },
+            Quit => now.is_over(a),
+        }
+    }
+
+    // ─── `onod` ──────────────────────────────────────────────────────────────
+
+    // From here on everything counts. What is true now is told as if it had just happened.
+    fn draw_the_line(self, a: Agent) -> World {
+        let present = if self.open && OPEN_TURN_IS_TOLD {
+            [News { turn: self.turn, kind: Began }]
+        } else {
+            []
+        };
+        World {
+            ..self,
+            adopted: self.adopted | {a},
+            lined: self.lined | {a},
+            outbox: if STARTS_AT_THE_LINE { self.outbox.update(a, present) } else { self.outbox },
+        }
+    }
+
+    // `ono-worker` repeats the command on each connection until it has an answer.
+    action command_arrives(self, asked: Agent) -> World {
+        require self.connected && !self.old && asked in self.pending;
+        // An agent in a hidden tab gets its answer when `onod` knows.
+        require HIDDEN_IS_NOT_GONE && self.hidden ==> asked in self.adopted;
+        require all x in self.answers {
+            x.agent != asked
+        };
+        // Without the rule the command says "the agent in that tab".
+        let a = if NAMES_THE_AGENT { asked } else { self.running.unwrap_or(asked) };
+        let is_here = self.running == Some(a) && !self.hidden;
+        let answered = World {
+            ..self,
+            answers:
+                self.answers | {
+                    Answer { agent: asked, ok: is_here || a in self.adopted || !GONE_IS_SAID },
+                },
+        };
+        if is_here && (!(a in self.adopted) || !LINE_IS_DRAWN_ONCE) {
+            answered.draw_the_line(a)
+        } else {
+            answered
+        }
+    }
+
+    action any_command_arrives(self) -> World {
+        any a: Agent {
+            self.command_arrives(a)
+        }
+    }
+
+    action any_answer_arrives(self) -> World {
+        any a in self.answers {
+            self.answer_arrives(a)
+        }
+    }
+
+    action connection_breaks(self) -> World {
+        require self.connected && self.breaks < BREAKS;
+        World {
+            ..self,
+            connected: false,
+            breaks: self.breaks + 1,
+            answers: {},
+            listed: {},
+        }
+    }
+
+    // `ono-worker` first says which agents it has. One whose adoption has no answer yet stays as `onod` has it, since the command follows.
+    action connects(self) -> World {
+        require !self.connected;
+        let has = self.managed - self.over;
+        World {
+            ..self,
+            connected: true,
+            old: false,
+            adopted:
+                if WORKER_SAYS_WHAT_IT_HAS {
+                    (has - self.pending) | (has & self.adopted)
+                } else {
+                    self.adopted
+                },
+        }
+    }
+
+    // An adoption without an answer fails here, since an old `onod` does not know the command.
+    action connects_after_a_downgrade(self) -> World {
+        require !self.connected && self.breaks < BREAKS;
+        let now = World {
+            ..self,
+            connected: true,
+            old: true,
+            adopted: {},
+        };
+        let first = if A1 in now.pending { now.forget(A1) } else { now };
+        if A2 in first.pending { first.forget(A2) } else { first }
+    }
+
+    action next(self) -> World {
+        any {
+            any a: Agent {
+                self.agent_starts(a)
+            },
+            self.turn_begins(),
+            self.turn_finishes(),
+            self.agent_goes(),
+            self.tab_is_hidden(),
+            self.tab_is_back(),
+            self.list_arrives(),
+            any a: Agent,
+            leads: Bool {
+                self.adopt(a, leads)
+            },
+            any a: Agent {
+                self.promote(a)
+            },
+            self.any_answer_arrives(),
+            any a: Agent {
+                self.news_arrives(a)
+            },
+            self.any_command_arrives(),
+            self.connection_breaks(),
+            self.connects(),
+            self.connects_after_a_downgrade(),
+        }
+    }
+
+    // ─── Properties ──────────────────────────────────────────────────────────
+
+    fn each_agent_is_adopted_once(self) -> Bool {
+        all a: Agent {
+            self.adoptions[a] <= 1
+        }
+    }
+
+    fn only_the_agent_that_was_meant(self) -> Bool {
+        self.adopted <= self.managed
+    }
+
+    // A turn from before the adoption wakes nobody.
+    fn no_old_news(self) -> Bool {
+        self.signalled & self.before == {}
+    }
+
+    // Every turn that ends after the line is signalled or on its way.
+    fn nothing_after_the_line_is_lost(self) -> Bool {
+        all d in self.owed {
+            d.turn in self.signalled
+            || exists i in 0..self.outbox[d.agent].len() {
+                self.outbox[d.agent][i].turn == d.turn && self.outbox[d.agent][i].kind == Finished
+            }
+        }
+    }
+
+    // A tab that comes back finds its agent as it was.
+    fn only_the_gone_are_given_up(self) -> Bool {
+        all a in self.answers {
+            a.ok || self.running != Some(a.agent)
+        }
+    }
+
+    fn at_rest(self) -> Bool {
+        self.connected
+        && self.pending == {}
+        && self.answers == {}
+        && all a in self.managed {
+            self.outbox[a] == []
+        }
+    }
+
+    // An agent adopted in the middle of a turn is shown at work, so that turn can be stopped.
+    fn an_open_turn_is_known(self) -> Bool {
+        match self.running {
+            Some(a) => self.at_rest()
+            && a in self.managed
+            ==> self.active[a] == if self.open { Some(self.turn) } else { None },
+            None => true,
+        }
+    }
+
+    fn nobody_gone_is_shown_alive(self) -> Bool {
+        self.at_rest()
+        ==> all a in self.managed - self.over {
+            self.running == Some(a)
+        }
+    }
+
+    fn the_role_is_held_by_the_living(self) -> Bool {
+        match self.holder {
+            Some(a) => a in self.managed && !(a in self.over),
+            None => true,
+        }
+    }
+
+    // Nobody sees an adopted coordinator as a plain worker first.
+    fn the_role_comes_at_once(self) -> Bool {
+        all a in self.asked_to_lead - self.over {
+            self.holder == Some(a)
+        }
+    }
+
+    fn an_adoption_is_answered() -> Temporal {
+        leads_to(fn(w: World) { w.pending != {} }, fn(w: World) { w.pending == {} })
+    }
+
+    // ─── Witnesses ───────────────────────────────────────────────────────────
+
+    fn no_turn_spans_the_line(self) -> Bool {
+        !(self.active[A1] == Some(1) && self.owed == {Due { agent: A1, turn: 1 }})
+    }
+
+    fn no_leader_goes_before_the_line(self, next: World) -> Bool {
+        !(self.holder == Some(A1) && self.running == None && !(A1 in next.managed))
+    }
+}
+
+// A model has to set every constant of the file, so those of `Tab` are here too.
+model adoption {
+    const TURNS = 3;
+    const BREAKS = 2;
+    const NAMES_THE_AGENT = true;
+    const STARTS_AT_THE_LINE = true;
+    const LINE_IS_DRAWN_ONCE = true;
+    const OPEN_TURN_IS_TOLD = true;
+    const GONE_IS_SAID = true;
+    const SECOND_ADOPTION_CHANGES_NOTHING = true;
+    const ROLE_COMES_WITH_IT = true;
+    const HIDDEN_IS_NOT_GONE = true;
+    const WORKER_SAYS_WHAT_IT_HAS = true;
+    const ACTS = 3;
+    const LOSSES = 2;
+    const MOVES = 0;
+    const LAST_REVISION = 15;
+    const EVENTS_ARE_TOLD_APART = true;
+    const EVENTS_WAIT_FOR_THE_ANSWER = true;
+    const LOST_WRITES_ARE_KEPT_IN_MIND = true;
+    const AFTER_A_GAP = CompareWithTheLast;
+    const A_REPEAT_COUNTS_ONCE = true;
+    const A_REPEAT_IS_THE_SAME = true;
+    const OLD_NAMES_ARE_SKIPPED = true;
+    const TITLES_ARE_NOT_NAMES = true;
+    const A_MOVE_IS_NOT_A_RENAME = true;
+    const REVISIONS_BELONG_TO_A_SESSION = true;
+    const A_REFUSED_WRITE_WAITS = true;
+    const EARLY_NAMES_ARE_KEPT = true;
+    const A_LOST_COUNT_IS_LEARNED = true;
+    init = World::init;
+    next = World::next;
+    invariants = [
+        World::each_agent_is_adopted_once,
+        World::only_the_agent_that_was_meant,
+        World::no_old_news,
+        World::nothing_after_the_line_is_lost,
+        World::only_the_gone_are_given_up,
+        World::an_open_turn_is_known,
+        World::nobody_gone_is_shown_alive,
+        World::the_role_is_held_by_the_living,
+        World::the_role_comes_at_once,
+    ];
+    deadlock = false;
+}
+
+model adoptions_are_answered {
+    ..adoption;
+    const TURNS = 1;
+    invariants = [];
+    properties = [World::an_adoption_is_answered];
+    fairness = [
+        weakly_fair(fn(w: World) { w.connects() }),
+        weakly_fair(fn(w: World) { w.tab_is_back() }),
+        weakly_fair(fn(w: World) { w.any_command_arrives() }),
+        weakly_fair(fn(w: World) { w.any_answer_arrives() }),
+    ];
+}
+
+// ─── Negative controls ───────────────────────────────────────────────────────
+
+model adopting_whatever_runs_in_the_tab {
+    ..adoption;
+    const NAMES_THE_AGENT = false;
+    invariants = [World::only_the_agent_that_was_meant];
+    expect = invariant(World::only_the_agent_that_was_meant);
+}
+
+model adoption_replays_the_past {
+    ..adoption;
+    const STARTS_AT_THE_LINE = false;
+    invariants = [World::no_old_news];
+    expect = invariant(World::no_old_news);
+}
+
+model a_repeated_command_draws_a_new_line {
+    ..adoption;
+    const LINE_IS_DRAWN_ONCE = false;
+    invariants = [World::nothing_after_the_line_is_lost];
+    expect = invariant(World::nothing_after_the_line_is_lost);
+}
+
+model adoption_says_nothing_of_the_open_turn {
+    ..adoption;
+    const OPEN_TURN_IS_TOLD = false;
+    invariants = [World::an_open_turn_is_known];
+    expect = invariant(World::an_open_turn_is_known);
+}
+
+model a_gone_agent_is_adopted {
+    ..adoption;
+    const GONE_IS_SAID = false;
+    invariants = [World::nobody_gone_is_shown_alive];
+    expect = invariant(World::nobody_gone_is_shown_alive);
+}
+
+model two_people_adopt_one_agent {
+    ..adoption;
+    const SECOND_ADOPTION_CHANGES_NOTHING = false;
+    invariants = [World::each_agent_is_adopted_once];
+    expect = invariant(World::each_agent_is_adopted_once);
+}
+
+model a_hidden_tab_counts_as_gone {
+    ..adoption;
+    const HIDDEN_IS_NOT_GONE = false;
+    invariants = [World::only_the_gone_are_given_up];
+    expect = invariant(World::only_the_gone_are_given_up);
+}
+
+model onod_forgets_what_it_has {
+    ..adoption;
+    const WORKER_SAYS_WHAT_IT_HAS = false;
+    invariants = [World::nothing_after_the_line_is_lost];
+    expect = invariant(World::nothing_after_the_line_is_lost);
+}
+
+model the_role_comes_later {
+    ..adoption;
+    const ROLE_COMES_WITH_IT = false;
+    invariants = [World::the_role_comes_at_once];
+    expect = invariant(World::the_role_comes_at_once);
+}
+
+// ─── Witnesses ───────────────────────────────────────────────────────────────
+
+model a_turn_spans_the_line {
+    ..adoption;
+    invariants = [World::no_turn_spans_the_line];
+    expect = invariant(World::no_turn_spans_the_line);
+}
+
+model a_leader_goes_before_the_line {
+    ..adoption;
+    invariants = [];
+    step_properties = [World::no_leader_goes_before_the_line];
+    expect = step_property(World::no_leader_goes_before_the_line);
+}
+
+// ─── One name ────────────────────────────────────────────────────────────────
+
+// What a tab can be called. `Default` is Rex's own label for a tab that nobody named, and an agent without a name. `Title` is what a program calls
+// its terminal, and `Other` is the label of another window that the agent's pane may move to.
+type Name =
+    Default
+    | X
+    | Y
+    | Z
+    | Title
+    | Other;
+
+type AfterAGap =
+    CompareWithTheLast
+    | LabelWins
+    | NameWins;
+
+const ACTS: Int;
+const LOSSES: Int;
+const MOVES: Int;
+const EVENTS_ARE_TOLD_APART: Bool;
+const EVENTS_WAIT_FOR_THE_ANSWER: Bool;
+const LOST_WRITES_ARE_KEPT_IN_MIND: Bool;
+const AFTER_A_GAP: AfterAGap;
+const A_REPEAT_COUNTS_ONCE: Bool;
+const A_REPEAT_IS_THE_SAME: Bool;
+const OLD_NAMES_ARE_SKIPPED: Bool;
+const TITLES_ARE_NOT_NAMES: Bool;
+const A_MOVE_IS_NOT_A_RENAME: Bool;
+const REVISIONS_BELONG_TO_A_SESSION: Bool;
+const A_REFUSED_WRITE_WAITS: Bool;
+const EARLY_NAMES_ARE_KEPT: Bool;
+const A_LOST_COUNT_IS_LEARNED: Bool;
+
+type Side =
+    InRex
+    | InOno;
+
+type Count = 0..=ACTS;
+
+// Large enough that it is never reached, which `counts_suffice` checks.
+const LAST_REVISION: Int;
+
+type Revision = 0..=LAST_REVISION;
+
+// 1 until the pane moves, then 2.
+type Window = 1..=2;
+
+// Rex's session, which numbers its revisions by itself. 2 once the window has moved there.
+type Group = 1..=2;
+
+struct Reply {
+    revision: Revision,
+    refused: Bool,
+}
+
+struct Write {
+    group: Group,
+    window: Window,
+    name: Name,
+}
+
+// `moved` is Rex's `session_view_changed`, after which `onod` reads where the pane is.
+struct LabelEvent {
+    moved: Bool,
+    name: Name,
+    revision: Revision,
+    // History.
+    by_a_person: Bool,
+}
+
+struct Rename {
+    count: Count,
+    name: Name,
+}
+
+struct Told {
+    name: Name,
+    taken: Count,
+}
+
+struct Tab {
+    // Rex: the window the pane is in, and the session that is in.
+    group: Group,
+    window: Window,
+    label: Name,
+    revision: Revision,
+    // Requests of `onod` that Rex has not carried out. `stray` are those of a lost connection, which Rex may still get to.
+    request: Option<Write>,
+    stray: Set<Write>,
+    // `onod`'s connection to Rex.
+    rex: Bool,
+    events: Seq<LabelEvent>,
+    answer: Option<Reply>,
+    seen: Revision,
+    // Rex has refused a write. The next read says why.
+    waits: Bool,
+    // `onod`, on disk. `agreed` is the last label that was the agent's name too. `holds`: this window shows the agent's name.
+    known_group: Group,
+    known_window: Window,
+    holds: Bool,
+    agreed: Name,
+    wanted: Name,
+    writing: Option<Write>,
+    lost: Set<Name>,
+    renames: Count,
+    untaken: Bool,
+    // False if the file is from an `onod` that did not keep `renames`.
+    counted: Bool,
+    // The connection to `ono-worker`.
+    worker: Bool,
+    up: Seq<Rename>,
+    down: Seq<Told>,
+    // `ono-worker`.
+    name: Name,
+    taken: Count,
+    // How much still happens.
+    acts: Count,
+    losses: 0..=LOSSES,
+    moves: 0..=MOVES,
+    // History. `last` is the name that `ono-worker` got last, repeats aside. `alone` is an act that nothing else happened beside.
+    last: Name,
+    // From then on only the same side acted. `brought` is a person's rename found after a gap, until somebody acts.
+    alone: Option<Name>,
+    side: Option<Side>,
+    brought: Option<Name>,
+    echoed: Bool,
+}
+
+impl Tab {
+    fn named(label: Name, agreed: Name, name: Name) -> Tab {
+        Tab {
+            group: 1,
+            window: 1,
+            label,
+            revision: 0,
+            request: None,
+            stray: {},
+            rex: true,
+            events: [],
+            answer: None,
+            seen: 0,
+            waits: false,
+            known_group: 1,
+            known_window: 1,
+            holds: true,
+            agreed,
+            wanted: name,
+            writing: None,
+            lost: {},
+            renames: 0,
+            untaken: false,
+            counted: true,
+            worker: true,
+            up: [],
+            down: [],
+            name,
+            taken: 0,
+            acts: 0,
+            losses: 0,
+            moves: 0,
+            last: name,
+            alone: Some(name),
+            side: None,
+            brought: None,
+            echoed: false,
+        }
+    }
+
+    action init() -> Tab {
+        Tab::named(X, X, X)
+    }
+
+    // At the line of an adoption. X was on the list; the person may have renamed the tab since, and the adoption may have given a name.
+    action init_adopted() -> Tab {
+        any label in {X, Z},
+        name in {X, Y},
+        early: Bool {
+            let kept = if EARLY_NAMES_ARE_KEPT { name } else { X };
+            Tab {
+                ..Tab::named(label, X, name),
+                rex: false,
+                // The name comes on its own, before or after the line.
+                wanted: if early { kept } else { X },
+                down: if early { [] } else { [Told { name, taken: 0 }] },
+                acts: if label == X { 0 } else { 1 },
+                alone:
+                    if label == X {
+                        Some(name)
+                    } else {
+                        if name == X { Some(label) } else { None }
+                    },
+            }
+        }
+    }
+
+    // An `onod` from before this RFD ran in between, so only `ono-worker` knows of an earlier rename.
+    action init_upgraded() -> Tab {
+        any label in {X, Z} {
+            Tab {
+                ..Tab::named(label, label, X),
+                rex: false,
+                worker: false,
+                acts: 1,
+                taken: 1,
+                counted: !A_LOST_COUNT_IS_LEARNED,
+            }
+        }
+    }
+
+    // ─── People and agents ───────────────────────────────────────────────────
+
+    // Nothing is on its way. A connection may be down.
+    fn quiet(self) -> Bool {
+        self.events == []
+        && self.request == None
+        && self.stray == {}
+        && self.answer == None
+        && self.writing == None
+        && self.lost == {}
+        && !self.untaken
+        && self.counted
+        && self.up == []
+        && self.down == []
+        && self.agreed == self.wanted
+        && self.wanted == self.name
+        && self.known_group == self.group
+        && self.known_window == self.window
+        && self.agreed == self.label
+    }
+
+    // The same in a window that does not show the name.
+    fn quiet_elsewhere(self) -> Bool {
+        !self.holds
+        && Tab {
+            ..self,
+            agreed: self.wanted,
+            label: self.wanted,
+        }.quiet()
+        && self.agreed == self.label
+    }
+
+    fn acted(self, name: Name, side: Side) -> Tab {
+        // In a window that does not show the name, a label that is changed and changed back looks like no rename.
+        let goes_on = self.alone != None && self.side == Some(side) && self.holds;
+        let stands = self.quiet() || self.quiet_elsewhere() || goes_on;
+        Tab {
+            ..self,
+            acts: self.acts + 1,
+            alone: if stands { Some(name) } else { None },
+            side: if stands { Some(side) } else { None },
+            brought: None,
+        }
+    }
+
+    // Rex sends no event if the label is that already.
+    fn relabel(self, name: Name, by_a_person: Bool) -> Tab {
+        if self.label == name {
+            self
+        } else {
+            let e = LabelEvent { moved: false, name, revision: self.revision + 1, by_a_person };
+            Tab {
+                ..self,
+                label: name,
+                revision: self.revision + 1,
+                events: if self.rex { self.events.push(e) } else { self.events },
+            }
+        }
+    }
+
+    action a_person_renames_the_tab(self, name: Name) -> Tab {
+        require name in {Default, Y, Z} && name != self.label && self.acts < ACTS;
+        self.acted(name, InRex).relabel(name, true)
+    }
+
+    // `agents_update`.
+    action ono_renames_the_agent(self, name: Name) -> Tab {
+        require name in {Y, Z} && name != self.name && self.acts < ACTS;
+        Tab {
+            ..self.acted(name, InOno),
+            name,
+            last: name,
+            down:
+                if self.worker {
+                    self.down.push(Told { name, taken: self.taken })
+                } else {
+                    self.down
+                },
+        }
+    }
+
+    // Into a new window, or into one that has a name already.
+    action the_pane_moves(self, name: Name) -> Tab {
+        require name in {Default, Other} && self.moves < MOVES && self.window == 1;
+        let e = LabelEvent { moved: true, name, revision: self.revision + 1, by_a_person: false };
+        Tab {
+            ..self,
+            window: 2,
+            label: name,
+            revision: self.revision + 1,
+            moves: self.moves + 1,
+            events: if self.rex { self.events.push(e) } else { self.events },
+            alone: if self.quiet() { self.alone } else { None },
+            side: None,
+            brought: None,
+        }
+    }
+
+    // The window goes to another Rex session, with its label.
+    action the_window_moves(self) -> Tab {
+        require self.moves < MOVES;
+        let e = LabelEvent { moved: true, name: self.label, revision: 0, by_a_person: false };
+        Tab {
+            ..self,
+            group: 2,
+            revision: 0,
+            moves: self.moves + 1,
+            events: if self.rex { self.events.push(e) } else { self.events },
+        }
+    }
+
+    // Harnesses do that all the time.
+    action a_program_sets_its_title(self) -> Tab {
+        require !TITLES_ARE_NOT_NAMES && self.rex && self.writing == None && self.renames < ACTS;
+        self.report(Title)
+    }
+
+    // ─── Rex ─────────────────────────────────────────────────────────────────
+
+    fn finds(self, w: Write) -> Bool {
+        w.window == self.window && w.group == self.group
+    }
+
+    fn carry_out(self, w: Write) -> Tab {
+        if self.finds(w) { self.relabel(w.name, false) } else { self }
+    }
+
+    // A window that moved away is `not_found`. One that the pane has left may still be there, and gets the label.
+    action rex_takes_the_request(self) -> Tab {
+        require let Some(w) = self.request;
+        let now = Tab {
+            ..self,
+            request: None,
+        }.carry_out(w);
+        any refused: Bool {
+            require refused ==> !self.finds(w);
+            require w.group != self.group ==> refused;
+            Tab {
+                ..now,
+                answer: Some(Reply { revision: now.revision, refused }),
+            }
+        }
+    }
+
+    action rex_takes_a_stray(self) -> Tab {
+        any w in self.stray {
+            Tab {
+                ..self,
+                stray: self.stray - {w},
+            }.carry_out(w)
+        }
+    }
+
+    action a_stray_is_dropped(self) -> Tab {
+        any w in self.stray {
+            Tab {
+                ..self,
+                stray: self.stray - {w},
+            }
+        }
+    }
+
+    // ─── `onod` ──────────────────────────────────────────────────────────────
+
+    fn report(self, name: Name) -> Tab {
+        let count = self.renames + 1;
+        Tab {
+            ..self,
+            agreed: name,
+            wanted: name,
+            renames: count,
+            untaken: true,
+            up: if self.worker { self.up.push(Rename { count, name }) } else { self.up },
+        }
+    }
+
+    // A label that is not from an answer of our own.
+    fn look(self, name: Name, by_a_person: Bool) -> Tab {
+        if name == self.agreed {
+            self
+        } else {
+            if name in self.lost {
+                Tab {
+                    ..self,
+                    agreed: name,
+                }
+            } else {
+                // More reports than acts are an echo.
+                if self.renames < ACTS {
+                    Tab {
+                        ..self.report(name),
+                        holds: true,
+                        echoed: self.echoed || !by_a_person,
+                    }
+                } else {
+                    Tab {
+                        ..self,
+                        echoed: true,
+                    }
+                }
+            }
+        }
+    }
+
+    // A window that nobody named takes the agent's name. One with a name keeps it until somebody gives a new one on either side.
+    fn arrive(self) -> Tab {
+        let now = Tab {
+            ..self,
+            known_group: self.group,
+            known_window: self.window,
+            seen: self.revision,
+            waits: false,
+        };
+        if self.window == self.known_window {
+            // The same window in another session.
+            if REVISIONS_BELONG_TO_A_SESSION {
+                now.look(self.label, true)
+            } else {
+                Tab {
+                    ..now,
+                    seen: self.seen,
+                }
+            }
+        } else {
+            if A_MOVE_IS_NOT_A_RENAME {
+                Tab {
+                    ..now,
+                    agreed: self.label,
+                    holds: self.label == Default,
+                }
+            } else {
+                now.look(self.label, true)
+            }
+        }
+    }
+
+    // Up to the revision that the last answer or read had, everything is known.
+    action onod_hears_an_event(self) -> Tab {
+        require self.rex && self.counted && self.events.len() > 0;
+        require self.writing == None || !EVENTS_WAIT_FOR_THE_ANSWER;
+        let e = self.events.head();
+        let now = Tab {
+            ..self,
+            events: self.events.tail(),
+        };
+        if e.moved {
+            now.arrive()
+        } else {
+            if e.revision <= self.seen && EVENTS_ARE_TOLD_APART {
+                now
+            } else {
+                now.look(e.name, e.by_a_person)
+            }
+        }
+    }
+
+    action onod_writes_the_name(self) -> Tab {
+        require self.rex
+        && self.writing == None
+        && self.holds
+        && !self.untaken
+        && self.counted
+        && !self.waits
+        && self.wanted != self.agreed;
+        let w = Write { group: self.known_group, window: self.known_window, name: self.wanted };
+        Tab {
+            ..self,
+            writing: Some(w),
+            request: Some(w),
+        }
+    }
+
+    action onod_gets_the_answer(self) -> Tab {
+        require self.rex;
+        require let Some(reply) = self.answer;
+        require let Some(w) = self.writing;
+        let now = Tab {
+            ..self,
+            answer: None,
+            writing: None,
+        };
+        if reply.refused {
+            Tab {
+                ..now,
+                waits: A_REFUSED_WRITE_WAITS,
+            }
+        } else {
+            Tab {
+                ..now,
+                agreed: w.name,
+                seen: reply.revision,
+            }
+        }
+    }
+
+    action onod_hears_the_name(self) -> Tab {
+        require self.worker && self.down.len() > 0;
+        let t = self.down.head();
+        let now = Tab {
+            ..self,
+            down: self.down.tail(),
+        };
+        if !self.counted {
+            Tab {
+                ..now,
+                renames: t.taken,
+                counted: true,
+                wanted: t.name,
+            }
+        } else {
+            if t.taken < self.renames && OLD_NAMES_ARE_SKIPPED {
+                now
+            } else {
+                Tab {
+                    ..now,
+                    wanted: t.name,
+                    untaken: false,
+                    holds: self.holds || t.name != self.wanted,
+                }
+            }
+        }
+    }
+
+    // A restart of `onod` is the loss of both connections.
+    action rex_is_lost(self) -> Tab {
+        require self.rex && self.losses < LOSSES;
+        Tab {
+            ..self,
+            rex: false,
+            losses: self.losses + 1,
+            events: [],
+            answer: None,
+            seen: 0,
+            request: None,
+            stray:
+                match self.request {
+                    Some(w) => self.stray | {w},
+                    None => self.stray,
+                },
+            writing: None,
+            lost:
+                match self.writing {
+                    Some(w) => if LOST_WRITES_ARE_KEPT_IN_MIND {
+                        self.lost | {w.name}
+                    } else {
+                        self.lost
+                    },
+                    None => self.lost,
+                },
+        }
+    }
+
+    // `onod` reads the window and its label, with their revision.
+    action rex_is_back(self) -> Tab {
+        require !self.rex && self.counted;
+        let back = Tab {
+            ..self,
+            rex: true,
+            known_group: self.group,
+            seen: self.revision,
+            waits: false,
+        };
+        let is_renamed = self.window == self.known_window
+        && self.label != self.agreed
+        && !(self.label in self.lost);
+        let now = Tab {
+            ..back,
+            brought: if is_renamed { Some(self.label) } else { self.brought },
+        };
+        if self.window != self.known_window {
+            now.arrive()
+        } else {
+            match AFTER_A_GAP {
+                CompareWithTheLast => now.look(self.label, true),
+                LabelWins => if self.renames < ACTS { now.report(self.label) } else { now },
+                NameWins => Tab {
+                    ..now,
+                    agreed: self.label,
+                },
+            }
+        }
+    }
+
+    // After two minutes. That Rex does not get to a request later than that is assumed.
+    action lost_writes_are_forgotten(self) -> Tab {
+        require self.lost != {} && self.stray == {} && self.rex && self.events == [];
+        Tab {
+            ..self,
+            lost: {},
+        }
+    }
+
+    // ─── `ono-worker` ─────────────────────────────────────────────────────────
+
+    action the_rename_arrives(self) -> Tab {
+        require self.worker && self.up.len() > 0;
+        let r = self.up.head();
+        let is_new = r.count > self.taken;
+        let counts = is_new || !A_REPEAT_COUNTS_ONCE;
+        let name = if counts { r.name } else { self.name };
+        let taken = if is_new { r.count } else { self.taken };
+        Tab {
+            ..self,
+            up: self.up.tail(),
+            name,
+            taken,
+            last: if is_new { r.name } else { self.last },
+            down: self.down.push(Told { name, taken }),
+        }
+    }
+
+    action the_worker_is_lost(self) -> Tab {
+        require self.worker && self.losses < LOSSES;
+        Tab {
+            ..self,
+            worker: false,
+            losses: self.losses + 1,
+            up: [],
+            down: [],
+        }
+    }
+
+    // Each side says where it stands.
+    action the_worker_is_back(self) -> Tab {
+        require !self.worker;
+        Tab {
+            ..self,
+            worker: true,
+            // Not the label, which may be another window's by now.
+            up:
+                if self.untaken {
+                    [
+                        Rename {
+                            count: self.renames,
+                            name: if A_REPEAT_IS_THE_SAME { self.wanted } else { self.agreed },
+                        },
+                    ]
+                } else {
+                    []
+                },
+            down: [Told { name: self.name, taken: self.taken }],
+        }
+    }
+
+    // All that is neither an act nor a loss.
+    action goes_on(self) -> Tab {
+        any {
+            self.rex_takes_the_request(),
+            self.rex_takes_a_stray(),
+            self.a_stray_is_dropped(),
+            self.onod_hears_an_event(),
+            self.onod_writes_the_name(),
+            self.onod_gets_the_answer(),
+            self.onod_hears_the_name(),
+            self.rex_is_back(),
+            self.lost_writes_are_forgotten(),
+            self.the_rename_arrives(),
+            self.the_worker_is_back(),
+        }
+    }
+
+    action next(self) -> Tab {
+        any {
+            self.the_window_moves(),
+            any n: Name {
+                self.a_person_renames_the_tab(n)
+            },
+            any n: Name {
+                self.ono_renames_the_agent(n)
+            },
+            any n: Name {
+                self.the_pane_moves(n)
+            },
+            self.a_program_sets_its_title(),
+            self.rex_is_lost(),
+            self.the_worker_is_lost(),
+            self.goes_on(),
+        }
+    }
+
+    // ─── Properties ──────────────────────────────────────────────────────────
+
+    // `onod` never takes a label of its own for a person's, which is what an endless loop needs.
+    fn no_echo(self) -> Bool {
+        !self.echoed
+    }
+
+    // The last act to reach `ono-worker` decides, and nothing that is only repeated undoes it.
+    fn the_last_act_decides(self) -> Bool {
+        self.name == self.last
+    }
+
+    fn a_title_is_never_a_name(self) -> Bool {
+        self.name != Title && self.label != Title
+    }
+
+    fn a_move_is_never_a_rename(self) -> Bool {
+        self.name != Other
+    }
+
+    // Both connections are up and nothing is left to do.
+    fn at_rest(self) -> Bool {
+        self.rex
+        && self.worker
+        && self.events == []
+        && self.request == None
+        && self.stray == {}
+        && self.answer == None
+        && self.writing == None
+        && self.lost == {}
+        && !self.untaken
+        && self.counted
+        && !self.waits
+        && self.up == []
+        && self.down == []
+        && (self.agreed == self.wanted || !self.holds)
+    }
+
+    fn at_rest_they_agree(self) -> Bool {
+        self.at_rest() && self.holds ==> self.label == self.name
+    }
+
+    // After a gap a person's rename wins over `agents_update`, until somebody renames again.
+    fn the_tab_wins_after_a_gap(self) -> Bool {
+        match self.brought {
+            Some(n) => self.at_rest() ==> self.name == n,
+            None => true,
+        }
+    }
+
+    // Renames that the other side did not cross: the last one stands, whichever connection was down.
+    fn an_act_alone_stands(self) -> Bool {
+        match self.alone {
+            Some(n) => self.at_rest() ==> self.name == n && (self.holds ==> self.label == n),
+            None => true,
+        }
+    }
+
+    fn counts_suffice(self) -> Bool {
+        self.revision < LAST_REVISION && self.renames <= self.acts
+    }
+
+    fn they_come_to_rest() -> Temporal {
+        leads_to(fn(t: Tab) { !t.at_rest() }, fn(t: Tab) { t.at_rest() })
+    }
+
+    // ─── Witnesses ───────────────────────────────────────────────────────────
+
+    // Both sides renamed it while `onod` was away from Rex.
+    fn no_two_names_across_a_gap(self, next: Tab) -> Bool {
+        !(!self.rex && next.rex && self.label == Y && self.name == Z && next.untaken)
+    }
+
+    fn no_stray_hits_a_newer_name(self, next: Tab) -> Bool {
+        !(
+            self.stray != {} && next.stray == {} && self.label == Z && self.name == Z
+            && next.label == Y
+        )
+    }
+
+    fn no_cleared_name(self) -> Bool {
+        !(self.at_rest() && self.name == Default && self.acts > 0)
+    }
+
+    fn no_name_kept_apart(self) -> Bool {
+        !(self.at_rest() && !self.holds && self.label == Other && self.name == X)
+    }
+}
+
+model rename_sync {
+    ..adoption;
+    init = Tab::init;
+    next = Tab::next;
+    invariants = [
+        Tab::no_echo,
+        Tab::the_last_act_decides,
+        Tab::a_title_is_never_a_name,
+        Tab::a_move_is_never_a_rename,
+        Tab::at_rest_they_agree,
+        Tab::an_act_alone_stands,
+        Tab::the_tab_wins_after_a_gap,
+        Tab::counts_suffice,
+    ];
+}
+
+model named_at_adoption {
+    ..rename_sync;
+    init = Tab::init_adopted;
+}
+
+model named_after_an_upgrade {
+    ..rename_sync;
+    init = Tab::init_upgraded;
+}
+
+// Its pane to another window, or its window to another Rex session.
+model the_tab_moves_once {
+    ..rename_sync;
+    const MOVES = 1;
+}
+
+// With acts and losses at an end, every step that is left leads to rest: there is no loop.
+model both_sides_settle {
+    ..the_tab_moves_once;
+    const ACTS = 2;
+    const LOSSES = 1;
+    invariants = [];
+    properties = [Tab::they_come_to_rest];
+    fairness = [weakly_fair(fn(t: Tab) { t.goes_on() })];
+}
+
+// ─── Negative controls ───────────────────────────────────────────────────────
+
+model own_events_look_like_renames {
+    ..rename_sync;
+    const EVENTS_ARE_TOLD_APART = false;
+    invariants = [Tab::no_echo];
+    expect = invariant(Tab::no_echo);
+}
+
+model events_are_read_before_the_answer {
+    ..rename_sync;
+    const EVENTS_WAIT_FOR_THE_ANSWER = false;
+    invariants = [Tab::no_echo];
+    expect = invariant(Tab::no_echo);
+}
+
+model a_lost_write_looks_like_a_rename {
+    ..rename_sync;
+    const LOST_WRITES_ARE_KEPT_IN_MIND = false;
+    invariants = [Tab::no_echo];
+    expect = invariant(Tab::no_echo);
+}
+
+model the_label_wins_after_a_gap {
+    ..rename_sync;
+    const AFTER_A_GAP = LabelWins;
+    invariants = [Tab::an_act_alone_stands];
+    expect = invariant(Tab::an_act_alone_stands);
+}
+
+model the_name_wins_after_a_gap {
+    ..rename_sync;
+    const AFTER_A_GAP = NameWins;
+    invariants = [Tab::an_act_alone_stands];
+    expect = invariant(Tab::an_act_alone_stands);
+}
+
+model a_repeated_rename_counts_again {
+    ..rename_sync;
+    const A_REPEAT_COUNTS_ONCE = false;
+    invariants = [Tab::the_last_act_decides];
+    expect = invariant(Tab::the_last_act_decides);
+}
+
+model an_older_name_ends_the_wait {
+    ..rename_sync;
+    const OLD_NAMES_ARE_SKIPPED = false;
+    invariants = [Tab::an_act_alone_stands];
+    expect = invariant(Tab::an_act_alone_stands);
+}
+
+model a_title_becomes_the_name {
+    ..rename_sync;
+    const TITLES_ARE_NOT_NAMES = false;
+    invariants = [Tab::a_title_is_never_a_name];
+    expect = invariant(Tab::a_title_is_never_a_name);
+}
+
+model a_move_renames_the_agent {
+    ..the_tab_moves_once;
+    const A_MOVE_IS_NOT_A_RENAME = false;
+    invariants = [Tab::a_move_is_never_a_rename];
+    expect = invariant(Tab::a_move_is_never_a_rename);
+}
+
+model a_repeat_names_the_new_window {
+    ..the_tab_moves_once;
+    const A_REPEAT_IS_THE_SAME = false;
+    invariants = [Tab::a_move_is_never_a_rename];
+    expect = invariant(Tab::a_move_is_never_a_rename);
+}
+
+model revisions_of_another_session {
+    ..the_tab_moves_once;
+    const REVISIONS_BELONG_TO_A_SESSION = false;
+    invariants = [Tab::at_rest_they_agree];
+    expect = invariant(Tab::at_rest_they_agree);
+}
+
+model a_refused_write_is_tried_at_once {
+    ..both_sides_settle;
+    const A_REFUSED_WRITE_WAITS = false;
+    expect = property(Tab::they_come_to_rest);
+}
+
+model an_early_name_is_dropped {
+    ..named_at_adoption;
+    const EARLY_NAMES_ARE_KEPT = false;
+    invariants = [Tab::at_rest_they_agree];
+    expect = invariant(Tab::at_rest_they_agree);
+}
+
+model a_lost_count_starts_over {
+    ..named_after_an_upgrade;
+    const A_LOST_COUNT_IS_LEARNED = false;
+    invariants = [Tab::an_act_alone_stands];
+    expect = invariant(Tab::an_act_alone_stands);
+}
+
+// ─── Witnesses ───────────────────────────────────────────────────────────────
+
+model both_rename_across_a_gap {
+    ..rename_sync;
+    invariants = [];
+    step_properties = [Tab::no_two_names_across_a_gap];
+    expect = step_property(Tab::no_two_names_across_a_gap);
+}
+
+model a_stray_hits_a_newer_name {
+    ..rename_sync;
+    invariants = [];
+    step_properties = [Tab::no_stray_hits_a_newer_name];
+    expect = step_property(Tab::no_stray_hits_a_newer_name);
+}
+
+model a_person_clears_the_name {
+    ..rename_sync;
+    invariants = [Tab::no_cleared_name];
+    expect = invariant(Tab::no_cleared_name);
+}
+
+model a_named_window_keeps_its_name {
+    ..the_tab_moves_once;
+    invariants = [Tab::no_name_kept_apart];
+    expect = invariant(Tab::no_name_kept_apart);
+}
