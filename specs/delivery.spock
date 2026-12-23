@@ -16,8 +16,8 @@
 // `overlapped`, `answered_dialog`, `repeated`, `sent_a_draft`, `heard`, `shown`, `outran` and `taken` are history. `person_clears`
 // reads what the person sees in the tab, which `onod` cannot check.
 //
-// Reading the tab and its composer and pressing a key are one step, a gap the RFD states as a limit. What the
-// harnesses do is measured in docs/research/2026-12-23-delivery-recovery-and-composer-wipe.md.
+// Reading the tab and its composer and pressing a key are one step, a gap the RFD states as a limit. Only a
+// letter that the person types in that gap is modeled, before a paste. What the harnesses do is measured in docs/research/2026-12-23-delivery-recovery-and-composer-wipe.md.
 
 const LAST: Int;
 const TAB_WAITS_FOR_TURN: Bool;
@@ -58,9 +58,18 @@ const SETTLE_NAMES_ATTEMPT: Bool;
 const RESEND_NAMES_THE_TURN: Bool;
 const CLEAR_EMPTIES_THE_COMPOSER: Bool;
 const CLEAR_CHECKS_THE_COMPOSER: Bool;
+// Nothing is pasted unless the composer is clearly empty: no text in it, and no menu or `!` mode in its place.
+const LOOK_BEFORE_PASTE: Bool;
+// The paste and the first Enter are one write.
+const ENTER_WITH_PASTE: Bool;
 const ENTER_NEEDS_A_GOOD_CHECK: Bool;
 const ENTER_NEEDS_OUR_TEXT: Bool;
-// Whether the person types drafts and quotes our markers. Without that there are fewer states.
+// Whether an agent can swallow an Enter, as Codex did after a separate paste.
+const ENTERS_GET_LOST: Bool;
+// After a refused paste `onod` looks again, and `ono-web` shows a refusal that lasts.
+const REFUSAL_LOOKS_AGAIN: Bool;
+const REFUSAL_IS_SHOWN: Bool;
+// Whether the person types drafts, opens menus and quotes our markers. Without that there are fewer states.
 const DRAFTS: Bool;
 // Only for `pasted_text_is_taken`: failed checks are counted, `FAILS` can come in a row, and `onod` gives up
 // after `PATIENCE`. Otherwise it may give up at any moment.
@@ -132,8 +141,10 @@ struct Tab {
     open: Bool,
     onod_up: Bool,
     composer: Set<Attempt>,
-    // The person's own text is in the composer, in front of ours if there is any.
+    // The person's own text is in the composer, beside ours if there is any.
     draft: Bool,
+    // The person has a menu such as `/model` open, or the `!` mode. The agent still reports that it rests.
+    menu: Bool,
     agent: Agent,
     // Rex's record proves a turn: `working` since the paste, or a rest since the confirmation.
     turn_on_record: Bool,
@@ -178,6 +189,7 @@ impl Tab {
             onod_up: true,
             composer: {},
             draft: false,
+            menu: false,
             agent: Resting,
             turn_on_record: false,
             reports: [],
@@ -304,7 +316,10 @@ impl Tab {
     }
 
     action person_presses_enter(self) -> Tab {
-        require self.open && self.between_turns() && (self.composer != {} || self.draft);
+        require self.open
+        && self.between_turns()
+        && !self.menu
+        && (self.composer != {} || self.draft);
         self.send_composer()
     }
 
@@ -329,7 +344,7 @@ impl Tab {
 
     // The person replaces what is in the composer, if anything, with a prompt of their own.
     action person_prompts(self) -> Tab {
-        require self.open && self.agent == Resting;
+        require self.open && self.agent == Resting && !self.menu;
         Self {
             ..self,
             composer: {},
@@ -341,7 +356,7 @@ impl Tab {
 
     // The same, with one of our markers in it, for example to ask why that message is stuck.
     action person_quotes(self, a: Attempt) -> Tab {
-        require DRAFTS && self.open && self.agent == Resting && self.of[a] != None;
+        require DRAFTS && self.open && self.agent == Resting && !self.menu && self.of[a] != None;
         Self {
             ..self,
             composer: {},
@@ -358,6 +373,15 @@ impl Tab {
             ..self,
             composer: {},
             draft: true,
+        }
+    }
+
+    action person_uses_a_menu(self) -> Tab {
+        require DRAFTS && self.open;
+        require self.menu || (self.agent == Resting && self.composer == {} && !self.draft);
+        Self {
+            ..self,
+            menu: !self.menu,
         }
     }
 
@@ -421,7 +445,7 @@ impl Tab {
         Self {
             ..self,
             turn_on_record: IDLE_PROVES_A_TURN,
-            draft: self.draft || (DRAFTS && self.composer == {}),
+            draft: self.draft || (DRAFTS && !self.menu),
         }
     }
 
@@ -444,6 +468,7 @@ impl Tab {
             open: false,
             composer: {},
             draft: false,
+            menu: false,
             agent: Resting,
             turn_on_record: false,
             reports: [],
@@ -532,8 +557,26 @@ impl Tab {
         }
     }
 
-    action paste(self, m: Message) -> Tab {
+    // The row with the cursor shows an empty composer, with its styles read too.
+    fn looks_empty(self) -> Bool {
+        self.composer == {} && !self.draft && !self.menu
+    }
+
+    // An Enter sends what is in the composer, unless a turn runs, something else has the keys, or it is swallowed.
+    fn enter(self, swallowed: Bool) -> Tab {
+        if self.between_turns() && !self.menu && (self.composer != {} || self.draft) && !swallowed {
+            self.send_composer()
+        } else {
+            self
+        }
+    }
+
+    // One write, right after the look. `slips` is a letter that the person types between the two.
+    action paste(self, m: Message, slips: Bool, swallowed: Bool) -> Tab {
         require self.open && self.onod_up && self.slot == Free && self.may_type();
+        require self.looks_empty() || !LOOK_BEFORE_PASTE;
+        require slips ==> DRAFTS && !self.menu;
+        require swallowed ==> ENTERS_GET_LOST && ENTER_WITH_PASTE;
         let ready = {
             a for a: Attempt if self.mail[m] == Out(a)
             && (self.result[a] == Untyped || (self.result[a] == Took && !KEEP_RECEIPT))
@@ -549,12 +592,13 @@ impl Tab {
             Working(by) => by != None,
             _ => false,
         };
-        Self {
+        let pasted = Tab {
             ..self,
-            composer: self.composer | {a},
+            composer: if self.menu { self.composer } else { self.composer | {a} },
+            draft: self.draft || slips,
             turn_on_record: false,
             slot: Typing(a),
-            enters: 0,
+            enters: if ENTER_WITH_PASTE { 1 } else { 0 },
             misses: 0,
             result: self.result.update(a, Typed),
             repeated: self.repeated || self.would_repeat(a),
@@ -565,34 +609,40 @@ impl Tab {
                     a != b && self.of[b] == Some(m) && self.taken[b] > 0 && !(b in self.shown)
                 },
             overlapped: self.overlapped || ours_running,
-            answered_dialog: self.answered_dialog || self.agent == Asking,
-        }
+            answered_dialog: self.answered_dialog || self.agent == Asking || self.menu,
+            sent_a_draft: self.sent_a_draft || (ENTER_WITH_PASTE && self.draft && !swallowed),
+        };
+        if ENTER_WITH_PASTE { pasted.enter(swallowed) } else { pasted }
     }
 
-    // Whether the composer still holds what was pasted. `onod` compares the row with the cursor.
+    // The text left of the cursor ends as ours does, or with the agent's sign for a paste of that size.
     fn holds_our_text(self) -> Bool {
         match self.slot {
-            Typing(a) => a in self.composer,
+            Typing(a) => a in self.composer && !self.draft,
             _ => false,
         }
     }
 
-    // An Enter can be swallowed, as Codex does just after a paste.
+    // The second Enter, for when the first was swallowed. This one can be swallowed too.
     action press_enter(self, swallowed: Bool) -> Tab {
         require self.open && self.onod_up && self.enters < 2;
+        require swallowed ==> ENTERS_GET_LOST;
         require match self.slot {
             Typing(_) => true,
             _ => false,
         };
         require self.may_type() || !ENTER_NEEDS_A_GOOD_CHECK;
         require self.holds_our_text() || !ENTER_NEEDS_OUR_TEXT;
-        let sends = self.between_turns() && (self.composer != {} || self.draft) && !swallowed;
+        let sends = self.between_turns()
+        && !self.menu
+        && (self.composer != {} || self.draft)
+        && !swallowed;
         let pressed = Tab {
             ..self,
             enters: self.enters + 1,
             misses: 0,
-            answered_dialog: self.answered_dialog || self.agent == Asking,
-            sent_a_draft: self.sent_a_draft || (sends && self.composer == {}),
+            answered_dialog: self.answered_dialog || self.agent == Asking || self.menu,
+            sent_a_draft: self.sent_a_draft || (sends && self.draft),
             repeated:
                 self.repeated
                 || (
@@ -602,7 +652,7 @@ impl Tab {
                     }
                 ),
         };
-        if sends { pressed.send_composer() } else { pressed }
+        pressed.enter(swallowed)
     }
 
     // Rex did not answer, or its events did not catch up with the answer.
@@ -744,7 +794,7 @@ impl Tab {
     // show a turn.
     fn nothing_is_left(self) -> Bool {
         self.report() == Rests
-        && ((self.composer == {} && !self.draft) || !FREEING_CHECKS_THE_COMPOSER)
+        && (self.looks_empty() || !FREEING_CHECKS_THE_COMPOSER)
         && match self.agent {
             Starting(_) => !FREEING_WAITS_FOR_A_START,
             _ => true,
@@ -820,6 +870,8 @@ impl Tab {
                 Starting(_) => !A_START_SHOWS_IN_TIME,
                 _ => true,
             };
+            // An open menu gets the keys instead.
+            require works ==> !self.menu;
             let emptied = CLEAR_EMPTIES_THE_COMPOSER && works;
             let composer = if emptied { {} } else { self.composer };
             let draft = self.draft && !emptied;
@@ -828,11 +880,7 @@ impl Tab {
                 composer: composer,
                 draft: draft,
             };
-            if (composer == {} && !draft) || !CLEAR_CHECKS_THE_COMPOSER {
-                now.let_go()
-            } else {
-                now
-            }
+            if now.looks_empty() || !CLEAR_CHECKS_THE_COMPOSER { now.let_go() } else { now }
         }
     }
 
@@ -972,6 +1020,7 @@ impl Tab {
             self.person_sends_into_a_turn(),
             self.person_prompts(),
             self.person_edits_our_text(),
+            self.person_uses_a_menu(),
             self.agent_prompts_itself(),
             self.dialog_opens(),
             self.person_answers(),
@@ -998,7 +1047,10 @@ impl Tab {
                 self.person_clears(a),
             },
             any m: Message {
-                self.paste(m),
+                self.paste(m, false, false),
+                self.paste(m, false, true),
+                self.paste(m, true, false),
+                self.paste(m, true, true),
                 self.role_returns(m),
                 self.learn_taken(m),
                 any a: Attempt {
@@ -1036,16 +1088,13 @@ impl Tab {
             self.hear_report(),
             self.check_fails(),
             self.press_enter(false),
-            {
-                require self.enters == 0;
-                self.press_enter(true)
-            },
             any p in self.hooks {
                 self.hook_arrives(p)
             },
             any a: Attempt { self.turn_starts(Some(a)), self.give_up(a) },
             any m: Message {
-                self.paste(m),
+                self.paste(m, false, false),
+                self.paste(m, false, true),
                 self.learn_taken(m),
                 any a: Attempt { self.choose_attempt(m, a), self.learn_abandoned(m, a) },
             },
@@ -1074,7 +1123,8 @@ impl Tab {
             },
             any a: Attempt { self.turn_starts(Some(a)), self.give_up(a), self.settle_leftover(a) },
             any m: Message {
-                self.paste(m),
+                self.paste(m, false, false),
+                self.paste(m, false, true),
                 self.learn_taken(m),
                 any a: Attempt {
                     self.choose_attempt(m, a),
@@ -1123,6 +1173,18 @@ impl Tab {
 
     // ─── Invariants ──────────────────────────────────────────────────────────
 
+    // A tab that takes the next prompt has nothing of ours left in its composer.
+    fn a_free_tab_holds_none_of_ours(self) -> Bool {
+        self.slot == Free ==> self.composer == {}
+    }
+
+    // Without a swallowed Enter, no attempt that `onod` gave up on is still waiting to be sent.
+    fn nothing_is_left_unsent(self) -> Bool {
+        all a: Attempt {
+            !(self.slot == Unconfirmed(a) && a in self.composer)
+        }
+    }
+
     fn one_text_in_the_composer(self) -> Bool {
         self.composer.len() <= 1
     }
@@ -1132,6 +1194,7 @@ impl Tab {
         !self.overlapped
     }
 
+    // Nor a menu that the person has open.
     fn typing_never_answers_a_dialog(self) -> Bool {
         !self.answered_dialog
     }
@@ -1168,7 +1231,7 @@ impl Tab {
         !self.outran
     }
 
-    // `onod`'s Enter never sends a text that is only the person's.
+    // `onod`'s Enter never sends anything of the person's that it could have seen.
     fn a_draft_is_the_persons_to_send(self) -> Bool {
         !self.sent_a_draft
     }
@@ -1289,7 +1352,7 @@ impl Tab {
 
 // Up to three attempts, so that a message can be sent again around another one. The model is about as large as CI
 // can check, so restarts, a release and events that lag further behind are in the two models with two attempts.
-// With `next_without_release`, which adds restarts, it held too, with 31,857,252 states and 42 GB of memory.
+// With `next_without_release`, which adds restarts, it held too, with 21,238,258 states and 28 GB of memory.
 model delivery {
     type Message = {m1, m2};
     const LAST = 3;
@@ -1320,6 +1383,11 @@ model delivery {
     const RESEND_NAMES_THE_TURN = true;
     const CLEAR_EMPTIES_THE_COMPOSER = true;
     const CLEAR_CHECKS_THE_COMPOSER = true;
+    const LOOK_BEFORE_PASTE = true;
+    const ENTER_WITH_PASTE = true;
+    const ENTERS_GET_LOST = true;
+    const REFUSAL_LOOKS_AGAIN = true;
+    const REFUSAL_IS_SHOWN = true;
     const ENTER_NEEDS_A_GOOD_CHECK = true;
     const ENTER_NEEDS_OUR_TEXT = true;
     const DRAFTS = false;
@@ -1332,6 +1400,7 @@ model delivery {
     init = Tab::init;
     next = Tab::next_with_resend;
     invariants = [
+        Tab::a_free_tab_holds_none_of_ours,
         Tab::one_text_in_the_composer,
         Tab::prompts_do_not_overlap,
         Tab::typing_never_answers_a_dialog,
@@ -1359,7 +1428,7 @@ model delivery_of_three {
     next = Tab::next_without_restarts;
 }
 
-// One message, and a person who also types drafts, rewrites our text and quotes our markers.
+// One message, and a person who also types drafts, opens menus, rewrites our text and quotes our markers.
 model delivery_among_drafts {
     ..delivery;
     type Message = {m1};
@@ -1369,9 +1438,10 @@ model delivery_among_drafts {
     const QUEUE = 2;
 }
 
-// Two texts can still end up in one composer if emptying it goes wrong unnoticed. Then both count.
+// The look keeps a second text out of a composer that still holds one. If it is wrong too, both count.
 model stacked_texts_all_count {
     ..delivery_behind_events;
+    const LOOK_BEFORE_PASTE = false;
     const CLEAR_EMPTIES_THE_COMPOSER = false;
     const CLEAR_CHECKS_THE_COMPOSER = false;
     invariants = [
@@ -1381,7 +1451,7 @@ model stacked_texts_all_count {
     ];
 }
 
-// Two checks in a row may fail before each Enter, and the agent may start turns of its own.
+// Two checks in a row may fail before the second Enter, and the agent may start turns of its own.
 model pasted_text_is_taken {
     ..delivery;
     type Message = {m1};
@@ -1402,7 +1472,14 @@ model pasted_text_is_taken {
     ];
 }
 
-// If the keys work in the end, turns end, questions are answered and `onod` keeps running.
+// If no Enter is swallowed, what `onod` gave up on was sent, whatever the person, the agent or a restart does.
+model a_prompt_is_sent_at_once {
+    ..delivery_among_drafts;
+    const ENTERS_GET_LOST = false;
+    invariants = [Tab::nothing_is_left_unsent];
+}
+
+// If the keys work in the end, menus are closed, turns end, questions are answered and `onod` keeps running.
 model a_clear_frees_the_tab {
     ..delivery_among_drafts;
     next = Tab::next_without_restarts;
@@ -1411,6 +1488,7 @@ model a_clear_frees_the_tab {
     properties = [Tab::a_clear_frees_the_tab];
     fairness = [
         strongly_fair(fn(t: Tab) { t.clear_arrives(Clear { attempt: 1, was_dirty: true }, true) }),
+        weakly_fair(fn(t: Tab) { t.person_uses_a_menu() }),
         weakly_fair(fn(t: Tab) { t.hear_report() }),
         weakly_fair(fn(t: Tab) { t.person_answers() }),
         weakly_fair(fn(t: Tab) { t.turn_starts(None) }),
@@ -1480,7 +1558,7 @@ model tab_is_cleared_too_early {
 model settling_frees_the_tab {
     ..delivery;
     const SETTLE_LEAVES_TAB_DIRTY = false;
-    expect = invariant(Tab::one_text_in_the_composer);
+    expect = invariant(Tab::a_free_tab_holds_none_of_ours);
 }
 
 // A late prompt settles its own message, so it takes a third one to be typed into the wrong moment.
@@ -1595,8 +1673,8 @@ model clear_trusts_the_person {
     ..delivery_among_drafts;
     const CLEAR_EMPTIES_THE_COMPOSER = false;
     const CLEAR_CHECKS_THE_COMPOSER = false;
-    invariants = [Tab::one_text_in_the_composer];
-    expect = invariant(Tab::one_text_in_the_composer);
+    invariants = [Tab::a_free_tab_holds_none_of_ours];
+    expect = invariant(Tab::a_free_tab_holds_none_of_ours);
 }
 
 model old_clear_frees_a_late_turn {
@@ -1608,8 +1686,8 @@ model old_clear_frees_a_late_turn {
 model emptying_is_not_checked {
     ..delivery_among_drafts;
     const CLEAR_CHECKS_THE_COMPOSER = false;
-    invariants = [Tab::one_text_in_the_composer];
-    expect = invariant(Tab::one_text_in_the_composer);
+    invariants = [Tab::a_free_tab_holds_none_of_ours];
+    expect = invariant(Tab::a_free_tab_holds_none_of_ours);
 }
 
 model enter_without_a_good_check {
@@ -1624,6 +1702,27 @@ model enter_sends_whatever_is_there {
     const ENTER_NEEDS_OUR_TEXT = false;
     invariants = [Tab::a_draft_is_the_persons_to_send];
     expect = invariant(Tab::a_draft_is_the_persons_to_send);
+}
+
+// The look and the single write, one rule at a time.
+model paste_joins_a_draft {
+    ..delivery_among_drafts;
+    const LOOK_BEFORE_PASTE = false;
+    invariants = [Tab::a_draft_is_the_persons_to_send];
+    expect = invariant(Tab::a_draft_is_the_persons_to_send);
+}
+
+model paste_goes_into_a_menu {
+    ..delivery_among_drafts;
+    const LOOK_BEFORE_PASTE = false;
+    invariants = [Tab::typing_never_answers_a_dialog];
+    expect = invariant(Tab::typing_never_answers_a_dialog);
+}
+
+model enter_comes_later {
+    ..a_prompt_is_sent_at_once;
+    const ENTER_WITH_PASTE = false;
+    expect = invariant(Tab::nothing_is_left_unsent);
 }
 
 model start_outlasts_the_check {
@@ -1649,8 +1748,8 @@ model read_needs_a_clear {
 model tab_heals_without_a_look {
     ..delivery_among_drafts;
     const FREEING_CHECKS_THE_COMPOSER = false;
-    invariants = [Tab::one_text_in_the_composer];
-    expect = invariant(Tab::one_text_in_the_composer);
+    invariants = [Tab::a_free_tab_holds_none_of_ours];
+    expect = invariant(Tab::a_free_tab_holds_none_of_ours);
 }
 
 model tab_heals_before_a_start {
@@ -1831,4 +1930,131 @@ model busy_closes_without_a_receipt {
     next = BusyRetry::next;
     invariants = [BusyRetry::no_double_type];
     expect = invariant(BusyRetry::no_double_type);
+}
+
+// What happens to a message after `onod` refused to paste it. No event says that a composer has become empty.
+type Row =
+    | Empty
+    | Draft
+    // An update of the agent draws its composer in a way that `onod` does not know.
+    | Unknown
+
+type Try =
+    | Ready
+    | Refused
+    | Pasted
+
+struct Refusal {
+    row: Row,
+    message: Try,
+    // `ono-web` shows that the composer holds the message back.
+    shown: Bool,
+}
+
+impl Refusal {
+    action init() -> Refusal {
+        Refusal { row: Empty, message: Ready, shown: false }
+    }
+
+    action the_row_changes(self, row: Row) -> Refusal {
+        require self.row != row && self.row != Unknown;
+        Self {
+            ..self,
+            row: row,
+        }
+    }
+
+    action deliver(self) -> Refusal {
+        require self.message == Ready;
+        Self {
+            ..self,
+            message: if self.row == Empty { Pasted } else { Refused },
+        }
+    }
+
+    // `onod` looks every two seconds while it holds a refusal, and tells `ono-worker` that the gate is open.
+    action look_again(self) -> Refusal {
+        require REFUSAL_LOOKS_AGAIN && self.message == Refused && self.row == Empty;
+        Self {
+            ..self,
+            message: Ready,
+            shown: false,
+        }
+    }
+
+    action a_minute_passes(self) -> Refusal {
+        require REFUSAL_IS_SHOWN && self.message == Refused && !self.shown;
+        Self {
+            ..self,
+            shown: true,
+        }
+    }
+
+    action next(self) -> Refusal {
+        any {
+            any row: Row {
+                self.the_row_changes(row)
+            },
+            self.deliver(),
+            self.look_again(),
+            self.a_minute_passes(),
+        }
+    }
+
+    fn only_a_refusal_is_shown(self) -> Bool {
+        self.shown ==> self.message == Refused
+    }
+
+    fn an_empty_composer_ends_a_refusal() -> Temporal {
+        leads_to(
+            fn(r: Refusal) {
+                r.message == Refused && r.row == Empty
+            },
+            fn(r: Refusal) {
+                r.message == Pasted || r.row != Empty
+            }
+        )
+    }
+
+    fn a_refusal_that_lasts_is_shown() -> Temporal {
+        leads_to(
+            fn(r: Refusal) {
+                r.message == Refused
+            },
+            fn(r: Refusal) {
+                r.shown || r.message != Refused
+            }
+        )
+    }
+}
+
+model a_refused_message_goes_on {
+    ..delivery;
+    init = Refusal::init;
+    next = Refusal::next;
+    symmetry = [];
+    invariants = [Refusal::only_a_refusal_is_shown];
+    properties = [
+        Refusal::an_empty_composer_ends_a_refusal,
+        Refusal::a_refusal_that_lasts_is_shown,
+    ];
+    fairness = [
+        weakly_fair(fn(r: Refusal) { r.deliver() }),
+        weakly_fair(fn(r: Refusal) { r.look_again() }),
+        weakly_fair(fn(r: Refusal) { r.a_minute_passes() }),
+    ];
+}
+
+model a_refusal_waits_for_an_event {
+    ..a_refused_message_goes_on;
+    const REFUSAL_LOOKS_AGAIN = false;
+    properties = [Refusal::an_empty_composer_ends_a_refusal];
+    expect = property(Refusal::an_empty_composer_ends_a_refusal);
+}
+
+model a_refusal_is_silent {
+    ..a_refused_message_goes_on;
+    const REFUSAL_IS_SHOWN = false;
+    properties = [Refusal::a_refusal_that_lasts_is_shown];
+    expect = property(Refusal::a_refusal_that_lasts_is_shown);
 }
