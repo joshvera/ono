@@ -246,12 +246,13 @@ fn whatever_interrupts_the_ten_seconds_starts_them_again() {
             h.seconds(1);
             h.tab.timeout = false;
         }),
-        ("onod does not ask", |h| h.tick(2001)),
+        ("onod does not ask", |h| h.tick(2000)),
         ("the events lag behind", |h| {
             h.tab.seq = 1;
             h.seconds(1);
-            h.tick(999);
             h.tab.processed = 1;
+            // The next read is due at this moment.
+            h.seconds(1);
         }),
         ("a report comes", |h| h.report(Status::Working)),
         ("it is closed again", |h| {

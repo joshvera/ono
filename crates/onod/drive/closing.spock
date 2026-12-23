@@ -63,6 +63,7 @@ impl Closing {
     action second_behind_the_stream(self) -> Closing { require self.late == 2 && self.heard; Self { ..self, quiet: 0 } }
     action second_without_an_answer(self) -> Closing { require self.away() && self.quiet != 0; Self { ..self, quiet: 0 } }
     action skip_a_second(self) -> Closing { require self.away() && self.quiet != 0; Self { ..self, quiet: 1 } }
+    action second_answered_late(self) -> Closing { require self.away() && self.quiet != 0; Self { ..self, quiet: 1 } }
     action reconnect(self) -> Closing {
         require !self.ended;
         Self { ..self.gap(), there: false, moving: false, late: 0, waiting: true }
@@ -79,7 +80,7 @@ impl Closing {
     action ten_seconds(self) -> Closing {
         any {
             self.handle_block_closed(), self.person_moves(), self.second(), self.nine_seconds(), self.second_behind_the_stream(),
-            self.second_without_an_answer(), self.skip_a_second(), self.tab_arrives(), self.hear_arrival(), self.read_finds_the_tab(),
+            self.second_without_an_answer(), self.skip_a_second(), self.second_answered_late(), self.tab_arrives(), self.hear_arrival(), self.read_finds_the_tab(),
             self.fails_out_of_sight(), self.hear_exit(),
         }
     }
@@ -88,7 +89,7 @@ impl Closing {
             self.turn_starts(), self.turn_ends(), self.program_exits(), self.handle_window_event(), self.read_finds_the_tab(),
             self.return_working(), self.person_undoes(), self.handle_block_closed(), self.person_moves(), self.tab_arrives(),
             self.hear_arrival(), self.fails_out_of_sight(), self.hear_exit(), self.second(), self.nine_seconds(),
-            self.second_behind_the_stream(), self.second_without_an_answer(), self.skip_a_second(), self.reconnect(),
+            self.second_behind_the_stream(), self.second_without_an_answer(), self.skip_a_second(), self.second_answered_late(), self.reconnect(),
             self.reconnect_after_a_move(), self.break_stream(), self.behind(), self.catch_up(), self.wait_runs_out(), self.delivery(),
         }
     }
@@ -375,6 +376,19 @@ test skipped_second_counts {
     runtime = node;
     entry = "drive/mutant.mjs";
     args = ["closing", "skipped_second_counts"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test answer_counts_when_the_next_is_due {
+    model = ten_seconds;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["closing", "answer_counts_when_the_next_is_due"];
     coverage = strict;
     disabled_every = 4;
     seeds = 64;

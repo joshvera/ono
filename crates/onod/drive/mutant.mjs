@@ -71,6 +71,7 @@ const rules = {
   short_wait_ends_behind_the_stream: ["status", "if processed < seq {", "if processed < seq && self.closed.is_none() {"],
   unanswered_second_counts: ["status", "(read.is_none() || s.missing.take().is_some())", "s.missing.take().is_some()"],
   late_second_counts: ["status", "(read.is_none() || s.missing.take().is_some())", "read.is_none()"],
+  answer_counts_when_the_next_is_due: ["status", "< 2 * POLL_MS", "<= 2 * POLL_MS"],
   skipped_second_counts: ["status", "closed.quiet.filter(in_time)", "closed.quiet.filter(|q| in_time(q) || true)"],
   missing_after_a_gap_is_not_stranded: ["table", "!matches!(state.turn, Turn::Closed) || !was_read(state.tab)", "!matches!(state.turn, Turn::Closed)"],
   a_lost_answer_counts_as_failed: ["opens", "OpenError::Refused(error) =>", "OpenError::Refused(error) | OpenError::Unanswered(error) =>"],

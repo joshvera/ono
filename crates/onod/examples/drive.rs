@@ -558,7 +558,14 @@ impl Driver {
                 h.seconds(1);
                 h.tab.timeout = false;
             }
-            "skip_a_second" if away && quiet != 0 => h.tick(2001),
+            "skip_a_second" if away && quiet != 0 => h.tick(2000),
+            // Just when the next read is due.
+            "second_answered_late" if away && quiet != 0 => {
+                h.tab.seq += 1;
+                h.seconds(1);
+                h.tab.processed = h.tab.seq;
+                h.seconds(1);
+            }
             "reconnect" if !ended => {
                 h.log.gap("s").unwrap();
                 h.tab.processed = h.tab.seq;

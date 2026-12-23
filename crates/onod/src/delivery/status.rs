@@ -391,8 +391,8 @@ impl Session {
         }
         self.missing = None;
         if let Some(closed) = &mut self.closed {
-            // The read was due a second after the last one, and had a second.
-            let in_time = |quiet: &Quiet| now.saturating_sub(quiet.asked_ms) <= 2 * POLL_MS;
+            // It was due a second after the last read, and the next one a second later.
+            let in_time = |quiet: &Quiet| now.saturating_sub(quiet.asked_ms) < 2 * POLL_MS;
             let since_ms = closed.quiet.filter(in_time).map_or(now, |q| q.since_ms);
             if asked_ms.saturating_sub(since_ms) >= MOVE_MS {
                 return self.observe(Observation::Live(Change::BlockClosed));

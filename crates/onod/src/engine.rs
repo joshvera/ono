@@ -843,7 +843,7 @@ impl Engine {
 
     /// Takes in what Rex answered. Anything may have happened meanwhile. None if
     /// it is not known yet whether there is a tab, as with `Next::Unknown`. After a
-    /// close that can take ten seconds.
+    /// delete it can stay so until the session has ended.
     pub fn complete(&mut self, finished: Finished) -> io::Result<Option<HostReport>> {
         let Finished {
             request,
@@ -868,22 +868,16 @@ impl Engine {
             Answer::Close { erase, closed } => {
                 // Up to Rex's answer.
                 self.pump()?;
-                let gone = !self.known(&session) || {
-                    let session = self.log.session(&session)?;
-                    session.closing() || session.ended()
-                };
+                let ended = !self.known(&session) || self.log.session(&session)?.ended();
                 match closed {
                     Ok(()) => {}
-                    // It may only be moving. Its events will tell.
-                    Err(e)
-                        if e.kind() == io::ErrorKind::NotFound
-                            && self.known(&session)
-                            && self.log.session(&session)?.block_closed() =>
-                    {
-                        return Ok(None);
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        // It may be moving, or hidden until somebody brings it back.
+                        // Asked again, onod closes it wherever it is by then.
+                        if !ended {
+                            return Ok(None);
+                        }
                     }
-                    // A hidden tab ends by itself.
-                    Err(e) if gone && e.kind() == io::ErrorKind::NotFound => {}
                     // Closing twice does no harm, so only success is final.
                     Err(e) => {
                         let reason = format!("Rex did not close the tab: {e}");
@@ -2001,6 +1995,55 @@ mod tests {
         assert_eq!(tab_count(&engine), 0);
         until(&mut engine, "the end", |e| end(e).is_some());
         assert_eq!(end(&engine), Some((EndReason::Normal, false, None)));
+    }
+
+    /// What onod has heard of the move by then does not matter.
+    #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+    fn a_delete_that_finds_no_tab_during_a_move_is_not_done() {
+        for heard_all in [true, false] {
+            let what = format!("heard all: {heard_all}");
+            let (mut engine, server, state) = connected();
+            let tab = talker(&mut engine, &state);
+            let delete = command("s", "d", Action::Delete { erase: false });
+            let Work {
+                request,
+                session,
+                driver,
+                ..
+            } = work(&mut engine, &delete);
+            move_away(&server, tab.session(), tab.block());
+            // As if Rex had been asked between the two halves of the move.
+            let closed = Err(io::ErrorKind::NotFound.into());
+            let finished = Finished {
+                request,
+                session,
+                driver: Arc::clone(&driver),
+                answer: Answer::Close {
+                    erase: false,
+                    closed,
+                },
+            };
+            let queue = engine.link.as_ref().unwrap().queue();
+            let last = |(at, change): &(TabId, Change)| match change {
+                Change::Returned => heard_all && at.block() == tab.block(),
+                Change::Hidden => !heard_all && *at == tab,
+                _ => false,
+            };
+            let stalled = queue.stall(driver.tabs().unwrap().seq, last);
+            assert_eq!(engine.complete(finished).unwrap(), None, "{what}");
+            queue.go_on(stalled);
+            assert_eq!(tab_count(&engine), 1, "{what}");
+            catch_up(&mut engine);
+            until(&mut engine, "the tab", |e| {
+                !e.log.session("s").unwrap().closing()
+            });
+            let again = work(&mut engine, &delete).run();
+            let report = engine.complete(again).unwrap();
+            let done = super::report("d", "s", HostResult::Ok);
+            assert_eq!(report, Some(done), "{what}");
+            assert_eq!(tab_count(&engine), 0, "{what}");
+        }
     }
 
     /// Moves the window of `block` to a new session, whose id it gives back.
