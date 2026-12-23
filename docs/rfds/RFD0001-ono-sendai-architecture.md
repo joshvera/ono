@@ -1091,8 +1091,8 @@ RFD0102 and are not listed. `AxoDaemonManager` (1,802 lines, a separate package)
 
 ## 7. What the models check
 
-`node tools/spock/check.mjs` runs 216 models with Spock v0.18.0. Twenty-nine of them belong to
-[RFD 0002](RFD0002-supervision-and-model-selection.md) and are described there. Of the other 187, twenty-four are searched in full and hold:
+`node tools/spock/check.mjs` runs 273 models with Spock v0.18.0. Twenty-nine of them belong to
+[RFD 0002](RFD0002-supervision-and-model-selection.md) and forty-four to [RFD 0003](RFD0003-tab-adoption-and-rename-sync.md), and are described there. Of the other 200, twenty-five are searched in full and hold:
 
 | Model | States | Shows |
 |---|--:|---|
@@ -1122,7 +1122,7 @@ RFD0102 and are not listed. `AxoDaemonManager` (1,802 lines, a separate package)
 | `assignment` | 172,943 | One conversation with two revisions of the assignment, compactions, clears, lost hooks, lost and late answers, failed attempts, Esc, use in another tab and `onod` restarts: at most nine confirmed prompts run after the conversation has lost the assignment, however many hooks are lost; none does unless `onod` never heard of a compaction or the prompt's own hook got no answer; and after a hook that got no answer the next prompt has it, unless there was a compaction before that `onod` never heard of. A rewind counts as such a compaction. It leaves out how `agy` finds the assignment in its transcript |
 | `placement` | 35 | Ownership and placement change independently; an explicit placement is honored, then the project's default, then its name |
 
-A hundred and thirty-nine more each remove one rule, or one assumption about the agents or the person, and must fail in the stated way:
+A hundred and forty-nine more each remove one rule, or one assumption about the agents or the person, and must fail in the stated way:
 
 | Rule removed | What breaks |
 |---|---|
@@ -1272,18 +1272,18 @@ A hundred and thirty-nine more each remove one rule, or one assumption about the
 | Explicit placement wins | the request is ignored |
 | The project's default comes before its name | the default is ignored |
 
-The last twenty-four are witnesses. Nineteen show that the case is reached at all: a tab frees itself while its message still waits for a person, a `read` frees the tab at once, a person is asked again after a `resend`, a `resend` is taken without a `clear`, a late prompt settles a message that waits for a person, a late prompt stops a `resend` that is not typed yet, a request that Rex carries out after `failed` opens nothing, a trusted answer is used after the four minutes, a hidden tab is followed once it is back, a message is cancelled, a second hold is shown, a closed tab comes back, a moved one goes on, an Esc is sent, a notice names an
+The last twenty-six are witnesses. Twenty show that the case is reached at all: a prompt is typed without the assignment, a tab frees itself while its message still waits for a person, a `read` frees the tab at once, a person is asked again after a `resend`, a `resend` is taken without a `clear`, a late prompt settles a message that waits for a person, a late prompt stops a `resend` that is not typed yet, a request that Rex carries out after `failed` opens nothing, a trusted answer is used after the four minutes, a hidden tab is followed once it is back, a message is cancelled, a second hold is shown, a closed tab comes back, a moved one goes on, an Esc is sent, a notice names an
 earlier turn while another runs, a tab `onod` emptied is
 prompted again, an orchestrator does end
 with mail waiting, a session spawned, readied and then promoted does receive it, and a message that
-was given up on and released is delivered after the role comes back. The other five show limits: a message can be taken twice if its first prompt comes after the second attempt was entered, one turn can
+was given up on and released is delivered after the role comes back. The other six show limits: nine prompts in a row can run without the assignment, a message can be taken twice if its first prompt comes after the second attempt was entered, one turn can
 get two Escs after a gap, and, as section 2 says, a turn can pass unseen while `onod` is down, an agent that has ended can be reported as `failed`,
 and an open can be left for a person to settle.
 
 **Not modeled:** that only a turn ending with `done` frees a held tab (in the model any end does, which allows more), the sequence numbers behind `seen` and `last_turn` (only which of the two is newer), a person's `release` with a `seen`, in which order `onod` reads the sessions when it looks for a moved tab, how `onod` tells that a block is gone while it moves between sessions, a tab whose program fails at once, a hidden tab together with a delivery, whether Esc works, a stop together with a delivery, when a hook is answered, explicit supervisors, mailbox limits and ordering, launch prompts, more than one
 project or host, questions in Codex, subagents that start others, how a person's prompt hook lifts a hold, the hold together with the delivery states, a dialog that opens between the read and the key, a person's edit that the row with the cursor does not show, a question in the middle of a managed turn and
 `blocked` as proof after a gap, a queue of more than two late status events, whether a `submitted` tab
-is ever freed, delivery and the mailbox in one model, which tab a hook belongs to, several status records in one tab, a question before the first turn, project context, repeated or faked reports and the extra
+is ever freed, delivery and the mailbox in one model, which tab a hook belongs to, several status records in one tab, a question before the first turn, repeated or faked reports and the extra
 signals they cause, failed and interrupted turns as separate outcomes, and time. The models replace a
 waiting `blocked` by worker, not by record, and have no `unblocked`.
 A turn that blocks twice counts as one event.
