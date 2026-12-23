@@ -53,9 +53,17 @@ const FREEING_CHECKS_THE_COMPOSER: Bool;
 const FREEING_WAITS_FOR_A_START: Bool;
 const FREEING_CONFIRMS: Bool;
 const SETTLE_NAMES_ATTEMPT: Bool;
-// `resend` and `release` hold for what the person was shown. If a turn has run in the held tab since, `onod`
-// asks again instead of typing.
+const FREEING_HANDLES_EVENTS: Bool;
+// What `onod` still has to do for a held tab is on disk.
+const FREEING_SURVIVES_A_RESTART: Bool;
+// A new attempt names the last event that the person was shown when they decided. If the receipt of an earlier
+// attempt has a later turn, `onod` asks again instead of typing.
 const RESEND_NAMES_THE_TURN: Bool;
+// That receipt keeps its last turn when the tab is freed, and a gap counts as a turn.
+const RECEIPT_KEEPS_THE_TURN: Bool;
+const GAP_COUNTS_AS_A_TURN: Bool;
+// What is left of a deleted receipt still says which message was taken.
+const DELETED_RECEIPT_NAMES_THE_MESSAGE: Bool;
 const CLEAR_EMPTIES_THE_COMPOSER: Bool;
 const CLEAR_CHECKS_THE_COMPOSER: Bool;
 // Nothing is pasted unless the composer is clearly empty: no text in it, and no menu or `!` mode in its place.
@@ -69,6 +77,8 @@ const ENTERS_GET_LOST: Bool;
 // After a refused paste `onod` looks again, and `ono-web` shows a refusal that lasts.
 const REFUSAL_LOOKS_AGAIN: Bool;
 const REFUSAL_IS_SHOWN: Bool;
+const REFUSAL_SURVIVES_A_RESTART: Bool;
+const REFUSAL_TAKES_THE_RECEIPT_BACK: Bool;
 // Whether the person types drafts, opens menus and quotes our markers. Without that there are fewer states.
 const DRAFTS: Bool;
 // Only for `pasted_text_is_taken`: failed checks are counted, `FAILS` can come in a row, and `onod` gives up
@@ -163,8 +173,10 @@ struct Tab {
     // While the tab is held: `onod` has seen a turn in it, and the person has said `read`.
     turned: Bool,
     read: Bool,
-    // Messages to be sent again whose decision no turn has outrun.
-    fresh: Set<Message>,
+    // Attempts whose receipt has a later turn or gap than the person was shown when they last decided about the
+    // message. The numbers are not modeled, only how the two compare. `onod` learns the first from its receipts
+    // and the second from the delivery of the new attempt, so it needs no settle for this.
+    news: Set<Attempt>,
     // Clears stay here after they arrive, so an old copy can arrive again.
     clears: Set<Clear>,
     // History, only to state properties.
@@ -176,7 +188,7 @@ struct Tab {
     sent_a_draft: Bool,
     // Attempts whose text was in a prompt that `onod` was handed.
     heard: Set<Attempt>,
-    // Attempts that were taken by a turn the person had been shown when they last decided.
+    // Attempts that were taken by a turn the person had been shown when they decided.
     shown: Set<Attempt>,
     // A message was typed again although a turn had taken it that the person did not know of.
     outran: Bool,
@@ -204,7 +216,7 @@ impl Tab {
             settles: {},
             turned: false,
             read: false,
-            fresh: {},
+            news: {},
             clears: {},
             taken: {a -> 0 for a: Attempt},
             overlapped: false,
@@ -225,6 +237,25 @@ impl Tab {
         }
     }
 
+    // The attempt whose text may still be sent from this tab, as far as `onod` knows.
+    fn unsettled(self) -> Set<Attempt> {
+        {
+            a for a: Attempt if self.slot == Typing(a)
+            || self.slot == Unconfirmed(a)
+            || self.slot == Dirty(a)
+        }
+    }
+
+    // Their receipts get a later turn. Once a message is settled for good, nothing compares them, so it is left out.
+    fn noted(self) -> Set<Attempt> {
+        self.news | {
+            a for a: Attempt if a in self.unsettled()
+            && exists m: Message {
+                self.of[a] == Some(m) && self.mail[m] != Gone && self.mail[m] != Delivered
+            }
+        }
+    }
+
     // The tab is done with its attempt. A settle or clear for that attempt can still arrive, but changes nothing,
     // so it is left out here, unless a control lets it act on another attempt.
     fn let_go(self) -> Tab {
@@ -235,6 +266,7 @@ impl Tab {
             read: false,
             settles: if SETTLE_NAMES_ATTEMPT { {} } else { self.settles },
             clears: if CLEAR_NAMES_ATTEMPT { {} } else { self.clears },
+            news: if RECEIPT_KEEPS_THE_TURN { self.news } else { self.news - self.unsettled() },
         }
     }
 
@@ -418,7 +450,6 @@ impl Tab {
             ..self,
             agent: Working(by),
             turn_on_record: true,
-            fresh: if self.held() { {} } else { self.fresh },
         };
         now.send_report(Works)
     }
@@ -434,7 +465,6 @@ impl Tab {
             ..self,
             agent: Resting,
             turn_on_record: self.turn_on_record && !interrupted,
-            fresh: if self.held() { {} } else { self.fresh },
         };
         now.send_report(Rests)
     }
@@ -477,7 +507,7 @@ impl Tab {
             read: false,
             settles: {},
             clears: {},
-            fresh: {},
+            news: {},
             shown: {},
             result:
                 {
@@ -505,8 +535,10 @@ impl Tab {
     action hear_report(self) -> Tab {
         require self.onod_up && self.reports.len() > 0;
         let r = self.reports.head();
+        let turn = r == Works || (r == Rests && self.view == Works);
         let now = Tab {
             ..self,
+            news: if turn { self.noted() } else { self.news },
             reports: self.reports.tail(),
             view: r,
             turned: self.turned || (self.held() && r == Works),
@@ -537,12 +569,16 @@ impl Tab {
         }
     }
 
+    // The same, as far as `onod` still knows once `ono-worker` has confirmed and the receipt is deleted.
+    fn knows_a_repeat(self, m: Message, a: Attempt) -> Bool {
+        self.would_repeat(a) && (DELETED_RECEIPT_NAMES_THE_MESSAGE || self.mail[m] != Delivered)
+    }
+
     // An earlier attempt was given up on, and a turn may have taken it since the person decided.
     fn is_outrun(self, m: Message, a: Attempt) -> Bool {
         RESEND_NAMES_THE_TURN
-        && !(m in self.fresh)
         && exists b: Attempt {
-            a != b && self.of[b] == Some(m) && self.result[b] == Abandoned
+            a != b && self.of[b] == Some(m) && self.result[b] == Abandoned && b in self.news
         }
     }
 
@@ -577,10 +613,14 @@ impl Tab {
         require self.looks_empty() || !LOOK_BEFORE_PASTE;
         require slips ==> DRAFTS && !self.menu;
         require swallowed ==> ENTERS_GET_LOST && ENTER_WITH_PASTE;
+        // The second case is a copy that is still on its way when an earlier attempt turns out to be taken.
         let ready = {
-            a for a: Attempt if self.mail[m] == Out(a)
+            a for a: Attempt if (
+                self.mail[m] == Out(a)
+                || (self.mail[m] == Delivered && self.of[a] == Some(m) && self.result[a] == Untyped)
+            )
             && (self.result[a] == Untyped || (self.result[a] == Took && !KEEP_RECEIPT))
-            && !(PASTE_LOOKS_BACK && self.would_repeat(a))
+            && !(PASTE_LOOKS_BACK && self.knows_a_repeat(m, a))
             && !self.is_outrun(m, a)
         };
         require ready != {};
@@ -602,7 +642,6 @@ impl Tab {
             misses: 0,
             result: self.result.update(a, Typed),
             repeated: self.repeated || self.would_repeat(a),
-            fresh: self.fresh - {m},
             outran:
                 self.outran
                 || exists b: Attempt {
@@ -705,6 +744,7 @@ impl Tab {
             ..read,
             slot: Submitted(a),
             result: self.result.update(a, Took),
+            news: self.news - {a},
             turn_on_record: self.report() == Works,
             turned: false,
             read: false,
@@ -724,6 +764,7 @@ impl Tab {
             hooks: self.hooks - {p},
             heard: self.heard | p.ours,
             result: {a -> if a in credited { Took } else { self.result[a] } for a: Attempt},
+            news: self.news - credited,
         };
         match self.slot {
             Typing(b) => if b in credited || (!HOOK_NAMES_ATTEMPT && p.ours != {}) {
@@ -755,7 +796,8 @@ impl Tab {
             ..self,
             onod_up: false,
             reports: [],
-            fresh: if self.held() { {} } else { self.fresh },
+            turned: self.turned && FREEING_SURVIVES_A_RESTART,
+            read: self.read && FREEING_SURVIVES_A_RESTART,
         }
     }
 
@@ -774,6 +816,7 @@ impl Tab {
             onod_up: true,
             view: self.report(),
             turned: self.turned || (self.held() && self.report() == Works),
+            news: if GAP_COUNTS_AS_A_TURN { self.noted() } else { self.news },
         };
         match self.slot {
             Typing(a) => if RESTART_ABANDONS {
@@ -794,6 +837,7 @@ impl Tab {
     // show a turn.
     fn nothing_is_left(self) -> Bool {
         self.report() == Rests
+        && (self.reports == [] || !FREEING_HANDLES_EVENTS)
         && (self.looks_empty() || !FREEING_CHECKS_THE_COMPOSER)
         && match self.agent {
             Starting(_) => !FREEING_WAITS_FOR_A_START,
@@ -843,9 +887,10 @@ impl Tab {
         }
     }
 
-    // Without a person: the turn that `onod` saw is over, and all reports are handled.
+    // Without a person, after a turn that `onod` saw or a `read` that could not free the tab at once. While text is in
+    // the composer, `onod` looks again every two seconds.
     action tab_heals(self) -> Tab {
-        require self.onod_up && self.held() && self.reports == [];
+        require self.onod_up && self.held();
         require (self.turned && TURN_FREES_THE_TAB) || self.read;
         require self.nothing_is_left();
         self.free()
@@ -866,6 +911,7 @@ impl Tab {
             self.let_go()
         } else {
             require dirty != {} && self.report() == Rests;
+            require self.reports == [] || !FREEING_HANDLES_EVENTS;
             require match self.agent {
                 Starting(_) => !A_START_SHOWS_IN_TIME,
                 _ => true,
@@ -933,7 +979,6 @@ impl Tab {
         Self {
             ..self,
             mail: self.mail.update(m, Unresolved(a)),
-            shown: self.shown - {b for b: Attempt if self.of[b] == Some(m)},
         }
     }
 
@@ -950,7 +995,7 @@ impl Tab {
         Self {
             ..self,
             mail: self.mail.update(m, Delivered),
-            fresh: self.fresh - {m},
+            news: self.news - {b for b: Attempt if self.of[b] == Some(m)},
             shown: self.shown - {b for b: Attempt if self.of[b] == Some(m)},
         }
     }
@@ -968,18 +1013,37 @@ impl Tab {
         }
     }
 
-    // `Gone` is `read`, `Waiting` is `resend`, `Elsewhere` is `release`.
-    // It names the last turn that the person was shown. While reports are on their way, that is an old one.
-    action settle(self, m: Message, a: Attempt, to: Mail) -> Tab {
-        require self.mail[m] == Unresolved(a);
-        let current = to != Gone && self.onod_up && (!self.held() || self.reports == []);
-        let mine = {b for b: Attempt if self.of[b] == Some(m)};
-        // The turn that runs now can still take text, and is shown again when it ends.
+    // `QUEUE` is 2 at most.
+    fn a_turn_is_unread(self) -> Bool {
+        self.reports.len() > 0
+        && (
+            self.reports.head() == Works
+            || (self.reports.len() > 1 && self.reports.tail().head() == Works)
+        )
+    }
+
+    // The turn of an attempt is over and in the log, so a page that is up to date shows it.
+    fn is_in_the_log(self, b: Attempt) -> Bool {
         let running = match self.agent {
             Starting(by) => by,
             Working(by) => by,
             _ => None,
         };
+        self.taken[b] > 0
+        && running != Some(b)
+        && (
+            !(b in self.unsettled())
+            || (self.onod_up && self.view != Works && !self.a_turn_is_unread())
+        )
+    }
+
+    // `Gone` is `read`, `Waiting` is `resend`, `Elsewhere` is `release`. A `resend` names the last event that the page
+    // showed, which is never older than the question it answers. If `current`, that was the last one in the log. `ono-worker` releases by itself without a number, since
+    // nobody was shown anything. A person's `release` has one, which is not modeled.
+    action settle(self, m: Message, a: Attempt, to: Mail, current: Bool) -> Tab {
+        require self.mail[m] == Unresolved(a);
+        require current ==> to == Waiting;
+        let mine = {b for b: Attempt if self.of[b] == Some(m)};
         Self {
             ..self,
             mail: self.mail.update(m, to),
@@ -989,15 +1053,13 @@ impl Tab {
                 } else {
                     self.settles
                 },
-            fresh: if current { self.fresh | {m} } else { self.fresh },
+            news: if current || to == Gone { self.news - mine } else { self.news },
             shown:
                 if to == Gone {
                     self.shown - mine
                 } else {
                     if current {
-                        self.shown | {
-                            b for b: Attempt if b in mine && self.taken[b] > 0 && running != Some(b)
-                        }
+                        self.shown | {b for b: Attempt if b in mine && self.is_in_the_log(b)}
                     } else {
                         self.shown
                     }
@@ -1056,7 +1118,7 @@ impl Tab {
                 any a: Attempt {
                     self.choose_attempt(m, a),
                     self.learn_abandoned(m, a),
-                    self.settle(m, a, Gone),
+                    self.settle(m, a, Gone, false),
                 },
             },
         }
@@ -1071,7 +1133,7 @@ impl Tab {
         any {
             self.next_once(),
             any m: Message {
-                any a: Attempt { self.settle(m, a, Elsewhere), self.ask_again(m, a), }
+                any a: Attempt { self.settle(m, a, Elsewhere, false), self.ask_again(m, a), }
             },
         }
     }
@@ -1101,7 +1163,7 @@ impl Tab {
         }
     }
 
-    // Nobody clears the tab and `onod` keeps running. The person types prompts there and answers for the message.
+    // Nobody clears the tab, and `onod` keeps running. The person types prompts there and answers for the message.
     // They read an answer before the next prompt, which gives `onod` time to hear that the turn is over.
     action next_without_clears(self) -> Tab {
         any {
@@ -1115,9 +1177,7 @@ impl Tab {
             self.hear_report(),
             self.press_enter(false),
             self.tab_heals(),
-            any p in self.hooks {
-                self.hook_arrives(p)
-            },
+            any p in self.hooks { self.hook_arrives(p), self.hook_is_lost(p) },
             any c in self.settles {
                 self.settle_arrives(c)
             },
@@ -1129,11 +1189,38 @@ impl Tab {
                 any a: Attempt {
                     self.choose_attempt(m, a),
                     self.learn_abandoned(m, a),
-                    self.settle(m, a, Gone),
-                    self.settle(m, a, Waiting),
+                    self.settle(m, a, Gone, false),
+                    self.settle(m, a, Waiting, true),
+                    self.settle(m, a, Waiting, false),
                     self.ask_again(m, a),
                 },
             },
+        }
+    }
+
+    // The same with restarts, but nobody prompts while `onod` is down.
+    action next_without_clears_but_restarts(self) -> Tab {
+        any {
+            {
+                require self.onod_up || self.agent != Resting;
+                self.next_without_clears()
+            },
+            self.stop_onod(),
+            self.boot_onod(),
+            any p in self.hooks {
+                self.hook_is_lost(p)
+            },
+        }
+    }
+
+    // `onod` handles each event before anything else happens.
+    action next_while_onod_keeps_up(self) -> Tab {
+        any {
+            {
+                require self.reports == [];
+                self.next_without_restarts()
+            },
+            self.hear_report(),
         }
     }
 
@@ -1142,7 +1229,11 @@ impl Tab {
         any {
             self.next_without_restarts(),
             any m: Message {
-                any a: Attempt { self.settle(m, a, Waiting), self.ask_again(m, a), }
+                any a: Attempt {
+                    self.settle(m, a, Waiting, true),
+                    self.settle(m, a, Waiting, false),
+                    self.ask_again(m, a),
+                }
             },
         }
     }
@@ -1152,7 +1243,11 @@ impl Tab {
         any {
             self.next_once(),
             any m: Message {
-                any a: Attempt { self.settle(m, a, Waiting), self.ask_again(m, a), }
+                any a: Attempt {
+                    self.settle(m, a, Waiting, true),
+                    self.settle(m, a, Waiting, false),
+                    self.ask_again(m, a),
+                }
             },
         }
     }
@@ -1161,7 +1256,11 @@ impl Tab {
         any {
             self.next_without_resend(),
             any m: Message {
-                any a: Attempt { self.settle(m, a, Waiting), self.ask_again(m, a), }
+                any a: Attempt {
+                    self.settle(m, a, Waiting, true),
+                    self.settle(m, a, Waiting, false),
+                    self.ask_again(m, a),
+                }
             },
         }
     }
@@ -1352,7 +1451,7 @@ impl Tab {
 
 // Up to three attempts, so that a message can be sent again around another one. The model is about as large as CI
 // can check, so restarts, a release and events that lag further behind are in the two models with two attempts.
-// With `next_without_release`, which adds restarts, it held too, with 21,238,258 states and 28 GB of memory.
+// With `next_without_release`, which adds restarts, it held too, with 23,210,886 states and 30 GB of memory.
 model delivery {
     type Message = {m1, m2};
     const LAST = 3;
@@ -1380,7 +1479,12 @@ model delivery {
     const FREEING_WAITS_FOR_A_START = true;
     const FREEING_CONFIRMS = false;
     const SETTLE_NAMES_ATTEMPT = true;
+    const FREEING_HANDLES_EVENTS = true;
+    const FREEING_SURVIVES_A_RESTART = true;
     const RESEND_NAMES_THE_TURN = true;
+    const RECEIPT_KEEPS_THE_TURN = true;
+    const GAP_COUNTS_AS_A_TURN = true;
+    const DELETED_RECEIPT_NAMES_THE_MESSAGE = true;
     const CLEAR_EMPTIES_THE_COMPOSER = true;
     const CLEAR_CHECKS_THE_COMPOSER = true;
     const LOOK_BEFORE_PASTE = true;
@@ -1388,6 +1492,8 @@ model delivery {
     const ENTERS_GET_LOST = true;
     const REFUSAL_LOOKS_AGAIN = true;
     const REFUSAL_IS_SHOWN = true;
+    const REFUSAL_SURVIVES_A_RESTART = true;
+    const REFUSAL_TAKES_THE_RECEIPT_BACK = true;
     const ENTER_NEEDS_A_GOOD_CHECK = true;
     const ENTER_NEEDS_OUR_TEXT = true;
     const DRAFTS = false;
@@ -1479,12 +1585,13 @@ model a_prompt_is_sent_at_once {
     invariants = [Tab::nothing_is_left_unsent];
 }
 
-// If the keys work in the end, menus are closed, turns end, questions are answered and `onod` keeps running.
+// If the keys work in the end, `onod` is never far behind, menus are closed, turns end, questions are answered and `onod` keeps running.
 model a_clear_frees_the_tab {
     ..delivery_among_drafts;
-    next = Tab::next_without_restarts;
+    next = Tab::next_while_onod_keeps_up;
     symmetry = [];
     const LAST = 1;
+    const QUEUE = 1;
     properties = [Tab::a_clear_frees_the_tab];
     fairness = [
         strongly_fair(fn(t: Tab) { t.clear_arrives(Clear { attempt: 1, was_dirty: true }, true) }),
@@ -1508,6 +1615,7 @@ model a_turn_frees_the_tab {
     fairness = [
         strongly_fair(fn(t: Tab) { t.person_prompts() }),
         strongly_fair(fn(t: Tab) { t.tab_heals() }),
+        weakly_fair(fn(t: Tab) { t.boot_onod() }),
         weakly_fair(fn(t: Tab) { t.hear_report() }),
         weakly_fair(fn(t: Tab) { t.turn_starts(None) }),
         weakly_fair(fn(t: Tab) { t.turn_starts(Some(1)) }),
@@ -1515,14 +1623,16 @@ model a_turn_frees_the_tab {
     ];
 }
 
-// The agent has the message, its prompt was missed, and the person says so. No later turn is needed.
+// The agent has the message, its prompt was missed, and the person says so. No later turn is needed, and `onod` may restart.
 model a_read_frees_the_tab {
     ..a_turn_frees_the_tab;
+    next = Tab::next_without_clears_but_restarts;
     const TURN_FREES_THE_TAB = false;
     properties = [Tab::a_read_frees_the_tab];
     fairness = [
         strongly_fair(fn(t: Tab) { t.tab_heals() }),
         strongly_fair(fn(t: Tab) { t.settle_arrives(Settle { attempt: 1, read: true }) }),
+        weakly_fair(fn(t: Tab) { t.boot_onod() }),
         weakly_fair(fn(t: Tab) { t.hear_report() }),
         weakly_fair(fn(t: Tab) { t.turn_starts(None) }),
         weakly_fair(fn(t: Tab) { t.turn_starts(Some(1)) }),
@@ -1779,6 +1889,40 @@ model turn_outruns_a_resend {
     expect = invariant(Tab::no_turn_outruns_a_resend);
 }
 
+model freeing_forgets_the_turn {
+    ..delivery_among_drafts;
+    const RECEIPT_KEEPS_THE_TURN = false;
+    invariants = [Tab::no_turn_outruns_a_resend];
+    expect = invariant(Tab::no_turn_outruns_a_resend);
+}
+
+model gap_hides_a_turn {
+    ..delivery_among_drafts;
+    const GAP_COUNTS_AS_A_TURN = false;
+    invariants = [Tab::no_turn_outruns_a_resend];
+    expect = invariant(Tab::no_turn_outruns_a_resend);
+}
+
+model tab_is_freed_before_the_events {
+    ..delivery_among_drafts;
+    const FREEING_HANDLES_EVENTS = false;
+    invariants = [Tab::no_turn_outruns_a_resend];
+    expect = invariant(Tab::no_turn_outruns_a_resend);
+}
+
+model restart_forgets_a_read {
+    ..a_read_frees_the_tab;
+    const FREEING_SURVIVES_A_RESTART = false;
+    expect = property(Tab::a_read_frees_the_tab);
+}
+
+model deleted_receipt_keeps_only_the_attempt {
+    ..delivery_among_drafts;
+    const DELETED_RECEIPT_NAMES_THE_MESSAGE = false;
+    invariants = [Tab::no_silent_repeat];
+    expect = invariant(Tab::no_silent_repeat);
+}
+
 model a_tab_heals_by_itself {
     ..delivery_among_drafts;
     invariants = [];
@@ -1949,11 +2093,14 @@ struct Refusal {
     message: Try,
     // `ono-web` shows that the composer holds the message back.
     shown: Bool,
+    // On `onod`'s disk: the refusal, and the receipt that says that this attempt was typed.
+    noted: Bool,
+    receipt: Bool,
 }
 
 impl Refusal {
     action init() -> Refusal {
-        Refusal { row: Empty, message: Ready, shown: false }
+        Refusal { row: Empty, message: Ready, shown: false, noted: false, receipt: false }
     }
 
     action the_row_changes(self, row: Row) -> Refusal {
@@ -1964,20 +2111,33 @@ impl Refusal {
         }
     }
 
+    // The receipt is written before the look, so a refusal has to take it back. An attempt with a receipt is never
+    // typed again.
     action deliver(self) -> Refusal {
-        require self.message == Ready;
+        require self.message == Ready && !self.receipt;
+        let refused = self.row != Empty;
         Self {
             ..self,
-            message: if self.row == Empty { Pasted } else { Refused },
+            message: if refused { Refused } else { Pasted },
+            noted: refused,
+            receipt: !(refused && REFUSAL_TAKES_THE_RECEIPT_BACK),
+        }
+    }
+
+    action onod_restarts(self) -> Refusal {
+        Self {
+            ..self,
+            noted: self.noted && REFUSAL_SURVIVES_A_RESTART,
         }
     }
 
     // `onod` looks every two seconds while it holds a refusal, and tells `ono-worker` that the gate is open.
     action look_again(self) -> Refusal {
-        require REFUSAL_LOOKS_AGAIN && self.message == Refused && self.row == Empty;
+        require REFUSAL_LOOKS_AGAIN && self.noted && self.message == Refused && self.row == Empty;
         Self {
             ..self,
             message: Ready,
+            noted: false,
             shown: false,
         }
     }
@@ -1996,6 +2156,7 @@ impl Refusal {
                 self.the_row_changes(row)
             },
             self.deliver(),
+            self.onod_restarts(),
             self.look_again(),
             self.a_minute_passes(),
         }
@@ -2048,6 +2209,20 @@ model a_refused_message_goes_on {
 model a_refusal_waits_for_an_event {
     ..a_refused_message_goes_on;
     const REFUSAL_LOOKS_AGAIN = false;
+    properties = [Refusal::an_empty_composer_ends_a_refusal];
+    expect = property(Refusal::an_empty_composer_ends_a_refusal);
+}
+
+model a_restart_forgets_the_refusal {
+    ..a_refused_message_goes_on;
+    const REFUSAL_SURVIVES_A_RESTART = false;
+    properties = [Refusal::an_empty_composer_ends_a_refusal];
+    expect = property(Refusal::an_empty_composer_ends_a_refusal);
+}
+
+model a_refusal_leaves_a_receipt {
+    ..a_refused_message_goes_on;
+    const REFUSAL_TAKES_THE_RECEIPT_BACK = false;
     properties = [Refusal::an_empty_composer_ends_a_refusal];
     expect = property(Refusal::an_empty_composer_ends_a_refusal);
 }
