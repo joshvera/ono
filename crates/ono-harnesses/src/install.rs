@@ -306,6 +306,7 @@ impl Installer {
                     "enabled": true,
                     "SessionStart": handler("SessionStart"),
                     "PreInvocation": handler("PreInvocation"),
+                    "Stop": handler("Stop"),
                 }),
             );
         } else {
@@ -363,7 +364,12 @@ fn group_events(harness: Harness) -> &'static [GroupEvent] {
         matcher: None,
         timeout: APPROVAL_TIMEOUT_SECONDS,
     };
-    const CLAUDE: &[GroupEvent] = &[event("SessionStart"), event("UserPromptSubmit"), APPROVAL];
+    const CLAUDE: &[GroupEvent] = &[
+        event("SessionStart"),
+        event("UserPromptSubmit"),
+        event("Stop"),
+        APPROVAL,
+    ];
     const CODEX: &[GroupEvent] = &[
         event("SessionStart"),
         event("UserPromptSubmit"),

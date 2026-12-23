@@ -173,7 +173,9 @@ fn claude_and_codex_keep_every_other_setting_and_hook() {
         let installed = read(&path);
         assert_eq!(installed["theme"], original["theme"]);
         assert_eq!(installed["env"], original["env"]);
-        assert_eq!(installed["hooks"]["Stop"], original["hooks"]["Stop"]);
+        let stops = installed["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(stops[0], original["hooks"]["Stop"][0]);
+        assert_eq!(stops.len(), if harness == Harness::Claude { 2 } else { 1 });
         let groups = installed["hooks"]["SessionStart"].as_array().unwrap();
         assert_eq!(
             groups[..2],
@@ -282,7 +284,7 @@ fn agy_keeps_other_hooks_and_gets_none_before_tools() {
     let installed = read(&path);
     assert_eq!(installed["axo"], axo);
     let events: Vec<_> = installed["ono"].as_object().unwrap().keys().collect();
-    assert_eq!(events, ["enabled", "SessionStart", "PreInvocation"]);
+    assert_eq!(events, ["enabled", "SessionStart", "PreInvocation", "Stop"]);
 
     installer.uninstall(Harness::Agy, &fixture.config).unwrap();
     assert_eq!(read(&path), original);

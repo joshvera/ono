@@ -3,8 +3,9 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { inspect } from "node:util";
-import { empty } from "ono-otp/transition";
+import { empty, transition } from "ono-otp/transition";
 import { Account, completed } from "../../ono-otp/test/helpers.mjs";
+import { Machine } from "../src/machine.ts";
 import { decode, encode, Store } from "../src/store.ts";
 
 /** Durable Object storage as far as Store uses it. test/restart.test.mjs has the real one. */
@@ -67,7 +68,12 @@ test("a new account starts empty", () => {
 
 test("every field of a busy account is read back as it was, after every input", () => {
   const account = Account.team();
-  persisted(account);
+  const storage = persisted(account);
+  const machine = new Machine(new Store(storage));
+  const record = machine.issue(account.worker, "turn", "request", "completed");
+  assert.ok(record);
+  account.state = machine.state;
+  same(new Store(storage).load(), account.state);
   const { projectId, coordinator, worker } = account;
   const other = account.open(projectId);
   const seen = new Set();
@@ -201,4 +207,17 @@ test("only what changed is written", () => {
 test("maps and sets survive at any depth", () => {
   const value = new Map([["a", { inner: new Map([[null, new Set([1, "2"])]]), list: [new Map()] }]]);
   same(decode(encode(value)), value);
+});
+
+test("receipt limits count bytes, and the one-day alarm survives restart", () => {
+  const storage = new Storage();
+  const machine = new Machine(new Store(storage));
+  assert.equal(machine.issue("worker", "turn", "é".repeat(256), "completed"), undefined);
+  const record = machine.issue("worker", "turn", "request", "completed");
+  assert.ok(record);
+  const restored = new Store(storage).load();
+  assert.equal(restored.records.get(record).expiresAt, storage.alarm);
+  const after = now => transition(restored, { type: "alarm" }, { now, inputId: "tick", mailboxLimit: 50 });
+  assert.equal(after(storage.alarm - 1).value.state.records.size, 1);
+  assert.equal(after(storage.alarm).value.state.records.size, 0);
 });

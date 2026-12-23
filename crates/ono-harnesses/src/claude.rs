@@ -32,6 +32,7 @@ impl Default for Claude {
 
 #[derive(Deserialize)]
 struct Payload {
+    background_tasks: Option<Vec<Value>>,
     hook_event_name: String,
     session_id: String,
     transcript_path: Option<PathBuf>,
@@ -126,6 +127,11 @@ impl HarnessAdapter for Claude {
             return Ok(parsed);
         }
         match name {
+            "Stop" => {
+                parsed.moment = Moment::Stopped {
+                    background: common.background_tasks.is_some_and(|jobs| !jobs.is_empty()),
+                }
+            }
             "SessionStart" => {
                 let start: SessionStart = hook::payload(name, payload)?;
                 parsed.moment = match start.source.as_str() {

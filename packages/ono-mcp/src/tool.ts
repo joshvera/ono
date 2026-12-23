@@ -37,7 +37,10 @@ export function define<Args>({ name, description, family, input, effect, run }: 
           const issue = input.issue(args, "") ?? { path: "", reason: "are invalid", kind: "argument" };
           throw new ToolFailure({ type: "issue", issue });
         }
-        return success(await run(new Account(otp), args));
+        const result = await run(new Account(otp), args);
+        if (name !== "agents_submission") return success(result);
+        const { record, ...body } = result;
+        return success(body, typeof record === "string" ? record : undefined);
       } catch (error) {
         if (error instanceof ToolFailure) return failure(toToolError(name, family, error));
         throw error;

@@ -58,7 +58,7 @@ export function unsupervise(draft: Draft, matches: (supervision: Supervision) =>
 
 /** Store one event's signal for everyone who asked for it, once per reader. */
 export function signal(
-  draft: Draft, worker: Session, eventId: string, kind: Signal, detail: string, record: string | null,
+  draft: Draft, worker: Session, eventId: string, kind: Signal, detail: string, record: string | null, plainTurn: string | null, counts: boolean,
 ): void {
   const readers = new Set<string>();
   const interested = [...draft.next.supervisions.values()]
@@ -73,12 +73,12 @@ export function signal(
       target,
       text: format(kind, worker, detail, id),
       createdAt: draft.now,
-      source: kind === "blocked" ? { ...base, kind, record } : { ...base, kind },
+      source: kind === "blocked" ? { ...base, kind, record } : { ...base, kind, supervision: id, lines: [{ eventId, detail, plainTurn }] },
     };
     // One stored signal answers all of its reader's supervisions. One nobody got uses up none.
-    if (!(reader !== null && readers.has(reader)) && !place(draft, mail)) continue;
+    if (!(reader !== null && readers.has(reader)) && !place(draft, mail, true)) continue;
     if (reader !== null) readers.add(reader);
-    if (once) draft.next.supervisions = without(draft.next.supervisions, id);
+    if (once && counts) draft.next.supervisions = without(draft.next.supervisions, id);
   }
 }
 
@@ -89,6 +89,8 @@ export function end(draft: Draft, id: string, ended: Extract<Lifecycle, { type: 
   const session = draft.next.sessions.get(id);
   if (!session) return;
   finish(draft, id, null, "unknown");
+  draft.next.unplaced = new Map([...draft.next.unplaced].filter(([, o]) => o.key.session !== id));
+  draft.next.origins = new Map([...draft.next.origins].filter(([, o]) => o.key.session !== id));
   const project = session.assignment.projectId;
   const held = isCoordinator(draft, id);
   draft.session(id, {

@@ -10,10 +10,12 @@ import { ensureSpock } from "./ensure-spock.mjs";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const paths = process.argv.slice(2);
 const spock = ensureSpock();
-const drivesOnly = paths.length === 1 && paths[0] === "--drives-only";
+const drivesOnly = paths[0] === "--drives-only";
 if (!paths.length || drivesOnly) {
   const drives = globSync(["crates/*/drive/*.spock", "packages/*/drive/*.spock"], { cwd: root });
-  for (const model of ["tools/spock/drive/trial.spock", ...drives.sort()]) {
+  const selected = paths.length > 1 ? paths.slice(1)
+    : ["tools/spock/drive/trial.spock", "specs/supervision-v2.spock", ...drives.sort()];
+  for (const model of selected) {
     console.log(`Testing ${model}`);
     execFileSync(spock, ["test", model], { cwd: root, stdio: "inherit" });
   }

@@ -276,7 +276,8 @@ test("a signal shared with the role uses up the reader's one-time supervision", 
   assert.equal(account.state.mailbox.length, 1);
   account.promote(projectId, c);
   account.tell(worker, completed("t2"));
-  assert.deepEqual(account.state.mailbox.map(({ target }) => target), [{ coordinatorOf: projectId }, { coordinatorOf: projectId }]);
+  assert.match(account.state.mailbox[0].text, /t1 completed.*t2 completed/s);
+  assert.deepEqual(account.state.mailbox.map(({ target }) => target), [{ coordinatorOf: projectId }]);
 });
 
 test("a one-time supervision survives a signal that its filter leaves out or that is dropped", () => {

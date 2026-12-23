@@ -9,7 +9,7 @@ export function canonical(args: Create | Prompt): string {
     name: "", emoji: "", superviseOnce: false, superviseDelivery: "followUp", ...args,
     superviseOn: [...new Set(args.superviseOn ?? ["completed", "blocked", "failed"])].sort(),
   };
-  return JSON.stringify(Object.entries(normalized).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
+  return JSON.stringify(Object.entries(normalized).filter(([k, v]) => k !== "quiet" || v === true).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
 }
 
 export async function withDigest<T extends Create | Prompt>(args: T): Promise<T & { digest: string }> {

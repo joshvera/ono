@@ -304,6 +304,8 @@ impl Session {
         self.turn = current.map(|(id, published, possible)| {
             let kept = same(&id).then(|| old.clone()).flatten();
             Turn {
+                rest_due: kept.as_ref().and_then(|t| t.rest_due),
+                rest_told: kept.as_ref().is_some_and(|t| t.rest_told),
                 published,
                 possible,
                 unknown: kept.as_ref().map_or(gap, |t| t.unknown),

@@ -65,6 +65,10 @@ struct Entry {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Turn {
+    #[serde(skip)]
+    rest_due: Option<u64>,
+    #[serde(default)]
+    rest_told: bool,
     id: String,
     published: bool,
     possible: bool,

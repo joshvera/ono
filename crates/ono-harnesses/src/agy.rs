@@ -41,6 +41,7 @@ impl Default for Agy {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Payload {
+    fully_idle: Option<bool>,
     hook_event_name: String,
     conversation_id: String,
     /// Subagents run the same hooks in the same tab. Only this tells them apart.
@@ -248,6 +249,11 @@ impl HarnessAdapter for Agy {
             return Ok(parsed);
         }
         match name {
+            "Stop" => {
+                parsed.moment = Moment::Stopped {
+                    background: common.fully_idle == Some(false),
+                }
+            }
             // It carries the prompt too, but the PreInvocation that follows
             // is the one that confirms it.
             "SessionStart" => parsed.moment = Moment::Start,

@@ -1,5 +1,5 @@
 // One account's ono-otp state, held in memory and in storage. Knows nothing about sockets or HTTP.
-import type { CommandResponse, Effect, Input, Result, State } from "ono-otp/contract";
+import type { CommandResponse, Effect, Input, Result, State, TurnOutcome } from "ono-otp/contract";
 import { transition } from "ono-otp/transition";
 import type { Store } from "#worker/store";
 
@@ -46,6 +46,17 @@ export class Machine {
     carryOut(applied);
     for (const listener of [...this.#listeners]) listener(input);
     return { ok: true, value: applied };
+  }
+
+  issue(worker: string, turn: string, request: string, outcome: TurnOutcome): string | undefined {
+    const record = `[ono record] worker=${worker} turn=${turn} outcome=${outcome} request=${request} token=${crypto.randomUUID()}`;
+    if (/\s/.test(worker + turn + request) || new TextEncoder().encode(record).length > 512) return undefined;
+    const expiresAt = Date.now() + 86_400_000;
+    const records = new Map(this.#state.records).set(record, { worker, turn, expiresAt });
+    const next = { ...this.#state, records };
+    this.#store.commit(this.#state, next, { fired: false, asked: [expiresAt] });
+    this.#state = next;
+    return record;
   }
 
   /** Asks `look` after every input until it answers. Undefined if it has not by then. */

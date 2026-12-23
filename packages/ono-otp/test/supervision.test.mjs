@@ -148,14 +148,14 @@ test("prompts for a session that ends are cancelled, and one with an attempt sta
   assert.equal(account.state.retained.length, 3);
 });
 
-test("a one-time supervision is used up by its first wanted signal", () => {
+test("a failure-only watch survives repeated failures", () => {
   const account = Account.team();
   const [supervisor, worker] = [account.open(null), account.open(null)];
   account.run("agents_supervise", { supervisor, worker, once: true, on: ["failed"] });
   account.tell(worker, completed("t"));
   account.tell(worker, turnEnded({ outcome: "errored" }));
   account.tell(worker, turnEnded({ outcome: "errored" }));
-  assert.equal(account.state.mailbox.length, 1);
+  assert.equal(account.state.mailbox.length, 2);
 });
 
 test("a coordinator that also supervises by name hears each event once", () => {

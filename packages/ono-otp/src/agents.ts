@@ -161,7 +161,7 @@ export function prompt(draft: Draft, args: Args<"agents_prompt">): Refusal {
     ? { coordinatorOf: project } : { session: agentId };
   const mail: Mail = {
     delivery, message, target, text, createdAt: draft.now,
-    source: { type: "prompt", agentId, requestId, digest: args.digest },
+    source: { type: "prompt", quiet: args.quiet ?? false, agentId, requestId, digest: args.digest },
   };
   if (delivery === "turn") {
     if (!draft.online(agentId)) return { code: "host_offline", session: agentId };

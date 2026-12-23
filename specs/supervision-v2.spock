@@ -546,6 +546,26 @@ impl State {
         }
     }
 
+    // Drive the real mailbox while coordinators are busy. Host delivery and
+    // overlapping attempts have separate drives and integration tests.
+    action waiting(self) -> State {
+        any {
+            any o: Origin { self.turn_starts(o) },
+            any k: Kind { self.turn_ends(k) },
+            self.link_arrives(),
+            self.blocks(),
+            self.person_answers(),
+            self.rests(),
+            self.rest_is_reported(),
+            self.jobs_end(),
+            any r: Reader { self.hand_over(r) },
+            any t: Turn, r: Reader, s: Bool { self.reads(t, r, s) },
+            self.answer_is_lost(),
+            any c: Bool { self.answer_arrives(c) },
+            self.receipt_is_handled(),
+        }
+    }
+
     // ─── Properties ──────────────────────────────────────────────────────────
 
     fn nothing_is_lost(self) -> Bool {
@@ -843,4 +863,32 @@ model a_failure_keeps_its_place {
     const TURNS = 3;
     invariants = [State::a_failure_never_keeps_its_place];
     expect = invariant(State::a_failure_never_keeps_its_place);
+}
+
+model waiting_supervisor {
+    ..supervision_v2;
+    next = State::waiting;
+}
+
+model waiting_once {
+    ..supervised_once;
+    next = State::waiting;
+}
+
+test supervision_drive {
+    model = waiting_supervisor;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-otp/drive/driver.mjs";
+    args = ["supervision"];
+    seeds = 64;
+    steps = 40;
+    coverage = strict;
+    expect = ok;
+}
+
+test once_drive {
+    ..supervision_drive;
+    model = waiting_once;
+    args = ["once"];
 }

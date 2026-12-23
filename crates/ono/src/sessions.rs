@@ -213,6 +213,7 @@ fn describe(event: &Event) -> String {
     let what = match &event.event {
         Lifecycle::Ready => "ready".into(),
         Lifecycle::Working => "working".into(),
+        Lifecycle::Resting { turn } => format!("turn {turn} resting with background jobs"),
         Lifecycle::Blocked { on, record } => format!("blocked on {on}{}", of(record)),
         Lifecycle::Unblocked { record } => format!("unblocked{}", of(record)),
         Lifecycle::TurnEnded {

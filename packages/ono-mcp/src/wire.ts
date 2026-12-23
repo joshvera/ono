@@ -63,7 +63,7 @@ export function wireProject(project: Project, members: readonly Session[]) {
 
 export function wireSubmission(host: string, agentId: string, submission: Submission) {
   const { id, requestId, delivery, createdAt, updatedAt } = submission;
-  return { id: address(host, id), agentId, requestId, delivery, createdAt, updatedAt, ...submissionState(submission) };
+  return { id: address(host, id), quiet: submission.quiet ?? false, agentId, requestId, delivery, createdAt, updatedAt, ...submissionState(submission) };
 }
 
 function submissionState(submission: Submission) {

@@ -200,6 +200,32 @@ impl Log {
         tab: &mut impl Tab,
         clock: &impl Clock,
     ) -> io::Result<bool> {
+        let session = self.session(id)?;
+        if !session.ended
+            && let Some(turn) = &session.turn
+            && !turn.rest_told
+        {
+            let due = match moment {
+                Moment::Stopped { background: true } => {
+                    Some(clock.awake_ms().saturating_add(600_000))
+                }
+                Moment::Stopped { background: false }
+                | Moment::Prompt
+                | Moment::AgentPrompt
+                | Moment::Clear
+                | Moment::Start => None,
+                Moment::Other if session.harness == Harness::Agy => None,
+                _ => turn.rest_due,
+            };
+            if due != turn.rest_due {
+                self.update(id, |s| {
+                    if let Some(t) = &mut s.turn {
+                        t.rest_due = due;
+                    }
+                    Ok(())
+                })?;
+            }
+        }
         if self.session(id)?.ended
             || matches!(
                 moment,
@@ -278,6 +304,21 @@ impl Log {
             }
             return Ok(());
         }
+        if s.turn
+            .as_ref()
+            .is_some_and(|t| t.published && t.rest_due.is_some_and(|due| now >= due))
+        {
+            self.update(id, |s| {
+                if let Some(t) = &mut s.turn {
+                    t.rest_due = None;
+                    t.rest_told = true;
+                    let turn = t.id.clone();
+                    s.emit(Lifecycle::Resting { turn })?;
+                }
+                Ok(())
+            })?;
+        }
+        let s = self.session(id)?;
         let deadline = now.saturating_add(READ_MS);
         if let Some(at) = s.wipe {
             let Some(due) = s.wipe_due else {

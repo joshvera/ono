@@ -554,7 +554,9 @@ function blocks(): Fixture {
           return true;
         case "finish_turn":
           if (!live || count() >= 5) return false;
-          world.hears(worker, `n${count() + 1}`, completed("t"));
+          // Standalone outcomes keep this drive focused on block replacement.
+          world.hears(worker, `n${count() + 1}`, { type: "turn_ended", turn: "t",
+            outcome: "errored", asked: false, subagents: 0 });
           return true;
         case "end_tab":
           if (!live) return false;

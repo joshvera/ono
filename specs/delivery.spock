@@ -753,3 +753,63 @@ model released_message_comes_back {
     invariants = [Tab::no_second_attempt_is_delivered];
     expect = invariant(Tab::no_second_attempt_is_delivered);
 }
+
+// RFD 0002. One message, two attempt IDs. Outstanding copies can be
+// delayed across a Busy reply. onod keeps no receipt for untyped Busy.
+// A lost reply leaves the sender free to repeat its current command.
+struct BusyRetry {
+    old_copies: 0..=2,
+    busy_reply: Bool,
+    closed: Bool,
+    free: Bool,
+    old_typed: Bool,
+    new_typed: Bool,
+}
+impl BusyRetry {
+    action init() -> BusyRetry {
+        BusyRetry { old_copies: 0, busy_reply: false, closed: false,
+                    free: false, old_typed: false, new_typed: false }
+    }
+    action next(self) -> BusyRetry {
+        any {
+            {
+                require !self.closed && self.old_copies < 2;
+                Self { ..self, old_copies: self.old_copies + 1 }
+            },
+            {
+                require self.old_copies > 0 && !self.free;
+                Self { ..self, old_copies: self.old_copies - 1, busy_reply: true }
+            },
+            {
+                require self.busy_reply;
+                Self { ..self, busy_reply: false }
+            },
+            {
+                require self.busy_reply;
+                Self { ..self, busy_reply: false, closed: true }
+            },
+            {
+                require !self.free;
+                Self { ..self, free: true }
+            },
+            {
+                require self.free && self.old_copies > 0 && !self.old_typed;
+                Self { ..self, old_copies: self.old_copies - 1, old_typed: true, free: false }
+            },
+            {
+                require self.free && self.closed && !self.new_typed;
+                Self { ..self, new_typed: true, free: false }
+            },
+        }
+    }
+    fn no_double_type(self) -> Bool {
+        !(self.old_typed && self.new_typed)
+    }
+}
+model busy_closes_without_a_receipt {
+    ..delivery;
+    init = BusyRetry::init;
+    next = BusyRetry::next;
+    invariants = [BusyRetry::no_double_type];
+    expect = invariant(BusyRetry::no_double_type);
+}
