@@ -1,0 +1,130 @@
+import type { Supervision } from "ono-otp/contract";
+import { optional } from "#src/account";
+import type { Account } from "#src/account";
+import { invalid, ToolFailure } from "#src/errors";
+import { agentId, array, boolean, describe, id, object, oneOf } from "#src/schema";
+import { define } from "#src/tool";
+import { address } from "#src/wire";
+
+const SIGNALS = ["completed", "blocked", "failed"] as const;
+export const signals = array(oneOf(SIGNALS), 1);
+export const signalDelivery = oneOf(["followUp", "steer"]);
+
+async function sessionAddress(account: Account, session: string): Promise<string> {
+  const found = await optional(() => account.query("agents_get", { agentId: session }));
+  // An erased session has no host left to name.
+  return found ? address(found.host, found.id) : session;
+}
+
+async function supervisorOf(account: Account, { target }: Supervision): Promise<string> {
+  if ("session" in target) return sessionAddress(account, target.session);
+  const { coordinator } = await account.query("projects_get", { projectId: target.coordinatorOf });
+  return coordinator === "vacant" ? "vacant" : sessionAddress(account, coordinator.session);
+}
+
+export async function wireSupervision(account: Account, supervision: Supervision) {
+  const [supervisor, worker] = await Promise.all([
+    supervisorOf(account, supervision), sessionAddress(account, supervision.worker),
+  ]);
+  return {
+    id: supervision.id,
+    supervisor,
+    worker,
+    on: supervision.on ?? SIGNALS,
+    delivery: supervision.delivery ?? "followUp",
+    once: supervision.once ?? false,
+  };
+}
+
+type Pair = { supervisor?: string; worker?: string };
+
+// Axo answers an unknown agent in a filter with "none", not with an error.
+async function resolvePair(account: Account, { supervisor, worker }: Pair): Promise<Pair | null> {
+  try {
+    const [from, to] = await Promise.all([
+      supervisor === undefined ? undefined : account.session(supervisor),
+      worker === undefined ? undefined : account.session(worker),
+    ]);
+    return { ...(from ? { supervisor: from.id } : {}), ...(to ? { worker: to.id } : {}) };
+  } catch (error) {
+    if (error instanceof ToolFailure && isUnknown(error, "session")) return null;
+    throw error;
+  }
+}
+
+function isUnknown({ reason }: ToolFailure, resource: "session" | "supervision"): boolean {
+  if (reason.type === "unknownAgent") return resource === "session";
+  return reason.type === "contract" && reason.error.code === "not_found" && reason.error.resource === resource;
+}
+
+const supervisor = describe(agentId, "Supervisor agent ID (<host>:<sessionId>).");
+const worker = describe(agentId, "Worker agent ID (<host>:<sessionId>).");
+
+export const supervisionTools = [
+  define({
+    name: "agents_supervise",
+    description:
+      "Register or update a durable supervision link so a supervisor agent (<host>:<sessionId>) receives signals when a worker agent completes, gets blocked waiting for input, or fails.",
+    family: "agents",
+    effect: "write",
+    input: object({ supervisor, worker }, {
+      on: describe(signals, 'Events to deliver (default: ["completed", "blocked", "failed"]).'),
+      delivery: describe(signalDelivery, 'Delivery mode for signals (default: "followUp").'),
+      once: describe(boolean, "Remove this supervision after the first delivered signal (default: false)."),
+    }),
+    async run(account, args) {
+      const [from, to] = await Promise.all([account.session(args.supervisor), account.session(args.worker)]);
+      if (from.id === to.id) throw invalid("worker", "must be a different agent from supervisor");
+      const supervision = await account.command("agents_supervise", {
+        ...args, supervisor: from.id, worker: to.id,
+      });
+      return {
+        supervision: {
+          id: supervision.id,
+          supervisor: address(from.host, from.id),
+          worker: address(to.host, to.id),
+          on: supervision.on ?? SIGNALS,
+          delivery: supervision.delivery ?? "followUp",
+          once: supervision.once ?? false,
+        },
+      };
+    },
+  }),
+  define({
+    name: "agents_unsupervise",
+    description: "Remove a supervision link by supervisionId or by (supervisor, worker) agent ID pair.",
+    family: "agents",
+    effect: "write",
+    input: object({}, {
+      supervisionId: describe(id, "Supervision ID returned by agents_supervise or agents_create."), supervisor, worker,
+    }),
+    async run(account, { supervisionId, ...pair }) {
+      if (supervisionId === undefined && (pair.supervisor === undefined || pair.worker === undefined)) {
+        throw invalid("supervisionId", "is required unless both supervisor and worker are given");
+      }
+      const resolved = await resolvePair(account, pair);
+      if (!resolved) return { removed: false };
+      const chosen = supervisionId === undefined ? {} : { supervisionId };
+      try {
+        await account.command("agents_unsupervise", { ...resolved, ...chosen });
+      } catch (error) {
+        if (error instanceof ToolFailure && isUnknown(error, "supervision")) return { removed: false };
+        throw error;
+      }
+      return { removed: true, ...chosen };
+    },
+  }),
+  define({
+    name: "agents_supervisions",
+    description: "Inspect active supervision links across the account, optionally filtered by supervisor and/or worker.",
+    family: "agents",
+    effect: "read",
+    input: object({}, { supervisor, worker }),
+    async run(account, args) {
+      const resolved = await resolvePair(account, args);
+      if (!resolved) return { supervisions: [] };
+      const found = await account.query("agents_supervisions", resolved);
+      return { supervisions: await Promise.all(found.map((one) => wireSupervision(account, one))) };
+    },
+  }),
+];

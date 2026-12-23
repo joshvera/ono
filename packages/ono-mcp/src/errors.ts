@@ -1,0 +1,159 @@
+import type { ContractError } from "ono-otp/contract";
+import type { Issue } from "#src/schema";
+
+// Axo's tool families spell the same failure differently. Coordinators match on these codes.
+export type Family = "agents" | "projects" | "extension" | "elicitation";
+export type Retry = "safe" | "never" | "unknown" | "afterBackoff";
+export type ToolError = { code: string; message: string; retry: Retry; data?: Record<string, unknown>; details?: Record<string, unknown> };
+
+export type ToolResult = {
+  content: { type: "text"; text: string }[];
+  structuredContent: Record<string, unknown>;
+  isError?: true;
+};
+
+type Reason =
+  | { type: "contract"; error: ContractError }
+  | { type: "issue"; issue: Issue }
+  // The call to ono-otp itself failed. A command may still have been applied.
+  | { type: "lost"; command: boolean }
+  // The change was applied but its result could not be read back.
+  | { type: "unread" }
+  | { type: "unknownAgent"; id: string }
+  | { type: "unknownSubmission" }
+  | { type: "malformed"; what: string };
+
+export class ToolFailure extends Error {
+  readonly reason: Reason;
+  constructor(reason: Reason) {
+    super(reason.type);
+    this.reason = reason;
+  }
+}
+
+export function invalid(path: string, reason: string): ToolFailure {
+  return new ToolFailure({ type: "issue", issue: { path, reason, kind: "argument" } });
+}
+
+type Codes = {
+  invalid: string; limit: string; agent: string; forbidden: string; conflict: string;
+  unavailable: string; busy: string; unsupported: string; internal: string; later: Retry;
+};
+
+const CODES: Record<Family, Codes> = {
+  agents: {
+    invalid: "unsupported", limit: "limitExceeded", agent: "unknownAgent", forbidden: "forbidden", conflict: "busy",
+    unavailable: "agentUnavailable", busy: "busy", unsupported: "unsupported", internal: "internal", later: "safe",
+  },
+  projects: {
+    invalid: "invalid_argument", limit: "invalid_argument", agent: "not_found", forbidden: "forbidden", conflict: "conflict",
+    unavailable: "unavailable", busy: "unavailable", unsupported: "invalid_argument", internal: "internal", later: "safe",
+  },
+  extension: {
+    invalid: "invalid_argument", limit: "invalid_argument", agent: "unknownAgent", forbidden: "forbidden", conflict: "agentUnavailable",
+    unavailable: "agentUnavailable", busy: "agentUnavailable", unsupported: "invalid_argument", internal: "internal", later: "afterBackoff",
+  },
+  elicitation: {
+    invalid: "invalid_argument", limit: "invalid_argument", agent: "invalid_argument", forbidden: "forbidden", conflict: "target_unavailable",
+    unavailable: "target_unavailable", busy: "target_unavailable", unsupported: "invalid_argument", internal: "internal", later: "afterBackoff",
+  },
+};
+
+function contractError(tool: string, family: Family, error: ContractError): ToolError {
+  const codes = CODES[family];
+  switch (error.code) {
+    case "not_found":
+      switch (error.resource) {
+        case "host":
+          return {
+            code: family === "agents" ? codes.unavailable : codes.invalid,
+            message: `Unknown machine "${error.id}". Call hosts_list to see valid machines.`, retry: "never",
+          };
+        case "project": {
+          // Axo's agents_create alone answers invalidArgument here.
+          const agents = tool === "agents_create" ? "invalidArgument" : codes.invalid;
+          return { code: family === "projects" ? "not_found" : agents, message: "Project not found.", retry: "never" };
+        }
+        case "session":
+          return { code: codes.agent, message: "Unknown agent.", retry: "never" };
+        case "submission":
+          return { code: "unknownSubmission", message: "Unknown submission.", retry: "never" };
+        case "supervision":
+          return { code: codes.invalid, message: "Unknown supervision.", retry: "never" };
+      }
+    // Every resource above returns.
+    case "coordinator_protected":
+      return {
+        code: codes.forbidden, retry: "never",
+        message: "This session coordinates a project. Choose another coordinator with projects_coordinate first.",
+      };
+    case "session_ended":
+      return { code: codes.unavailable, message: "The agent has ended. Reopen it with agents_wake.", retry: "never" };
+    case "host_offline":
+      return { code: codes.unavailable, message: "The agent's machine is currently offline.", retry: codes.later };
+    case "mailbox_full":
+      return { code: codes.busy, message: "Agent queue is full.", retry: codes.later };
+    case "revision_conflict":
+      return {
+        code: codes.conflict, message: "Projects changed. Refresh and try again.", retry: codes.later,
+        details: { currentRevision: error.current },
+      };
+    case "busy":
+      return {
+        code: codes.busy, message: `The agent cannot take a turn now (${error.state}).`, retry: codes.later,
+        data: { state: error.state },
+      };
+    case "invalid_argument":
+      return { code: codes.invalid, message: `${error.field}: ${error.reason}`, retry: "never" };
+    case "unsupported":
+      return { code: codes.unsupported, message: error.reason, retry: "never" };
+    case "unavailable":
+      return { code: codes.unavailable, message: error.reason, retry: codes.later };
+    // These answer host reports. Reaching a tool call means ono-otp is at fault.
+    case "sequence_gap":
+    case "stale_attempt":
+    case "stale_clear":
+      return { code: codes.internal, message: `Unexpected ${error.code} from ono-otp.`, retry: "unknown" };
+  }
+}
+
+export function toToolError(tool: string, family: Family, { reason }: ToolFailure): ToolError {
+  const codes = CODES[family];
+  switch (reason.type) {
+    case "contract":
+      return contractError(tool, family, reason.error);
+    case "issue": {
+      const { path, reason: text, kind, unknownKeys } = reason.issue;
+      if (unknownKeys && path === "") {
+        // Axo checks names before it picks a family, so agents_* extensions answer unsupported.
+        const code = tool.startsWith("agents_") ? "unsupported" : codes.invalid;
+        return { code, message: text.replace("argument(s)", `argument(s) for ${tool}`), retry: "never" };
+      }
+      if (kind === "agent") return { code: codes.agent, message: `Unknown agent: ${path} ${text}.`, retry: "never" };
+      return { code: kind === "limit" ? codes.limit : codes.invalid, message: `${path || "arguments"} ${text}.`, retry: "never" };
+    }
+    case "lost":
+      return reason.command
+        ? { code: codes.internal, message: "Could not confirm whether the change was applied.", retry: "unknown" }
+        : { code: codes.unavailable, message: "The account directory is unavailable.", retry: codes.later };
+    case "unread":
+      return {
+        code: codes.internal, retry: "unknown",
+        message: "The change was applied, but its result could not be read. Read it before trying again.",
+      };
+    case "unknownAgent":
+      return { code: codes.agent, message: `Unknown agent "${reason.id}". Expected <host>:<sessionId>.`, retry: "never" };
+    case "unknownSubmission":
+      return { code: "unknownSubmission", message: "Unknown submission.", retry: "never" };
+    case "malformed":
+      return { code: codes.internal, message: `ono-otp returned malformed ${reason.what}.`, retry: "unknown" };
+  }
+}
+
+export function success(structuredContent: Record<string, unknown>): ToolResult {
+  return { content: [{ type: "text", text: JSON.stringify(structuredContent) }], structuredContent };
+}
+
+export function failure(error: ToolError): ToolResult {
+  return { isError: true, ...success({ error }) };
+}
