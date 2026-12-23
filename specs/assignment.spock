@@ -1,0 +1,534 @@
+// RFD 0001, "Project context": a prompt that `onod` types has the assignment only when the conversation may lack it.
+//
+// `held` is the revision that the conversation really holds, 0 for none. `injected`, `count` and `pasted` are what
+// `onod` believes. A **bare** prompt is typed without the assignment, a **full** one with it.
+//
+// Hooks can be lost in two ways. `onod` never hears of it, or it answers and the harness has given up. A compaction
+// keeps the conversation's id, so its start hook is the only sign of it; a clear changes the id, which every later
+// hook shows. In Claude Code and Codex a start hook comes alone, in Pi and `agy` it can be the prompt hook as well.
+//
+// Not modeled: whether a prompt arrives at all, which is `delivery.spock`, and that `agy` finds the assignment by
+// its tag, so that a bare prompt must not have one. A rewind is a compaction whose start hook is lost.
+
+const REVISIONS: Int;
+// Bare prompts that may be confirmed before a full one. `onod` has 9.
+const EVERY: Int;
+// Change 1: a bare prompt proves nothing, and its hook works as for a person's prompt.
+const BARE_CONFIRMS_NOTHING: Bool;
+const BARE_GETS_CONTEXT: Bool;
+const BARE_SHOWS_A_NEW_CONVERSATION: Bool;
+// Change 2: `onod` stops believing before it answers, not after.
+const START_FORGETS: Bool;
+const UNTYING_FORGETS: Bool;
+const LATE_ANSWERS_ARE_IGNORED: Bool;
+const INTERRUPTION_FORGETS: Bool;
+// Change 4.
+const REFRESH: Bool;
+const ONLY_CONFIRMING_RESTARTS_THE_COUNT: Bool;
+
+type Revision = 0..=REVISIONS;
+
+type Slot =
+    | Free
+    | Bare
+    | Full
+
+// `Asking` waits for the answer to the hook of a prompt, which `onod` typed or not.
+type Agent =
+    | Resting
+    | Asking(Bool)
+    | Running
+
+struct Talk {
+    assigned: Revision,
+    held: Revision,
+    agent: Agent,
+    // A compaction or a clear whose start hook is still to come.
+    start_due: Bool,
+    new_id: Bool,
+    // Esc, before `onod` has seen the end of that turn.
+    esc_unseen: Bool,
+    // An answer on its way to the harness.
+    offer: Revision,
+    injected: Revision,
+    count: 0..=EVERY,
+    slot: Slot,
+    pasted: Revision,
+    // Answers that were sent and that `onod` has yet to note. A `late` one is from before it last forgot.
+    sent: Revision,
+    late: Revision,
+    // History. `lacking` counts confirmed prompts since the conversation last held the assignment.
+    lacking: 0..=EVERY + 1,
+    missed: Bool,
+    unanswered: Bool,
+    unexplained: Bool,
+    bare_after_unanswered: Bool,
+}
+
+impl Talk {
+    action init() -> Talk {
+        Talk {
+            assigned: 1,
+            held: 0,
+            agent: Resting,
+            start_due: false,
+            new_id: false,
+            esc_unseen: false,
+            offer: 0,
+            injected: 0,
+            count: 0,
+            slot: Free,
+            pasted: 0,
+            sent: 0,
+            late: 0,
+            lacking: 0,
+            missed: false,
+            unanswered: false,
+            unexplained: false,
+            bare_after_unanswered: false,
+        }
+    }
+
+    fn forget(self) -> Talk {
+        Talk {
+            ..self,
+            injected: 0,
+            sent: 0,
+            late: if self.sent != 0 { self.sent } else { self.late },
+        }
+    }
+
+    fn forget_if(self, yes: Bool) -> Talk {
+        if yes { self.forget() } else { self }
+    }
+
+    fn holds(self, revision: Revision) -> Talk {
+        Talk {
+            ..self,
+            held: revision,
+            lacking: 0,
+            missed: false,
+            unanswered: false,
+        }
+    }
+
+    // A confirmed prompt goes to the model. `lost`: its own hook got no answer.
+    fn runs(self, lost: Bool) -> Talk {
+        let lacks = self.held != self.pasted;
+        Talk {
+            ..self,
+            agent: Running,
+            lacking: if !lacks { 0 } else { if self.lacking > EVERY { self.lacking } else { self.lacking + 1 } },
+            unexplained: self.unexplained || lacks && !self.missed && !lost,
+        }
+    }
+
+    action revise(self) -> Talk {
+        require self.assigned < REVISIONS;
+        Self {
+            ..self,
+            assigned: self.assigned + 1,
+        }
+    }
+
+    action paste(self) -> Talk {
+        require self.slot == Free && self.agent == Resting && !self.esc_unseen;
+        let full = self.injected != self.assigned || REFRESH && self.count == EVERY;
+        Self {
+            ..self,
+            slot: if full { Full } else { Bare },
+            pasted: self.assigned,
+            count: if full && !ONLY_CONFIRMING_RESTARTS_THE_COUNT { 0 } else { self.count },
+            bare_after_unanswered: self.bare_after_unanswered || self.unanswered && !full,
+        }
+    }
+
+    // The agent never took it, and a person has cleared the tab.
+    action attempt_fails(self) -> Talk {
+        require self.slot != Free;
+        Self {
+            ..self,
+            slot: Free,
+            pasted: 0,
+        }
+    }
+
+    // The agent took it, but its hook never reached `onod`, which gives up on the attempt.
+    action taken_unseen(self) -> Talk {
+        require self.slot != Free && self.agent == Resting && !self.start_due && self.offer == 0;
+        let now = Talk {
+            ..self,
+            agent: Running,
+            slot: Free,
+            pasted: 0,
+        };
+        if self.slot == Full { now.holds(self.pasted) } else { now }
+    }
+
+    // The hook with our marker. `start_due` here means that the start came with it.
+    action confirmed(self) -> Talk {
+        require self.slot != Free && self.agent == Resting && self.offer == 0;
+        let full = self.slot == Full;
+        let taken = Talk {
+            ..self,
+            slot: Free,
+            start_due: false,
+            new_id: false,
+            missed: self.missed && !self.start_due,
+            injected: if full || !BARE_CONFIRMS_NOTHING { self.pasted } else { self.injected },
+            count: if full { 0 } else { if self.count < EVERY { self.count + 1 } else { self.count } },
+        };
+        if full {
+            taken.holds(self.pasted).runs(false)
+        } else {
+            let now = taken
+                .forget_if(self.new_id && BARE_SHOWS_A_NEW_CONVERSATION)
+                .forget_if(self.start_due && START_FORGETS);
+            if BARE_GETS_CONTEXT && (self.start_due || now.injected != self.pasted) {
+                Talk {
+                    ..now,
+                    offer: self.pasted,
+                    agent: Asking(true),
+                }
+            } else {
+                now.runs(false)
+            }
+        }
+    }
+
+    action person_prompts(self, reaches_onod: Bool) -> Talk {
+        require self.slot == Free && self.agent == Resting && !self.start_due && self.offer == 0;
+        if reaches_onod {
+            let now = Talk {
+                ..self.forget_if(self.new_id),
+                new_id: false,
+                pasted: 0,
+            };
+            if now.injected != self.assigned {
+                Talk {
+                    ..now,
+                    offer: self.assigned,
+                    agent: Asking(false),
+                }
+            } else {
+                Talk {
+                    ..now,
+                    agent: Running,
+                }
+            }
+        } else {
+            Talk {
+                ..self,
+                agent: Running,
+            }
+        }
+    }
+
+    // Between turns, or during one.
+    action compact(self) -> Talk {
+        require !self.start_due && self.offer == 0;
+        require self.agent == Resting || self.agent == Running;
+        Self {
+            ..self,
+            held: 0,
+            start_due: true,
+        }
+    }
+
+    action clear(self) -> Talk {
+        require !self.start_due && self.offer == 0 && self.agent == Resting;
+        Self {
+            ..self,
+            held: 0,
+            start_due: true,
+            new_id: true,
+        }
+    }
+
+    action start_hook(self) -> Talk {
+        require self.start_due && self.offer == 0;
+        Self {
+            ..self.forget_if(self.new_id || START_FORGETS),
+            start_due: false,
+            new_id: false,
+            missed: false,
+            offer: if self.pasted != 0 { self.pasted } else { self.assigned },
+        }
+    }
+
+    action start_hook_is_missed(self) -> Talk {
+        require self.start_due;
+        Self {
+            ..self,
+            start_due: false,
+            missed: self.missed || !self.new_id,
+        }
+    }
+
+    // A person resumes the Codex conversation in another tab, where it can lose the text, and comes back.
+    action used_in_another_tab(self) -> Talk {
+        require self.slot == Free && self.agent == Resting && !self.start_due && self.offer == 0;
+        Self {
+            ..self.forget_if(UNTYING_FORGETS),
+            held: 0,
+            missed: false,
+        }
+    }
+
+    action answer_arrives(self) -> Talk {
+        require self.offer != 0;
+        let now = Talk {
+            ..self.holds(self.offer),
+            offer: 0,
+            sent: self.offer,
+        };
+        match self.agent {
+            Asking(true) => now.runs(false),
+            Asking(false) => Talk { ..now, agent: Running },
+            _ => now,
+        }
+    }
+
+    // The hook has given up, and `onod` cannot send its answer.
+    action answer_is_lost(self) -> Talk {
+        require self.offer != 0;
+        let now = Talk {
+            ..self,
+            offer: 0,
+            unanswered: self.unanswered || self.held != self.offer && !self.missed,
+        };
+        match self.agent {
+            Asking(true) => now.runs(true),
+            Asking(false) => Talk { ..now, agent: Running },
+            _ => now,
+        }
+    }
+
+    action onod_notes_an_answer(self) -> Talk {
+        any {
+            self.notes_sent(),
+            self.notes_late(),
+        }
+    }
+
+    action notes_sent(self) -> Talk {
+        require self.sent != 0;
+        Self {
+            ..self,
+            injected: self.sent,
+            sent: 0,
+        }
+    }
+
+    action notes_late(self) -> Talk {
+        require self.late != 0;
+        Self {
+            ..self,
+            injected: if LATE_ANSWERS_ARE_IGNORED { self.injected } else { self.late },
+            late: 0,
+        }
+    }
+
+    action turn_ends(self) -> Talk {
+        require self.agent == Running && !self.start_due && self.offer == 0;
+        Self {
+            ..self,
+            agent: Resting,
+            pasted: 0,
+        }
+    }
+
+    // Esc kills a hook and the text with it, even if `onod` has sent the answer. Claude Code can also take the whole
+    // prompt back out of the conversation.
+    action esc(self, text_goes: Bool) -> Talk {
+        require self.agent != Resting && !self.start_due;
+        require self.agent == Running ==> self.offer == 0;
+        Self {
+            ..self,
+            agent: Resting,
+            held: if text_goes { 0 } else { self.held },
+            offer: 0,
+            sent: if self.offer != 0 { self.offer } else { self.sent },
+            esc_unseen: true,
+        }
+    }
+
+    action onod_sees_the_esc(self) -> Talk {
+        require self.esc_unseen;
+        Self {
+            ..self.forget_if(INTERRUPTION_FORGETS),
+            esc_unseen: false,
+            pasted: if self.agent == Resting { 0 } else { self.pasted },
+        }
+    }
+
+    action onod_restarts(self) -> Talk {
+        require self.slot == Free && self.offer == 0;
+        Self {
+            ..self,
+            injected: 0,
+            count: 0,
+            sent: 0,
+            late: 0,
+        }
+    }
+
+    action next(self) -> Talk {
+        any {
+            self.revise(),
+            self.paste(),
+            self.attempt_fails(),
+            self.taken_unseen(),
+            self.confirmed(),
+            self.person_prompts(true),
+            self.person_prompts(false),
+            self.compact(),
+            self.clear(),
+            self.start_hook(),
+            self.start_hook_is_missed(),
+            self.used_in_another_tab(),
+            self.answer_arrives(),
+            self.answer_is_lost(),
+            self.onod_notes_an_answer(),
+            self.turn_ends(),
+            self.esc(true),
+            self.esc(false),
+            self.onod_sees_the_esc(),
+            self.onod_restarts(),
+        }
+    }
+
+    // However many hooks are lost.
+    fn few_prompts_in_a_row_lack_it(self) -> Bool {
+        self.lacking <= EVERY
+    }
+
+    // Only a compaction that `onod` never heard of, or the prompt's own hook going without an answer, excuses it.
+    fn no_prompt_lacks_it_without_a_lost_hook(self) -> Bool {
+        !self.unexplained
+    }
+
+    // Unless there was a compaction before it that `onod` never heard of.
+    fn a_full_prompt_follows_an_unanswered_hook(self) -> Bool {
+        !self.bare_after_unanswered
+    }
+
+    // Witnesses.
+    fn every_prompt_is_full(self) -> Bool {
+        self.slot != Bare
+    }
+
+    fn fewer_lack_it(self) -> Bool {
+        self.lacking < EVERY
+    }
+}
+
+model assignment {
+    const REVISIONS = 2;
+    const EVERY = 9;
+    const BARE_CONFIRMS_NOTHING = true;
+    const BARE_GETS_CONTEXT = true;
+    const BARE_SHOWS_A_NEW_CONVERSATION = true;
+    const START_FORGETS = true;
+    const UNTYING_FORGETS = true;
+    const LATE_ANSWERS_ARE_IGNORED = true;
+    const INTERRUPTION_FORGETS = true;
+    const REFRESH = true;
+    const ONLY_CONFIRMING_RESTARTS_THE_COUNT = true;
+    init = Talk::init;
+    next = Talk::next;
+    invariants = [
+        Talk::few_prompts_in_a_row_lack_it,
+        Talk::no_prompt_lacks_it_without_a_lost_hook,
+        Talk::a_full_prompt_follows_an_unanswered_hook,
+    ];
+    deadlock = false;
+}
+
+model a_bare_prompt_counts_as_full {
+    ..assignment;
+    const BARE_CONFIRMS_NOTHING = false;
+    invariants = [Talk::no_prompt_lacks_it_without_a_lost_hook];
+    expect = invariant(Talk::no_prompt_lacks_it_without_a_lost_hook);
+}
+
+model a_bare_prompt_gets_no_context {
+    ..assignment;
+    const BARE_GETS_CONTEXT = false;
+    invariants = [Talk::no_prompt_lacks_it_without_a_lost_hook];
+    expect = invariant(Talk::no_prompt_lacks_it_without_a_lost_hook);
+}
+
+model a_bare_prompt_hides_a_new_conversation {
+    ..assignment;
+    const BARE_SHOWS_A_NEW_CONVERSATION = false;
+    invariants = [Talk::no_prompt_lacks_it_without_a_lost_hook];
+    expect = invariant(Talk::no_prompt_lacks_it_without_a_lost_hook);
+}
+
+model a_start_hook_forgets_nothing {
+    ..assignment;
+    const START_FORGETS = false;
+    invariants = [Talk::a_full_prompt_follows_an_unanswered_hook];
+    expect = invariant(Talk::a_full_prompt_follows_an_unanswered_hook);
+}
+
+model untying_forgets_nothing {
+    ..assignment;
+    const UNTYING_FORGETS = false;
+    invariants = [Talk::no_prompt_lacks_it_without_a_lost_hook];
+    expect = invariant(Talk::no_prompt_lacks_it_without_a_lost_hook);
+}
+
+model a_late_answer_counts {
+    ..assignment;
+    const LATE_ANSWERS_ARE_IGNORED = false;
+    invariants = [Talk::a_full_prompt_follows_an_unanswered_hook];
+    expect = invariant(Talk::a_full_prompt_follows_an_unanswered_hook);
+}
+
+model an_interruption_forgets_nothing {
+    ..assignment;
+    const INTERRUPTION_FORGETS = false;
+    invariants = [Talk::no_prompt_lacks_it_without_a_lost_hook];
+    expect = invariant(Talk::no_prompt_lacks_it_without_a_lost_hook);
+}
+
+model no_refresh {
+    ..assignment;
+    const REFRESH = false;
+    invariants = [Talk::few_prompts_in_a_row_lack_it];
+    expect = invariant(Talk::few_prompts_in_a_row_lack_it);
+}
+
+model a_failed_attempt_restarts_the_count {
+    ..assignment;
+    const ONLY_CONFIRMING_RESTARTS_THE_COUNT = false;
+    invariants = [Talk::few_prompts_in_a_row_lack_it];
+    expect = invariant(Talk::few_prompts_in_a_row_lack_it);
+}
+
+model only_the_revision_is_compared {
+    ..assignment;
+    const BARE_CONFIRMS_NOTHING = false;
+    const BARE_GETS_CONTEXT = false;
+    const BARE_SHOWS_A_NEW_CONVERSATION = false;
+    const START_FORGETS = false;
+    const UNTYING_FORGETS = false;
+    const LATE_ANSWERS_ARE_IGNORED = false;
+    const REFRESH = false;
+    invariants = [Talk::no_prompt_lacks_it_without_a_lost_hook];
+    expect = invariant(Talk::no_prompt_lacks_it_without_a_lost_hook);
+}
+
+model some_prompts_are_bare {
+    ..assignment;
+    invariants = [Talk::every_prompt_is_full];
+    expect = invariant(Talk::every_prompt_is_full);
+}
+
+model the_limit_is_reached {
+    ..assignment;
+    invariants = [Talk::fewer_lack_it];
+    expect = invariant(Talk::fewer_lack_it);
+}
