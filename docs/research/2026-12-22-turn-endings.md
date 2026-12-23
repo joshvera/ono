@@ -77,6 +77,8 @@ background process, so this was repeated in both modes, with two tabs sent the s
 | Status after a finished turn | `done`, on the right tab | `done`, on the right tab |
 | Text returned by `UserPromptSubmit` | reached the model | reached the model |
 
+- Later measurements show more: the daemon starts as a child of the first tab's Codex, with that tab's environment, and is under
+  `launchd` only once that has ended ([agents started by hand](2026-12-23-agents-started-by-hand.md#codexs-shared-daemon)).
 - Only a finished turn was tried in daemon mode, not an error, an interrupt or a permission prompt.
 - Codex can leave the daemon out by itself. Started with `-s`, `-a` and
   `--dangerously-bypass-hook-trust`, it ran the turn in the tab although the daemon was up. Which of the

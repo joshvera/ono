@@ -55,6 +55,17 @@ struct PermissionRequest {
     tool_input: Map<String, Value>,
 }
 
+/// A prompt without the tag that Claude Code puts before a paste of more than a few
+/// lines. Whatever follows the paste stays, with the closing tag.
+fn as_typed(prompt: String) -> String {
+    let tag = prompt.trim_start_matches('\n');
+    let tag = tag.strip_prefix("<pasted_content id=\"");
+    match tag.and_then(|tag| tag.split_once("\">\n")) {
+        Some((id, text)) if id.bytes().all(|b| b.is_ascii_hexdigit()) => text.to_owned(),
+        _ => prompt,
+    }
+}
+
 impl Claude {
     fn command(&self, request: &LaunchRequest<'_>) -> Result<Command, HarnessError> {
         Ok(Command::new(&self.program, request)?.env("CLAUDE_CONFIG_DIR", request.config_dir))
@@ -124,7 +135,7 @@ impl HarnessAdapter for Claude {
                     parsed.moment = Moment::AgentPrompt;
                 } else {
                     parsed.moment = Moment::Prompt;
-                    parsed.prompt = Some(submitted.prompt);
+                    parsed.prompt = Some(as_typed(submitted.prompt));
                 }
             }
             "PermissionRequest" => {

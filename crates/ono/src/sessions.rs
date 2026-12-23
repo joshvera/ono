@@ -123,6 +123,8 @@ usage: ono ls [--all] [--json]
 A session is `unanswered` if Rex never said whether its tab opened. onod finds
 out by itself, usually within minutes. Otherwise see `ono settle --help`.
 
+A person started the agents that are marked `by hand`, and onod found them.
+
   --all    also sessions that have ended
   --json   one JSON object per line";
 
@@ -139,8 +141,9 @@ pub fn list(mut args: Args) -> Outcome {
             serde_json::to_string(session).map_err(|e| e.to_string())?
         } else {
             let cwd = session.cwd.as_deref().unwrap_or("".as_ref());
+            let by_hand = if session.by_hand { "  (by hand)" } else { "" };
             format!(
-                "{}  {:<6}  {:<15}  {}",
+                "{}  {:<6}  {:<15}  {}{by_hand}",
                 session.id,
                 config::name(session.harness),
                 state_of(session),

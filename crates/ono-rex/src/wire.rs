@@ -1,5 +1,5 @@
 use crate::{
-    Launch, RecordId, Report, Status, TabId,
+    Agent, Launch, RecordId, Report, Status, TabId,
     control::{Result, invalid},
 };
 use serde::Deserialize;
@@ -138,6 +138,33 @@ enum State {
     },
     Done,
     Error,
+}
+
+/// The main record's, or without one any other's. Codex asks its first question
+/// before it has a main record.
+pub(crate) fn agent(records: &[Value]) -> Option<Agent> {
+    #[derive(Deserialize)]
+    struct Owner {
+        pid: u32,
+    }
+    #[derive(Deserialize)]
+    struct Reporter {
+        #[serde(default)]
+        id: String,
+        effective_app: String,
+        owner: Owner,
+    }
+    // A program that Rex cannot name is no agent that anybody knows.
+    let mut reporters: Vec<_> = records
+        .iter()
+        .filter_map(|record| Reporter::deserialize(record).ok())
+        .collect();
+    reporters.sort_by_key(|reporter| !reporter.id.is_empty());
+    let first = reporters.into_iter().next()?;
+    Some(Agent {
+        app: first.effective_app,
+        pid: first.owner.pid,
+    })
 }
 
 pub(crate) fn report(value: Value) -> Result<(RecordId, Report)> {

@@ -503,6 +503,8 @@ leave the composer empty.
   interrupted, with that turn's text back in the composer ([measurements](../research/2026-12-22-turn-endings.md#clear-in-claude-code)). So an
   `idle` that ends an open turn always sets a hold, whatever that hook says. The hook only brings back the project context.
   A `/clear` while `onod` was down looks like an interruption and sets a hold that is not needed; the person's next prompt lifts it.
+  So does a `/clear` at rest if the person has a `SessionEnd` hook of their own: Claude Code 2.1.356 then reports `working` first (3 of 3 tries, and 0 of 3 without
+  that hook). `onod` installs no such hook, and keeps the safe rule rather than guess which `idle` it was.
 
 Three limits. The person can start or stop a turn between the read and a key, as above. If `onod`
 stops before it hears of an interruption, and Claude Code then starts a turn by itself, the newer report hides it and the next prompt can join the old text. The prompt hook then shows text in front of
@@ -515,6 +517,11 @@ draft during a turn `onod` stops, that text is emptied too. The Up key brings it
 - It reports when a hold is set, with its id, and when it is lifted, whatever lifted it.
 - After every reconnect and restart it reports all that there are now. **That list replaces what `ono-worker` had**, even if it is empty.
   Otherwise a hold that was lifted in the meantime would be shown forever.
+
+### Long pastes
+
+Claude Code 2.1.357 puts `<pasted_content id="…">` before a paste of four lines or more, or of several hundred characters, and gives the prompt hook the text with that tag.
+The adapter takes it off, or the marker would not be at the start and `onod` would give up on its own delivery. The model still sees the tag.
 
 ### Readiness
 
@@ -591,8 +598,9 @@ program failed at once names no program, so it stays unanswered until someone cl
 
 A hook belongs to the tab whose root process it descends from. Two kinds of hook need more care:
 
-- **Codex runs turns in a daemon that all tabs share**, unless told not to. Its hooks then descend from
-  the daemon and have none of the tab's environment. Rex's status events stay correct for each tab
+- **Codex runs turns in a daemon that all tabs share**, unless told not to. The hooks of every tab then descend from
+  the daemon. That is a child of the tab that started it, with that tab's environment, and goes to `launchd` when that Codex ends. So neither its ancestors nor
+  `REX_BLOCK` say which tab a hook is about, and `onod` believes neither from a Codex that is not the tab's own. Rex's status events stay correct for each tab
   ([measurements](../research/2026-12-22-turn-endings.md#codexs-shared-daemon)). So `onod` starts Codex
   with `--no-daemon`, where hooks descend from the tab.
 - **A Codex tab a person opened** may use the daemon. There, only a prompt hook with the marker of an
@@ -604,6 +612,18 @@ A hook belongs to the tab whose root process it descends from. Two kinds of hook
   - The tie ends when the tab ends or another conversation is tied to the tab. If two tabs could own a
     conversation, for example after it was resumed in a second one, it belongs to neither until a
     marker decides again.
+
+**`onod` finds agents that a person started** by the status they report, and gives each a session of its own ([measurements](../research/2026-12-23-agents-started-by-hand.md)):
+
+- **Such a session is untied**, whatever the harness, until a prompt with the marker of an attempt in progress is confirmed. Until then approvals stay at the
+  keyboard and no hook adds context. Its turns and holds are followed like any other's, as far as its hooks descend from the agent itself.
+- **Its root is the agent, not the tab.** The tab's root is a shell, and other agents can run in that later. When the agent has gone and the shell is still there, the
+  session ends: `normal` if the agent took back its status, `crashed` if it left it, which is what a killed agent does. `agy` leaves it even when it quits at rest, so
+  there that is `normal`. Rex does not tell the exit code of a program inside a shell.
+- **`onod` types only while the agent is in the foreground.** After Ctrl+Z or `kill -9` Rex still says `idle`, and the shell would run the prompt as a command.
+  This check comes just before each paste and each Enter. As with every key, the agent can still leave in between.
+- **A tie to a conversation of Codex's daemon does not survive a restart of `onod`**, since the conversation can move to another tab meanwhile. The next delivery ties it again.
+- `onod` looks for none while one of its own opens has no answer yet, so it never takes its own tab for a person's.
 
 A hook also counts only if it comes from the tab's own agent. One from a subagent, or from another
 agent that the tab's agent started, such as `claude -p`, is ignored. A tab's root process can be

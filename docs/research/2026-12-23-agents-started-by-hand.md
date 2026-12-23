@@ -1,0 +1,54 @@
+# Agents that a person starts in a shell
+
+Measured on 2026-12-23 on macOS with private Rex servers, homes and a local model: Rex 1.0.1, Claude Code 2.1.357, Codex 0.179.0, `agy` 1.6.3 and Pi 1.10.0,
+each typed into a tab that runs `/bin/sh -i`. The tests in `crates/ono/tests/by_hand.rs` and `live.rs` repeat most of it.
+
+**Result:** Rex says which agent runs in a tab and what its process is, so `onod` can find it. But the status alone does not say that the agent still has the keyboard,
+and with Codex's shared daemon nothing in a hook says which tab it is about.
+
+## What Rex says
+
+- Each `program_status` record has the program (`claude-code`, `codex`, `antigravity`, `pi`) and the process that owns it. Codex's first one can be
+  `startup/hooks`, before there is a main record.
+- `process` gives the tab's root, here the shell, and the program in the foreground.
+
+| The agent | Status afterwards | In the foreground |
+|---|---|---|
+| Claude Code, Codex or Pi quits | gone | the shell |
+| `agy` quits with Ctrl+C twice | still `idle` | the shell |
+| Claude Code, Codex, `agy` or Pi is killed with `kill -9` | still `idle` | the shell |
+| Claude Code is suspended with Ctrl+Z | still `idle` | the shell |
+
+A paste on that `idle` runs in the shell. With `onod`'s check for the foreground taken out, it did.
+
+## Codex's shared daemon
+
+The first Codex starts `codex app-server --listen unix://` and an updater, as its own children. This corrects
+[an earlier note](2026-12-22-turn-endings.md#codexs-shared-daemon), which saw the daemon only under `launchd`: it goes there when that first Codex ends.
+
+- Hooks of every other tab descend from the first tab too, and have its `REX_BLOCK`.
+- Two tabs that were sent the same words differ only in their `session_id`. Nothing names the tab.
+- `/new` starts another conversation: `SessionStart` with the source `startup` comes with its first prompt.
+- `codex resume <id>` in a second tab gives `SessionStart` with the source `resume` and the old id, also with the first prompt.
+- `codex app-server daemon stop` ends the daemon but not the updater.
+
+## Long pastes in Claude Code
+
+What the prompt hook got for a paste, one try each:
+
+| Paste | Prompt |
+|---|---|
+| 1 to 3 lines, up to about 430 characters | as pasted |
+| 4 lines or more, or 900 characters in one line | `\n\n<pasted_content id="b10d">\n` + the paste + `</pasted_content id="b10d">\n` |
+
+A closing tag inside the paste arrives as `<\/pasted_content>`. Every delivery with an assignment is that long, so before the fix none of them was ever confirmed in this
+version. Codex, `agy` and Pi give the text as pasted, also with 1500 lines.
+
+## A hang-up during a turn
+
+After `SIGHUP`, Codex ends with the turn still open. Claude Code takes its status back, and `agy` and Pi go to `idle` first. None says that the turn was completed.
+
+## Codex's questions and subagents
+
+Codex 0.179.0 offers `request_user_input_async` only to its models of 6.2 and later, which also start subagents with another tool, `collaboration.spawn_agent`.
+The hooks are the same with the old and the new tools.

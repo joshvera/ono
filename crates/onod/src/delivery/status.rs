@@ -161,6 +161,20 @@ impl Session {
         };
         self.end(reason, true, None)
     }
+    pub(super) fn leave(&mut self, cleared: bool) -> io::Result<()> {
+        if self.ended {
+            return Ok(());
+        }
+        // agy leaves its status behind however it ends.
+        let quit = cleared || self.harness == Harness::Agy && self.turn.is_none();
+        let reason = if quit {
+            EndReason::Normal
+        } else {
+            EndReason::Crashed
+        };
+        let stranded = self.turn.is_some() || !self.read_since_connect;
+        self.end(reason, stranded, None)
+    }
     /// What the harness crate's status table needs to know about this session.
     fn status(&self) -> StatusState {
         StatusState {

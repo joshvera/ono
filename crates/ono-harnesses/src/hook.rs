@@ -14,6 +14,7 @@ pub struct Hook {
     pub(crate) moment: Moment,
     pub(crate) prompt: Option<String>,
     pub(crate) approval: Option<Approval>,
+    pub(crate) resumed: bool,
 }
 
 #[derive(Debug)]
@@ -123,7 +124,14 @@ impl Hook {
             moment,
             prompt: None,
             approval: None,
+            resumed: false,
         })
+    }
+
+    /// Whether an older conversation goes on, perhaps in another tab than before.
+    /// Only Codex's hooks are asked, since its tabs can share a daemon.
+    pub fn resumed(&self) -> bool {
+        self.resumed
     }
 
     /// Start, clear and prompt hooks are the ones whose text reaches the model.

@@ -149,9 +149,21 @@ pub enum TabRead {
     },
 }
 
+/// Who reports a tab's status, as Rex says. In a shell it is not the tab's program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Agent {
+    /// The name it reports under, such as `claude-code`.
+    pub app: String,
+    pub pid: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct TabSnapshot {
     pub group: String,
+    /// Rex keeps the reports of an agent that was killed, so it may be gone.
+    pub agent: Option<Agent>,
+    /// Where the program in the foreground works.
+    pub cwd: Option<PathBuf>,
     pub root_pid: Option<u32>,
     /// Set if the program has ended and the tab is still there. Rex keeps a tab
     /// only if its program failed almost at once.
@@ -198,6 +210,8 @@ pub trait MuxDriver {
     fn tabs(&self) -> Result<Tabs, Self::Error>;
     /// None if the program has ended.
     fn program(&self, tab: &TabId) -> Result<Option<Program>, Self::Error>;
+    /// The process that gets what is typed. None if the tab's program has ended.
+    fn foreground(&self, tab: &TabId) -> Result<Option<u32>, Self::Error>;
     fn close(&self, tab: &TabId) -> Result<(), Self::Error>;
     fn focus(&self, tab: &TabId) -> Result<(), Self::Error>;
     fn paste(&self, tab: &TabId, text: &str) -> Result<(), Self::Error>;

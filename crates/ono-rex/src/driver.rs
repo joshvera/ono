@@ -1,5 +1,5 @@
 use crate::{
-    Launch, MuxDriver, MuxEvent, OpenError, OpenedAs, Program, Snapshot, TabId, TabRead,
+    Agent, Launch, MuxDriver, MuxEvent, OpenError, OpenedAs, Program, Snapshot, TabId, TabRead,
     TabSnapshot, Tabs,
     control::{Control, Result, invalid},
     wire::{self, Locations, Session, field, ids, tab},
@@ -178,13 +178,28 @@ impl Connection {
     }
 
     fn read(&mut self, target: &TabId) -> Result<TabRead> {
+        Ok(self.status(target)?.0)
+    }
+
+    /// The process call's answer, for a tab at exactly this place.
+    fn process(&mut self, target: &TabId) -> Result<Value> {
+        let (session, block) = ids(target)?;
+        let args = json!({"session_id":session,"block_id":block,"args":{}});
+        let reply = self
+            .control
+            .call("com.superlogical.terminal.process", args)?;
+        Ok(reply.payload)
+    }
+
+    /// A read, and who reported what it found.
+    fn status(&mut self, target: &TabId) -> Result<(TabRead, Option<Agent>)> {
         ids(target)?;
         // A block can disappear between being found and program_status. Only
         // a fresh search that does not find it is an absence witness.
         for _ in 0..2 {
             let (seq, found) = self.find(target)?;
             let Some(tab) = found else {
-                return Ok(TabRead::NotFound { seq });
+                return Ok((TabRead::NotFound { seq }, None));
             };
             let response = self.control.call(
                 "com.superlogical.terminal.program_status",
@@ -193,14 +208,17 @@ impl Connection {
             match response {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 other => {
-                    let records = other?.payload["records"]
+                    let payload = other?.payload;
+                    let records = payload["records"]
                         .as_array()
-                        .ok_or_else(|| invalid("missing status records"))?
+                        .ok_or_else(|| invalid("missing status records"))?;
+                    let agent = wire::agent(records);
+                    let records = records
                         .iter()
                         .cloned()
                         .map(wire::report)
                         .collect::<Result<_>>()?;
-                    return Ok(TabRead::Found { tab, seq, records });
+                    return Ok((TabRead::Found { tab, seq, records }, agent));
                 }
             }
         }
@@ -214,21 +232,21 @@ impl Connection {
             let id = session.session_id;
             let (_, tabs_here) = self.blocks(&id)?;
             for target in tabs_here.into_keys() {
-                let (_, block) = ids(&target)?;
-                let args = json!({"session_id":id,"block_id":block,"args":{}});
-                let process = "com.superlogical.terminal.process";
-                let process = match self.control.call(process, args) {
+                let process = match self.process(&target) {
                     // It has closed since it was listed.
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                     other => other?,
                 };
-                let root_pid = serde_json::from_value(process.payload["child"]["pid"].clone())?;
-                let exit = serde_json::from_value(process.payload["last_exit"].clone())?;
-                if let TabRead::Found { tab, seq, records } = self.read(&target)? {
+                let root_pid = serde_json::from_value(process["child"]["pid"].clone())?;
+                let exit = serde_json::from_value(process["last_exit"].clone())?;
+                let cwd = serde_json::from_value(process["foreground"]["cwd"].clone())?;
+                if let (TabRead::Found { tab, seq, records }, agent) = self.status(&target)? {
                     tabs.insert(
                         tab,
                         TabSnapshot {
                             group: session.label.clone(),
+                            agent,
+                            cwd,
                             root_pid,
                             exit,
                             seq,
@@ -432,12 +450,17 @@ impl MuxDriver for RexDriver {
         self.connected(Connection::tabs)
     }
     fn program(&self, target: &TabId) -> Result<Option<Program>> {
-        let (session, block) = ids(target)?;
-        let args = json!({"session_id":session,"block_id":block,"args":{}});
         self.connected(|c| {
-            c.view(session)?;
-            let process = c.control.call("com.superlogical.terminal.process", args)?;
-            Ok(serde_json::from_value(process.payload["child"].clone())?)
+            c.view(target.session())?;
+            Ok(serde_json::from_value(c.process(target)?["child"].clone())?)
+        })
+    }
+    fn foreground(&self, target: &TabId) -> Result<Option<u32>> {
+        self.connected(|c| {
+            let process = c.process(target)?;
+            Ok(serde_json::from_value(
+                process["foreground"]["pid"].clone(),
+            )?)
         })
     }
 

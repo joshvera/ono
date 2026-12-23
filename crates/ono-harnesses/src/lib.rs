@@ -22,6 +22,17 @@ use crate::event::{Assignment, Harness, Lifecycle, Subagents};
 use ono_rex::{Change, Launch, Records};
 use std::path::{Path, PathBuf};
 
+/// The harness that reports its status to Rex under this name.
+pub fn reports_as(app: &str) -> Option<Harness> {
+    match app {
+        "claude-code" => Some(Harness::Claude),
+        "codex" => Some(Harness::Codex),
+        "antigravity" => Some(Harness::Agy),
+        "pi" => Some(Harness::Pi),
+        _ => None,
+    }
+}
+
 pub struct LaunchRequest<'a> {
     pub cwd: &'a Path,
     pub prompt: Option<&'a str>,

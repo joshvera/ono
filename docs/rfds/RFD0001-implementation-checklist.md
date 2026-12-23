@@ -159,8 +159,8 @@ it runs long, ship Claude Code and Codex and let the other two follow.
   - [ ] Cancel a delivered message after its turn has ended and a person has started another. That turn goes on.
   - [ ] Interrupt a Claude Code turn with no mail waiting. `ono-web` shows the hold and can clear it. Lift one while the host is offline;
     after the reconnect it is gone from `ono-web`.
-  - [ ] `/clear` in Claude Code, then a prompt and Esc before any output, with the `SessionStart` hook slowed down. The tab is held.
-  - [ ] Finish a turn and exit at once. `turn_ended { completed }` comes before `ended`.
+  - [x] `/clear` in Claude Code, then a prompt and Esc before any output, with the `SessionStart` hook slowed down. The tab is held.
+  - [x] Finish a turn and exit at once. `turn_ended { completed }` comes before `ended`.
   - [x] Restart `onod` in the middle of a turn. The agent keeps running and its `turn_ended` arrives.
   - [ ] Stop `onod`, let a turn finish, start it. `turn_ended { completed }` arrives; for a failed
     turn `errored`, for an interrupted one `unknown`. For a turn stopped at a permission dialog,
@@ -176,10 +176,10 @@ it runs long, ship Claude Code and Codex and let the other two follow.
     arrives, nothing is typed, and the gate opens when it returns.
   - [ ] Queue `working` and `done` before the snapshot on reconnect. Neither replays afterwards.
   - [ ] Drop Rex's event stream during a turn. The same recovery runs.
-  - [ ] Swallow the first Enter. The prompt is sent once.
+  - [x] Swallow the first Enter. The prompt is sent once.
   - [ ] Drop the event stream after the first Enter and let the agent reach a permission dialog. No
     second Enter is pressed.
-  - [ ] Swallow the first Enter, then clear the text and submit something else by hand. The delivery
+  - [x] Swallow the first Enter, then clear the text and submit something else by hand. The delivery
     becomes unconfirmed, not `Delivered`.
   - [ ] Send two deliveries to one tab at once. One answers `Busy`.
   - [ ] Let the prompt hook arrive before `working`, with a second delivery queued. The second waits
@@ -193,15 +193,21 @@ it runs long, ship Claude Code and Codex and let the other two follow.
     the read. The earlier turn's outcome still reaches the event log.
   - [ ] Confirm by hook, stop `onod`, interrupt the turn with Esc, start `onod`. The tab stays `submitted` until a
     person clears it. The same if the turn never started and a letter was typed.
+  - [x] An agent that a person starts in a shell gets a session of its own, untied until a marker. When it quits or is killed, the session ends and nothing is typed
+    into the shell. Another one in the same shell is another session. The same after a restart of `onod`.
+  - [x] For each harness, deliveries of 1, 5, 40 and 1500 lines are confirmed.
   - [ ] Open two Codex tabs in one folder, by hand and with the shared daemon, and send both the same words.
     Each delivery confirms its own tab. Approve something in a tab never prompted by `onod`: the
     question stays at the keyboard. Repeat with tabs `onod` opened, where approvals arrive.
+    *Tested so far:* each delivery confirms its own tab, and no approval leaves the keyboard. Approvals that arrive need `ono link`.
   - [ ] In a tied tab, start another conversation, then resume the first in a second tab. Neither tab gets its
     approvals or context until a marker ties it again. A hand-typed prompt in an untied tab abandons no
     attempt.
+    *Tested so far:* all of it but the approvals, which need `ono link`.
   - [ ] Let a subagent finish, and let an agent run `claude -p`, during a turn. Their hooks confirm nothing,
     end nothing and add no context.
-  - [ ] Open a tab whose root process is `login`. Its hooks are accepted. A refused hook is in the log.
+    *Tested so far:* a nested agent, with the scripted one, and subagents of Codex.
+  - [x] Open a tab whose root process is `login`. Its hooks are accepted. A refused hook is in the log.
   - [ ] Hold back the return of Rex's Enter call until the hook has confirmed and the whole turn has ended. The
     tab ends up `free`, not working. Let the call fail although the key arrived: the prompt is sent once.
   - [ ] Send a prompt whose turn ends at once. The tab is `free` afterwards, for every harness that waits for
@@ -215,9 +221,11 @@ it runs long, ship Claude Code and Codex and let the other two follow.
   - [ ] Stop a silent Claude Code turn with a prompt of several lines, then deliver another. The model receives only
     the second. Kill `onod` between the Esc and the Ctrl+C, once with the turn already over
     and once still running afterwards: the tab ends up with a hold and nothing more is pressed. The same after an `uncertain` stop.
+    *Tested so far:* the first sentence. The kills are tested without a harness (`die_during_escape`).
   - [ ] Press Esc by hand in a silent Claude Code turn, with a delivery waiting. It answers `Busy { held }`, the text
     stays, and a background subagent that finishes changes neither. The person's next prompt frees the tab. Repeat with
     `clear`, and with `onod` down during the Esc. `/clear` at rest holds nothing.
+    *Tested so far:* the hold, `Busy { held }`, the person's next prompt, and `/clear` at rest.
   - [ ] Hold back Rex's events while a person sends a prompt and presses Esc before any output, then deliver. Nothing is
     pasted, and the tab has a hold once the events arrive. The same if they arrive after `typing` was written and before the
     catch-up limit. With the events never arriving, it answers `Busy`.
@@ -231,8 +239,10 @@ it runs long, ship Claude Code and Codex and let the other two follow.
   - [ ] End a Codex turn with a subagent running, and one with a question. `turn_ended` says so, and
     `subagents_ended { finished }` follows and names that turn, also with a later turn running. Restart `onod`, or close the
     tab, while the subagent runs: `unknown`, once, and before `ended`.
+    *Tested so far:* the turn with a subagent and the one with a question, `finished`, and `unknown` after a restart of `onod`, with the tools of old and new models.
   - [ ] Quit Codex with Ctrl+C twice, and hang up on each harness. None is `crashed`, and one with a turn open signals
     `failed`.
+    *Tested so far:* all of it in `onod`. Only Codex leaves the turn open; the others end it as `unknown` or `interrupted` first. The signal needs the worker.
   - [ ] Let the agent ignore Esc. The turn shows as not stopped, and an `interrupt` prompt is not typed.
   - [ ] Settle an unconfirmed attempt, then clear it: the next delivery starts at once. Clear before
     settling: nothing changes, and `ono-web` can clear again once `onod` has acknowledged `dirty`.
@@ -267,8 +277,9 @@ it runs long, ship Claude Code and Codex and let the other two follow.
     unchanged; on resume, and after demotion, the new role; carried in every delivered prompt, also
     when a clear or compaction hook was missed with `onod` up. For `agy`, a compaction inside a turn may cost
     one model call, and the next one has the assignment again. Esc during the prompt hook: the next prompt has it.
-  - [ ] Close, crash and `kill -9` a tab. Each reports its reason.
-  - [ ] Close a tab in the app during a turn, with a delivery waiting. It answers `Busy { closing }`, and `ended`, stranded, comes when
+    *Tested so far:* for each harness, everything up to the demotion and in delivered prompts. Not a clear or compaction hook that was missed with `onod` up, a compaction inside a turn, or Esc during the hook.
+  - [x] Close, crash and `kill -9` a tab. Each reports its reason.
+  - [x] Close a tab in the app during a turn, with a delivery waiting. It answers `Busy { closing }`, and `ended`, stranded, comes when
     Rex lets go. Repeat with Undo after the turn has finished unseen: its outcome arrives, the session goes on and the delivery is typed.
   - [ ] Restart `onod` while a tab is hidden, then undo. The session was never `ended`. Without the undo, it ends ten seconds after `block_closed`
     has come, which can be sooner than two minutes. With Rex not answering at all, nothing ends.
@@ -281,7 +292,8 @@ it runs long, ship Claude Code and Codex and let the other two follow.
   - [ ] The same with a whole session, and with the event stream stalled after the reconnect while reads still answer. Nothing ends until the stream
     has caught up. A tab that comes back meanwhile is open again.
   - [ ] Retry a taken attempt while its tab is closing. The answer is `Delivered`.
-  - [ ] Reboot the machine once, by hand, with a turn open.
+  - [ ] Reboot the machine once, by hand, with a turn open. After `ono daemon install`: `ono open --harness claude`, send a prompt that takes minutes, and
+    reboot. Then `ono watch <session> --all --json` shows `ended` with the reason `host_rebooted` and `stranded: true`, once, and `ono ls` no longer lists the session.
   - [ ] Lose the answer to an open ("An open without an answer"): for the first tab of a new group, for another tab, and for a split. Each case ends with one agent running, or none and `failed`:
     - [ ] Rex carries it out before `onod` asks again, and only after `onod` has said `failed`.
     - [ ] Rename the tab, also to the placeholder's name. Give another tab its label. Move it to another session, also while `onod` is listing, and detach it. `ok` each time.

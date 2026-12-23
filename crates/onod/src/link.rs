@@ -5,13 +5,14 @@
 //! hold up the read with which a hook confirms the prompt.
 use crate::delivery::{Clock, Tab};
 use crate::process::ProcessIdentity;
+use ono_harnesses::event::Harness;
 use ono_rex::{
     Change, Exit, Launch, MuxDriver, MuxEvent, OpenError, Records, RexDriver, TabId, TabRead,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
     io,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -255,7 +256,7 @@ impl Link {
     }
 
     /// Everything up to here has been handled for this tab.
-    fn processed(&self, block: &str) -> u64 {
+    pub fn processed(&self, block: &str) -> u64 {
         let waiting = self.items.iter().find(|item| item.tab.block() == block);
         waiting.map_or(self.taken, |item| item.seq - 1)
     }
@@ -413,6 +414,15 @@ fn only_opening(change: &Change) -> bool {
 
 /// What Rex knows of a tab, whoever opened it.
 pub struct Listed {
+    pub tab: TabId,
+    /// Who reports its status, if that is an agent that onod knows and it runs.
+    pub agent: Option<(Harness, ProcessIdentity)>,
+    /// The process that reported the status last, even if it is gone.
+    pub reporter: Option<u32>,
+    /// Where the program in the foreground works.
+    pub cwd: Option<PathBuf>,
+    /// Whatever it says about the status includes the events up to here.
+    pub seq: u64,
     pub root: Option<ProcessIdentity>,
     /// Set once the program has ended, with the last event before the listing.
     pub exit: Option<(u64, Exit)>,
@@ -431,7 +441,17 @@ pub fn list(driver: &RexDriver) -> io::Result<Listing> {
         result = driver.reconcile();
     }
     let tabs = result?.tabs.into_iter().map(|(tab, found)| {
+        let reporter = found.agent.as_ref().map(|agent| agent.pid);
+        let agent = found.agent.and_then(|agent| {
+            let harness = ono_harnesses::reports_as(&agent.app)?;
+            Some((harness, ProcessIdentity::of(agent.pid)?))
+        });
         let listed = Listed {
+            tab: tab.clone(),
+            agent,
+            reporter,
+            cwd: found.cwd,
+            seq: found.seq,
             root: found.root_pid.and_then(ProcessIdentity::of),
             exit: found.exit.map(|exit| (found.seq, exit)),
         };
@@ -507,6 +527,10 @@ pub struct View<'a, C> {
     pub link: Option<&'a mut Link>,
     pub tab: TabId,
     pub purpose: Purpose,
+    /// Nothing is typed unless this process would get it. After an agent that a
+    /// person started, that is a shell, which would run a prompt as a command. Rex
+    /// says `idle` all the same if the agent was killed or stopped with Ctrl+Z.
+    pub only_to: Option<ProcessIdentity>,
     pub clock: &'a C,
 }
 
@@ -545,9 +569,20 @@ impl<C: Clock> Tab for View<'_, C> {
             return None;
         }
         let tab = self.tab.clone();
+        let typing = matches!(self.purpose, Purpose::Type | Purpose::Retry);
+        let only_to = self.only_to.filter(|_| typing);
         let read = link
             .reads
-            .call(wait, move |driver| driver.program_status_records(&tab))?
+            .call(wait, move |driver| {
+                let read = driver.program_status_records(&tab)?;
+                if let (Some(agent), TabRead::Found { tab, .. }) = (only_to, &read) {
+                    let gets_it = driver.foreground(tab)? == Some(agent.pid) && agent.is_running();
+                    if !gets_it {
+                        return Err(io::Error::other("the agent is not in the foreground"));
+                    }
+                }
+                Ok(read)
+            })?
             .ok()?;
         if self.purpose == Purpose::Recover
             && let TabRead::Found { seq, .. } = &read
@@ -761,6 +796,7 @@ mod tests {
                 link: Some(&mut link),
                 tab: opened.tab.clone(),
                 purpose,
+                only_to: None,
                 clock: &clock,
             };
             view.read(deadline)

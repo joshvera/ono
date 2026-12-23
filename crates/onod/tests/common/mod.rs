@@ -145,8 +145,9 @@ impl Host {
         let place = Place {
             tab: tab_in(0).0,
             cwd: dir.0.clone(),
-            config_dir: dir.0.clone(),
+            config_dir: Some(dir.0.clone()),
             resumed_from: None,
+            by_hand: None,
         };
         log.place("s", h, "boot", place).unwrap();
         Self {

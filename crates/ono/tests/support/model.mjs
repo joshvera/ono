@@ -1,8 +1,9 @@
 // A model for all four harnesses that answers every request with "ok reply":
 // Anthropic Messages, OpenAI Responses and Gemini. Prints its port, then appends
 // each request it understands to the file it is given. While there is a file
-// `hold` beside that one, it gives no answer.
-import { appendFileSync, existsSync } from "node:fs";
+// `hold` beside that one, it gives no answer to requests with the text in that file.
+// A file `call` has a tool call for Codex, `{name, arguments}`, that is made once.
+import { appendFileSync, existsSync, readFileSync, renameSync } from "node:fs";
 import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -10,6 +11,28 @@ import { setTimeout as sleep } from "node:timers/promises";
 const log = process.argv[2];
 const REPLY = "ok reply";
 const hold = join(dirname(log), "hold");
+const call = join(dirname(log), "call");
+
+function held(request) {
+  try {
+    // The agent that started a subagent has its words too, and the call's result.
+    const text = readFileSync(hold, "utf8");
+    return request.includes(text) && !(text && request.includes("function_call_output"));
+  } catch {
+    return false;
+  }
+}
+
+function toolCall(id, body) {
+  if (!existsSync(call)) return undefined;
+  // Newer models get their tools as a message.
+  const offered = [body.tools, body.input.map((item) => item.tools)];
+  const { name, arguments: args, namespace } = JSON.parse(readFileSync(call, "utf8"));
+  if (!JSON.stringify(offered).includes(`"${name}"`)) return undefined;
+  renameSync(call, `${call}.made`);
+  const made = { type: "function_call", call_id: `call_${id}`, name, arguments: JSON.stringify(args) };
+  return namespace ? { ...made, namespace } : made;
+}
 
 function json(res, body) {
   res.writeHead(200, { "content-type": "application/json" });
@@ -52,8 +75,8 @@ function anthropic(res, body, id) {
   ]);
 }
 
-function openai(res, id) {
-  const item = {
+function openai(res, body, id) {
+  const item = toolCall(id, body) ?? {
     type: "message",
     id: `msg_${id}`,
     role: "assistant",
@@ -99,14 +122,15 @@ const server = createServer(async (req, res) => {
     return json(res, { data: [], models: [] });
   }
   const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  appendFileSync(log, `${JSON.stringify(body)}\n`);
+  const request = JSON.stringify(body);
+  appendFileSync(log, `${request}\n`);
   count += 1;
-  while (existsSync(hold)) {
+  while (held(request)) {
     if (res.destroyed) return;
     await sleep(20);
   }
   if (path.endsWith("/messages")) return anthropic(res, body, count);
-  if (path.endsWith("/responses")) return openai(res, count);
+  if (path.endsWith("/responses")) return openai(res, body, count);
   return gemini(res, path.includes("stream"));
 });
 server.listen(0, "127.0.0.1", () => console.log(server.address().port));

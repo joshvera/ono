@@ -24,6 +24,13 @@ impl Session {
             Receipt::Typed => Some(busy(BusyState::Typing)),
         }
     }
+    /// Whether this prompt has the marker of the attempt in progress.
+    pub(super) fn is_being_sent(&self, prompt: &str) -> bool {
+        let Slot::Typing { key, .. } = &self.slot else {
+            return false;
+        };
+        marker(key).is_ok_and(|marker| prompt.starts_with(&marker))
+    }
     pub fn stop_answer(&self, turn: &str) -> Option<StopResult> {
         if self.lost.contains(turn) {
             return Some(self.stops.get(turn).copied().unwrap_or(StopResult::Lost));
@@ -193,17 +200,14 @@ impl Log {
         let deadline = clock.awake_ms().saturating_add(READ_MS);
         let s = self.session(id)?;
         let marked = text.starts_with("[ono ");
-        let confirmed = if let Slot::Typing { key, .. } = &s.slot {
-            text.starts_with(&marker(key)?)
-        } else {
-            false
-        };
+        let confirmed = s.is_being_sent(text);
         self.update(id, |s| {
             s.expecting = None;
             if confirmed && let Slot::Typing { key, .. } = &s.slot {
                 if let Some(r) = s.receipts.iter_mut().find(|r| r.key == *key) {
                     r.result = Receipt::Taken
                 }
+                s.marked = true;
                 s.injected = s.pasted.as_ref().map(|a| a.revision);
                 s.slot = Slot::Submitted {
                     key: key.clone(),

@@ -117,6 +117,7 @@ impl HarnessAdapter for Codex {
             },
             ("SessionStart", None) => {
                 let start: SessionStart = hook::payload(name, payload)?;
+                parsed.resumed = start.source == "resume";
                 match start.source.as_str() {
                     "clear" => Moment::Clear,
                     _ => Moment::Start,

@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 /// A process, as of when it started.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProcessIdentity {
     pub pid: u32,
     /// Start time in microseconds since the epoch, as the kernel has it.
