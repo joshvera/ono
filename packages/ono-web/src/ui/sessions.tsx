@@ -2,10 +2,9 @@ import { useState } from "react";
 import type { SessionView } from "ono-worker/view";
 import { useLive } from "#ui/live";
 import { duration, Empty, folder, Status } from "#ui/parts";
-import { Placement } from "#ui/projects";
 import { Link } from "#ui/router";
 import { Session } from "#ui/session";
-import { groupSessions, isStuck } from "#web/attention";
+import { groupSessions, isStuck, placementLabel } from "#web/attention";
 import { END, HARNESS, TAB } from "#web/labels";
 import { pathOf } from "#web/route";
 
@@ -19,10 +18,10 @@ export function Sessions({ agentId }: { agentId: string | null }) {
         <input data-filter type="search" value={filter} onChange={event => setFilter(event.currentTarget.value)}
           placeholder="Filter by name, status, machine or folder" aria-label="Filter sessions" />
         {groups.length === 0 && <Empty>{view.sessions.length === 0 ? "No sessions yet." : "No session matches."}</Empty>}
-        {groups.map(({ id, project, sessions }) => (
-          <section key={id} aria-label={project?.name ?? "No project"}>
+        {groups.map(({ id, project, placement, sessions }) => (
+          <section key={id} aria-label={[project?.name ?? "No project", placementLabel(placement)].filter(Boolean).join(", ")}>
             <h2>{project?.name ?? "No project"}{project?.archived && " (archived)"}
-              {project?.placement && <small><Placement placement={project.placement} /></small>}</h2>
+              {placement && <small>{placementLabel(placement)}</small>}</h2>
             <ul className="rows">
               {sessions.map(session => <li key={session.id}><SessionRow session={session} isOpen={session.agentId === agentId} /></li>)}
             </ul>

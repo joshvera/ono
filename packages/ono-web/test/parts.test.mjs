@@ -42,8 +42,14 @@ test("a view is read whole, and fields from a newer worker are dropped", () => {
   assert.deepEqual(parseView({ ...full, later: 1, hosts: [{ id: "mac", online: true, later: 1 }] }, "view"), full);
 });
 
+test("sessions from older workers fall back to the project default", () => {
+  const { placement, ...legacy } = session("s");
+  assert.equal(parseView(view({ sessions: [legacy] }), "view").sessions[0].placement, null);
+});
+
 test("a view that does not fit is refused, with the place", () => {
   const bad = [
+    [{ sessions: [session("s", { placement: { splitWith: 42 } })] }, /placement\.splitWith must be a string/],
     [{ sessions: [session("s", { status: "sleeping" })] }, /view\.sessions\[0\]\.status must be one of starting/],
     [{ sessions: [session("s", { status: "toString" })] }, /status/],
     [{ uncleared: [submitted("a", { clear: { session: "s" } })] }, /uncleared\[0\]\.clear must name/],

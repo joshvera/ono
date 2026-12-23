@@ -19,7 +19,7 @@ test("a worker completes, blocks and crashes: the coordinator gets each signal o
   worker.end("crashed", true);
   await got(boss, "completed", "blocked", "failed");
   boss.finish();
-  await quiet();
+  await acknowledged(onod);
   assert.equal(boss.pasted.length, 3);
   assert.deepEqual(onod.unacknowledged, []);
 });
@@ -64,7 +64,7 @@ test("the connection drops between a delivery and its reply: pasted once", async
   await cloud.connect(onod);
   await eventually(async () => (await cloud.stored("inFlight")).length === 0, "the attempt to be settled");
   boss.finish();
-  await quiet();
+  await acknowledged(onod);
   await got(boss, "completed");
   assert.deepEqual(await cloud.stored("mailbox"), []);
 });
