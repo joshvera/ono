@@ -490,6 +490,9 @@ leave the composer empty.
   - `onod` has run without a restart or a gap in the event stream since that Esc. The record that stops a second
     Esc survives a restart; the permission to press Ctrl+C does not.
   - The interruption is that turn's, and the tab had no hold before it.
+  - Two seconds have passed since `onod` saw the `idle`. Claude Code reports it first and puts the text back up to 0.4 seconds later
+    ([measurements](../research/2026-12-23-agents-started-by-hand.md#when-the-text-comes-back)). An earlier Ctrl+C empties nothing, and the stopped prompt is sent with the next one.
+    The hold stays until then, and for a person to lift if `onod` restarts or loses the event stream in that time.
   - A fresh read, with every event up to it handled, still shows this same `idle`, and no record `blocked`. If any
     turn has started since, even one that is over, the hold stays. Ctrl+C during a turn would stop that turn.
 - **It is never pressed twice**, because a second one quits Claude Code. If Rex does not confirm it, the hold stays.
@@ -503,6 +506,8 @@ leave the composer empty.
   interrupted, with that turn's text back in the composer ([measurements](../research/2026-12-22-turn-endings.md#clear-in-claude-code)). So an
   `idle` that ends an open turn always sets a hold, whatever that hook says. The hook only brings back the project context.
   A `/clear` while `onod` was down looks like an interruption and sets a hold that is not needed; the person's next prompt lifts it.
+  So does a `/clear` at rest if the person has a `SessionEnd` hook of their own: Claude Code 2.1.356 then reports `working` first (3 of 3 tries, and 0 of 3 without
+  that hook). `onod` installs no such hook, and keeps the safe rule rather than guess which `idle` it was.
 
 Three limits. The person can start or stop a turn between the read and a key, as above. If `onod`
 stops before it hears of an interruption, and Claude Code then starts a turn by itself, the newer report hides it and the next prompt can join the old text. The prompt hook then shows text in front of
@@ -515,6 +520,12 @@ draft during a turn `onod` stops, that text is emptied too. The Up key brings it
 - It reports when a hold is set, with its id, and when it is lifted, whatever lifted it.
 - After every reconnect and restart it reports all that there are now. **That list replaces what `ono-worker` had**, even if it is empty.
   Otherwise a hold that was lifted in the meantime would be shown forever.
+
+### Long pastes
+
+Claude Code 2.1.357 puts `<pasted_content id="…">` before a paste of four lines or more, or of several hundred characters, and gives the prompt hook the text with that tag.
+The adapter takes off that tag and the closing one with the same id, or the marker would not be at the start and `onod` would give up on its own delivery. The model still sees both.
+Text with only one of them, or with two that do not match, stays as it is. The tags prove nothing about who pasted: only the marker of the attempt in progress confirms a delivery.
 
 ### Readiness
 
@@ -591,8 +602,9 @@ program failed at once names no program, so it stays unanswered until someone cl
 
 A hook belongs to the tab whose root process it descends from. Two kinds of hook need more care:
 
-- **Codex runs turns in a daemon that all tabs share**, unless told not to. Its hooks then descend from
-  the daemon and have none of the tab's environment. Rex's status events stay correct for each tab
+- **Codex runs turns in a daemon that all tabs share**, unless told not to. The hooks of every tab then descend from
+  the daemon. That is a child of the tab that started it, with that tab's environment, and goes to `launchd` when that Codex ends. So neither its ancestors nor
+  `REX_BLOCK` say which tab a hook is about, and `onod` believes neither from a Codex that is not the tab's own. Rex's status events stay correct for each tab
   ([measurements](../research/2026-12-22-turn-endings.md#codexs-shared-daemon)). So `onod` starts Codex
   with `--no-daemon`, where hooks descend from the tab.
 - **A Codex tab a person opened** may use the daemon. There, only a prompt hook with the marker of an
@@ -603,7 +615,27 @@ A hook belongs to the tab whose root process it descends from. Two kinds of hook
     attempt in progress then ends by its deadline.
   - The tie ends when the tab ends or another conversation is tied to the tab. If two tabs could own a
     conversation, for example after it was resumed in a second one, it belongs to neither until a
-    marker decides again.
+    marker decides again. The same goes for a marker that two tabs are being sent at once, which takes the same message and attempt for both.
+
+**`onod` finds agents that a person started** by the status they report, and gives each a session of its own ([measurements](../research/2026-12-23-agents-started-by-hand.md)):
+
+- **Such a session is untied**, whatever the harness, until a prompt with the marker of an attempt in progress is confirmed. Until then approvals stay at the
+  keyboard and no hook adds context. Its turns and holds are followed like any other's, as far as its hooks descend from the agent itself.
+- **Its root is the agent, not the tab.** The tab's root is a shell, and other agents can run in that later. When the agent has gone and the shell is still there, the
+  session ends: `normal` if the agent took back its status, `crashed` if it left it, which is what a killed agent does. `agy` leaves it even when it quits at rest, so
+  there that is `normal`. Rex does not tell the exit code of a program inside a shell.
+- **Only the agent's own reports count for its session.** Rex names the process behind each one. Another agent in the same shell replaces the record of one that was killed, with
+  no removal in between, so without that check its turns would be taken for the first one's. `onod` leaves such a report out, live or read, and so the removal of it. Then the other agent gets its own session.
+- **Only a `clear` says that the agent took its status back.** Rex itself removes a `working` or `blocked`, with the reason `foreground`, when another program has the foreground, such as the shell
+  after `kill -9` or Ctrl+Z. After that, or once another agent's report is in its place, the session keeps the agent's last status and its open turn, and takes no input. That lasts, over
+  restarts of `onod` too, until the agent reports again or has gone, and then it is `crashed`.
+  - The main record decides. Rex's own removal leaves those of the agent's others that are at rest. A `clear` takes all of them.
+    A read without it says that an agent last seen at rest has quit, since Rex keeps that status. Of one last seen at work it says nothing.
+    So one that quits cleanly during a turn while `onod` is down counts as `crashed`. And one that was at rest, began a turn while `onod` was down and was then killed counts as `normal`, after a `turn_ended { unknown }`.
+- **`onod` types only while the agent is in the foreground.** After Ctrl+Z or `kill -9` Rex still says `idle`, and the shell would run the prompt as a command.
+  This check comes just before each paste and each Enter. As with every key, the agent can still leave in between.
+- **A tie to a conversation of Codex's daemon does not survive a restart of `onod`**, since the conversation can move to another tab meanwhile. The next delivery ties it again.
+- `onod` looks for none while one of its own opens has no answer yet, so it never takes its own tab for a person's.
 
 A hook also counts only if it comes from the tab's own agent. One from a subagent, or from another
 agent that the tab's agent started, such as `claude -p`, is ignored. A tab's root process can be

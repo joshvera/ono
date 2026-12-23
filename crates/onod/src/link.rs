@@ -5,13 +5,15 @@
 //! hold up the read with which a hook confirms the prompt.
 use crate::delivery::{Clock, Tab};
 use crate::process::ProcessIdentity;
+use ono_harnesses::event::Harness;
 use ono_rex::{
-    Change, Exit, Launch, MuxDriver, MuxEvent, OpenError, Records, RexDriver, TabId, TabRead,
+    Change, Exit, Launch, MuxDriver, MuxEvent, OpenError, Records, Removal, Reporters, RexDriver,
+    TabId, TabRead,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
     io,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -255,7 +257,7 @@ impl Link {
     }
 
     /// Everything up to here has been handled for this tab.
-    fn processed(&self, block: &str) -> u64 {
+    pub fn processed(&self, block: &str) -> u64 {
         let waiting = self.items.iter().find(|item| item.tab.block() == block);
         waiting.map_or(self.taken, |item| item.seq - 1)
     }
@@ -327,6 +329,7 @@ impl Link {
             tab,
             first,
             records,
+            reporters,
         } = opened;
         let seq = first.seq;
         // It may have been in another session in between, under another id.
@@ -336,7 +339,12 @@ impl Link {
         let later = self.items.iter().position(|item| item.seq > seq);
         let at = later.unwrap_or(self.items.len());
         for (record, report) in records {
-            let change = Change::Reported { record, report };
+            let reporter = reporters.get(&record).copied().flatten();
+            let change = Change::Reported {
+                record,
+                report,
+                reporter,
+            };
             let tab = tab.clone();
             self.items.insert(at, Item { seq, tab, change });
         }
@@ -371,8 +379,9 @@ pub enum Target {
 pub struct Opened {
     pub tab: TabId,
     first: FirstRead,
-    /// What it found.
+    /// What it found, and who had reported it.
     records: Records,
+    reporters: Reporters,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -403,7 +412,7 @@ fn only_opening(change: &Change) -> bool {
         change,
         Change::Returned
             | Change::Removed {
-                child_exited: false,
+                why: Removal::Cleared | Removal::ByRex,
                 ..
             }
     )
@@ -413,6 +422,13 @@ fn only_opening(change: &Change) -> bool {
 
 /// What Rex knows of a tab, whoever opened it.
 pub struct Listed {
+    pub tab: TabId,
+    /// Who reports its status, if that is an agent that onod knows and it runs.
+    pub agent: Option<(Harness, ProcessIdentity)>,
+    /// Where the program in the foreground works.
+    pub cwd: Option<PathBuf>,
+    /// Whatever it says about the status includes the events up to here.
+    pub seq: u64,
     pub root: Option<ProcessIdentity>,
     /// Set once the program has ended, with the last event before the listing.
     pub exit: Option<(u64, Exit)>,
@@ -431,7 +447,15 @@ pub fn list(driver: &RexDriver) -> io::Result<Listing> {
         result = driver.reconcile();
     }
     let tabs = result?.tabs.into_iter().map(|(tab, found)| {
+        let agent = found.agent.and_then(|agent| {
+            let harness = ono_harnesses::reports_as(&agent.app)?;
+            Some((harness, ProcessIdentity::of(agent.pid)?))
+        });
         let listed = Listed {
+            tab: tab.clone(),
+            agent,
+            cwd: found.cwd,
+            seq: found.seq,
             root: found.root_pid.and_then(ProcessIdentity::of),
             exit: found.exit.map(|exit| (found.seq, exit)),
         };
@@ -459,19 +483,26 @@ pub fn open(
             found: false,
         },
         records: Records::new(),
+        reporters: Reporters::new(),
     }))
 }
 
 /// Reads a tab that was opened before.
 pub fn read(driver: &RexDriver, tab: TabId) -> io::Result<Opened> {
-    let (tab, seq, found, records) = match driver.program_status_records(&tab)? {
-        TabRead::Found { tab, seq, records } => (tab, seq, true, records),
-        TabRead::NotFound { seq } => (tab, seq, false, Records::new()),
+    let (tab, seq, found, records, reporters) = match driver.program_status_records(&tab)? {
+        TabRead::Found {
+            tab,
+            seq,
+            records,
+            reporters,
+        } => (tab, seq, true, records, reporters),
+        TabRead::NotFound { seq } => (tab, seq, false, Records::new(), Reporters::new()),
     };
     Ok(Opened {
         tab,
         first: FirstRead { seq, found },
         records,
+        reporters,
     })
 }
 
@@ -507,6 +538,10 @@ pub struct View<'a, C> {
     pub link: Option<&'a mut Link>,
     pub tab: TabId,
     pub purpose: Purpose,
+    /// Nothing is typed unless this process would get it. After an agent that a
+    /// person started, that is a shell, which would run a prompt as a command. Rex
+    /// says `idle` all the same if the agent was killed or stopped with Ctrl+Z.
+    pub only_to: Option<ProcessIdentity>,
     pub clock: &'a C,
 }
 
@@ -545,9 +580,20 @@ impl<C: Clock> Tab for View<'_, C> {
             return None;
         }
         let tab = self.tab.clone();
+        let typing = matches!(self.purpose, Purpose::Type | Purpose::Retry);
+        let only_to = self.only_to.filter(|_| typing);
         let read = link
             .reads
-            .call(wait, move |driver| driver.program_status_records(&tab))?
+            .call(wait, move |driver| {
+                let read = driver.program_status_records(&tab)?;
+                if let (Some(agent), TabRead::Found { tab, .. }) = (only_to, &read) {
+                    let gets_it = driver.foreground(tab)? == Some(agent.pid) && agent.is_running();
+                    if !gets_it {
+                        return Err(io::Error::other("the agent is not in the foreground"));
+                    }
+                }
+                Ok(read)
+            })?
             .ok()?;
         if self.purpose == Purpose::Recover
             && let TabRead::Found { seq, .. } = &read
@@ -649,12 +695,13 @@ mod tests {
         let other = TabId("session:s/block:c".into());
         let report = |status: Status, updated_at| Report { status, updated_at };
         let reported = |status, at| Change::Reported {
+            reporter: None,
             record: RecordId::Main,
             report: report(status, at),
         };
         let removed = Change::Removed {
             record: RecordId::Main,
-            child_exited: false,
+            why: Removal::Cleared,
         };
         for (seq, tab, change) in [
             (1, &tab, Change::Returned),
@@ -666,6 +713,7 @@ mod tests {
             link.items.push_back(Item { seq, tab, change });
         }
         link.adopt(Opened {
+            reporters: Reporters::new(),
             tab: tab.clone(),
             first: FirstRead {
                 seq: 4,
@@ -694,6 +742,7 @@ mod tests {
             error: None,
         };
         let read = |found| Opened {
+            reporters: Reporters::new(),
             tab: home.clone(),
             first: FirstRead { seq: 5, found },
             records: Records::new(),
@@ -761,6 +810,7 @@ mod tests {
                 link: Some(&mut link),
                 tab: opened.tab.clone(),
                 purpose,
+                only_to: None,
                 clock: &clock,
             };
             view.read(deadline)

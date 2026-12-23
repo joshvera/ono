@@ -91,6 +91,10 @@ pub enum Refusal {
     NoTab,
     /// Another agent, started by the tab's own, sent it.
     Nested,
+    /// A Codex sent it that is no tab's own. It may be the daemon that all tabs
+    /// opened by hand share. That is a child of whichever Codex started it, so
+    /// the tab it descends from says nothing.
+    OtherCodex,
 }
 
 /// The session of the nearest tab above `caller`, if the tab's own agent sent the hook.
@@ -101,7 +105,7 @@ pub fn session_of(caller: Option<ProcessIdentity>, roots: &Roots) -> Result<&str
         programs.push(process.program());
         if let Some((session, _)) = roots.iter().find(|(_, root)| **root == process) {
             return if is_nested(&programs) {
-                Err(Refusal::Nested)
+                Err(refused(&programs, Refusal::Nested))
             } else {
                 Ok(session)
             };
@@ -111,7 +115,14 @@ pub fn session_of(caller: Option<ProcessIdentity>, roots: &Roots) -> Result<&str
             _ => break,
         }
     }
-    Err(Refusal::NoTab)
+    Err(refused(&programs, Refusal::NoTab))
+}
+
+fn refused(programs: &[Option<PathBuf>], refusal: Refusal) -> Refusal {
+    match agents(programs).next().and_then(name) {
+        Some("codex") => Refusal::OtherCodex,
+        _ => refusal,
+    }
 }
 
 /// Whether the agent that ran the hook runs under another copy of itself, as
@@ -119,19 +130,31 @@ pub fn session_of(caller: Option<ProcessIdentity>, roots: &Roots) -> Result<&str
 ///
 /// `programs` leads from `ono hook` up to the tab's root. The agent is the first
 /// one after it that is no shell. None of the four starts itself a second time,
-/// so the same program further up is another agent.
+/// so the same program further up is another agent. Its file can be another one,
+/// since each version has its own, and so has Codex's daemon.
 fn is_nested(programs: &[Option<PathBuf>]) -> bool {
-    let above_hook = programs.get(1..).unwrap_or_default();
-    let mut agents = above_hook.iter().skip_while(|p| is_shell(p.as_deref()));
-    let Some(Some(agent)) = agents.next() else {
+    let mut agents = agents(programs);
+    let Some(agent) = agents.next().and_then(name) else {
         return false;
     };
-    agents.any(|program| program.as_ref() == Some(agent))
+    agents.any(|program| name(program) == Some(agent))
 }
 
-fn is_shell(program: Option<&std::path::Path>) -> bool {
-    let name = program.and_then(|p| p.file_name()).and_then(OsStr::to_str);
-    matches!(name, Some("sh" | "bash" | "zsh" | "dash" | "fish" | "ksh"))
+/// From the program that ran the hook upwards, without the shell in between.
+fn agents(programs: &[Option<PathBuf>]) -> impl Iterator<Item = &Option<PathBuf>> {
+    let above_hook = programs.get(1..).unwrap_or_default();
+    above_hook.iter().skip_while(|p| is_shell(p))
+}
+
+fn name(program: &Option<PathBuf>) -> Option<&str> {
+    program.as_ref()?.file_name().and_then(OsStr::to_str)
+}
+
+fn is_shell(program: &Option<PathBuf>) -> bool {
+    matches!(
+        name(program),
+        Some("sh" | "bash" | "zsh" | "dash" | "fish" | "ksh")
+    )
 }
 
 #[cfg(test)]
@@ -230,6 +253,9 @@ mod tests {
             ],
             &["/ono", "/node", "/bin/bash", "/node"],
             &["/ono", "/node", "/node"],
+            &["/ono", "/bin/sh", "/2.0/claude", "/bin/zsh", "/1.0/claude"],
+            // Codex's daemon, which the Codex of some tab has started.
+            &["/ono", "/bin/sh", "/daemon/codex", "/npm/codex", "/bin/sh"],
         ] {
             assert!(chain(nested), "{nested:?}");
         }

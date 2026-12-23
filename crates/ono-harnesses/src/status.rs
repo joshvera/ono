@@ -3,7 +3,7 @@ use crate::{
     GateInputs, Observation, StatusState, TabState, Turn, TurnInputs,
     event::{EndReason, ExitEvidence, Harness, Lifecycle, Outcome},
 };
-use ono_rex::{Change, RecordId, Records, Report, Status};
+use ono_rex::{Change, RecordId, Records, Removal, Report, Status};
 
 pub(crate) fn transition(
     harness: Harness,
@@ -40,7 +40,7 @@ pub(crate) fn transition(
             state.tab = TabState::Open;
             after_gap(&mut state, before.get(&RecordId::Main), inputs)
         }
-        Observation::Live(Change::Reported { record, report }) => {
+        Observation::Live(Change::Reported { record, report, .. }) => {
             // A report queued before a read must not replay after it.
             let stale = before
                 .get(&record)
@@ -62,7 +62,8 @@ pub(crate) fn transition(
         }
         // The exit follows, and it has to see the turn as it was.
         Observation::Live(Change::Removed {
-            child_exited: true, ..
+            why: Removal::ChildExited,
+            ..
         }) => None,
         Observation::Live(Change::Removed { record, .. }) => {
             state.records.remove(&record);

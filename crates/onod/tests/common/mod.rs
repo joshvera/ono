@@ -4,6 +4,7 @@ use ono_rex::*;
 use onod::{
     delivery::{Clock, Place, Session, Tab},
     log::Log,
+    process::ProcessIdentity,
 };
 use std::{collections::VecDeque, fs, path::PathBuf};
 
@@ -46,6 +47,9 @@ pub fn tab_in(home: u8) -> TabId {
 pub struct Rex {
     pub home: u8,
     pub records: Records,
+    /// Who makes the reports from now on.
+    pub reporter: Reporter,
+    pub reporters: Reporters,
     pub pending: VecDeque<Change>,
     pub seq: u64,
     pub processed: u64,
@@ -70,6 +74,7 @@ impl Tab for Rex {
                 tab: tab_in(self.home),
                 seq: self.seq,
                 records: self.records.clone(),
+                reporters: self.reporters.clone(),
             })
         }
     }
@@ -140,13 +145,18 @@ pub struct Host {
 }
 impl Host {
     pub fn new(h: Harness) -> Self {
+        Self::with_agent(h, None)
+    }
+    /// `by_hand` is the agent, if a person started it.
+    pub fn with_agent(h: Harness, by_hand: Option<ProcessIdentity>) -> Self {
         let dir = Directory::create();
         let mut log = Log::open(&dir.0).unwrap();
         let place = Place {
             tab: tab_in(0).0,
             cwd: dir.0.clone(),
-            config_dir: dir.0.clone(),
+            config_dir: Some(dir.0.clone()),
             resumed_from: None,
+            by_hand,
         };
         log.place("s", h, "boot", place).unwrap();
         Self {
@@ -178,9 +188,13 @@ impl Host {
             updated_at: self.tab.stamp,
         };
         self.tab.records.insert(record.clone(), report.clone());
-        self.tab
-            .pending
-            .push_back(Change::Reported { record, report });
+        let reporter = self.tab.reporter;
+        self.tab.reporters.insert(record.clone(), reporter);
+        self.tab.pending.push_back(Change::Reported {
+            record,
+            report,
+            reporter,
+        });
     }
     pub fn flush(&mut self) {
         while let Some(c) = self.tab.pending.pop_front() {

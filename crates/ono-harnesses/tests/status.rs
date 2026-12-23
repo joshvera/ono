@@ -4,7 +4,7 @@ use ono_harnesses::{
     Agy, Claude, Codex, GateInputs, HarnessAdapter, Observation, Pi, StatusState, TabState, Turn,
     TurnInputs, sets_hold,
 };
-use ono_rex::{Change, RecordId, Records, Report, Status};
+use ono_rex::{Change, RecordId, Records, Removal, Report, Status};
 use serde::Deserialize;
 use std::{fs, path::Path};
 
@@ -79,6 +79,7 @@ impl Session {
         self.see(Observation::Live(Change::Reported {
             record,
             report: Report { status, updated_at },
+            reporter: None,
         }))
     }
 
@@ -86,11 +87,8 @@ impl Session {
         self.report(RecordId::Main, status, updated_at)
     }
 
-    fn remove(&mut self, record: RecordId, child_exited: bool) -> Vec<Lifecycle> {
-        self.see(Observation::Live(Change::Removed {
-            record,
-            child_exited,
-        }))
+    fn remove(&mut self, record: RecordId, why: Removal) -> Vec<Lifecycle> {
+        self.see(Observation::Live(Change::Removed { record, why }))
     }
 
     fn read(&mut self, records: &[(RecordId, Status, u64)]) -> Vec<Lifecycle> {
@@ -354,7 +352,7 @@ fn a_removed_record_ends_the_turn_without_a_hold() {
         let mut session = Session::resting(which);
         session.main(Status::Working, 2);
         assert_eq!(
-            session.remove(RecordId::Main, false),
+            session.remove(RecordId::Main, Removal::Cleared),
             [turn_ended("e2", Outcome::Unknown)]
         );
         assert_eq!(session.gate.hold, None);
@@ -421,7 +419,7 @@ fn a_startup_question_on_another_record_leaves_the_session_starting() {
         [is_blocked("permission", Some("startup/hooks"))]
     );
     assert_eq!(
-        session.remove(hooks, false),
+        session.remove(hooks, Removal::Cleared),
         [unblocked(Some("startup/hooks"))]
     );
     assert_eq!(session.main(Status::Idle, 2), [Lifecycle::Ready]);
@@ -438,7 +436,7 @@ fn a_blocked_record_that_is_cleared_reopens_the_gate() {
         );
         assert!(!session.state.gate_open);
         assert_eq!(
-            session.remove(other.clone(), false),
+            session.remove(other.clone(), Removal::Cleared),
             [unblocked(Some("other")), Lifecycle::Ready]
         );
 
@@ -478,7 +476,7 @@ fn another_records_done_neither_ends_nor_starts_a_turn() {
         for status in [Status::Done, Status::Idle, Status::Error] {
             assert_eq!(session.report(named("sub"), status, 4), []);
         }
-        assert_eq!(session.remove(named("sub"), false), []);
+        assert_eq!(session.remove(named("sub"), Removal::Cleared), []);
         assert_eq!(session.state.turn, Turn::Open { id: "e3".into() });
     }
 }
@@ -494,7 +492,7 @@ fn a_turn_ends_at_once_while_another_record_blocks() {
             [turn_ended("e2", Outcome::Completed)]
         );
         assert_eq!(
-            session.remove(named("other"), false),
+            session.remove(named("other"), Removal::Cleared),
             [unblocked(Some("other")), Lifecycle::Ready]
         );
     }
@@ -733,7 +731,7 @@ fn an_exit_during_a_turn_is_stranded_although_the_record_goes_first() {
     for which in ALL {
         let mut session = Session::resting(which);
         session.main(Status::Working, 2);
-        assert_eq!(session.remove(RecordId::Main, true), []);
+        assert_eq!(session.remove(RecordId::Main, Removal::ChildExited), []);
         assert_eq!(
             session.see(exit(-1, Some("signal: killed"))),
             [ended(
@@ -820,7 +818,12 @@ fn replay(which: (Harness, Transition), file: &str) -> String {
                 session.report(record_id(record), status, updated_at)
             }
             Recorded::Removed { record, removed } => {
-                session.remove(record_id(record), removed == "child_exited")
+                let why = match removed.as_str() {
+                    "child_exited" => Removal::ChildExited,
+                    "clear" => Removal::Cleared,
+                    other => panic!("unexpected reason {other}"),
+                };
+                session.remove(record_id(record), why)
             }
         };
         let held = session.gate.hold.is_some();

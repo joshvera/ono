@@ -14,7 +14,7 @@ use crate::{
 use ono_harnesses::{
     Agy, Claude, Codex, HarnessAdapter, HarnessError, Hook, LaunchRequest, Moment, Pi, event::*,
 };
-use ono_rex::{Launch, MuxDriver, OpenError, OpenedAs, Program, RexDriver, TabId};
+use ono_rex::{Change, Launch, MuxDriver, OpenError, OpenedAs, Program, RexDriver, TabId};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
@@ -32,6 +32,10 @@ const RECONNECT_MS: u64 = 1000;
 /// How often a read is repeated that Rex did not answer.
 const RETRY_MS: u64 = 250;
 const MAX_LOOK_MS: u64 = 5000;
+/// Any program can report a status, as often as it likes, so not at each report.
+const MEET_MS: u64 = 1000;
+/// A tab that closes takes its agent with it. Its own events tell of that.
+const GONE_MS: u64 = 1000;
 /// What a prompt hook may cost altogether is a second, half of it for the read.
 const CATCH_UP_MS: u64 = 300;
 
@@ -168,6 +172,8 @@ struct Found {
     /// What Rex says about each open that it never answered, by request, with the
     /// first read of a tab that turned up.
     replies: Vec<(String, Reply, Option<Opened>)>,
+    /// The first read of each tab with an agent that no session knows, by block.
+    strangers: Vec<(String, Opened)>,
     listing: Listing,
 }
 
@@ -259,7 +265,19 @@ pub struct Engine {
     /// Live sessions by their tab's block, and the root process of each one's tab.
     /// Where the tab is stands in the log.
     tabs: BTreeMap<String, String>,
+    /// Of an agent that a person started, that agent itself.
     roots: Roots,
+    /// Blocks of no session that may have an agent which a person started.
+    strangers: BTreeSet<String>,
+    /// Those that are being read. Their events wait until that is done.
+    reading: BTreeSet<String>,
+    /// Which session has a conversation of Codex's shared daemon. onod forgets it
+    /// when it stops, since the conversation may go on in another tab meanwhile.
+    ties: BTreeMap<String, String>,
+    /// Since when an agent that a person started has been gone, by session.
+    gone: BTreeMap<String, u64>,
+    /// Those whose tab goes on without them, once these events have been handled.
+    left: BTreeMap<String, u64>,
     retry_at: BTreeMap<String, u64>,
 }
 
@@ -293,6 +311,10 @@ impl Engine {
                 Some((tab.block().to_owned(), s.id().to_owned()))
             })
             .collect();
+        let by_hand = log.sessions().filter(|s| !s.ended());
+        let roots = by_hand
+            .filter_map(|s| Some((s.id().to_owned(), s.by_hand()?)))
+            .collect();
         let mut engine = Self {
             settings,
             log,
@@ -315,7 +337,12 @@ impl Engine {
             rex_error: Some("not connected yet".into()),
             connect_at: 0,
             tabs,
-            roots: Roots::new(),
+            roots,
+            strangers: BTreeSet::new(),
+            reading: BTreeSet::new(),
+            ties: BTreeMap::new(),
+            gone: BTreeMap::new(),
+            left: BTreeMap::new(),
             retry_at: BTreeMap::new(),
         };
         engine.note("started");
@@ -343,6 +370,7 @@ impl Engine {
         }
         self.pump()?;
         let live: Vec<_> = self.tabs.values().cloned().collect();
+        self.notice_the_gone(&live)?;
         self.look()?;
         // It may have found exits.
         self.pump()?;
@@ -405,20 +433,35 @@ impl Engine {
             self.looking = None;
             let link = self.link.as_ref();
             let current = link.is_some_and(|l| Arc::ptr_eq(l.driver(), &driver));
-            if let Some(Found { replies, listing }) = found.filter(|_| current) {
+            let read = std::mem::take(&mut self.reading);
+            if found.is_none() {
+                self.strangers.extend(read);
+            }
+            if let Some(found) = found.filter(|_| current) {
+                let Found {
+                    replies,
+                    strangers,
+                    listing,
+                } = found;
                 // What has happened since may be about these tabs.
                 self.pump()?;
                 for (request, reply, opened) in replies {
                     self.hear(&request, reply, opened, &listing, &driver)?;
                 }
+                for (block, opened) in strangers {
+                    self.meet(&block, opened, &listing)?;
+                }
                 self.learn(listing);
             }
         }
-        if !self.lacks_root() && !self.opens.any_unanswered() {
+        let now = self.clock.awake_ms();
+        // Until each open has its answer, its tab could be among the strangers.
+        let meets = !self.strangers.is_empty() && self.opens.opening().next().is_none();
+        let gone = self.gone.values().any(|since| now >= since + GONE_MS);
+        if !self.lacks_root() && !self.opens.any_unanswered() && !meets && !gone {
             self.look_wait = RETRY_MS;
             return Ok(());
         }
-        let now = self.clock.awake_ms();
         let Some(link) = self.link.as_ref().filter(|_| now >= self.look_at) else {
             return Ok(());
         };
@@ -426,6 +469,12 @@ impl Engine {
         self.look_wait = (self.look_wait * 2).min(MAX_LOOK_MS);
         let driver = Arc::clone(link.driver());
         let questions = self.opens.questions()?;
+        if meets {
+            self.look_at = self.look_at.max(now + MEET_MS);
+            // What happens to them from here on comes after their first read.
+            self.reading = std::mem::take(&mut self.strangers);
+        }
+        let strangers = self.reading.clone();
         let asked = Asked {
             driver: Arc::clone(&driver),
             placeholder: self.settings.placeholder.clone(),
@@ -456,7 +505,16 @@ impl Engine {
                     Some((request, reply, opened))
                 };
                 let replies = replies.into_iter().filter_map(read).collect();
-                Found { replies, listing }
+                let strangers = strangers.into_iter().filter_map(|block| {
+                    let listed = listing.get(&block).filter(|l| l.agent.is_some())?;
+                    let opened = link::read(&asked.driver, listed.tab.clone()).ok()?;
+                    Some((block, opened))
+                });
+                Found {
+                    replies,
+                    strangers: strangers.collect(),
+                    listing,
+                }
             });
             // The link may have broken meanwhile.
             let _ = done.send(found);
@@ -516,6 +574,80 @@ impl Engine {
         self.opens.finish(request, &session, &result)
     }
 
+    /// A person has started this agent, so its tab gets a session of its own.
+    fn meet(&mut self, block: &str, opened: Opened, listing: &Listing) -> io::Result<()> {
+        let Some(link) = &self.link else {
+            return Ok(());
+        };
+        let ours = self.tabs.contains_key(block) || self.opens.opening().next().is_some();
+        // If it is not registered, `learn` finds it again.
+        let Some(listed) = listing.get(block).filter(|_| !ours && link.stays(&opened)) else {
+            return Ok(());
+        };
+        let Some((harness, agent)) = listed.agent.filter(|(_, agent)| agent.is_running()) else {
+            return Ok(());
+        };
+        let id = new_id()?;
+        let place = Place {
+            tab: opened.tab.0.clone(),
+            cwd: listed.cwd.clone().unwrap_or_default(),
+            config_dir: None,
+            resumed_from: None,
+            by_hand: Some(agent),
+        };
+        self.log.place(&id, harness, &self.boot, place)?;
+        self.tabs.insert(block.to_owned(), id.clone());
+        self.roots.insert(id.clone(), agent);
+        self.note(&format!("a person started {harness:?}: session {id}"));
+        if let Some(link) = &mut self.link {
+            link.adopt(opened);
+        }
+        Ok(())
+    }
+
+    /// An agent that a person started can end without its tab.
+    fn notice_the_gone(&mut self, live: &[String]) -> io::Result<()> {
+        let now = self.clock.awake_ms();
+        for id in live {
+            let session = self.log.session(id)?;
+            let gone = session.by_hand().is_some_and(|agent| !agent.is_running());
+            // Rex may have nothing more to say about it.
+            let read = !session.closing() || session.out_of_sight();
+            if gone && read && !session.ended() {
+                if !self.gone.contains_key(id) {
+                    self.look_wait = RETRY_MS;
+                    self.look_at = now + GONE_MS;
+                    self.gone.insert(id.clone(), now);
+                }
+            } else {
+                self.gone.remove(id);
+                self.left.remove(id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends the sessions of agents that have left their tab, as far as every event
+    /// up to then has been handled. Another agent may run there by now.
+    fn let_go(&mut self) -> io::Result<()> {
+        let Some(link) = &self.link else {
+            return Ok(());
+        };
+        let blocks = self.tabs.iter();
+        let ready = blocks.filter_map(|(block, id)| {
+            let seq = self.left.get(id)?;
+            let session = self.log.session(id).ok()?;
+            let read = !session.closing() || session.out_of_sight();
+            (read && link.processed(block) >= *seq).then(|| (block.clone(), id.clone()))
+        });
+        for (block, id) in ready.collect::<Vec<_>>() {
+            self.log.leave(&id)?;
+            self.retire(&id)?;
+            self.strangers.insert(block);
+        }
+        Ok(())
+    }
+
     /// Whether some open tab cannot be matched with its hooks yet.
     fn lacks_root(&self) -> bool {
         self.tabs.values().any(|id| {
@@ -528,10 +660,21 @@ impl Engine {
     fn learn(&mut self, listing: Listing) {
         for (block, listed) in listing {
             let Some(id) = self.tabs.get(&block) else {
+                if listed.agent.is_some() {
+                    self.strangers.insert(block);
+                }
                 continue;
             };
-            if let Some(root) = listed.root {
-                self.roots.insert(id.clone(), root);
+            let by_hand = self.log.session(id).ok().and_then(Session::by_hand);
+            match (by_hand, listed.root) {
+                (None, Some(root)) => {
+                    self.roots.insert(id.clone(), root);
+                }
+                // Without a root, Rex tells how the tab's program ended.
+                (Some(agent), Some(root)) if root != agent && self.gone.contains_key(id) => {
+                    self.left.insert(id.clone(), listed.seq);
+                }
+                _ => {}
             }
             if let (Some((seq, exit)), Some(link)) = (listed.exit, &mut self.link) {
                 link.exited(block, seq, exit);
@@ -594,6 +737,9 @@ impl Engine {
         self.note(&format!("lost Rex: {error}"));
         self.link = None;
         self.looking = None;
+        self.strangers.clear();
+        self.reading.clear();
+        self.left.clear();
         self.look_at = 0;
         self.opens.gap();
         self.rex_error = Some(error.to_string());
@@ -610,9 +756,10 @@ impl Engine {
         let watched = self.opens.watched();
         while let Some(link) = &mut self.link {
             // An unknown tab may turn out to be the one that is being opened.
-            let tabs = &self.tabs;
+            let (tabs, reading) = (&self.tabs, &self.reading);
             let next = link.next(|block| {
-                let wanted = opening || watched.iter().any(|w| w == block);
+                let wanted =
+                    opening || reading.contains(block) || watched.iter().any(|w| w == block);
                 wanted && !tabs.contains_key(block)
             });
             let Some((block, change, held)) = next else {
@@ -622,6 +769,9 @@ impl Engine {
                 break;
             };
             let Some(id) = self.tabs.get(&block).cloned() else {
+                if matches!(change, Change::Reported { .. }) && self.strangers.insert(block) {
+                    self.look_wait = RETRY_MS;
+                }
                 continue;
             };
             if held {
@@ -631,7 +781,7 @@ impl Engine {
             }
             self.retire(&id)?;
         }
-        Ok(())
+        self.let_go()
     }
 
     /// Whether the events that the last read included have been handled. Until
@@ -673,6 +823,7 @@ impl Engine {
             link: self.link.as_mut(),
             tab,
             purpose,
+            only_to: self.log.session(id)?.by_hand(),
             clock: &self.clock,
         };
         let result = f(&mut self.log, &mut view, &self.clock)?;
@@ -685,6 +836,9 @@ impl Engine {
         if self.log.session(id)?.ended() {
             self.tabs.retain(|_, session| session != id);
             self.roots.remove(id);
+            self.ties.retain(|_, session| session != id);
+            self.gone.remove(id);
+            self.left.remove(id);
             self.retry_at.remove(id);
         }
         Ok(())
@@ -913,8 +1067,9 @@ impl Engine {
         let place = Place {
             tab: opened.tab.0.clone(),
             cwd,
-            config_dir,
+            config_dir: Some(config_dir),
             resumed_from,
+            by_hand: None,
         };
         self.log.place(session, harness, &self.boot, place)?;
         self.tabs
@@ -1028,7 +1183,8 @@ impl Engine {
     /// hook is worth a short wait, or a new agent could miss its assignment.
     pub fn may_know_soon(&self, caller: Option<ProcessIdentity>) -> bool {
         let expected = self.running.values().any(|r| r.opens) || self.lacks_root();
-        expected && caller::session_of(caller, &self.roots) == Err(Refusal::NoTab)
+        let refusal = caller::session_of(caller, &self.roots).err();
+        expected && matches!(refusal, Some(Refusal::NoTab | Refusal::OtherCodex))
     }
 
     /// A hook that `ono hook` passed on. A refused one changes nothing.
@@ -1040,12 +1196,22 @@ impl Engine {
         payload: &[u8],
     ) -> io::Result<HookAnswer> {
         let nothing = Ok(HookAnswer::default());
-        let id = match caller::session_of(caller, &self.roots) {
-            Ok(id) => id.to_owned(),
+        let (id, shared) = match caller::session_of(caller, &self.roots) {
+            Ok(id) => (id.to_owned(), false),
+            Err(Refusal::OtherCodex) if harness == Harness::Codex => {
+                match self.tied_to(event, payload)? {
+                    Some(id) => (id, true),
+                    None => {
+                        self.refuse(harness, event, "no tab is tied to its conversation");
+                        return nothing;
+                    }
+                }
+            }
             Err(refusal) => {
                 let reason = match refusal {
                     Refusal::Unidentified => "its process is unknown",
                     Refusal::NoTab => "it runs in no tab of a session",
+                    Refusal::OtherCodex => "a Codex that is no tab's own sent it",
                     Refusal::Nested => "another agent in the tab sent it",
                 };
                 let pid = caller.map_or(0, |c| c.pid);
@@ -1085,6 +1251,9 @@ impl Engine {
         if self.log.session(&id)?.ended() {
             return nothing;
         }
+        if shared && typed {
+            self.tie(&parsed.conversation.id, &id)?;
+        }
         self.log.converse(&id, parsed.conversation, typed)?;
         let Some(assignment) = self.log.session(&id)?.context(&parsed.moment, typed) else {
             return nothing;
@@ -1104,6 +1273,40 @@ impl Engine {
                 self.note(&format!("no assignment for session {id}: {error}"));
                 nothing
             }
+        }
+    }
+
+    /// The session that a hook of Codex's shared daemon is about. Only a marker says
+    /// so, or an earlier one in the same conversation. Neither the words of a prompt
+    /// nor the folder do, since two tabs can share both.
+    fn tied_to(&mut self, event: &str, payload: &[u8]) -> io::Result<Option<String>> {
+        let Ok(parsed) = self.adapters.codex.parse(event, payload) else {
+            return Ok(None);
+        };
+        let conversation = &parsed.conversation.id;
+        if parsed.hook.resumed() {
+            // Perhaps in another tab. It belongs to none until a marker decides.
+            if let Some(id) = self.ties.remove(conversation) {
+                self.log.untie(&id)?;
+            }
+        }
+        let prompt = parsed.prompt.as_deref();
+        let sent = prompt.map(|p| self.log.sent_by_hand_to(Harness::Codex, p));
+        let id = match sent.unwrap_or_default()[..] {
+            [] => self.ties.get(conversation).map(String::as_str),
+            [id] => Some(id),
+            // Any of them could have it, whatever this conversation was tied to.
+            _ => None,
+        };
+        Ok(id.map(str::to_owned))
+    }
+
+    /// A conversation has one tab, and a tab one conversation.
+    fn tie(&mut self, conversation: &str, id: &str) -> io::Result<()> {
+        self.ties.retain(|_, session| session != id);
+        match self.ties.insert(conversation.into(), id.into()) {
+            Some(other) => self.log.untie(&other),
+            None => Ok(()),
         }
     }
 
@@ -1161,6 +1364,7 @@ impl Engine {
                 waiting_for: Some(BusyState::Starting),
                 ended: false,
                 unanswered: true,
+                by_hand: false,
             })
         });
         self.log.sessions().map(view).chain(unanswered).collect()
@@ -1282,6 +1486,7 @@ fn view(session: &Session) -> SessionView {
         },
         ended: session.ended(),
         unanswered: false,
+        by_hand: session.by_hand().is_some(),
     }
 }
 
@@ -1598,6 +1803,32 @@ mod tests {
             until(&mut engine, "the end", |e| {
                 e.log.session("s").is_err() || e.log.session("s").unwrap().ended()
             });
+        }
+    }
+
+    /// Rex can list the tab before onod has the answer.
+    #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+    fn an_agent_that_onod_is_opening_is_not_taken_for_a_persons() {
+        for answered in [true, false] {
+            let (mut engine, _server, state) = connected();
+            reporting(&state, "idle:app=claude-code", "while :; do sleep 1; done");
+            let open = command("s", "r", sleeper(&state));
+            let mut finished = work(&mut engine, &open).run();
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(2) {
+                engine.step().unwrap();
+                thread::sleep(Duration::from_millis(10));
+            }
+            if !answered {
+                let error = OpenError::Unanswered(io::ErrorKind::TimedOut.into());
+                finished.answer = Answer::Open(Err(error));
+            }
+            engine.complete(finished).unwrap();
+            until(&mut engine, "the tab", |e| e.log.session("s").is_ok());
+            until(&mut engine, "the root", |e| e.roots.contains_key("s"));
+            assert_eq!(engine.log.sessions().count(), 1, "answered: {answered}");
+            assert_eq!(engine.log.session("s").unwrap().by_hand(), None);
         }
     }
 
@@ -2160,7 +2391,12 @@ mod tests {
             updated_at: working.updated_at + 1,
         };
         let record = record.clone();
-        let seq = link.inject(tab.clone(), Change::Reported { record, report });
+        let change = Change::Reported {
+            record,
+            report,
+            reporter: None,
+        };
+        let seq = link.inject(tab.clone(), change);
         let exit = Exit {
             exit_code: 7,
             error: None,

@@ -55,6 +55,21 @@ struct PermissionRequest {
     tool_input: Map<String, Value>,
 }
 
+/// A prompt without the two tags that Claude Code puts around a paste of more than a
+/// few lines, if it begins with one. Anything else stays as it is.
+fn as_typed(prompt: String) -> String {
+    let unwrapped = || {
+        let tag = prompt.strip_prefix("\n\n<pasted_content id=\"")?;
+        let (id, rest) = tag.split_once("\">\n")?;
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let (text, after) = rest.split_once(&format!("</pasted_content id=\"{id}\">\n"))?;
+        Some(format!("{text}{after}"))
+    };
+    unwrapped().unwrap_or(prompt)
+}
+
 impl Claude {
     fn command(&self, request: &LaunchRequest<'_>) -> Result<Command, HarnessError> {
         Ok(Command::new(&self.program, request)?.env("CLAUDE_CONFIG_DIR", request.config_dir))
@@ -124,7 +139,7 @@ impl HarnessAdapter for Claude {
                     parsed.moment = Moment::AgentPrompt;
                 } else {
                     parsed.moment = Moment::Prompt;
-                    parsed.prompt = Some(submitted.prompt);
+                    parsed.prompt = Some(as_typed(submitted.prompt));
                 }
             }
             "PermissionRequest" => {

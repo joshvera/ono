@@ -12,3 +12,4 @@ serde_json = "1"
 
 [dev-dependencies]
 ono-rex = { path = "../ono-rex" }
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }

@@ -212,6 +212,45 @@ fn claude_hooks_mean_what_they_did_when_recorded() {
     }
 }
 
+/// As Claude Code 2.1.357 sent them: it marks a paste of six lines, not one of three.
+#[test]
+fn claude_gives_a_long_paste_as_it_was_typed() {
+    let adapter = Claude::default();
+    let prompt = |text: &str| {
+        let mut recorded = case("hooks-claude.jsonl", "prompt");
+        recorded.payload["prompt"] = json!(text);
+        let hook = parse(&adapter, &recorded);
+        adapter.submitted_prompt(&hook).map(str::to_owned).unwrap()
+    };
+    let long = "[ono [\"m\",\"a\"]]\nline 0\nline 1\nline 2\nline 3\n";
+    let wrapped =
+        format!("\n\n<pasted_content id=\"b10d\">\n{long}</pasted_content id=\"b10d\">\n");
+    assert!(prompt(&wrapped).starts_with(long));
+    // Something typed before the paste stays before it.
+    let after = format!("mine {wrapped}");
+    assert_eq!(prompt(&after), after);
+    let and_more = format!("{wrapped}and more");
+    assert_eq!(prompt(&and_more), format!("{long}and more"));
+    let quoted = format!("{long}<\\/pasted_content id=\"b10d\">\n");
+    let quoting = wrapped.replace(long, &quoted);
+    assert_eq!(prompt(&quoting), quoted);
+    let close = "</pasted_content id=\"b10d\">\n";
+    for typed in [
+        "plain".to_owned(),
+        "\n\nplain".to_owned(),
+        "<pasted_content> is a tag".to_owned(),
+        // None of these is what Claude Code makes of a paste.
+        wrapped.replace(close, ""),
+        wrapped.replace(close, "</pasted_content>\n"),
+        wrapped.replace(close, "</pasted_content id=\"b10e\">\n"),
+        wrapped.replace("b10d", ""),
+        wrapped.replace("b10d", "mine"),
+        wrapped.trim_start().to_owned(),
+    ] {
+        assert_eq!(prompt(&typed), typed);
+    }
+}
+
 #[test]
 fn codex_hooks_mean_what_they_did_when_recorded() {
     let adapter = Codex::default();

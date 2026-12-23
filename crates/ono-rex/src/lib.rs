@@ -102,15 +102,33 @@ pub struct Report {
 
 pub type Records = BTreeMap<RecordId, Report>;
 
+/// The pid of the process that made a report, if Rex names it.
+pub type Reporter = Option<u32>;
+pub type Reporters = BTreeMap<RecordId, Reporter>;
+
+/// Why a record is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removal {
+    /// The tab's own program has ended. The exit follows.
+    ChildExited,
+    /// The program that reports has taken it back.
+    Cleared,
+    /// Rex took it away itself. It does so with `working` and `blocked` when another
+    /// program has the foreground, for example the shell after a `kill -9`.
+    ByRex,
+}
+
 #[derive(Debug, Clone)]
 pub enum Change {
     Reported {
         record: RecordId,
         report: Report,
+        /// Another program in the same tab may have replaced the record.
+        reporter: Reporter,
     },
     Removed {
         record: RecordId,
-        child_exited: bool,
+        why: Removal,
     },
     ChildExited {
         exit_code: i32,
@@ -143,15 +161,29 @@ pub enum TabRead {
         tab: TabId,
         seq: u64,
         records: Records,
+        /// Who made each of these reports.
+        reporters: Reporters,
     },
     NotFound {
         seq: u64,
     },
 }
 
+/// Who reports a tab's status, as Rex says. In a shell it is not the tab's program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Agent {
+    /// The name it reports under, such as `claude-code`.
+    pub app: String,
+    pub pid: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct TabSnapshot {
     pub group: String,
+    /// Rex keeps the reports of an agent that was killed, so it may be gone.
+    pub agent: Option<Agent>,
+    /// Where the program in the foreground works.
+    pub cwd: Option<PathBuf>,
     pub root_pid: Option<u32>,
     /// Set if the program has ended and the tab is still there. Rex keeps a tab
     /// only if its program failed almost at once.
@@ -165,7 +197,7 @@ pub struct TabSnapshot {
 /// apply only updated_at newer than the same record in that tab's snapshot
 /// (and any already applied report). A missing record has no time to compare.
 /// Re-read the tab for that case and for untimed removals instead of replaying
-/// them blindly. Keep child_exited removals paired with the ordered exit.
+/// them blindly. Keep ChildExited removals paired with the ordered exit.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     /// Sequence included in the session list read on the events connection.
@@ -198,6 +230,8 @@ pub trait MuxDriver {
     fn tabs(&self) -> Result<Tabs, Self::Error>;
     /// None if the program has ended.
     fn program(&self, tab: &TabId) -> Result<Option<Program>, Self::Error>;
+    /// The process that gets what is typed. None if the tab's program has ended.
+    fn foreground(&self, tab: &TabId) -> Result<Option<u32>, Self::Error>;
     fn close(&self, tab: &TabId) -> Result<(), Self::Error>;
     fn focus(&self, tab: &TabId) -> Result<(), Self::Error>;
     fn paste(&self, tab: &TabId, text: &str) -> Result<(), Self::Error>;

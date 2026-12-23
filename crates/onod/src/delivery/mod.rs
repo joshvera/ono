@@ -3,9 +3,11 @@
 mod input;
 mod status;
 
-use crate::log::Log;
+use crate::{log::Log, process::ProcessIdentity};
 use ono_harnesses::{Moment, event::*};
-use ono_rex::{Change, RecordId, Records, Report, Status, TabId, TabRead};
+use ono_rex::{
+    Change, RecordId, Records, Removal, Report, Reporter, Reporters, Status, TabId, TabRead,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -97,8 +99,13 @@ pub struct Place {
     /// Rex's `session:<id>/block:<id>`. The block names the tab.
     pub tab: String,
     pub cwd: PathBuf,
-    pub config_dir: PathBuf,
+    /// Not known of an agent that a person started.
+    pub config_dir: Option<PathBuf>,
     pub resumed_from: Option<String>,
+    /// The agent, if a person started it. The session is over when it is, even if
+    /// the shell around it goes on.
+    #[serde(default)]
+    pub by_hand: Option<ProcessIdentity>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Conversation {
@@ -114,6 +121,9 @@ pub struct Session {
     place: Option<Place>,
     #[serde(default)]
     conversation: Option<Conversation>,
+    /// Whether an agent that a person started has taken a prompt from onod.
+    #[serde(default)]
+    marked: bool,
     /// Forget the session once it has ended and its events are acknowledged.
     #[serde(default)]
     erased: bool,
@@ -123,6 +133,11 @@ pub struct Session {
     events: VecDeque<Event>,
     #[serde(with = "status::records")]
     records: Records,
+    /// Which of the records Rex no longer has, though the agent did not take them back.
+    /// Another program in the shell can have made them its own. They stay what is last
+    /// known of the agent, until it reports again.
+    #[serde(default, with = "status::record_ids")]
+    displaced: BTreeSet<RecordId>,
     turn: Option<Turn>,
     owed: BTreeMap<String, BTreeSet<String>>,
     ended: bool,
@@ -156,6 +171,9 @@ pub struct Session {
     sent: Option<String>,
     #[serde(skip)]
     wipe: Option<u64>,
+    /// From when on that is allowed. `tick` sets it, on the awake clock.
+    #[serde(skip)]
+    wipe_due: Option<u64>,
 }
 impl Session {
     pub(crate) fn new(id: &str, harness: Harness, boot: &str) -> Self {
@@ -164,12 +182,14 @@ impl Session {
             harness,
             place: None,
             conversation: None,
+            marked: false,
             erased: false,
             boot: boot.into(),
             sequence: 0,
             next_id: 0,
             events: VecDeque::new(),
             records: Records::new(),
+            displaced: BTreeSet::new(),
             turn: None,
             owed: BTreeMap::new(),
             ended: false,
@@ -194,6 +214,7 @@ impl Session {
             expecting: None,
             sent: None,
             wipe: None,
+            wipe_due: None,
         }
     }
     pub fn id(&self) -> &str {
@@ -204,6 +225,24 @@ impl Session {
     }
     pub fn place(&self) -> Option<&Place> {
         self.place.as_ref()
+    }
+    /// The agent, if a person started it.
+    pub fn by_hand(&self) -> Option<ProcessIdentity> {
+        self.place.as_ref()?.by_hand
+    }
+    /// Whether onod may add context to its conversation and answer its approvals.
+    /// With an agent that a person started, that takes a prompt with onod's marker.
+    pub fn tied(&self) -> bool {
+        self.marked || self.by_hand().is_none()
+    }
+    /// Whether a report is another program's, which can follow in the same shell.
+    fn is_anothers(&self, reporter: Reporter) -> bool {
+        self.by_hand()
+            .is_some_and(|agent| reporter != Some(agent.pid))
+    }
+    /// Whether Rex can no longer tell how this agent is.
+    pub fn out_of_sight(&self) -> bool {
+        !self.displaced.is_empty()
     }
     pub(crate) fn placed(mut self, place: Place) -> Self {
         self.place = Some(place);
@@ -230,6 +269,9 @@ impl Session {
     /// carries its assignment, and until its turn is over the hooks repeat that
     /// one, whatever has changed since.
     pub fn context(&self, moment: &Moment, typed: bool) -> Option<&Assignment> {
+        if !self.tied() {
+            return None;
+        }
         let assignment = self.pasted.as_ref().or(self.assignment.as_ref())?;
         let adds = match moment {
             Moment::Start | Moment::Prompt if typed => false,
@@ -427,6 +469,27 @@ impl Log {
             s.conversation = Some(conversation);
             Ok(())
         })
+    }
+    /// Its conversation may be another tab's by now.
+    pub fn untie(&mut self, id: &str) -> io::Result<()> {
+        self.update(id, |s| {
+            s.marked = false;
+            Ok(())
+        })
+    }
+    /// The agent that a person started is gone, and every event up to then handled.
+    /// Its exit code went to the shell.
+    pub fn leave(&mut self, id: &str) -> io::Result<()> {
+        self.update(id, Session::leave)
+    }
+    /// The sessions of agents started by a person that are being sent this prompt.
+    /// More than one if the worker gave two of them the same message and attempt.
+    pub fn sent_by_hand_to(&self, harness: Harness, prompt: &str) -> Vec<&str> {
+        let sessions = self.sessions().filter(|s| !s.ended);
+        sessions
+            .filter(|s| s.harness == harness && s.by_hand().is_some() && s.is_being_sent(prompt))
+            .map(Session::id)
+            .collect()
     }
     /// Call once the hook that carried this revision has had its answer.
     pub fn injected(&mut self, id: &str, revision: u32) -> io::Result<()> {

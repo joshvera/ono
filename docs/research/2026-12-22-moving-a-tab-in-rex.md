@@ -6,7 +6,7 @@ Measured on 2026-12-22 with private Rex servers on macOS, for "A closed tab can 
 **Result:** a moved tab keeps its block id, its program and its status, but its old session reports it as closed. Neither `block_closed` nor a list of all sessions
 tells a moved tab from a closed one, nor does the end of its process. What follows `block_closed` does: a moved tab gets `block_created` within a fraction of a second.
 
-`onod` gets this wrong today: with the code of PR #17, whose lines for this event are the same as on `main`, it stored the session as `ended` with the reason `normal` while the agent ran on
+`onod` got this wrong until PR #22, which follows the tab to its new session. With the code of PR #17 it stored the session as `ended` with the reason `normal` while the agent ran on
 (three of three runs, by the author of that PR).
 
 ## Events of a move

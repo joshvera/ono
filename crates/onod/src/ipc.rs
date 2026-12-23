@@ -121,6 +121,8 @@ pub struct SessionView {
     pub ended: bool,
     /// Rex never said whether its tab opened.
     pub unanswered: bool,
+    /// A person started the agent, and onod found it.
+    pub by_hand: bool,
 }
 
 /// A tab in Rex that belongs to no session.

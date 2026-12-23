@@ -364,7 +364,7 @@ fn buffered_reports_do_not_reopen_an_old_turn_and_untimed_removals_require_a_rea
             "s",
             Change::Removed {
                 record: RecordId::Main,
-                child_exited: false,
+                why: Removal::Cleared,
             },
         )
         .unwrap();
@@ -431,6 +431,7 @@ fn append_child() {
                         Status::Done
                     },
                 },
+                reporter: None,
             },
         )
         .unwrap();
@@ -580,6 +581,7 @@ fn a_report_as_old_as_the_known_one_changes_nothing() {
                     status: status.clone(),
                     updated_at: h.tab.stamp,
                 },
+                reporter: None,
             };
             if held {
                 h.log.held_change("s", change).unwrap();

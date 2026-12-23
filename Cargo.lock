@@ -185,6 +185,7 @@ dependencies = [
  "onod",
  "serde",
  "serde_json",
+ "tungstenite",
 ]
 
 [[package]]

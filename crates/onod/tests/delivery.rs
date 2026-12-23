@@ -46,7 +46,7 @@ fn gate_refuses_starting_working_approvals_named_blocks_and_unavailable_reads() 
     h.tab.records.remove(&RecordId::Named("startup".into()));
     h.tab.pending.push_back(Change::Removed {
         record: RecordId::Named("startup".into()),
-        child_exited: false,
+        why: Removal::Cleared,
     });
     h.flush();
     h.block_closes();
@@ -342,11 +342,36 @@ fn only_confirmed_recent_stop_wipes_once() {
             }
             _ => {}
         }
+        // The text comes back only some time after `idle`.
+        h.tick(1);
+        h.tick(1999);
+        assert_eq!(h.tab.wipes, 0);
+        assert!(h.s().hold().is_some());
         h.tick(1);
         h.tick(1);
+        h.tick(2000);
         assert_eq!(h.tab.wipes, u32::from(case == 0 || case == 4));
         assert_eq!(h.s().hold().is_none(), case == 0);
     }
+}
+/// The permission to press Ctrl+C does not outlive `onod`, but the hold does.
+#[test]
+fn a_restart_before_the_text_is_back_keeps_the_hold_and_empties_nothing() {
+    let (mut h, t) = working();
+    assert_eq!(h.stop(&t), StopResult::Sent);
+    h.report(Status::Idle);
+    h.tick(1);
+    h.tick(1000);
+    let hold = h.s().hold().map(str::to_owned);
+    assert!(hold.is_some());
+    let mut h = h.reopen();
+    h.read();
+    for _ in 0..5 {
+        h.tick(1000);
+    }
+    assert_eq!(h.tab.wipes, 0);
+    assert_eq!(h.s().hold().map(str::to_owned), hold);
+    assert!(!h.s().gate_open());
 }
 #[test]
 fn previous_hold_prevents_wipe() {
@@ -357,6 +382,7 @@ fn previous_hold_prevents_wipe() {
     h.stop(&t);
     h.report(Status::Idle);
     h.tick(1);
+    h.tick(2000);
     assert_eq!(h.tab.wipes, 0);
     assert!(h.s().hold().is_some());
 }
@@ -376,6 +402,7 @@ fn die_during_escape() {
         Change::Reported {
             record: RecordId::Main,
             report: report.clone(),
+            reporter: None,
         },
     )
     .unwrap();
@@ -430,6 +457,7 @@ fn same_attempt_in_another_message_or_session_has_no_receipt() {
             Change::Reported {
                 record: RecordId::Main,
                 report: h.tab.records[&RecordId::Main].clone(),
+                reporter: None,
             },
         )
         .unwrap();
@@ -483,7 +511,7 @@ fn stale_read_with_missing_record_cannot_send_input() {
     assert!(h.tab.pastes.is_empty());
     h.tab.pending.push_back(Change::Removed {
         record: RecordId::Named("q".into()),
-        child_exited: false,
+        why: Removal::Cleared,
     });
     h.tick(1);
     assert!(h.s().gate_open());

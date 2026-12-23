@@ -2,6 +2,9 @@ use super::*;
 use ono_harnesses::assignment_text;
 
 const READ_MS: u64 = 500;
+/// Claude Code reports `idle` first and puts the text back after that: measured up to
+/// 0.4 s later on a busy machine. A Ctrl+C before that would empty nothing.
+const TEXT_IS_BACK_MS: u64 = 2000;
 
 fn busy(state: BusyState) -> DeliveryResult {
     DeliveryResult::Busy { state }
@@ -23,6 +26,13 @@ impl Session {
             Receipt::Abandoned => Some(busy(BusyState::Unconfirmed)),
             Receipt::Typed => Some(busy(BusyState::Typing)),
         }
+    }
+    /// Whether this prompt has the marker of the attempt in progress.
+    pub(super) fn is_being_sent(&self, prompt: &str) -> bool {
+        let Slot::Typing { key, .. } = &self.slot else {
+            return false;
+        };
+        marker(key).is_ok_and(|marker| prompt.starts_with(&marker))
     }
     pub fn stop_answer(&self, turn: &str) -> Option<StopResult> {
         if self.lost.contains(turn) {
@@ -65,11 +75,23 @@ impl Log {
         clock: &impl Clock,
         deadline: u64,
     ) -> io::Result<Option<Report>> {
-        if self.session(id)?.closing || self.session(id)?.ended {
+        let s = self.session(id)?;
+        if s.closing || s.ended || s.displaced.contains(&RecordId::Main) {
             return Ok(None);
         }
         let records = match tab.read(deadline) {
-            Some(TabRead::Found { tab, records, .. }) if self.session(id)?.is_at(&tab) => records,
+            Some(TabRead::Found {
+                tab,
+                mut records,
+                reporters,
+                ..
+            }) if self.session(id)?.is_at(&tab) => {
+                let others = self.session(id)?.take_out_others(&mut records, &reporters);
+                if others.contains(&RecordId::Main) {
+                    return Ok(None);
+                }
+                records
+            }
             // Closed or moved, whether or not the events have said so yet.
             Some(_) => {
                 self.change(id, Change::Hidden)?;
@@ -193,17 +215,14 @@ impl Log {
         let deadline = clock.awake_ms().saturating_add(READ_MS);
         let s = self.session(id)?;
         let marked = text.starts_with("[ono ");
-        let confirmed = if let Slot::Typing { key, .. } = &s.slot {
-            text.starts_with(&marker(key)?)
-        } else {
-            false
-        };
+        let confirmed = s.is_being_sent(text);
         self.update(id, |s| {
             s.expecting = None;
             if confirmed && let Slot::Typing { key, .. } = &s.slot {
                 if let Some(r) = s.receipts.iter_mut().find(|r| r.key == *key) {
                     r.result = Receipt::Taken
                 }
+                s.marked = true;
                 s.injected = s.pasted.as_ref().map(|a| a.revision);
                 s.slot = Slot::Submitted {
                     key: key.clone(),
@@ -261,6 +280,15 @@ impl Log {
         }
         let deadline = now.saturating_add(READ_MS);
         if let Some(at) = s.wipe {
+            let Some(due) = s.wipe_due else {
+                return self.update(id, |s| {
+                    s.wipe_due = Some(now.saturating_add(TEXT_IS_BACK_MS));
+                    Ok(())
+                });
+            };
+            if now < due {
+                return Ok(());
+            }
             let read = self.checked_read(id, tab, clock, deadline)?;
             let s = self.session(id)?;
             let wiped = s.wipe == Some(at)
