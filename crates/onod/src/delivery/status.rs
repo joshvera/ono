@@ -345,6 +345,14 @@ impl Session {
         if self.ended {
             return Ok(());
         }
+        // Of two reports with one time nothing tells which came first. The known
+        // one may be from a read that already included this one.
+        if let Change::Reported { record, report } = &change
+            && let Some(known) = self.records.get(record)
+            && report.updated_at <= known.updated_at
+        {
+            return Ok(());
+        }
         match change {
             Change::Hidden | Change::Returned => self.hide(),
             change => self.observe(Observation::Live(change)),

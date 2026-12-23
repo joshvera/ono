@@ -407,3 +407,42 @@ fn no_approval_outlives_the_hook_that_waited_for_it() {
     h.read();
     assert!(h.s().gate_open());
 }
+
+#[test]
+fn a_report_as_old_as_the_known_one_changes_nothing() {
+    let mut h = Host::new(Harness::Claude);
+    h.report(Status::Idle);
+    let mut h = h.reopen();
+    h.queue(RecordId::Main, Status::Working);
+    h.tab.pending.clear();
+    h.read();
+    let known = h.s().records().clone();
+    let turn = h.s().turn().map(str::to_owned);
+    let events = h.s().events().clone();
+    assert!(turn.is_some());
+    for status in [
+        Status::Done,
+        Status::Idle,
+        Status::Error,
+        Status::Blocked { kind: "ask".into() },
+    ] {
+        for held in [true, false] {
+            let change = Change::Reported {
+                record: RecordId::Main,
+                report: Report {
+                    status: status.clone(),
+                    updated_at: h.tab.stamp,
+                },
+            };
+            if held {
+                h.log.held_change("s", change).unwrap();
+            } else {
+                h.log.change("s", change).unwrap();
+            }
+            assert_eq!(h.s().records(), &known, "{status:?}, held: {held}");
+            assert_eq!(h.s().turn(), turn.as_deref());
+            assert_eq!(h.s().events(), &events);
+            assert!(!h.s().gate_open());
+        }
+    }
+}
