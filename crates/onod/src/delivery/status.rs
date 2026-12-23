@@ -1,5 +1,9 @@
 use super::*;
-use ono_harnesses::Moment;
+use ono_harnesses::{
+    self as harness, Agy, Claude, Codex, GateInputs, HarnessAdapter, Moment, Observation, Pi,
+    StatusState, TabState, TurnInputs, sets_hold,
+};
+use ono_rex::ExitReason;
 
 // Rex's types deliberately have no storage format.
 pub(super) mod records {
@@ -55,12 +59,17 @@ pub(super) mod records {
     }
 }
 impl Session {
-    fn fresh(&mut self) -> io::Result<String> {
-        self.next_id = self
+    fn next_event_id(&self) -> io::Result<String> {
+        let next = self
             .next_id
             .checked_add(1)
             .ok_or_else(|| io::Error::other("id exhausted"))?;
-        Ok(format!("{}:{}", self.id, self.next_id))
+        Ok(format!("{}:{next}", self.id))
+    }
+    fn fresh(&mut self) -> io::Result<String> {
+        let id = self.next_event_id()?;
+        self.next_id += 1;
+        Ok(id)
     }
     fn append(&mut self, id: String, event: Lifecycle) -> io::Result<()> {
         self.sequence = self
@@ -106,8 +115,12 @@ impl Session {
         }
         self.settle_notices()
     }
-    fn end(&mut self, reason: EndReason, evidence: Option<ExitEvidence>) -> io::Result<()> {
-        let stranded = self.turn.is_some() || !self.read_since_connect;
+    fn end(
+        &mut self,
+        reason: EndReason,
+        stranded: bool,
+        evidence: Option<ExitEvidence>,
+    ) -> io::Result<()> {
         self.settle_notices()?;
         self.abandon();
         self.turn = None;
@@ -126,23 +139,151 @@ impl Session {
             evidence,
         })
     }
-    fn finish(&mut self, outcome: Outcome, idle: bool, gap: bool) -> io::Result<()> {
-        let id = self.fresh()?;
-        let open = self.turn.take();
-        let turn = open
-            .as_ref()
-            .filter(|t| t.published)
-            .map_or_else(|| id.clone(), |t| t.id.clone());
-        let asked = open.as_ref().is_some_and(|t| t.asked);
-        let mut subagents = Subagents::Unknown;
-        if let Some(t) = open.filter(|t| !gap && !t.unknown) {
-            subagents = Subagents::Count(t.agents.len().try_into().map_err(io::Error::other)?);
-            if !t.agents.is_empty() {
-                self.owed.insert(turn.clone(), t.agents);
+    /// The tab stayed missing over a gap, so nobody saw how it ended.
+    fn end_unseen(&mut self, boot: &str) -> io::Result<()> {
+        let reason = match ExitReason::missing(&self.boot, boot) {
+            ExitReason::HostRebooted => EndReason::HostRebooted,
+            ExitReason::Normal | ExitReason::Crashed => EndReason::Crashed,
+        };
+        self.end(reason, true, None)
+    }
+    /// What the harness crate's status table needs to know about this session.
+    fn status(&self) -> StatusState {
+        StatusState {
+            records: self.records.clone(),
+            turn: match &self.turn {
+                None => harness::Turn::Closed,
+                Some(t) if t.possible || !t.published => harness::Turn::PossiblyOpen {
+                    id: t.id.clone(),
+                    published: t.published,
+                },
+                Some(t) => harness::Turn::Open { id: t.id.clone() },
+            },
+            tab: if self.closing {
+                TabState::Closing {
+                    read_since_connect: self.read_since_connect,
+                }
+            } else {
+                TabState::Open
+            },
+            gate_open: self.gate,
+        }
+    }
+    /// The table decides turns, blocks and exits. Here follows what they mean for
+    /// deliveries, stops and holds. `refresh` asks the table about the gate
+    /// afterwards, once those have changed.
+    fn observe(&mut self, observation: Observation) -> io::Result<()> {
+        let gap = matches!(observation, Observation::Reconnected(_)) || !self.read_since_connect;
+        let reserved = self.next_event_id()?;
+        let subagents = match &self.turn {
+            Some(t) if !gap && !t.unknown => {
+                Subagents::Count(t.agents.len().try_into().map_err(io::Error::other)?)
+            }
+            _ => Subagents::Unknown,
+        };
+        let inputs = TurnInputs {
+            fresh_id: reserved.clone(),
+            subagents,
+            asked: self.turn.as_ref().is_some_and(|t| t.asked),
+        };
+        let shut = GateInputs {
+            approval_pending: true,
+            delivery_free: false,
+            hold: None,
+        };
+        let (next, events) = transition(self.harness, self.status(), observation, inputs, shut);
+        let held = sets_hold(self.harness, &next, &events);
+        let current = match next.turn {
+            harness::Turn::Closed => None,
+            harness::Turn::Open { id } => Some((id, true, false)),
+            harness::Turn::PossiblyOpen { id, published } => Some((id, published, true)),
+        };
+        let names_reserved = |id: &String| *id == reserved;
+        if current.as_ref().is_some_and(|(id, ..)| names_reserved(id))
+            || events
+                .iter()
+                .any(|e| matches!(e, Lifecycle::TurnEnded { turn, .. } if names_reserved(turn)))
+        {
+            self.fresh()?;
+        }
+        if !events.iter().any(|e| matches!(e, Lifecycle::Ended { .. })) {
+            self.records = next.records;
+        }
+        self.see_turn(gap);
+
+        let old = self.turn.take();
+        let same = |id: &str| old.as_ref().is_some_and(|t| t.id == id);
+        if let Some(t) = &old
+            && t.published
+            && current.as_ref().is_some_and(|(id, ..)| *id != t.id)
+        {
+            self.lost.insert(t.id.clone());
+        }
+        self.turn = current.map(|(id, published, possible)| {
+            let kept = same(&id).then(|| old.clone()).flatten();
+            Turn {
+                published,
+                possible,
+                unknown: kept.as_ref().map_or(gap, |t| t.unknown),
+                asked: kept.as_ref().is_some_and(|t| t.asked),
+                agents: kept.map(|t| t.agents).unwrap_or_default(),
+                id,
+            }
+        });
+        for event in events {
+            match event {
+                Lifecycle::Working => {
+                    let id = self
+                        .turn
+                        .as_ref()
+                        .map(|t| t.id.clone())
+                        .ok_or_else(|| io::Error::other("working without a turn"))?;
+                    self.append(id.clone(), event)?;
+                    if let Some(k) = self.expecting.take() {
+                        self.links.push((k, id))
+                    }
+                }
+                Lifecycle::TurnEnded { ref turn, .. } => {
+                    let id = if *turn == reserved {
+                        reserved.clone()
+                    } else {
+                        self.fresh()?
+                    };
+                    let agents = old.as_ref().map(|t| t.agents.clone()).unwrap_or_default();
+                    self.finish(id, event, agents, held, gap)?;
+                }
+                Lifecycle::Ended {
+                    reason,
+                    stranded,
+                    evidence,
+                } => return self.end(reason, stranded, evidence),
+                other => self.emit(other)?,
             }
         }
-        if idle && self.harness == Harness::Claude {
-            self.wipe = if !gap && self.hold.is_none() && self.sent.as_ref() == Some(&turn) {
+        self.refresh()
+    }
+    fn finish(
+        &mut self,
+        id: String,
+        event: Lifecycle,
+        agents: BTreeSet<String>,
+        held: bool,
+        gap: bool,
+    ) -> io::Result<()> {
+        let Lifecycle::TurnEnded {
+            turn,
+            outcome,
+            subagents,
+            ..
+        } = &event
+        else {
+            return Err(io::Error::other("not the end of a turn"));
+        };
+        if matches!(subagents, Subagents::Count(n) if *n > 0) {
+            self.owed.insert(turn.clone(), agents);
+        }
+        if held {
+            self.wipe = if !gap && self.hold.is_none() && self.sent.as_ref() == Some(turn) {
                 main(&self.records).map(|r| r.updated_at)
             } else {
                 None
@@ -159,117 +300,44 @@ impl Session {
             self.hold = Some(id.clone());
         }
         self.sent = None;
+        if matches!(outcome, Outcome::Interrupted | Outcome::Unknown) {
+            // Esc kills a running hook, and its text with it.
+            self.injected = None;
+        }
         if !matches!(self.slot, Slot::Typing { .. } | Slot::Submitted { .. }) {
             self.pasted = None
         }
-        self.append(
-            id,
-            Lifecycle::TurnEnded {
-                turn,
-                outcome,
-                subagents,
-                asked,
-            },
-        )
+        self.append(id, event)
     }
-    fn observe_main(&mut self, gap: bool) -> io::Result<()> {
-        let report = main(&self.records).cloned();
-        let status = report.as_ref().map(|r| &r.status);
-        let proof = matches!(status, Some(Status::Working))
+    /// Whether the main record proves that the submitted prompt's turn has started.
+    fn see_turn(&mut self, gap: bool) {
+        let Some(report) = main(&self.records) else {
+            return;
+        };
+        let working = report.status == Status::Working;
+        let proof = working
             || gap
                 && matches!(
-                    status,
-                    Some(Status::Blocked { .. } | Status::Done | Status::Error)
+                    report.status,
+                    Status::Blocked { .. } | Status::Done | Status::Error
                 );
         if let Slot::Submitted {
             after: Some(after), ..
         } = self.slot
             && proof
-            && report.as_ref().is_some_and(|r| r.updated_at > after)
+            && report.updated_at > after
         {
             self.slot = Slot::Free
         }
-        if gap
-            && matches!(status, Some(Status::Working | Status::Blocked { .. }))
-            && let Some(t) = self.turn.take()
-            && t.published
-        {
-            self.lost.insert(t.id);
+        if working {
+            self.wipe = None
         }
-        match status {
-            Some(Status::Working | Status::Blocked { .. }) => {
-                let working = status == Some(&Status::Working);
-                if working {
-                    self.wipe = None
-                }
-                if self.turn.is_none() && (working || gap) {
-                    self.turn = Some(Turn {
-                        id: self.fresh()?,
-                        published: false,
-                        possible: gap,
-                        unknown: gap,
-                        asked: false,
-                        agents: BTreeSet::new(),
-                    })
-                }
-                if working
-                    && let Some(t) = &mut self.turn
-                    && !t.published
-                {
-                    t.published = true;
-                    let id = t.id.clone();
-                    self.append(id.clone(), Lifecycle::Working)?;
-                    if let Some(k) = self.expecting.take() {
-                        self.links.push((k, id))
-                    }
-                }
-            }
-            _ if gap || self.turn.is_some() => {
-                let outcome = match status {
-                    Some(Status::Done) => Outcome::Completed,
-                    Some(Status::Error) => Outcome::Errored,
-                    Some(Status::Idle)
-                        if !gap && !self.turn.as_ref().is_some_and(|t| t.possible) =>
-                    {
-                        Outcome::Interrupted
-                    }
-                    _ => Outcome::Unknown,
-                };
-                self.finish(outcome, status == Some(&Status::Idle), gap)?;
-            }
-            _ => {}
-        }
-        Ok(())
     }
-    fn apply(&mut self, next: Records, gap: bool) -> io::Result<()> {
-        let old = std::mem::replace(&mut self.records, next);
-        let ids: BTreeSet<_> = old.keys().chain(self.records.keys()).cloned().collect();
-        for id in ids {
-            let was = matches!(
-                old.get(&id).map(|r| &r.status),
-                Some(Status::Blocked { .. })
-            );
-            let record = match &id {
-                RecordId::Main => None,
-                RecordId::Named(n) => Some(n.clone()),
-            };
-            match self.records.get(&id).map(|r| &r.status) {
-                Some(Status::Blocked { kind }) => {
-                    if !was {
-                        self.emit(Lifecycle::Blocked {
-                            on: kind.clone(),
-                            record,
-                        })?
-                    }
-                }
-                _ if was => self.emit(Lifecycle::Unblocked { record })?,
-                _ => {}
-            }
-        }
-        if main(&old) != main(&self.records) || gap && main(&self.records).is_none() {
-            self.observe_main(gap)?;
-        }
-        self.refresh()
+    /// A read found the tab, so it is open whatever its records say.
+    fn reopen(&mut self, records: Records) -> io::Result<()> {
+        self.closing = false;
+        self.read_since_connect = true;
+        self.observe(Observation::Reconnected(records))
     }
     fn live(&mut self, change: Change) -> io::Result<()> {
         if self.ended {
@@ -277,50 +345,51 @@ impl Session {
         }
         match change {
             Change::Hidden | Change::Returned => self.hide(),
-            Change::BlockClosed => self.end(EndReason::Normal, None),
-            Change::ChildExited { exit_code, error } => {
-                let signal = error.as_deref().and_then(|e| e.strip_prefix("signal: "));
-                let normal = match signal {
-                    Some(s) => matches!(s, "hangup" | "interrupt"),
-                    None => matches!(exit_code, 0 | 129),
-                };
-                let evidence = signal.map_or(ExitEvidence::ExitCode(exit_code), |s| {
-                    ExitEvidence::Signal(s.into())
-                });
-                self.end(
-                    if normal {
-                        EndReason::Normal
-                    } else {
-                        EndReason::Crashed
-                    },
-                    Some(evidence),
-                )
-            }
-            Change::Reported { record, report } => {
-                if self
-                    .records
-                    .get(&record)
-                    .is_some_and(|r| r.updated_at >= report.updated_at)
-                {
-                    return Ok(());
-                }
-                let mut next = self.records.clone();
-                next.insert(record, report);
-                self.apply(next, false)
-            }
-            Change::Removed {
-                record,
-                child_exited,
-            } => {
-                if child_exited {
-                    return Ok(());
-                }
-                let mut next = self.records.clone();
-                next.remove(&record);
-                self.apply(next, false)
-            }
+            change => self.observe(Observation::Live(change)),
         }
     }
+    pub(super) fn refresh(&mut self) -> io::Result<()> {
+        if self.ended {
+            return Ok(());
+        }
+        let unused = TurnInputs {
+            fresh_id: String::new(),
+            subagents: Subagents::Unknown,
+            asked: false,
+        };
+        let gate = GateInputs {
+            approval_pending: self.approval,
+            // Without an answer from Rex nothing can be typed either.
+            delivery_free: self.slot == Slot::Free && !self.unavailable,
+            hold: self.hold.clone(),
+        };
+        let (next, events) = transition(
+            self.harness,
+            self.status(),
+            Observation::GateChanged,
+            unused,
+            gate,
+        );
+        self.gate = next.gate_open;
+        events.into_iter().try_for_each(|event| self.emit(event))
+    }
+}
+
+/// The table is an associated function of each adapter.
+fn transition(
+    harness: Harness,
+    previous: StatusState,
+    observation: Observation,
+    turn: TurnInputs,
+    gate: GateInputs,
+) -> (StatusState, Vec<Lifecycle>) {
+    let table = match harness {
+        Harness::Claude => Claude::transition,
+        Harness::Codex => Codex::transition,
+        Harness::Agy => Agy::transition,
+        Harness::Pi => Pi::transition,
+    };
+    table(previous, observation, turn, gate)
 }
 
 impl Log {
@@ -373,22 +442,20 @@ impl Log {
                             *r = old.clone()
                         }
                     }
-                    s.closing = false;
-                    s.read_since_connect = true;
                     s.absence = None;
                     s.unavailable = false;
                     s.boot = boot.into();
-                    s.apply(records, true)
+                    s.reopen(records)
                 }
                 Some(TabRead::NotFound { seq })
                     if !s.read_since_connect && tab.processed_seq() >= seq =>
                 {
                     if s.boot != boot {
-                        return s.end(EndReason::HostRebooted, None);
+                        return s.end_unseen(boot);
                     }
                     let start = *s.absence.get_or_insert_with(|| clock.awake_ms());
                     if now.saturating_sub(start) >= 120_000 {
-                        return s.end(EndReason::Crashed, None);
+                        return s.end_unseen(boot);
                     }
                     Ok(())
                 }

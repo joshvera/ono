@@ -94,6 +94,9 @@ pub struct Session {
     links: Vec<(Unresolved, String)>,
     assignment: Option<Assignment>,
     pasted: Option<Assignment>,
+    /// The revision the conversation is known to hold.
+    #[serde(default)]
+    injected: Option<u32>,
     stops: BTreeMap<String, StopResult>,
     lost: BTreeSet<String>,
     #[serde(skip)]
@@ -131,6 +134,7 @@ impl Session {
             links: vec![],
             assignment: None,
             pasted: None,
+            injected: None,
             stops: BTreeMap::new(),
             lost: BTreeSet::new(),
             absence: None,
@@ -284,14 +288,6 @@ impl Session {
             Some(Status::Working) => Some(BusyState::Working),
             _ => None,
         }
-    }
-    fn refresh(&mut self) -> io::Result<()> {
-        let open = !self.ended && self.busy().is_none();
-        if open && !self.gate {
-            self.emit(Lifecycle::Ready)?;
-        }
-        self.gate = open;
-        Ok(())
     }
 }
 fn main(records: &Records) -> Option<&Report> {
