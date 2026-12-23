@@ -1,10 +1,13 @@
 // RFD 0001, "A closed tab can come back": Rex keeps a tab a person closed running for about a minute, hidden,
-// and Undo brings it back.
+// and Undo brings it back. A person can also move a tab to another session. Its block keeps its id, but Rex sends `block_closed`
+// for the old place before `block_created` for the new one, and in between it is in no list.
 //
 // `place`, `turn`, `working` and `began_shown` are what really happens. `sight` means that `onod` runs and its event
 // stream is unbroken. Events about windows arrive late: `behind` means that one is on its way, `freed` that
 // `block_closed` is. Reading the tab is a step of its own, so anything can happen before it. Status events are handled at once,
-// unless they are queued behind an event about a window; `sent_open` is what they say. A hidden tab sends none.
+// unless they are queued behind an event about a window; `sent_open` is what they say. A hidden or moving tab sends none.
+// `left` is the `block_closed` of a move, which `onod` cannot tell from `freed`. `home` is the session the tab is in, one of two.
+// The program can end by itself, between turns. Rex reports that, and may keep the tab.
 // That `onod` waits longer than Rex keeps a tab is an assumption about time.
 
 const TURNS: Int;
@@ -21,12 +24,23 @@ const WAIT_ENDS_CAUGHT_UP: Bool;
 const MISSING_AFTER_A_GAP_IS_STRANDED: Bool;
 const READ_COUNTS_AS_SEEN: Bool;
 const REOPENING_SAYS_READY: Bool;
+const BLOCK_CLOSED_IS_NOT_THE_END: Bool;
+const MISSING_THEN_IS_NOT_THE_END: Bool;
+const BLOCK_IS_THE_IDENTITY: Bool;
+const ENDED_PROCESS_IS_NO_PROOF: Bool;
+const ARRIVAL_STOPS_THE_SHORT_WAIT: Bool;
+const SHORT_WAIT_ENDS_CAUGHT_UP: Bool;
+// An assumption about time.
+const MOVE_IS_SHORT: Bool;
 
 type Turn = 0..=TURNS;
+
+type Home = 0..=1;
 
 type Place =
     | Shown
     | Hidden
+    | Moving
     | Gone
 
 type State =
@@ -36,6 +50,8 @@ type State =
 
 struct Tab {
     place: Place,
+    home: Home,
+    running: Bool,
     turn: Turn,
     working: Bool,
     began_shown: Bool,
@@ -43,9 +59,17 @@ struct Tab {
     sight: Bool,
     behind: Bool,
     freed: Bool,
+    left: Bool,
+    // `child_exited` is on its way.
+    exiting: Bool,
     sent_open: Bool,
     // What `onod` knows.
     state: State,
+    // It ended as a closed tab, not as a program that exited.
+    as_closed: Bool,
+    known_home: Home,
+    // The last event about the block was `block_closed`.
+    heard_closed: Bool,
     known_turn: Turn,
     known_open: Bool,
     must_read: Bool,
@@ -64,20 +88,30 @@ struct Tab {
     cut_off: Bool,
     had_gap: Bool,
     came_back: Bool,
+    was_moved: Bool,
+    turn_after_move: Bool,
+    exit_was_sent: Bool,
 }
 
 impl Tab {
     action init() -> Tab {
         Tab {
             place: Shown,
+            home: 0,
+            running: true,
             turn: 0,
             working: false,
             began_shown: false,
             sight: true,
             behind: false,
             freed: false,
+            left: false,
+            exiting: false,
             sent_open: false,
             state: Open,
+            as_closed: false,
+            known_home: 0,
+            heard_closed: false,
             known_turn: 0,
             known_open: false,
             must_read: false,
@@ -91,6 +125,9 @@ impl Tab {
             cut_off: false,
             had_gap: false,
             came_back: false,
+            was_moved: false,
+            turn_after_move: false,
+            exit_was_sent: false,
         }
     }
 
@@ -99,17 +136,18 @@ impl Tab {
     }
 
     fn heard(self) -> Bool {
-        self.sends() && !self.behind && !self.must_read && self.state == Open
+        self.sends() && !self.behind && !self.left && !self.must_read && self.state == Open
     }
 
     action turn_starts(self) -> Tab {
-        require self.place != Gone && !self.working && self.turn < TURNS;
+        require self.place != Gone && self.running && !self.working && self.turn < TURNS;
         let t = self.turn + 1;
         Self {
             ..self,
             turn: t,
             working: true,
             began_shown: self.place == Shown,
+            turn_after_move: self.was_moved && self.place == Shown,
             sent_open: self.sends() || self.sent_open,
             known_turn: if self.heard() { t } else { self.known_turn },
             known_open: self.heard() || self.known_open,
@@ -140,13 +178,35 @@ impl Tab {
     }
 
     action person_undoes(self) -> Tab {
-        require self.place == Hidden;
+        require self.place == Hidden && self.running;
         Self {
             ..self,
             place: Shown,
             behind: self.sight,
             away_all_along: false,
             came_back: true,
+        }
+    }
+
+    // Rex sends `block_closed`, and the tab is in no list until it has arrived.
+    action person_moves(self) -> Tab {
+        require self.place == Shown && !self.left && !self.behind && !self.exiting;
+        Self {
+            ..self,
+            place: Moving,
+            left: self.sight,
+        }
+    }
+
+    action tab_arrives(self) -> Tab {
+        require self.place == Moving;
+        Self {
+            ..self,
+            place: Shown,
+            home: 1 - self.home,
+            behind: self.sight,
+            away_all_along: false,
+            was_moved: true,
         }
     }
 
@@ -162,10 +222,42 @@ impl Tab {
         }
     }
 
+    // Rex says so, unless the tab is hidden.
+    action program_exits(self) -> Tab {
+        require self.running && !self.working && self.place != Gone && self.state != Ended;
+        let sent = self.sight && self.place != Hidden;
+        Self {
+            ..self,
+            running: false,
+            exiting: sent,
+            exit_was_sent: sent,
+        }
+    }
+
+    action exited_tab_closes(self) -> Tab {
+        require !self.running && self.place == Shown;
+        Self {
+            ..self,
+            place: Gone,
+            freed: self.sight,
+        }
+    }
+
+    action handle_exit(self) -> Tab {
+        require self.sight && self.exiting && !self.left && self.state != Ended;
+        let now = self.end_session();
+        Tab {
+            ..now,
+            exiting: false,
+            as_closed: false,
+        }
+    }
+
     fn end_session(self) -> Tab {
         Tab {
             ..self,
             state: Ended,
+            as_closed: true,
             stranded:
                 OPEN_TURN_IS_STRANDED
                 && self.sent_open
@@ -175,10 +267,11 @@ impl Tab {
 
     // `onod` handles `window_closed` or `window_created`.
     action handle_window_event(self) -> Tab {
-        require self.sight && self.behind && self.state != Ended;
+        require self.sight && self.behind && !self.left && self.state != Ended;
         let now = Tab {
             ..self,
             behind: false,
+            heard_closed: self.heard_closed && !ARRIVAL_STOPS_THE_SHORT_WAIT,
             waiting: self.waiting && !RETURN_STOPS_THE_WAIT,
         };
         if CLOSE_IS_A_GAP || self.place != Shown || self.state == Closing {
@@ -193,22 +286,70 @@ impl Tab {
         }
     }
 
+    // The tab was closed or moved.
     action handle_block_closed(self) -> Tab {
-        require self.sight && self.freed && !self.behind && self.state != Ended;
+        require self.sight
+        && self.state != Ended
+        && (self.left || self.freed && !self.behind && !self.exiting);
+        let now = Tab {
+            ..self,
+            left: false,
+            freed: self.freed && self.left,
+        };
+        if BLOCK_CLOSED_IS_NOT_THE_END {
+            Tab {
+                ..now,
+                state: Closing,
+                heard_closed: true,
+                must_read: true,
+                said_ready: false,
+            }
+        } else {
+            now.end_session()
+        }
+    }
+
+    fn caught_up(self) -> Bool {
+        !self.left && !self.behind && !self.freed && !self.exiting
+    }
+
+    // `block_closed` was the last event about the tab for ten seconds. A tab that Undo can bring back has sent another one before.
+    action short_wait_runs_out(self) -> Tab {
+        require self.sight && self.heard_closed && !self.must_read && self.state == Closing;
+        require SHORT_WAIT_ENDS_CAUGHT_UP ==> self.caught_up();
+        require MOVE_IS_SHORT ==> self.place != Moving;
+        self.end_session()
+    }
+
+    // Broken rule: `block_closed` came and the tab's process has ended.
+    action trust_the_process(self) -> Tab {
+        require !ENDED_PROCESS_IS_NO_PROOF && self.sight && self.heard_closed;
+        require self.state == Closing && (!self.running || self.place == Gone);
         self.end_session()
     }
 
     action read_finds_the_tab(self) -> Tab {
         require self.sight && self.must_read && self.place == Shown && self.state != Ended;
+        require BLOCK_IS_THE_IDENTITY || self.known_home == self.home;
         let now = Tab {
             ..self,
             state: Open,
+            known_home: self.home,
+            heard_closed: self.heard_closed && !ARRIVAL_STOPS_THE_SHORT_WAIT,
             must_read: false,
             unsure: false,
             waiting: self.waiting && !RETURN_STOPS_THE_WAIT,
         };
         let changed = self.known_turn != self.turn || self.known_open != self.working;
-        if RETURN_READS_THE_TAB {
+        if !self.running {
+            // Rex says how it ended.
+            let ended = now.end_session();
+            Tab {
+                ..ended,
+                exiting: false,
+                as_closed: false,
+            }
+        } else if RETURN_READS_THE_TAB {
             Tab {
                 ..now,
                 known_turn: self.turn,
@@ -224,20 +365,23 @@ impl Tab {
 
     // It then applies the status events it held back.
     action read_finds_no_tab(self) -> Tab {
-        require self.sight && self.must_read && self.place != Shown && self.state != Ended;
+        require self.sight && self.must_read && self.state != Ended;
+        require self.place != Shown || !BLOCK_IS_THE_IDENTITY && self.known_home != self.home;
         let now = Tab {
             ..self,
             must_read: false,
             known_open: self.sent_open,
         };
-        if !HIDDEN_IS_NOT_ENDED || self.unsure && !START_WAITS_FOR_UNDO {
+        if !HIDDEN_IS_NOT_ENDED
+        || self.unsure && !START_WAITS_FOR_UNDO
+        || self.heard_closed && !MISSING_THEN_IS_NOT_THE_END {
             now.end_session()
         } else {
             if self.unsure && self.may_wait && !self.waiting {
                 Tab {
                     ..now,
                     waiting: true,
-                    away_all_along: true,
+                    away_all_along: self.place != Shown,
                 }
             } else {
                 now
@@ -248,8 +392,9 @@ impl Tab {
     // Two minutes are over, and one more read finds no tab.
     action wait_runs_out(self) -> Tab {
         require self.sight && self.waiting && !self.must_read && self.state == Closing;
-        require self.place == Gone || self.place == Hidden && !self.away_all_along;
-        require WAIT_ENDS_CAUGHT_UP ==> !self.behind;
+        require self.place == Gone
+        || !self.away_all_along && (self.place != Shown || !BLOCK_IS_THE_IDENTITY);
+        require WAIT_ENDS_CAUGHT_UP ==> self.caught_up();
         self.end_session()
     }
 
@@ -261,8 +406,12 @@ impl Tab {
             sight: false,
             behind: false,
             freed: false,
+            left: false,
+            exiting: false,
+            heard_closed: false,
             must_read: false,
             waiting: self.waiting && !GAP_STOPS_THE_WAIT,
+            exit_was_sent: false,
             had_gap: true,
         }
     }
@@ -297,7 +446,7 @@ impl Tab {
         self.look_again(RECONNECT_STARTS_A_WAIT)
     }
 
-    action next(self) -> Tab {
+    action only_closing(self) -> Tab {
         any {
             self.turn_starts(),
             self.turn_ends(),
@@ -306,6 +455,8 @@ impl Tab {
             self.rex_lets_go(),
             self.handle_window_event(),
             self.handle_block_closed(),
+            self.short_wait_runs_out(),
+            self.trust_the_process(),
             self.read_finds_the_tab(),
             self.read_finds_no_tab(),
             self.wait_runs_out(),
@@ -315,22 +466,46 @@ impl Tab {
         }
     }
 
+    action next(self) -> Tab {
+        any {
+            self.only_closing(),
+            self.person_moves(),
+            self.tab_arrives(),
+            self.program_exits(),
+            self.exited_tab_closes(),
+            self.handle_exit(),
+        }
+    }
+
     fn an_ended_session_has_no_tab(self) -> Bool {
-        self.state == Ended ==> self.place != Shown
+        self.state == Ended
+        ==> self.place == Hidden || self.place == Gone || !self.running && !self.as_closed
+    }
+
+    // An exit that Rex sent over the current stream is not reported as a closed tab.
+    fn an_exit_is_reported_as_one(self) -> Bool {
+        self.state == Ended && self.as_closed ==> !self.exit_was_sent
     }
 
     // Nothing left to handle or read means that what `onod` knows is true.
     fn an_open_tab_is_known(self) -> Bool {
         self.sends()
+        && self.running
         && !self.behind
+        && !self.left
         && !self.must_read
         && self.state != Ended
-        ==> self.state == Open && self.known_turn == self.turn && self.known_open == self.working
+        ==> self.state == Open
+        && self.known_turn == self.turn
+        && self.known_open == self.working
+        && self.known_home == self.home
     }
 
     fn a_resting_tab_can_take_a_prompt(self) -> Bool {
         self.sends()
+        && self.running
         && !self.behind
+        && !self.left
         && !self.must_read
         && self.state != Ended
         && !self.working
@@ -350,10 +525,14 @@ impl Tab {
         self.sight
         && self.place == Gone
         && self.state != Ended
-        ==> self.behind || self.freed || self.must_read || self.waiting
+        ==> self.behind || self.freed || self.must_read || self.waiting || self.heard_closed
     }
 
-    // Witness.
+    // Witnesses.
+    fn no_moved_tab_goes_on(self) -> Bool {
+        !(self.turn_after_move && self.home == 1 && self.heard() && self.known_open)
+    }
+
     fn no_tab_comes_back(self) -> Bool {
         !(self.came_back && self.heard() && self.known_turn > 1)
     }
@@ -373,10 +552,18 @@ model closing {
     const MISSING_AFTER_A_GAP_IS_STRANDED = true;
     const READ_COUNTS_AS_SEEN = true;
     const REOPENING_SAYS_READY = true;
+    const BLOCK_CLOSED_IS_NOT_THE_END = true;
+    const MISSING_THEN_IS_NOT_THE_END = true;
+    const BLOCK_IS_THE_IDENTITY = true;
+    const ENDED_PROCESS_IS_NO_PROOF = true;
+    const ARRIVAL_STOPS_THE_SHORT_WAIT = true;
+    const SHORT_WAIT_ENDS_CAUGHT_UP = true;
+    const MOVE_IS_SHORT = true;
     init = Tab::init;
     next = Tab::next;
     invariants = [
         Tab::an_ended_session_has_no_tab,
+        Tab::an_exit_is_reported_as_one,
         Tab::an_open_tab_is_known,
         Tab::a_resting_tab_can_take_a_prompt,
         Tab::a_cut_off_turn_is_stranded,
@@ -388,12 +575,14 @@ model closing {
 
 model hidden_counts_as_ended {
     ..closing;
+    next = Tab::only_closing;
     const HIDDEN_IS_NOT_ENDED = false;
     expect = invariant(Tab::an_ended_session_has_no_tab);
 }
 
 model start_does_not_wait {
     ..closing;
+    next = Tab::only_closing;
     const START_WAITS_FOR_UNDO = false;
     expect = invariant(Tab::an_ended_session_has_no_tab);
 }
@@ -407,6 +596,7 @@ model returned_tab_is_not_read {
 
 model closed_turn_is_not_stranded {
     ..closing;
+    next = Tab::only_closing;
     const OPEN_TURN_IS_STRANDED = false;
     expect = invariant(Tab::a_cut_off_turn_is_stranded);
 }
@@ -425,18 +615,21 @@ model reconnect_does_not_wait {
 
 model wait_goes_on_after_a_return {
     ..closing;
+    next = Tab::only_closing;
     const RETURN_STOPS_THE_WAIT = false;
     expect = invariant(Tab::an_ended_session_has_no_tab);
 }
 
 model wait_goes_on_after_a_gap {
     ..closing;
+    next = Tab::only_closing;
     const GAP_STOPS_THE_WAIT = false;
     expect = invariant(Tab::an_ended_session_has_no_tab);
 }
 
 model wait_ends_behind_the_stream {
     ..closing;
+    next = Tab::only_closing;
     const WAIT_ENDS_CAUGHT_UP = false;
     expect = invariant(Tab::an_ended_session_has_no_tab);
 }
@@ -463,4 +656,71 @@ model a_closed_tab_comes_back {
     ..closing;
     invariants = [Tab::no_tab_comes_back];
     expect = invariant(Tab::no_tab_comes_back);
+}
+
+model block_closed_ends_the_session {
+    ..closing;
+    const BLOCK_CLOSED_IS_NOT_THE_END = false;
+    expect = invariant(Tab::an_ended_session_has_no_tab);
+}
+
+model missing_after_block_closed_is_gone {
+    ..closing;
+    const MISSING_THEN_IS_NOT_THE_END = false;
+    expect = invariant(Tab::an_ended_session_has_no_tab);
+}
+
+model moved_tab_is_looked_for_where_it_was {
+    ..closing;
+    const BLOCK_IS_THE_IDENTITY = false;
+    invariants = [Tab::an_ended_session_has_no_tab];
+    expect = invariant(Tab::an_ended_session_has_no_tab);
+}
+
+model ended_process_ends_the_session {
+    ..closing;
+    const ENDED_PROCESS_IS_NO_PROOF = false;
+    invariants = [Tab::an_ended_session_has_no_tab];
+    expect = invariant(Tab::an_ended_session_has_no_tab);
+}
+
+model ended_process_hides_the_exit {
+    ..closing;
+    const ENDED_PROCESS_IS_NO_PROOF = false;
+    invariants = [Tab::an_exit_is_reported_as_one];
+    expect = invariant(Tab::an_exit_is_reported_as_one);
+}
+
+model long_wait_hides_the_exit {
+    ..closing;
+    const WAIT_ENDS_CAUGHT_UP = false;
+    invariants = [Tab::an_exit_is_reported_as_one];
+    expect = invariant(Tab::an_exit_is_reported_as_one);
+}
+
+model short_wait_goes_on_after_a_move {
+    ..closing;
+    const ARRIVAL_STOPS_THE_SHORT_WAIT = false;
+    invariants = [Tab::an_ended_session_has_no_tab];
+    expect = invariant(Tab::an_ended_session_has_no_tab);
+}
+
+model short_wait_ends_behind_the_stream {
+    ..closing;
+    const SHORT_WAIT_ENDS_CAUGHT_UP = false;
+    invariants = [Tab::an_ended_session_has_no_tab];
+    expect = invariant(Tab::an_ended_session_has_no_tab);
+}
+
+model move_takes_longer_than_the_wait {
+    ..closing;
+    const MOVE_IS_SHORT = false;
+    invariants = [Tab::an_ended_session_has_no_tab];
+    expect = invariant(Tab::an_ended_session_has_no_tab);
+}
+
+model a_moved_tab_goes_on {
+    ..closing;
+    invariants = [Tab::no_moved_tab_goes_on];
+    expect = invariant(Tab::no_moved_tab_goes_on);
 }

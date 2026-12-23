@@ -276,7 +276,7 @@ impl World {
         }
     }
 
-    // Rex sent `block_closed` and no `block_created` since, or the block was missing for the whole wait. Whichever of the two it
+    // `block_closed` was the last event about the block for ten seconds, or the block was missing for two minutes (`closing.spock`). Whichever of the two it
     // was, no tab is left.
     action fail_because_it_is_gone(self) -> World {
         require self.settles() && self.trusted && self.answer != Nothing;
