@@ -1,0 +1,340 @@
+mod common;
+use common::*;
+use ono_harnesses::{Moment, event::*};
+use ono_rex::*;
+use onod::log::Log;
+use std::{
+    io::{BufRead, BufReader, Write},
+    process::{Command, Stdio},
+};
+
+fn outcomes(h: &Host) -> Vec<Outcome> {
+    h.s()
+        .events()
+        .iter()
+        .filter_map(|e| match e.event {
+            Lifecycle::TurnEnded { outcome, .. } => Some(outcome),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn only_one_writer_and_ack_preserves_sequence_and_records() {
+    let mut h = Host::new(Harness::Pi);
+    assert!(Log::open(&h.dir.0).is_err());
+    h.report(Status::Idle);
+    h.report(Status::Working);
+    let events = h.s().events().clone();
+    assert!(!h.log.acknowledge("s", &events[1].id).unwrap());
+    assert!(h.log.acknowledge("s", &events[0].id).unwrap());
+    assert!(!h.log.acknowledge("s", &events[0].id).unwrap());
+    let mut h = h.reopen();
+    h.read();
+    assert_eq!(h.s().records(), &h.tab.records);
+    assert_eq!(h.s().turn(), Some(events[1].id.as_str()));
+    assert_eq!(h.s().events().len(), 1);
+    h.report(Status::Done);
+    assert_eq!(h.s().events().back().unwrap().sequence, 4);
+}
+
+#[test]
+fn newer_resting_or_missing_main_and_unchanged_idle() {
+    for (status, expected) in [
+        (Some(Status::Idle), Outcome::Unknown),
+        (Some(Status::Done), Outcome::Completed),
+        (Some(Status::Error), Outcome::Errored),
+        (None, Outcome::Unknown),
+    ] {
+        let mut h = Host::new(Harness::Claude);
+        h.report(Status::Idle);
+        let mut h = h.reopen();
+        h.read();
+        assert!(outcomes(&h).is_empty());
+        assert!(h.s().gate_open());
+        let mut h = h.reopen();
+        if let Some(status) = status.clone() {
+            h.queue(RecordId::Main, status)
+        } else {
+            h.tab.records.clear()
+        }
+        h.read();
+        assert_eq!(outcomes(&h), [expected]);
+        assert_eq!(h.s().hold().is_some(), status == Some(Status::Idle));
+        assert_eq!(
+            h.s().gate_open(),
+            matches!(status, Some(Status::Done | Status::Error))
+        );
+        let end = h
+            .s()
+            .events()
+            .iter()
+            .find(|e| matches!(e.event, Lifecycle::TurnEnded { .. }))
+            .unwrap();
+        assert!(matches!(&end.event,Lifecycle::TurnEnded{turn,..} if turn==&end.id));
+    }
+}
+#[test]
+fn newer_working_or_blocked_retires_old_id_and_publishes_once() {
+    for status in [Status::Working, Status::Blocked { kind: "ask".into() }] {
+        let mut h = Host::new(Harness::Claude);
+        h.report(Status::Working);
+        let old = h.s().turn().unwrap().to_owned();
+        let mut h = h.reopen();
+        h.queue(RecordId::Main, status.clone());
+        h.read();
+        assert_eq!(h.stop(&old), StopResult::Lost);
+        assert_eq!(h.s().turn().is_some(), status == Status::Working);
+        h.report(Status::Working);
+        h.report(Status::Working);
+        let id = h.s().turn().unwrap().to_owned();
+        assert_ne!(id, old);
+        assert_eq!(
+            h.s()
+                .events()
+                .iter()
+                .filter(|e| e.event == Lifecycle::Working)
+                .count(),
+            2
+        );
+        h.report(Status::Idle);
+        assert_eq!(outcomes(&h), [Outcome::Unknown]);
+        assert!(
+            matches!(&h.s().events().back().unwrap().event,Lifecycle::TurnEnded{turn,..} if *turn==id)
+        );
+        assert!(h.s().hold().is_some());
+    }
+}
+#[test]
+fn missing_tab_needs_unbroken_awake_wait_fresh_absence_and_caught_up_stream() {
+    let mut h = Host::new(Harness::Pi);
+    h.report(Status::Idle);
+    let mut h = h.reopen();
+    h.tab.missing = true;
+    h.read();
+    assert!(h.s().closing());
+    assert_eq!(
+        h.send("a"),
+        DeliveryResult::Busy {
+            state: BusyState::Closing
+        }
+    );
+    h.tick(119999);
+    assert!(!h.s().ended());
+    h.tab.timeout = true;
+    h.tick(5000);
+    assert!(!h.s().ended());
+    h.tab.timeout = false;
+    h.tab.seq = 1;
+    h.tick(5000);
+    assert!(!h.s().ended());
+    h.tab.processed = 1;
+    h.log.change("s", Change::Returned).unwrap();
+    h.read();
+    assert!(!h.s().ended());
+    h.tick(60000);
+    h.log.gap("s").unwrap();
+    h.read();
+    h.tick(60000);
+    assert!(!h.s().ended());
+    h.tick(60000);
+    assert_eq!(
+        h.s().events().back().unwrap().event,
+        Lifecycle::Ended {
+            reason: EndReason::Crashed,
+            stranded: true,
+            evidence: None
+        }
+    );
+    h.tab.missing = false;
+    h.read();
+    h.report(Status::Working);
+    assert!(h.s().ended());
+}
+#[test]
+fn different_boot_needs_no_undo_wait() {
+    let h = Host::new(Harness::Pi);
+    let mut h = h.reopen();
+    h.tab.missing = true;
+    h.log.reconcile("s", "new", &mut h.tab, &h.time).unwrap();
+    assert_eq!(
+        h.s().events().back().unwrap().event,
+        Lifecycle::Ended {
+            reason: EndReason::HostRebooted,
+            stranded: true,
+            evidence: None
+        }
+    );
+}
+#[test]
+fn hidden_tab_never_times_out_and_return_clears_missing_block() {
+    let mut h = Host::new(Harness::Pi);
+    h.report(Status::Idle);
+    h.queue(
+        RecordId::Named("question".into()),
+        Status::Blocked { kind: "ask".into() },
+    );
+    h.flush();
+    h.log.change("s", Change::Hidden).unwrap();
+    h.tab.missing = true;
+    h.read();
+    h.tick(200000);
+    assert!(!h.s().ended());
+    h.tab.records.remove(&RecordId::Named("question".into()));
+    h.tab.missing = false;
+    h.log.change("s", Change::Returned).unwrap();
+    h.read();
+    assert!(h.s().gate_open());
+    assert_eq!(h.s().events().back().unwrap().event, Lifecycle::Ready);
+    assert!(
+        h.s()
+            .events()
+            .iter()
+            .any(|e| matches!(e.event, Lifecycle::Unblocked { .. }))
+    );
+    h.log.change("s", Change::BlockClosed).unwrap();
+    assert!(matches!(
+        h.s().events().back().unwrap().event,
+        Lifecycle::Ended {
+            stranded: false,
+            ..
+        }
+    ));
+}
+#[test]
+fn buffered_reports_do_not_reopen_an_old_turn_and_untimed_removals_require_a_read() {
+    let mut h = Host::new(Harness::Pi);
+    h.report(Status::Idle);
+    let mut h = h.reopen();
+    h.queue(RecordId::Main, Status::Working);
+    h.queue(RecordId::Main, Status::Done);
+    h.read();
+    for c in h.tab.pending.drain(..) {
+        h.log.held_change("s", c).unwrap()
+    }
+    assert!(h.s().turn().is_none());
+    assert_eq!(outcomes(&h), [Outcome::Completed]);
+    h.log
+        .held_change(
+            "s",
+            Change::Removed {
+                record: RecordId::Main,
+                child_exited: false,
+            },
+        )
+        .unwrap();
+    assert!(h.s().closing());
+    h.read();
+    assert!(h.s().gate_open());
+}
+#[test]
+fn gap_settles_owed_notices_before_stranded_exit() {
+    let mut h = Host::new(Harness::Codex);
+    h.report(Status::Working);
+    h.log.detail("s", Moment::QuestionAsked).unwrap();
+    h.log
+        .detail(
+            "s",
+            Moment::SubagentStarted {
+                agent_id: "child".into(),
+            },
+        )
+        .unwrap();
+    h.report(Status::Done);
+    assert!(h.s().events().iter().any(|e| matches!(
+        e.event,
+        Lifecycle::TurnEnded {
+            asked: true,
+            subagents: Subagents::Count(1),
+            ..
+        }
+    )));
+    let mut h = h.reopen();
+    h.log.change("s", Change::BlockClosed).unwrap();
+    let mut events = h.s().events().iter().rev();
+    assert!(matches!(
+        events.next().unwrap().event,
+        Lifecycle::Ended { stranded: true, .. }
+    ));
+    assert!(matches!(
+        events.next().unwrap().event,
+        Lifecycle::SubagentsEnded {
+            outcome: SubagentOutcome::Unknown,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn append_child() {
+    let Some(path) = std::env::var_os("ONOD_APPEND_TEST") else {
+        return;
+    };
+    let mut log = Log::open(path).unwrap();
+    log.register("s", Harness::Pi, "boot").unwrap();
+    for n in 1..=10000 {
+        log.change(
+            "s",
+            Change::Reported {
+                record: RecordId::Main,
+                report: Report {
+                    updated_at: n,
+                    status: if n % 2 == 1 {
+                        Status::Working
+                    } else {
+                        Status::Done
+                    },
+                },
+            },
+        )
+        .unwrap();
+        println!("committed {}", log.session("s").unwrap().events().len());
+        std::io::stdout().flush().unwrap();
+    }
+}
+#[test]
+fn sigkill_preserves_completed_appends_and_whole_transactions() {
+    for count in [1, 8, 31, 64] {
+        let dir = Directory::create();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "append_child", "--nocapture"])
+            .env("ONOD_APPEND_TEST", &dir.0)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let reader = BufReader::new(child.stdout.take().unwrap());
+        let completed = reader
+            .lines()
+            .map(Result::unwrap)
+            .filter_map(|line| line.strip_prefix("committed ")?.parse::<usize>().ok())
+            .nth(count - 1)
+            .unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let log = Log::open(&dir.0).unwrap();
+        let s = log.session("s").unwrap();
+        assert!(s.events().len() >= completed);
+        let n = s.records()[&RecordId::Main].updated_at as usize;
+        assert_eq!(s.events().len(), n + n / 2);
+        for (i, event) in s.events().iter().enumerate() {
+            assert_eq!(event.sequence as usize, i + 1);
+            match i % 3 {
+                0 => assert_eq!(event.event, Lifecycle::Working),
+                1 => assert!(
+                    matches!(&event.event,Lifecycle::TurnEnded{turn,outcome:Outcome::Completed,..} if turn==&s.events()[i-1].id)
+                ),
+                _ => assert_eq!(event.event, Lifecycle::Ready),
+            }
+        }
+    }
+}
+
+#[test]
+fn session_file_names_cannot_alias_on_case_insensitive_disks() {
+    let mut h = Host::new(Harness::Pi);
+    h.report(Status::Idle);
+    h.log.register("S", Harness::Pi, "boot").unwrap();
+    let h = h.reopen();
+    assert_eq!(h.log.sessions().count(), 2);
+    assert_eq!(h.s().events().len(), 1);
+}

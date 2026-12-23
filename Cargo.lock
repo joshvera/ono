@@ -35,6 +35,12 @@ version = "0.1.0"
 [[package]]
 name = "onod"
 version = "0.1.0"
+dependencies = [
+ "ono-harnesses",
+ "ono-rex",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "proc-macro2"
