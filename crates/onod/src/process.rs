@@ -1,7 +1,6 @@
-//! Naming a process across axod's lifetimes (RFD0041): its pid and when it started, so a pid the
-//! system has since given to another program is never mistaken for the Pi that had it.
-
-use std::io;
+//! A process by its pid and start time, so that a pid the system has since given
+//! to another program is never mistaken for the one that had it.
+use std::path::PathBuf;
 
 /// A process, as of when it started.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -26,71 +25,41 @@ impl ProcessIdentity {
         Self::of(info.parent)
     }
 
-    /// The name of the program this process runs, while it is still this process.
-    pub fn name(self) -> Option<String> {
-        let name = program_name(self.pid)?;
-        self.is_running().then_some(name)
+    /// The file of the program this process runs. None for another user's process.
+    pub fn program(self) -> Option<PathBuf> {
+        let path = program_path(self.pid)?;
+        self.is_running().then_some(path)
     }
 
     /// Whether this exact process is still running.
     pub fn is_running(self) -> bool {
         bsd_info(self.pid).is_some_and(|info| info.started == self.started)
     }
-
-    /// Kills this process and its process group if it is still this process; `false` when it
-    /// had already gone (or its pid is another program's now).
-    pub fn kill(self) -> bool {
-        if !self.is_running() {
-            return false;
-        }
-        let pid = self.pid as libc::pid_t;
-        // SAFETY: signals the verified process first (a leader that has moved groups), then the
-        // group it leads, as a PTY session leader does.
-        unsafe {
-            libc::kill(pid, libc::SIGKILL);
-            libc::kill(-pid, libc::SIGKILL);
-        }
-        true
-    }
-
-    /// `pid:started`, as it is stored.
-    pub fn to_stored(self) -> String {
-        format!("{}:{}", self.pid, self.started)
-    }
-
-    pub fn parse(stored: &str) -> io::Result<Self> {
-        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "stored process is malformed");
-        let (pid, started) = stored.split_once(':').ok_or_else(invalid)?;
-        Ok(Self {
-            pid: pid.parse().map_err(|_| invalid())?,
-            started: started.parse().map_err(|_| invalid())?,
-        })
-    }
 }
 
 #[cfg(target_vendor = "apple")]
-fn program_name(pid: u32) -> Option<String> {
-    let mut name = [0_u8; 256];
-    // SAFETY: `name` is writable for the length given.
+fn program_path(pid: u32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut path = vec![0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: `path` is writable for the length given.
     let length = unsafe {
-        libc::proc_name(
+        libc::proc_pidpath(
             libc::c_int::try_from(pid).ok()?,
-            name.as_mut_ptr().cast(),
-            name.len() as u32,
+            path.as_mut_ptr().cast(),
+            u32::try_from(path.len()).ok()?,
         )
     };
-    let name = name.get(..usize::try_from(length).ok()?)?;
-    (!name.is_empty()).then(|| String::from_utf8_lossy(name).into_owned())
+    path.truncate(usize::try_from(length).ok()?);
+    (!path.is_empty()).then(|| std::ffi::OsString::from_vec(path).into())
 }
 
 #[cfg(target_os = "linux")]
-fn program_name(pid: u32) -> Option<String> {
-    let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
-    Some(name.trim_end().to_owned())
+fn program_path(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
 }
 
 #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
-fn program_name(_pid: u32) -> Option<String> {
+fn program_path(_pid: u32) -> Option<PathBuf> {
     None
 }
 
@@ -215,19 +184,6 @@ mod apple {
             assert!(ProcessIdentity::of(child.id()).is_none());
             child.wait().unwrap();
         }
-
-        #[test]
-        fn a_process_is_named_by_its_program() {
-            let mut child = std::process::Command::new("/bin/sleep")
-                .arg("30")
-                .spawn()
-                .unwrap();
-            let sleeping = ProcessIdentity::of(child.id()).unwrap();
-            let name = sleeping.name();
-            child.kill().unwrap();
-            child.wait().unwrap();
-            assert_eq!(name.as_deref(), Some("sleep"));
-        }
     }
 }
 
@@ -295,53 +251,26 @@ fn bsd_info(_pid: u32) -> Option<BsdInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
-    fn a_process_is_named_by_its_pid_and_start_and_killed_only_while_it_is_that_process() {
-        let mut child = std::process::Command::new("/bin/sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+    fn a_process_is_its_pid_and_start_and_knows_its_parent_and_program() {
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
         let identity = ProcessIdentity::of(child.id()).unwrap();
-        assert!(identity.is_running());
-        assert_eq!(
-            ProcessIdentity::parse(&identity.to_stored()).unwrap(),
-            identity
-        );
         let someone_else = ProcessIdentity {
             started: identity.started + 1,
             ..identity
         };
-        assert!(!someone_else.kill(), "another start is another process");
-        assert!(identity.kill());
-        assert!(!child.wait().unwrap().success());
-        assert!(!identity.is_running());
-        assert!(ProcessIdentity::parse("nope").is_err());
-    }
-
-    #[test]
-    fn a_process_knows_its_parent_only_while_it_is_that_process() {
-        let mut child = std::process::Command::new("/bin/sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        let identity = ProcessIdentity::of(child.id()).unwrap();
-        assert_eq!(
-            identity.parent(),
-            ProcessIdentity::of(std::process::id()),
-            "the test started it"
-        );
-        let someone_else = ProcessIdentity {
-            started: identity.started + 1,
-            ..identity
-        };
+        assert!(identity.is_running() && !someone_else.is_running());
+        assert_eq!(identity.parent(), ProcessIdentity::of(std::process::id()));
         assert_eq!(someone_else.parent(), None);
-        identity.kill();
+        // Linux may resolve /bin/sleep to a multi-call binary.
+        #[cfg(target_vendor = "apple")]
+        assert_eq!(identity.program(), Some("/bin/sleep".into()));
+        child.kill().unwrap();
         child.wait().unwrap();
-        assert_eq!(
-            identity.parent(),
-            None,
-            "a process that has gone has no parent"
-        );
+        assert!(!identity.is_running());
+        assert_eq!(identity.parent(), None);
+        assert_eq!(identity.program(), None);
     }
 }

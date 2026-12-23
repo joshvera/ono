@@ -179,6 +179,13 @@ checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
 [[package]]
 name = "ono"
 version = "0.1.0"
+dependencies = [
+ "ono-harnesses",
+ "ono-rex",
+ "onod",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "ono-harnesses"
@@ -204,6 +211,7 @@ dependencies = [
 name = "onod"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "ono-harnesses",
  "ono-rex",
  "serde",

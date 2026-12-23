@@ -1,3 +1,13 @@
-//! Single-writer host state. All inputs for a tab are serialized by the caller.
+//! The host daemon. `log` and `delivery` decide and remember, one session at a
+//! time. `engine` connects them to Rex, the harnesses and the worker's commands,
+//! and `daemon` runs it.
+mod caller;
+mod clock;
+pub mod daemon;
 pub mod delivery;
+pub mod engine;
+pub mod ipc;
+mod link;
 pub mod log;
+mod process;
+mod requests;

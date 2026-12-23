@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+libc = "0.2"
 ono-harnesses = { path = "../ono-harnesses" }
 ono-rex = { path = "../ono-rex" }
 serde = { version = "1", features = ["derive"] }
