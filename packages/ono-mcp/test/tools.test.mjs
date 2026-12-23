@@ -203,8 +203,8 @@ test("a failed read after agents_create does not hide the new agent", async () =
 test("agents_prompt defaults to followUp and reports a queued submission", async () => {
   const otp = account();
   const { submission } = await ok(otp, "agents_prompt", { agentId: "mac:w1", requestId: "request-1", text: "go" });
-  assert.deepEqual(submission, { id: "mac:request-1", agentId: "mac:w1", requestId: "request-1", delivery: "followUp", createdAt: 1, updatedAt: 1, state: "queued" });
-  assert.deepEqual(last(otp, "agents_prompt"), await withDigest({ agentId: "w1", requestId: "request-1", text: "go", delivery: "followUp" }));
+  assert.deepEqual(submission, { quiet: false, id: "mac:request-1", agentId: "mac:w1", requestId: "request-1", delivery: "followUp", createdAt: 1, updatedAt: 1, state: "queued" });
+  assert.deepEqual(last(otp, "agents_prompt"), await withDigest({ quiet: false, agentId: "w1", requestId: "request-1", text: "go", delivery: "followUp" }));
 });
 
 test("a refused turn and a full mailbox are busy and safe to retry", async () => {

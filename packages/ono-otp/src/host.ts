@@ -1,7 +1,7 @@
 import type { ActiveHold, Clear, DeliveryResult, Host, HostReport, Settle, State, Stop, Unresolved } from "./contract";
 import { notFound, sameKey, without, type Draft, type Refusal } from "#otp/draft";
 import { replaceHostHolds } from "#otp/holds";
-import { abandoned, busy, forget, resolve, taken } from "#otp/mailbox";
+import { abandoned, busy, forget, receive, resolve, taken } from "#otp/mailbox";
 import { linkedOutcome } from "#otp/outcomes";
 import { end } from "#otp/roles";
 
@@ -129,6 +129,9 @@ export function requestStop(draft: Draft, stop: Stop): void {
 
 export function report(draft: Draft, input: HostReport): Refusal {
   switch (input.type) {
+    case "received":
+      receive(draft, input.session, input.record);
+      return undefined;
     case "settled": {
       const { key, gateOpen } = input;
       const pending = draft.next.pendingSettles.some(other => sameKey(other, key));
@@ -154,6 +157,12 @@ export function report(draft: Draft, input: HostReport): Refusal {
       return undefined;
     case "turn_linked": {
       const { key, turn } = input;
+      const origin = draft.next.unplaced.get(key.attempt);
+      if (origin && sameKey(origin.key, key)) {
+        draft.next.unplaced = without(draft.next.unplaced, key.attempt);
+        const id = JSON.stringify([key.session, turn]);
+        draft.next.origins = new Map(draft.next.origins).set(id, { ...origin, turn });
+      }
       // Only a confirming hook links a turn, so for an attempt in flight this is also its answer.
       if (draft.next.inFlight.some(other => sameKey(other.key, key))) taken(draft, key, turn);
       const item = draft.next.submissions.get(key.message);
@@ -271,6 +280,7 @@ export function connect(draft: Draft, host: Host): Refusal {
 }
 
 export function wake(draft: Draft): Refusal {
+  draft.next.records = new Map([...draft.next.records].filter(([, r]) => r.expiresAt > draft.now));
   draft.next.retained = draft.next.retained.filter(({ expiresAt }) => expiresAt > draft.now);
   for (const { key } of draft.next.inFlight) draft.retries.add(key.session);
   return undefined;

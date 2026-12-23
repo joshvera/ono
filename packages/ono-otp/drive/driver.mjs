@@ -6,7 +6,8 @@ const [model, broken] = process.argv.slice(2);
 if (broken) breakRule(broken);
 // Loaded after the hook, so that the broken rule is in every module.
 const { fixtures } = await import("./fixtures.ts");
-const make = fixtures[model];
+const make = model === "supervision" || model === "once"
+  ? (await import("./supervision.mjs"))[model] : fixtures[model];
 if (!make) throw new Error(`unknown model ${model}`);
 
 let fixture = make();

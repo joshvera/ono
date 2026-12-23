@@ -21,6 +21,8 @@ function evidence(event: Ended): string {
 /** What a supervisor hears about an event, or null if it hears nothing. */
 export function describe(event: Lifecycle): { kind: Signal; detail: string } | null {
   switch (event.type) {
+    case "resting":
+      return { kind: "completed", detail: `Turn ${event.turn} stopped but its background jobs still run.` };
     case "blocked":
       return { kind: "blocked", detail: `Waiting for a person: ${inline(event.on)}.` };
     case "turn_ended": {

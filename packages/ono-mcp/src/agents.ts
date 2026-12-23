@@ -123,14 +123,14 @@ export const agentTools = [
   define({
     name: "agents_prompt",
     description:
-      "Send a prompt to a managed agent. followUp (default) and steer wait until the agent is ready, turn is delivered now or refused as busy, interrupt asks the current turn to stop and goes ahead of other waiting prompts.",
+      "Send a prompt to a managed agent. quiet silences only its linked plain completion. followUp (default) and steer wait until the agent is ready, turn is delivered now or refused as busy, interrupt asks the current turn to stop and goes ahead of other waiting prompts.",
     family: "agents",
     effect: "write",
-    input: object({ agentId, requestId: key, text }, { delivery: oneOf(["followUp", "steer", "turn", "interrupt"]) }),
+    input: object({ agentId, requestId: key, text }, { quiet: boolean, delivery: oneOf(["followUp", "steer", "turn", "interrupt"]) }),
     async run(account, { delivery = "followUp", requestId, ...args }) {
       const session = await account.session(args.agentId);
       const { submission, duplicate } = await account.command("agents_prompt", await withDigest({
-        agentId: session.id, requestId, text: args.text, delivery,
+        agentId: session.id, requestId, text: args.text, delivery, quiet: args.quiet ?? false,
       }));
       if (submission.status === "busy") {
         throw new ToolFailure({ type: "contract", error: { code: "busy", state: submission.state } });
@@ -149,7 +149,7 @@ export const agentTools = [
       const submission = await account.query("agents_submission", {
         ...args, agentId: session.id, submissionId: submissionOn(session.host, args.submissionId),
       });
-      return { submission: wireSubmission(session.host, args.agentId, submission) };
+      return { submission: wireSubmission(session.host, args.agentId, submission), record: submission.record };
     },
   }),
   define({

@@ -1,5 +1,5 @@
 import { linkedOutcome } from "#otp/outcomes";
-import type { SettleAction, State, Unresolved } from "./contract";
+import type { SignalLine, SettleAction, State, Unresolved } from "./contract";
 import {
   DAY, recipient, sameKey, sameTarget,
   type Draft, type Mail, type Pending, type Queued,
@@ -46,6 +46,47 @@ function isAboutItsReader(state: State, { source, target }: Mail): boolean {
     && recipient(state, target) === source.worker;
 }
 
+function frozen(state: State, message: string): boolean {
+  return [...state.inFlight, ...state.unresolved].some(p => p.key.message === message);
+}
+
+// Keep the original label and supervision, even if the worker was renamed or erased.
+function withLines(mail: Queued, lines: readonly SignalLine[]): Queued {
+  const { source } = mail;
+  const first = lines[0];
+  if (!first || source.type !== "signal" || source.kind !== "completed") return mail;
+  const text = mail.text.slice(0, mail.text.indexOf("\n") + 1)
+    + lines.map(l => l.detail).join("\n") + mail.text.slice(mail.text.lastIndexOf("\n"));
+  return { ...mail, text, source: { ...source, eventId: first.eventId, lines } };
+}
+
+export function receive(draft: Draft, session: string, record: string): void {
+  const state = draft.next;
+  const issued = state.records.get(record);
+  if (!issued || issued.expiresAt <= draft.now) return;
+  state.mailbox = state.mailbox.flatMap(mail => {
+    const { source } = mail;
+    if (source.type !== "signal" || source.worker !== issued.worker || source.kind !== "completed"
+      || !source.lines || recipient(state, mail.target) !== session || frozen(state, mail.message)) return [mail];
+    const kept = source.lines.filter(l => l.plainTurn !== issued.turn);
+    if (kept.length === source.lines.length) return [mail];
+    return kept.length ? [withLines(mail, kept)] : [];
+  });
+}
+
+function merge(draft: Draft, mail: Queued): boolean {
+  const { source } = mail;
+  if (source.type !== "signal" || source.kind !== "completed" || !source.lines || !source.supervision) return false;
+  const last = draft.next.mailbox.findLast(other => other.source.type === "signal"
+    && other.source.worker === source.worker && sameTarget(other.target, mail.target));
+  if (!last || last.source.type !== "signal" || last.source.kind !== "completed"
+    || last.source.supervision !== source.supervision || !last.source.lines
+    || last.source.lines.length + source.lines.length > 20 || frozen(draft.next, last.message)) return false;
+  const combined = withLines(last, [...last.source.lines, ...source.lines]);
+  draft.next.mailbox = draft.next.mailbox.map(other => other === last ? combined : other);
+  return true;
+}
+
 function retain(draft: Draft, mail: Mail): void {
   draft.next.retained = [...draft.next.retained, { mail, expiresAt: draft.now + RETAIN }];
 }
@@ -55,7 +96,7 @@ function retain(draft: Draft, mail: Mail): void {
  * False if nobody should get it: a coordinator does not supervise itself, or each of its turns
  * would prompt the next, and a replaced block is old news.
  */
-export function place(draft: Draft, mail: Mail): boolean {
+export function place(draft: Draft, mail: Mail, fresh = false): boolean {
   let { target } = mail;
   if ("session" in target && recipient(draft.next, target) === null) {
     const project = draft.next.sessions.get(target.session)?.assignment.projectId;
@@ -65,11 +106,24 @@ export function place(draft: Draft, mail: Mail): boolean {
     }
     target = { coordinatorOf: project };
   }
-  const queued: Queued = { ...mail, target, delivery: mail.delivery === "turn" ? "followUp" : mail.delivery };
+  let queued: Queued = { ...mail, target, delivery: mail.delivery === "turn" ? "followUp" : mail.delivery };
   if (isReplaced(draft.next, queued) || isAboutItsReader(draft.next, queued)) return false;
   const { source } = queued;
-  if (source.type === "signal" && draft.next.mailbox.some(other => other.source.type === "signal"
-    && other.source.eventId === source.eventId && sameTarget(other.target, target))) return false;
+  if (source.type === "signal") {
+    const seen = new Set<string>();
+    for (const other of draft.next.mailbox) {
+      const s = other.source;
+      if (s.type !== "signal" || !sameTarget(other.target, target)) continue;
+      if (s.kind === "completed" && s.lines) for (const line of s.lines) seen.add(line.eventId);
+      else seen.add(s.eventId);
+    }
+    if (source.kind === "completed" && source.lines) {
+      const kept = source.lines.filter(l => !seen.has(l.eventId));
+      if (!kept.length) return false;
+      if (kept.length !== source.lines.length && !frozen(draft.next, mail.message)) queued = withLines(queued, kept);
+    } else if (seen.has(source.eventId)) return false;
+    if (fresh && merge(draft, queued)) return true;
+  }
   // A returning message goes back to its place by age. An interrupt goes ahead of its session's mail.
   const later = draft.next.mailbox.findIndex(other => other.delivery !== "interrupt"
     && (queued.delivery === "interrupt" ? sameTarget(other.target, target) : other.createdAt > queued.createdAt));
@@ -183,6 +237,13 @@ export function deliver(draft: Draft, mail: Mail, session: string): void {
       mail, turn: null, outcome: null, key: { message: mail.message, session, attempt: draft.id("attempt") }, startedAt: draft.now,
     };
     draft.next.inFlight = [...draft.next.inFlight, pending];
+    // A lost reply, Busy or a human settlement says nothing about a later link.
+    if (mail.source.type === "prompt") {
+      const { key } = pending;
+      draft.next.unplaced = new Map(draft.next.unplaced).set(key.attempt, {
+        key, requestId: mail.source.requestId, quiet: mail.source.quiet ?? false,
+      });
+    }
   }
   draft.session(session, { ready: false });
   draft.send(session, { type: "deliver", delivery: { ...pending.key, text: mail.text } });
@@ -216,6 +277,7 @@ export function dispatch(draft: Draft): void {
 function deadline(state: State): number | null {
   const times = [
     ...state.inFlight.filter(pending => isCurrent(state, pending)).map(({ startedAt }) => startedAt + DAY),
+    ...Array.from(state.records.values(), r => r.expiresAt),
     ...state.retained.map(({ expiresAt }) => expiresAt),
   ];
   return times.length ? times.reduce((a, b) => Math.min(a, b)) : null;

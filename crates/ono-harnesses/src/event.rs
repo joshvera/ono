@@ -15,6 +15,9 @@ pub struct Event {
 pub enum Lifecycle {
     Ready,
     Working,
+    Resting {
+        turn: String,
+    },
     // None identifies the main record. Other IDs and kinds come from the program.
     Blocked {
         on: String,
@@ -224,6 +227,10 @@ pub enum Harness {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostReport {
+    Received {
+        session: String,
+        record: String,
+    },
     Settled {
         key: Unresolved,
         #[serde(rename = "gateOpen")]

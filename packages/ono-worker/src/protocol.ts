@@ -84,12 +84,13 @@ const hostResult: Parse<HostResult> = (value, at) => {
 
 const lifecycle: Parse<Lifecycle> = (value, at) => {
   const from = record(value, at);
-  const type = oneOf("ready", "working", "blocked", "unblocked", "turn_ended", "subagents_ended", "ended")(from.type, `${at}.type`);
+  const type = oneOf("ready", "working", "resting", "blocked", "unblocked", "turn_ended", "subagents_ended", "ended")(from.type, `${at}.type`);
   switch (type) {
     case "ready":
     case "working": return { type };
     case "blocked": return { type, ...object({ on: text, record: nullable(text) })(value, at) };
     case "unblocked": return { type, ...object({ record: nullable(text) })(value, at) };
+    case "resting": return { type, ...object({ turn: text })(value, at) };
     case "turn_ended": return { type, ...object({
       turn: text,
       outcome: oneOf("completed", "errored", "interrupted", "unknown"),
@@ -127,6 +128,7 @@ export function parseHostMessage(source: string): HostMessage {
     case "settled":
     case "confirmed": return { type: from.type, ...object({ key: unresolved, gateOpen: flag })(value, at) };
     case "cleared": return { type: from.type, ...object({ key: clear, gateOpen: flag })(value, at) };
+    case "received": return { type: from.type, ...object({ session: text, record: text })(value, at) };
     case "turn_linked": return { type: from.type, ...object({ key: unresolved, turn: text })(value, at) };
     case "stop_result": return { type: from.type, ...object({
       stop: object({ session: text, turn: text }), result: stopResult,
@@ -145,6 +147,7 @@ export function sessionsOf(message: HostMessage): readonly string[] {
   switch (message.type) {
     case "event": return [message.event.session];
     case "stop_result": return [message.stop.session];
+    case "received":
     case "host_result": return [message.session];
     case "tab_holds":
     case "elicit_result": return [];

@@ -93,3 +93,22 @@ test("a promoted worker is not prompted about itself, and its first signal comes
   await got(worker, "completed");
   assert.equal(worker.pasted[0].role, "coordinator");
 });
+
+test("a completed submission issues a bounded final line, only the current reader can strike it", async t => {
+  const { worker: cloud, boss, onod, crew: [worker], prompt } = await team(t);
+  boss.work();
+  const sent = await prompt(worker, "do it");
+  await eventually(() => worker.pasted.length === 1);
+  worker.finish();
+  await acknowledged(onod);
+  const { result } = await cloud.rpc("tools/call", { name: "agents_submission", arguments: {
+    agentId: worker.agentId, submissionId: sent.requestId,
+  } });
+  const record = result.content[0].text.split("\n").at(-1);
+  assert.match(record, /^\[ono record\] worker=\S+ turn=\S+ outcome=completed request=request-1 token=\S+$/);
+  assert.ok(Buffer.byteLength(record) <= 512);
+  assert.equal((await cloud.stored("records")).length, 1);
+  assert.equal((await cloud.stored("mailbox")).length, 1);
+  onod.say({ type: "received", session: boss.session, record });
+  await eventually(async () => (await cloud.stored("mailbox")).length === 0);
+});

@@ -94,7 +94,7 @@ export class Draft {
     const { agentId, requestId, digest } = mail.source;
     const delivery = this.next.submissions.get(mail.message)?.delivery ?? mail.delivery;
     this.next.submissions = new Map(this.next.submissions).set(mail.message, {
-      id: requestId, agentId, requestId, digest, delivery, createdAt: mail.createdAt, updatedAt: this.now, ...status,
+      id: requestId, quiet: mail.source.quiet ?? false, agentId, requestId, digest, delivery, createdAt: mail.createdAt, updatedAt: this.now, ...status,
     });
   }
 

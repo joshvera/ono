@@ -58,6 +58,9 @@ export type Supervision = MonitorOptions & { id: string; worker: string; target:
 
 export type DeliveryMode = "turn" | "followUp" | "steer" | "interrupt";
 
+export type SignalLine = { eventId: string; detail: string; plainTurn: string | null };
+export type Origin = { key: Unresolved; quiet: boolean; requestId: string };
+
 export type Mail = {
   // Resolve omitted mode to followUp before dispatch. Steer queues like followUp.
   delivery: DeliveryMode;
@@ -66,14 +69,15 @@ export type Mail = {
   text: string;
   createdAt: number;
   source:
-    | { type: "prompt"; agentId: string; requestId: string; digest: string }
-    | { type: "signal"; worker: string; eventId: string; kind: Exclude<Signal, "blocked"> }
+    | { type: "prompt"; quiet?: boolean; agentId: string; requestId: string; digest: string }
+    | { type: "signal"; worker: string; eventId: string; kind: Exclude<Signal, "blocked">; supervision?: string; lines?: readonly SignalLine[] }
     | { type: "signal"; worker: string; eventId: string; kind: "blocked"; record: string | null };
 };
 
 type Pending = { mail: Mail; key: Unresolved; startedAt: number; turn: string | null; outcome: TurnOutcome | null };
 export type TurnOutcome = Outcome;
 export type SubmissionMeta = {
+  quiet?: boolean;
   id: string; agentId: string; requestId: string; delivery: DeliveryMode; createdAt: number; updatedAt: number;
 };
 export type Submission = SubmissionMeta & SubmissionStatus;
@@ -99,6 +103,9 @@ export type State = {
   readonly supervisions: ReadonlyMap<string, Supervision>;
   readonly seenEvents: ReadonlySet<string>;
   readonly submissions: ReadonlyMap<string, Submission & { digest: string }>;
+  readonly unplaced: ReadonlyMap<string, Origin>;
+  readonly origins: ReadonlyMap<string, Origin & { turn: string }>;
+  readonly records: ReadonlyMap<string, { worker: string; turn: string; expiresAt: number }>;
   readonly endedTurns: ReadonlyMap<string, ReadonlyMap<string, TurnOutcome>>;
   readonly creations: ReadonlyMap<string, { session: string; digest: string }>;
   // Oldest first except interrupt, which goes ahead of that session's mail.
@@ -161,7 +168,7 @@ export type Queries = {
   agents_get: Operation<Agent, Session>;
   agents_history: Operation<Agent & Page & { from?: "start" | "end"; format?: string }, List<unknown>>;
   agents_models: Operation<{ agentId?: string; harness?: Harness; host?: string }, readonly { id: string; provider: string }[]>;
-  agents_submission: Operation<Agent & { submissionId: string; waitMs?: number }, Submission>;
+  agents_submission: Operation<Agent & { submissionId: string; waitMs?: number }, Submission & { record?: string }>;
   agents_supervisions: Operation<MonitorFilter, readonly Supervision[]>;
 };
 
@@ -189,7 +196,7 @@ export type Commands = {
   agents_update: Operation<Agent & AgentFields, Session>;
   agents_configure: Operation<Agent & { modelId?: string; provider?: string; thinkingLevel?: string }, Session>;
   agents_prompt: Operation<Agent & {
-    digest: string; requestId: string; text: string; delivery?: DeliveryMode;
+    digest: string; quiet?: boolean; requestId: string; text: string; delivery?: DeliveryMode;
   }, { submission: Submission; duplicate: boolean }>;
   agents_cancel: Operation<Agent & { submissionId?: string }, CancelResult>;
   agents_delete: Operation<Agent & { mode: "archive" | "erase"; projectId?: string }, void>;

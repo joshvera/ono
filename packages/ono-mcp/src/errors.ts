@@ -170,8 +170,8 @@ export function toToolError(tool: string, family: Family, { reason }: ToolFailur
   }
 }
 
-export function success(structuredContent: Record<string, unknown>): ToolResult {
-  return { content: [{ type: "text", text: JSON.stringify(structuredContent) }], structuredContent };
+export function success(structuredContent: Record<string, unknown>, record?: string): ToolResult {
+  return { content: [{ type: "text", text: JSON.stringify(structuredContent) + (record ? "\n" + record : "") }], structuredContent };
 }
 
 export function failure(error: ToolError): ToolResult {

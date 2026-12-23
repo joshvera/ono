@@ -516,3 +516,36 @@ fn stale_read_with_missing_record_cannot_send_input() {
     h.tick(1);
     assert!(h.s().gate_open());
 }
+
+#[test]
+fn resting_needs_ten_minutes_of_silence_in_one_process_and_keeps_the_turn_open() {
+    let (mut h, turn) = working();
+    let stop = Moment::Stopped { background: true };
+    let hook = |h: &mut Host, moment| {
+        h.log.hook("s", moment, None, &mut h.tab, &h.time).unwrap();
+    };
+    hook(&mut h, stop.clone());
+    h.tick(599_999);
+    hook(&mut h, Moment::AgentPrompt);
+    h.tick(600_000);
+    hook(&mut h, stop.clone());
+    let mut h = h.reopen();
+    h.read();
+    h.tick(600_000);
+    let rests = |h: &Host| {
+        h.s()
+            .events()
+            .iter()
+            .filter(|e| matches!(&e.event,Lifecycle::Resting { turn:t } if *t==turn))
+            .count()
+    };
+    assert_eq!(rests(&h), 0);
+    hook(&mut h, stop.clone());
+    h.tick(600_000);
+    assert_eq!(rests(&h), 1);
+    hook(&mut h, stop);
+    h.tick(600_000);
+    assert_eq!(rests(&h), 1);
+    assert_eq!(h.s().turn(), Some(turn.as_str()));
+    assert!(!h.s().gate_open());
+}

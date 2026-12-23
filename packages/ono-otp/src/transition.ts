@@ -10,7 +10,7 @@ import * as projects from "#otp/projects";
 
 export const empty: State = {
   revision: 0, hosts: new Map(), projects: new Map(), sessions: new Map(), supervisions: new Map(),
-  endedTurns: new Map(), seenEvents: new Set(), submissions: new Map(), creations: new Map(), mailbox: [], inFlight: [],
+  unplaced: new Map(), origins: new Map(), records: new Map(), endedTurns: new Map(), seenEvents: new Set(), submissions: new Map(), creations: new Map(), mailbox: [], inFlight: [],
   unresolved: [], uncleared: [], stops: [], pendingHostCommands: new Map(), pendingSettles: [],
   pendingClears: [], pendingConfirmations: [], retained: [],
 };

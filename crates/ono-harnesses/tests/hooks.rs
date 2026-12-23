@@ -193,6 +193,7 @@ fn claude_hooks_mean_what_they_did_when_recorded() {
             "clear" => assert_eq!(moment, Moment::Clear),
             "prompt" => assert_eq!(moment, Moment::Prompt),
             "task_notification" => assert_eq!(moment, Moment::AgentPrompt),
+            "stop" => assert_eq!(moment, Moment::Stopped { background: false }),
             "approval" => assert_eq!(moment, Moment::Approval),
             "subagent_start" | "subagent_stop" => {
                 assert!(matches!(moment, Moment::Foreign { .. }))
@@ -645,4 +646,38 @@ fn a_malformed_payload_is_an_error_and_never_a_guess() {
         Agy::default().parse_hook("Stop", rootless.as_bytes()),
         Err(HarnessError::Payload { .. })
     ));
+}
+
+#[test]
+fn only_main_stops_with_background_work_arm_a_rest() {
+    let claude = Claude::default();
+    let agy = Agy::default();
+    for background in [true, false] {
+        let jobs = if background {
+            vec![json!({"id":"job"})]
+        } else {
+            vec![]
+        };
+        let mut payload =
+            json!({"hook_event_name":"Stop","session_id":"s","background_tasks":jobs});
+        let hook = claude
+            .parse_hook("Stop", &serde_json::to_vec(&payload).unwrap())
+            .unwrap();
+        assert_eq!(claude.moment(&hook), Moment::Stopped { background });
+        payload["agent_id"] = json!("child");
+        let child = claude
+            .parse_hook("Stop", &serde_json::to_vec(&payload).unwrap())
+            .unwrap();
+        assert!(matches!(claude.moment(&child), Moment::Foreign { .. }));
+        let mut payload = json!({"hookEventName":"Stop","conversationId":"s","rootConversationId":"s","fullyIdle":!background});
+        let hook = agy
+            .parse_hook("Stop", &serde_json::to_vec(&payload).unwrap())
+            .unwrap();
+        assert_eq!(agy.moment(&hook), Moment::Stopped { background });
+        payload["conversationId"] = json!("child");
+        let child = agy
+            .parse_hook("Stop", &serde_json::to_vec(&payload).unwrap())
+            .unwrap();
+        assert!(matches!(agy.moment(&child), Moment::Foreign { .. }));
+    }
 }

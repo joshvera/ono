@@ -55,7 +55,14 @@ export class AccountOtp implements Otp {
     projects_get: args => queries.project(this.#state, args),
     agents_list: args => queries.agents(this.#state, args),
     agents_get: ({ agentId }) => this.#session(agentId),
-    agents_submission: ({ agentId, submissionId, waitMs = 0 }) => this.#submission(agentId, submissionId, waitMs),
+    agents_submission: async ({ agentId, submissionId, waitMs = 0 }) => {
+      const result = await this.#submission(agentId, submissionId, waitMs);
+      if (!result.ok) return result;
+      const s = result.value;
+      if (s.status !== "delivered" || !s.turn || !s.outcome) return result;
+      const record = this.#machine.issue(s.key.session, s.turn, s.requestId, s.outcome);
+      return record ? ok({ ...s, record }) : result;
+    },
     agents_supervisions: args => ok(queries.supervisions(this.#state, args)),
     // These come from transcripts, which sync on their own connection (RFD 0001, phase 4).
     agents_history: () => unsupported("transcripts"),
