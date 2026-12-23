@@ -40,7 +40,7 @@ const rules = {
   old_report_confirms_the_turn: ["input", "if confirmed || !marked", "if confirmed { let old=main(&self.session(id)?.records).cloned(); if let Some(r)=old{self.update(id,|s|s.confirmation(r,true))?;} return Ok(true); } if !marked"],
   settling_frees_the_tab: ["mod", "Slot::Dirty(key.clone())", "Slot::Free"],
   any_clear_frees_the_tab: ["mod", "Some(&key.attempt)==a", "true"],
-  any_hook_confirms: ["input", "text.starts_with(&marker(key)?)", "true"],
+  any_hook_confirms: ["input", "marker(key).is_ok_and(|marker| prompt.starts_with(&marker))", "true"],
   restart_types_again: ["status", "self.abandon();\n        if let Some(t)", "self.slot = Slot::Free;self.receipts.clear();\n        if let Some(t)"],
   taken_prompt_is_forgotten: ["input", "Receipt::Taken => Some(DeliveryResult::Delivered)", "Receipt::Taken => None"],
   third_enter: ["input", "enters < 2", "enters < 3"],

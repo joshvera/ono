@@ -457,8 +457,12 @@ impl Driver {
             "late_wipe" if s.hold().is_some() && s.may_wipe() => {
                 h.queue(RecordId::Main, Status::Working);
                 h.tick(1);
+                h.tick(2000)
             }
-            "onod_wipes" if s.hold().is_some() => h.tick(1),
+            "onod_wipes" if s.hold().is_some() => {
+                h.tick(1);
+                h.tick(2000)
+            }
             "old_hold" if s.hold().is_some() => {
                 h.log
                     .clear(Clear::Hold(HoldKey {

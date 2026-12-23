@@ -490,6 +490,9 @@ leave the composer empty.
   - `onod` has run without a restart or a gap in the event stream since that Esc. The record that stops a second
     Esc survives a restart; the permission to press Ctrl+C does not.
   - The interruption is that turn's, and the tab had no hold before it.
+  - Two seconds have passed since `onod` saw the `idle`. Claude Code reports it first and puts the text back up to 0.4 seconds later
+    ([measurements](../research/2026-12-23-agents-started-by-hand.md#when-the-text-comes-back)). An earlier Ctrl+C empties nothing, and the stopped prompt is sent with the next one.
+    The hold stays until then.
   - A fresh read, with every event up to it handled, still shows this same `idle`, and no record `blocked`. If any
     turn has started since, even one that is over, the hold stays. Ctrl+C during a turn would stop that turn.
 - **It is never pressed twice**, because a second one quits Claude Code. If Rex does not confirm it, the hold stays.

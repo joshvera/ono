@@ -311,6 +311,7 @@ impl Session {
             self.owed.insert(turn.clone(), agents);
         }
         if held {
+            self.wipe_due = None;
             self.wipe = if !gap && self.hold.is_none() && self.sent.as_ref() == Some(turn) {
                 main(&self.records).map(|r| r.updated_at)
             } else {

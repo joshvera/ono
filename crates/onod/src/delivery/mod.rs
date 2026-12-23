@@ -164,6 +164,9 @@ pub struct Session {
     sent: Option<String>,
     #[serde(skip)]
     wipe: Option<u64>,
+    /// From when on that is allowed. `tick` sets it, on the awake clock.
+    #[serde(skip)]
+    wipe_due: Option<u64>,
 }
 impl Session {
     pub(crate) fn new(id: &str, harness: Harness, boot: &str) -> Self {
@@ -203,6 +206,7 @@ impl Session {
             expecting: None,
             sent: None,
             wipe: None,
+            wipe_due: None,
         }
     }
     pub fn id(&self) -> &str {

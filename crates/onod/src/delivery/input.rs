@@ -2,6 +2,9 @@ use super::*;
 use ono_harnesses::assignment_text;
 
 const READ_MS: u64 = 500;
+/// Claude Code reports `idle` first and puts the text back after that: measured up to
+/// 0.4 s later on a busy machine. A Ctrl+C before that would empty nothing.
+const TEXT_IS_BACK_MS: u64 = 2000;
 
 fn busy(state: BusyState) -> DeliveryResult {
     DeliveryResult::Busy { state }
@@ -265,6 +268,15 @@ impl Log {
         }
         let deadline = now.saturating_add(READ_MS);
         if let Some(at) = s.wipe {
+            let Some(due) = s.wipe_due else {
+                return self.update(id, |s| {
+                    s.wipe_due = Some(now.saturating_add(TEXT_IS_BACK_MS));
+                    Ok(())
+                });
+            };
+            if now < due {
+                return Ok(());
+            }
             let read = self.checked_read(id, tab, clock, deadline)?;
             let s = self.session(id)?;
             let wiped = s.wipe == Some(at)

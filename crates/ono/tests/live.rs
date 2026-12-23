@@ -404,7 +404,10 @@ fn a_stopped_silent_claude_turn_leaves_nothing_for_the_next_prompt() {
     rig.release_model();
     rig.deliver(&mail(&id, "b", "The next one."));
     rested_after(&rig, &id, "The next one.");
-    assert_eq!(rig.in_request_of("The next one.", "Stopped one."), 0);
+    let request: serde_json::Value =
+        serde_json::from_str(&rig.request_of("The next one.")).unwrap();
+    let messages = request["messages"].to_string();
+    assert!(!messages.contains("Stopped one."), "{messages}");
 }
 
 /// Codex gives its newer models other tools, by their names. Ours answers to one.

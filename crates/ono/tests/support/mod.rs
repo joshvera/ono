@@ -667,13 +667,16 @@ impl Rig {
         });
     }
 
-    /// How often the last request with this prompt has `text`.
-    pub fn in_request_of(&self, prompt: &str, text: &str) -> usize {
+    /// The agent's own request with this prompt. Smaller ones ask for a title.
+    pub fn request_of(&self, prompt: &str) -> String {
         let log = fs::read_to_string(self.root.0.join("requests.jsonl")).unwrap_or_default();
-        // Smaller ones ask for a title.
         let asked = log.lines().filter(|line| line.contains(prompt));
-        let last = asked.max_by_key(|line| line.len());
-        last.map_or(0, |line| line.matches(text).count())
+        asked.max_by_key(|l| l.len()).unwrap_or_default().to_owned()
+    }
+
+    /// How often the request with this prompt has `text`.
+    pub fn in_request_of(&self, prompt: &str, text: &str) -> usize {
+        self.request_of(prompt).matches(text).count()
     }
 
     pub fn rex(&self, args: &[&str]) -> Output {

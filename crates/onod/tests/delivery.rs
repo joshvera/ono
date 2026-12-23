@@ -342,8 +342,14 @@ fn only_confirmed_recent_stop_wipes_once() {
             }
             _ => {}
         }
+        // The text comes back only some time after `idle`.
+        h.tick(1);
+        h.tick(1999);
+        assert_eq!(h.tab.wipes, 0);
+        assert!(h.s().hold().is_some());
         h.tick(1);
         h.tick(1);
+        h.tick(2000);
         assert_eq!(h.tab.wipes, u32::from(case == 0 || case == 4));
         assert_eq!(h.s().hold().is_none(), case == 0);
     }
@@ -357,6 +363,7 @@ fn previous_hold_prevents_wipe() {
     h.stop(&t);
     h.report(Status::Idle);
     h.tick(1);
+    h.tick(2000);
     assert_eq!(h.tab.wipes, 0);
     assert!(h.s().hold().is_some());
 }

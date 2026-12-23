@@ -44,6 +44,19 @@ What the prompt hook got for a paste, one try each:
 A closing tag inside the paste arrives as `<\/pasted_content>`. Every delivery with an assignment is that long, so before the fix none of them was ever confirmed in this
 version. Codex, `agy` and Pi give the text as pasted, also with 1500 lines.
 
+## When the text comes back
+
+A prompt of three lines was sent and interrupted with Esc before any output, 32 times on a quiet machine and 32 times with a busy loop on each of its 16 cores. The screen was
+captured again and again, and compared with the time of the `idle`:
+
+| Machine | The composer was still empty up to | The text was there at the latest after |
+|---|---|---|
+| quiet | 84 ms | 192 ms |
+| busy | 377 ms | 512 ms |
+
+So `idle` comes first. `onod` used to press Ctrl+C right after it, and in 3 of 5 runs of all live tests at once the model got the stopped prompt together with the next. Twice the delivery was `unconfirmed` for that,
+once it still counted as delivered. With the pause it was 0 of 3.
+
 ## A hang-up during a turn
 
 After `SIGHUP`, Codex ends with the turn still open. Claude Code takes its status back, and `agy` and Pi go to `idle` first. None says that the turn was completed.
