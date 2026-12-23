@@ -1,0 +1,322 @@
+use crate::{
+    Launch, MuxDriver, MuxEvent, Snapshot, TabId, TabRead, TabSnapshot,
+    control::{Control, Result, invalid},
+    wire::{self, Locations, Session, field, ids, tab},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    io,
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard, Weak},
+    time::Duration,
+};
+
+/// Targets only the supplied Unix socket. Persist TabId verbatim, including
+/// the session prefix, so a hidden session can be identified after restart.
+/// Start with `events()` and retain its iterator for the lifetime of the
+/// connection. Drop it before reconnecting. Calls without a subscription fail.
+pub struct RexDriver {
+    socket: PathBuf,
+    seeds: Vec<TabId>,
+    active: Mutex<Weak<Mutex<Connection>>>,
+}
+
+pub struct RexEvents(Option<Arc<Mutex<Connection>>>);
+
+pub(crate) struct Connection {
+    pub control: Control,
+    // Keep the last window while hidden. Startup seeds may lack a window.
+    pub known: BTreeMap<TabId, Option<String>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
+    m.lock()
+        .map_err(|_| io::Error::other("Rex connection lock poisoned"))
+}
+
+impl RexDriver {
+    pub fn new(socket: impl Into<PathBuf>) -> Self {
+        Self {
+            socket: socket.into(),
+            seeds: Vec::new(),
+            active: Mutex::default(),
+        }
+    }
+
+    /// Include all potentially live tabs, even when missing from Rex's list.
+    pub fn with_known_tabs(mut self, tabs: impl IntoIterator<Item = TabId>) -> Self {
+        self.seeds.extend(tabs);
+        self
+    }
+
+    fn connected<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        let active = lock(&self.active)?
+            .upgrade()
+            .ok_or(io::ErrorKind::NotConnected)?;
+        let mut connection = lock(&active)?;
+        f(&mut connection)
+    }
+
+    fn action(&self, target: &TabId, method: &str, mut args: Value) -> Result<()> {
+        let (session, block) = ids(target)?;
+        args["session_id"] = json!(session);
+        args["block_id"] = json!(block);
+        self.connected(|c| c.control.call(method, args).map(|_| ()))
+    }
+
+    fn key(&self, target: &TabId, key: &str, mods: &str, code: u32) -> Result<()> {
+        self.action(
+            target,
+            "block.event",
+            json!({"event":{"type":"key","payload":{
+                "key":key,"mods":mods,"action":"press","unshifted_codepoint":code
+            }}}),
+        )
+    }
+}
+
+impl Connection {
+    pub fn sessions(&mut self) -> Result<(u64, Vec<Session>)> {
+        let reply = self
+            .control
+            .call("session.attach_all", json!({"event_scope":"all"}))?;
+        let sessions = reply
+            .payload
+            .get("sessions")
+            .ok_or_else(|| invalid("missing sessions"))?;
+        Ok((
+            reply.seq,
+            serde_json::from_value::<Option<Vec<Session>>>(sessions.clone())?.unwrap_or_default(),
+        ))
+    }
+
+    pub fn remember(&mut self, locations: &Locations) {
+        self.known.extend(
+            locations
+                .iter()
+                .map(|(id, w)| (id.clone(), Some(w.clone()))),
+        );
+    }
+
+    pub fn view(&mut self, session: &str) -> Result<(u64, Locations)> {
+        let reply = self
+            .control
+            .call("session.attach", json!({"session_id":session}))?;
+        let locations = wire::locations(session, reply.payload["view"].clone())?;
+        self.remember(&locations);
+        Ok((reply.seq, locations))
+    }
+
+    fn read(&mut self, target: &TabId) -> Result<TabRead> {
+        let (session, block) = ids(target)?;
+        // A block can disappear between attach and program_status. Only
+        // a fresh attach that actually excludes it is an absence witness.
+        for _ in 0..2 {
+            let (seq, locations) = match self.view(session) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    let (seq, list) = self.sessions()?;
+                    if list.iter().all(|s| s.session_id != session) {
+                        return Ok(TabRead::NotFound { seq });
+                    }
+                    continue;
+                }
+                other => other?,
+            };
+            if !locations.contains_key(target) {
+                return Ok(TabRead::NotFound { seq });
+            }
+            let response = self.control.call(
+                "com.superlogical.terminal.program_status",
+                json!({"session_id":session,"block_id":block,"args":{}}),
+            );
+            match response {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                other => {
+                    let records = other?.payload["records"]
+                        .as_array()
+                        .ok_or_else(|| invalid("missing status records"))?
+                        .iter()
+                        .cloned()
+                        .map(wire::report)
+                        .collect::<Result<_>>()?;
+                    return Ok(TabRead::Found { seq, records });
+                }
+            }
+        }
+        Err(io::Error::other("Rex tab changed during read"))
+    }
+
+    fn snapshot(&mut self) -> Result<Snapshot> {
+        let (seq, sessions) = self.sessions()?;
+        let mut tabs = BTreeMap::new();
+        for session in sessions {
+            let id = session.session_id;
+            let (_, locations) = self.view(&id)?;
+            for target in locations.into_keys() {
+                let (_, block) = ids(&target)?;
+                let process = self.control.call(
+                    "com.superlogical.terminal.process",
+                    json!({"session_id":id,"block_id":block,"args":{}}),
+                )?;
+                let root_pid = serde_json::from_value(process.payload["child"]["pid"].clone())?;
+                if let TabRead::Found { records, .. } = self.read(&target)? {
+                    tabs.insert(
+                        target,
+                        TabSnapshot {
+                            group: session.label.clone(),
+                            root_pid,
+                            records,
+                        },
+                    );
+                }
+            }
+        }
+        Ok(Snapshot { seq, tabs })
+    }
+
+    fn launched(&mut self, session: &str, result: &Value, window: Option<String>) -> Result<TabId> {
+        let block = result["block_ids"][0]
+            .as_str()
+            .ok_or_else(|| invalid("missing launched block"))?;
+        let target = tab(session, block);
+        self.known.insert(target.clone(), window);
+        Ok(target)
+    }
+}
+
+impl MuxDriver for RexDriver {
+    type Error = io::Error;
+    type Events = RexEvents;
+
+    fn events(&self) -> Result<RexEvents> {
+        let mut active = lock(&self.active)?;
+        if active.upgrade().is_some() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let mut c = Connection {
+            control: Control::connect(&self.socket)?,
+            known: BTreeMap::new(),
+        };
+        for seed in &self.seeds {
+            ids(seed)?;
+            c.known.insert(seed.clone(), None);
+        }
+        let (_, sessions) = c.sessions()?;
+        for session in sessions {
+            c.view(&session.session_id)?;
+        }
+        let connection = Arc::new(Mutex::new(c));
+        *active = Arc::downgrade(&connection);
+        Ok(RexEvents(Some(connection)))
+    }
+
+    fn program_status_records(&self, target: &TabId) -> Result<TabRead> {
+        self.connected(|c| c.read(target))
+    }
+    fn reconcile(&self) -> Result<Snapshot> {
+        self.connected(Connection::snapshot)
+    }
+
+    fn open(&self, group: &str, launch: &Launch) -> Result<TabId> {
+        let layout = wire::layout(launch)?;
+        self.connected(|c| {
+            let (_, sessions) = c.sessions()?;
+            let mut matches = sessions
+                .iter()
+                .filter(|s| s.session_id == group || s.label == group);
+            let (id, window) = if let Some(session) = matches.next() {
+                if matches.next().is_some() {
+                    return Err(invalid("ambiguous Rex group"));
+                }
+                let id = &session.session_id;
+                let reply = c.control.call(
+                    "session.new_window",
+                    json!({"session_id":id,"layout":layout}),
+                )?;
+                (id.clone(), reply.payload)
+            } else {
+                let reply = c.control.call(
+                    "session.create",
+                    json!({"label":group,"initial_windows":[{"layout":layout}]}),
+                )?;
+                (
+                    field(&reply.payload, "session_id")?.into(),
+                    reply.payload["initial_windows"][0].clone(),
+                )
+            };
+            c.launched(&id, &window, Some(field(&window, "window_id")?.into()))
+        })
+    }
+
+    fn split(&self, beside: &TabId, launch: &Launch) -> Result<TabId> {
+        let (session, block) = ids(beside)?;
+        let layout = wire::layout(launch)?;
+        self.connected(|c| {
+            let reply = c.control.call(
+                "session.new_split",
+                json!({"session_id":session,"anchor_id":block,
+                "direction":"horizontal","side":"after","layout":layout,"focus":true}),
+            )?;
+            c.launched(
+                session,
+                &reply.payload,
+                c.known.get(beside).cloned().flatten(),
+            )
+        })
+    }
+
+    fn close(&self, t: &TabId) -> Result<()> {
+        self.action(t, "block.close", json!({}))
+    }
+    fn focus(&self, t: &TabId) -> Result<()> {
+        self.action(t, "session.focus_block", json!({}))
+    }
+    fn paste(&self, t: &TabId, text: &str) -> Result<()> {
+        self.action(
+            t,
+            "block.event",
+            json!({"event":{"type":"paste","payload":{"text":text}}}),
+        )
+    }
+    fn enter(&self, t: &TabId) -> Result<()> {
+        self.key(t, "enter", "", 0)
+    }
+    fn escape(&self, t: &TabId) -> Result<()> {
+        self.key(t, "escape", "", 0)
+    }
+    fn ctrl_c(&self, t: &TabId) -> Result<()> {
+        self.key(t, "key_c", "ctrl", 99)
+    }
+}
+
+impl Iterator for RexEvents {
+    type Item = Result<MuxEvent>;
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let connection = self.0.as_ref()?;
+            let result = lock(connection).and_then(|mut c| {
+                if c.control.broken {
+                    return Err(io::ErrorKind::NotConnected.into());
+                }
+                let result = c
+                    .control
+                    .poll()
+                    .and_then(|event| event.map(|e| c.translate(e)).transpose());
+                if result.is_err() {
+                    c.control.broken = true;
+                }
+                result
+            });
+            match result {
+                Ok(Some(event)) => return Some(Ok(event)),
+                Err(e) => {
+                    self.0 = None;
+                    return Some(Err(e));
+                }
+                // Release the connection between bounded reads for concurrent RPCs.
+                Ok(None) => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+    }
+}

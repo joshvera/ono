@@ -1,0 +1,140 @@
+use crate::{
+    Launch, RecordId, Report, Status, TabId,
+    control::{Result, invalid},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, ffi::OsStr};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+pub(crate) fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
+    v[key]
+        .as_str()
+        .ok_or_else(|| invalid(format!("missing Rex {key}")))
+}
+
+pub(crate) fn tab(session: &str, block: &str) -> TabId {
+    TabId(format!("{session}/{block}"))
+}
+
+pub(crate) fn ids(tab: &TabId) -> Result<(&str, &str)> {
+    tab.0
+        .split_once('/')
+        .filter(|(s, b)| s.starts_with("session:") && b.starts_with("block:") && !b.contains('/'))
+        .ok_or_else(|| invalid("expected session:<id>/block:<id>"))
+}
+
+pub(crate) fn layout(launch: &Launch) -> Result<Value> {
+    fn text(value: &OsStr) -> Result<&str> {
+        value
+            .to_str()
+            .filter(|s| !s.contains('\0'))
+            .ok_or_else(|| invalid("Rex launch requires UTF-8 without NUL"))
+    }
+    let command = std::iter::once(&launch.program)
+        .chain(&launch.args)
+        .map(|s| text(s))
+        .collect::<Result<Vec<_>>>()?;
+    let env = launch
+        .env
+        .iter()
+        .map(|(k, v)| Ok((text(k)?, text(v)?)))
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    Ok(
+        json!({"block":{"flavor":"com.superlogical.terminal.shell","options":{
+            "command":command,"env":env,"cwd":text(launch.cwd.as_os_str())?,"shell":"none","login":false
+        }}}),
+    )
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Session {
+    pub session_id: String,
+    pub label: String,
+}
+
+#[derive(Deserialize)]
+struct View {
+    session_id: String,
+    #[serde(rename = "revision")]
+    _revision: u64,
+    // Rex omits windows after the last block closes.
+    windows: Option<Vec<Window>>,
+}
+#[derive(Deserialize)]
+struct Window {
+    window_id: String,
+    layers: Vec<Layer>,
+}
+#[derive(Deserialize)]
+struct Layer {
+    blocks: Vec<Block>,
+}
+#[derive(Deserialize)]
+struct Block {
+    block_id: String,
+    creator_name: String,
+}
+
+pub(crate) type Locations = BTreeMap<TabId, String>;
+pub(crate) fn locations(session: &str, view: Value) -> Result<Locations> {
+    let view: View = serde_json::from_value(view)?;
+    if view.session_id != session {
+        return Err(invalid("Rex view belongs to a different session"));
+    }
+    let mut tabs = Locations::new();
+    for window in view.windows.into_iter().flatten() {
+        for block in window.layers.into_iter().flat_map(|layer| layer.blocks) {
+            if block.creator_name == "com.superlogical.terminal" {
+                tabs.insert(tab(session, &block.block_id), window.window_id.clone());
+            }
+        }
+    }
+    Ok(tabs)
+}
+
+pub(crate) fn record_id(id: &str) -> RecordId {
+    if id.is_empty() {
+        RecordId::Main
+    } else {
+        RecordId::Named(id.into())
+    }
+}
+
+#[derive(Deserialize)]
+struct Record {
+    #[serde(default)]
+    id: String,
+    updated_at: String,
+    #[serde(flatten)]
+    state: State,
+}
+#[derive(Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum State {
+    Idle,
+    Working,
+    Blocked {
+        #[serde(default)]
+        kind: String,
+    },
+    Done,
+    Error,
+}
+
+pub(crate) fn report(value: Value) -> Result<(RecordId, Report)> {
+    let record: Record = serde_json::from_value(value)?;
+    let status = match record.state {
+        State::Idle => Status::Idle,
+        State::Working => Status::Working,
+        State::Blocked { kind } => Status::Blocked { kind },
+        State::Done => Status::Done,
+        State::Error => Status::Error,
+    };
+    // Preserve subsecond ordering and normalize Rex's local UTC offset.
+    let timestamp =
+        OffsetDateTime::parse(&record.updated_at, &Rfc3339).map_err(|e| invalid(e.to_string()))?;
+    let updated_at = u64::try_from(timestamp.unix_timestamp_nanos())
+        .map_err(|_| invalid("Rex timestamp outside u64 nanoseconds"))?;
+    Ok((record_id(&record.id), Report { status, updated_at }))
+}
