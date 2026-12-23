@@ -50,6 +50,11 @@ impl Log {
         log.reports.clear();
         Ok(log)
     }
+    /// Lets another process open the log. Nothing can be written here any more.
+    pub(crate) fn close(&mut self) -> io::Result<()> {
+        self.poisoned = true;
+        self.directory.unlock()
+    }
     fn file(&self, id: &str) -> io::Result<PathBuf> {
         if id.is_empty() || id.contains(['/', '\0']) {
             return Err(io::Error::new(
@@ -154,6 +159,14 @@ impl Log {
     }
 }
 
+impl Drop for Log {
+    /// Closing the file is not enough while a child process that is just being
+    /// started still has a copy of it.
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
 /// Replaces a file in one step. The directory's lock holder is the only writer.
 /// After an error only reading the file again tells which version it holds.
 pub(crate) fn replace(directory: &File, file: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -171,4 +184,23 @@ pub(crate) fn replace(directory: &File, file: &Path, bytes: &[u8]) -> io::Result
     writer.sync_all()?;
     fs::rename(temp, file)?;
     directory.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_lock_ends_with_the_log_even_if_a_child_process_has_a_copy() {
+        let dir = std::env::temp_dir().join(format!("onod-lock-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let log = Log::open(&dir).unwrap();
+        // What a child holds between its fork and its exec.
+        let copy = log.directory.try_clone().unwrap();
+        assert!(Log::open(&dir).is_err());
+        drop(log);
+        assert!(Log::open(&dir).is_ok());
+        drop(copy);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
