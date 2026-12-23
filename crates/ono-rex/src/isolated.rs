@@ -312,7 +312,7 @@ fn startup_undo_reclose_needs_membership_or_a_stream_break() {
     let tab = launcher.open("undo", &shell("exec sleep 60")).unwrap();
     drop(subscription);
     let (session, _) = ids(&tab).unwrap();
-    let mut app = Control::connect(&server.socket).unwrap();
+    let mut app = undoing(&server);
     let attach = json!({"session_id":session});
     let close = json!({"session_id":session,"undoable":true});
     app.call("session.attach", attach.clone()).unwrap();
@@ -506,6 +506,35 @@ fn a_screen_has_its_styles_and_cursor_and_keys_that_delete_arrive_together() {
     assert_eq!(std::fs::read(output).unwrap(), keys);
 }
 
+/// A client that closes tabs so that it can undo that, which later revisions do not offer.
+fn undoing(server: &Server) -> Control {
+    Control::connect_with(&server.socket, 31).unwrap()
+}
+
+/// The cursor's row counts from the top of the live screen, so the rows have to as well.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_screen_leaves_out_what_has_scrolled_away() {
+    let server = Server::start();
+    let driver = RexDriver::new(&server.socket);
+    let mut events = Stream::new(driver.events().unwrap());
+    let launch = shell(
+        r#"
+        i=0
+        while [ $i -lt 200 ]; do i=$((i + 1)); printf 'row %s.\r\n' $i; done
+        printf 'last\033]7501;state=idle\007'
+        exec sleep 60"#,
+    );
+    let pane = driver.open("scrolled", &launch).unwrap();
+    events.until(&pane, |c| matches!(c, Change::Reported { .. }));
+    let screen = driver.screen(&pane).unwrap();
+    assert!(!screen.contains("row 1."), "{screen:?}");
+    let rows: Vec<_> = screen.split("\r\n").collect();
+    let last = rows.iter().position(|row| row.contains("last")).unwrap();
+    let cursor = format!("\x1b[{};5H", last + 1);
+    assert!(screen.contains(&cursor), "{cursor:?} in {screen:?}");
+}
+
 #[test]
 #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
 fn window_and_split_undo_preserve_identity_and_require_a_fresh_read() {
@@ -517,7 +546,7 @@ fn window_and_split_undo_preserve_identity_and_require_a_fresh_read() {
     let tab = driver.open("tabs", &launch()).unwrap();
     let pane = driver.split(&anchor, &launch()).unwrap();
     let (session, _) = ids(&anchor).unwrap();
-    let mut app = Control::connect(&server.socket).unwrap();
+    let mut app = undoing(&server);
     let attached = app
         .call("session.attach", json!({"session_id":session}))
         .unwrap();
@@ -615,7 +644,7 @@ fn close_during_disconnect_has_no_observed_exit_after_restart() {
     let tab = driver.open("lost", &shell("exec sleep 60")).unwrap();
     let (session, block) = ids(&tab).unwrap();
     drop(subscription);
-    let mut app = Control::connect(&server.socket).unwrap();
+    let mut app = undoing(&server);
     app.call("session.attach", json!({"session_id":session}))
         .unwrap();
     app.call(
@@ -650,7 +679,7 @@ fn close_during_disconnect_has_no_observed_exit_after_restart() {
 #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
 fn focus_in_a_nonterminal_session_keeps_the_stream_contiguous() {
     let server = Server::start();
-    let mut app = Control::connect(&server.socket).unwrap();
+    let mut app = undoing(&server);
     let window = json!({"layout":{"block":{"flavor":"com.superlogical.onboarding.onboarding"}}});
     let created = app
         .call("session.create", json!({"initial_windows":[window,window]}))
@@ -794,7 +823,7 @@ fn agents(server: &Server) -> usize {
 
 /// Another client, attached to the tab's session.
 fn person(server: &Server, tab: &TabId) -> Control {
-    let mut app = Control::connect(&server.socket).unwrap();
+    let mut app = undoing(server);
     let session = ids(tab).unwrap().0;
     app.call("session.attach", json!({"session_id":session}))
         .unwrap();
