@@ -55,7 +55,7 @@ with some history, the next prompt was not sent. In Pi, Esc twice on an empty co
 
 ### One recipe for all
 
-Ctrl+K × 64, Ctrl+U × 64 and Backspace as key events in one `input` call. Then read the row with the cursor until it is empty twice, 120 ms apart, for up to 2.5 seconds. If it is not, start again, up to
+Ctrl+K × 64, Ctrl+U × 64 and Backspace as key events in one `input` call. Then read the composer until it is empty twice, 120 ms apart, for up to 2.5 seconds. If it is not, start again, up to
 12 rounds. 16 kinds of draft, three times each:
 
 | | Seen as empty | Of those, next prompt clean | Rounds and time |
@@ -70,13 +70,16 @@ The 3 failures were Codex with a paste of 450 lines that it does not fold. Twelv
 Claude Code had its suggestions switched off in that run. With them on, and the check described next, 11 kinds of draft were emptied three times each in all four agents: 132 of 132 seen as empty and clean, in one round,
 but for 3 in Codex that needed two.
 
+**Codex can be slow to show the next prompt after that.** It works through the keys in order, so a paste and Enter right behind them waits its turn. In a busy run, 11 of 280 such prompts were not taken within 5 seconds, all of them after two rounds. They were late, not lost: without a second Enter, all of another 395 arrived by themselves.
+The slowest took 4.8 seconds, and one round never more than 2.5. Meanwhile the composer shows as empty, so `onod` presses nothing and waits.
+
 - These keys only delete. Sent during a turn, with and without a draft, they left it running in all four (one try each).
 - **They have to be key events.** Claude Code ignores the same bytes sent as text, and with 1024 of each as bytes, Codex and `agy` often did not send the next prompt. `agy` needs about 1 second for 128 of each, and 6 to 7 seconds for 1024.
 - Backspace at the end leaves shell mode.
 
 ### Seeing that it is empty
 
-`format` with `"format": "vt"`, `extra_style` and `extra_cursor` gives the screen, its styles and the cursor in one answer. The composer is empty if the row with the cursor holds only the agent's own sign, or that sign and **dim** text with the cursor at its start:
+`format` with `"format": "vt"`, `extra_style` and `extra_cursor` gives the screen, its styles and the cursor in one answer. The row with the cursor has to hold only the agent's own sign, or that sign and **dim** text with the cursor at its start:
 
 | | Sign | Dim text in an empty composer |
 |---|---|---|
@@ -87,7 +90,21 @@ but for 3 in Codex that needed two.
 
 - **Plain text is not enough.** Without the styles, Claude Code's suggestion looks like a draft, and a tab would never count as empty.
 - 280 readings, 70 for each agent, were all right: at the start, after one to three turns, with 11 kinds of draft, and after emptying. One draft had the very words of a suggestion.
-- An earlier check without styles took a draft of spaces for empty, which does no harm, and in Codex one whose cursor was on an empty first row. The second was not tried again.
+- A draft of nothing but spaces counts as empty in Claude Code, `agy` and Pi, which does no harm.
+
+**That row alone is not enough.** A draft of several lines can have the cursor on an empty first row. Four kinds were tried in each agent: text one row below, text twelve rows below, empty rows only, and spaces, the last with the cursor at the end and at the start.
+
+- **Codex:** the row alone read as empty in 15 of 15. It draws no rules, but shows its dim placeholder only when the whole composer is empty. A bare `›` therefore means a draft.
+- **Claude Code, `agy` and Pi:** never for a draft with more than one row, because the check wanted a rule right above and right below that row.
+
+So the check is for the whole composer:
+
+| | Empty means |
+|---|---|
+| Claude Code, `agy`, Pi | exactly one row between the two rules, and that row is empty as above |
+| Codex | `›` with the dim placeholder, never a bare `›`, and a blank row below |
+
+With it, none of 96 such drafts in the four agents read as empty, except those of spaces only. Emptying worked for all of them, 24 of 24 for each agent, and an open `/model` menu was refused in all four. The 280 readings and 132 emptied drafts above were run again with this check, with the same result.
 
 ## How long pasted text can wait
 
