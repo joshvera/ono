@@ -115,6 +115,8 @@ pub struct Place {
 pub struct Conversation {
     pub id: String,
     pub transcript: Option<PathBuf>,
+    /// Its model by its last hook, for a harness that has to be told it again.
+    pub model: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -470,7 +472,12 @@ impl Log {
             if !typed && s.conversation.as_ref().map(|c| &c.id) != Some(&conversation.id) {
                 s.injected = None;
             }
-            s.conversation = Some(conversation);
+            // Codex's last hook does not name the model.
+            let known = s.conversation.take().filter(|c| c.id == conversation.id);
+            s.conversation = Some(Conversation {
+                model: conversation.model.or(known.and_then(|c| c.model)),
+                ..conversation
+            });
             Ok(())
         })
     }

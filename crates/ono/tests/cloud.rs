@@ -317,6 +317,8 @@ fn an_open_that_onod_did_not_see_the_end_of_is_answered_once_it_knows() {
     assert_eq!(team.cloud.view()["sessions"].as_array().unwrap().len(), 1);
 }
 
+const SIGNAL: &str = "[Supervision: completed] builder";
+
 /// The coordinator and its worker are both the real `agy`.
 #[test]
 #[ignore = "needs rex, node and agy"]
@@ -349,10 +351,19 @@ fn a_supervised_agy_reports_its_turns_and_takes_a_prompt_after_a_cancel() {
         thread::sleep(Duration::from_millis(100));
     }
     assert_eq!(rig.asked("[Supervision"), 0);
-    rig.release_model();
+    rig.hold_model_for(SIGNAL);
     team.until_state(&worker, "first", "completed");
     until_status("idle");
-    rig.wait_for_model("[Supervision: completed] builder");
+    // Both agents ask the same model. The one that is busy with the signal is the coordinator.
+    rig.wait_for_model(SIGNAL);
+    team.until_status(&boss, "working");
+    let looked = Instant::now();
+    while looked.elapsed() < Duration::from_secs(2) {
+        assert_eq!(look(), "idle");
+        thread::sleep(Duration::from_millis(100));
+    }
+    team.until_status(&boss, "working");
+    rig.release_model();
     team.until_status(&boss, "idle");
 
     // The model still says nothing when the turn is over, so it was the cancel that ended it.
@@ -473,7 +484,7 @@ fn pi_thinks_as_asked_after_a_start_and_a_wake() {
 /// An effort alone would send Codex back to the model in its configuration.
 #[test]
 #[ignore = "needs rex, node and codex"]
-fn codex_with_only_an_effort_keeps_its_model_on_a_wake_and_claims_no_effort() {
+fn codex_with_only_an_effort_keeps_the_model_of_its_conversation() {
     let team = Team::of(Rig::start(Harness::Codex));
     let agent = team.create("alone", &json!({"effort": "high"}));
     team.until_rested(&agent);
@@ -485,9 +496,30 @@ fn codex_with_only_an_effort_keeps_its_model_on_a_wake_and_claims_no_effort() {
     fs::write(&config, text.replacen("e2e-model", "gpt-6.2-sol", 1)).unwrap();
 
     let woken = team.wake(&agent);
-    assert_eq!(woken["requested"], json!({"model": null, "effort": null}));
+    assert_eq!(woken["requested"], json!({"model": null, "effort": "high"}));
     let woken = woken["id"].as_str().unwrap();
     team.prompt(woken, "again", "After the wake.");
     team.until_state(woken, "again", "completed");
-    assert_eq!(thought(&team.rig, "After the wake.").0, model);
+    assert_eq!(
+        thought(&team.rig, "After the wake."),
+        (model.clone(), json!("high"))
+    );
+
+    // The same for a new agent that goes on with the conversation at another level.
+    team.rig.signal(session(woken), "-HUP");
+    team.until_status(woken, "unavailable");
+    let resumed = team.create("resumed", &json!({"effort": "low", "sessionId": woken}));
+    team.until_rested(&resumed);
+    assert_eq!(
+        thought(&team.rig, "Start of resumed."),
+        (model, json!("low"))
+    );
+
+    // A new conversation follows the configuration.
+    let new = team.create("new", &json!({"effort": "low"}));
+    team.until_rested(&new);
+    assert_eq!(
+        thought(&team.rig, "Start of new."),
+        (json!("gpt-6.2-sol"), json!("low"))
+    );
 }

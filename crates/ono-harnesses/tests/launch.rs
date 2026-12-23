@@ -20,6 +20,7 @@ fn conversation() -> Conversation {
     Conversation {
         id: "c1".into(),
         transcript: Some("/t/c1.jsonl".into()),
+        model: Some("own".into()),
     }
 }
 
@@ -156,7 +157,11 @@ fn an_effort_follows_the_model_on_a_start_and_a_resume() {
                 both(&Codex::default(), model, Some(effort)),
                 [
                     format!("--no-daemon {flag}{codex} -- hi"),
-                    format!("--no-daemon resume {flag}{codex} c1 -- hi"),
+                    // It would forget its own model.
+                    format!(
+                        "--no-daemon resume --model {} {codex} c1 -- hi",
+                        model.unwrap_or("own")
+                    ),
                 ]
             );
             assert_eq!(
@@ -175,6 +180,31 @@ fn an_effort_follows_the_model_on_a_start_and_a_resume() {
             );
         }
     }
+}
+
+#[test]
+fn codex_is_given_an_effort_for_an_old_conversation_only_with_a_model() {
+    let unknown = Conversation {
+        model: None,
+        ..conversation()
+    };
+    let resume = |model, effort| {
+        let request = LaunchRequest {
+            model,
+            effort,
+            ..request(None)
+        };
+        Codex::default().resume(request, &unknown)
+    };
+    assert!(matches!(
+        resume(None, Some(Effort::High)),
+        Err(HarnessError::UnknownModel)
+    ));
+    assert!(resume(Some("m"), Some(Effort::High)).is_ok());
+    assert_eq!(
+        args(&resume(None, None).unwrap()),
+        ["--no-daemon", "resume", "c1"]
+    );
 }
 
 #[test]
@@ -211,6 +241,7 @@ fn an_id_that_cannot_be_honored_is_an_error() {
         let flag = Conversation {
             id: id.into(),
             transcript: None,
+            model: None,
         };
         for result in [
             Claude::default().resume(request(None), &flag),

@@ -110,6 +110,7 @@ fn resume(adapter: &Agy, conversation: &str) {
     let conversation = Conversation {
         id: conversation.into(),
         transcript: None,
+        model: None,
     };
     adapter.resume(request, &conversation).unwrap();
 }
@@ -181,6 +182,15 @@ fn every_recorded_payload_parses_and_names_its_conversation() {
         "session_id",
         "transcript_path",
     );
+}
+
+#[test]
+fn every_codex_hook_names_the_model() {
+    for recorded in recorded("hooks-codex.jsonl") {
+        let hook = parse(&Codex::default(), &recorded);
+        assert_eq!(hook.model(), recorded.payload["model"].as_str());
+        assert!(hook.model().is_some() || recorded.event == "SessionEnd");
+    }
 }
 
 #[test]

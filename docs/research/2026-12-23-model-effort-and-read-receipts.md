@@ -41,7 +41,8 @@ Pi also lowered `max` to the budget of `high` on the test model without a word, 
 | `agy` | kept | **lost**: `low` became the default, `high` |
 | Pi | kept | kept |
 
-Codex resumed with only an effort went back to the **model** in its configuration file. So pass both on a resume, or neither.
+Codex resumed with only an effort went back to the **model** in its configuration file. So pass both on a resume, or neither. Codex 0.180.0 does the same. Its hooks name the
+conversation's current `model`, all but `SessionEnd`, so `onod` can pass it with the effort.
 
 `agy` takes a first interactive prompt only through `--prompt-interactive`. A positional one exits with 2.
 

@@ -185,12 +185,12 @@ test("agents_create passes an effort on, and agents_get and agents_list show wha
   }
 });
 
-test("the descriptions say that a model may lack a level and that Codex forgets a lone effort on a wake", () => {
+test("the descriptions say that a model may lack a level and that a wake keeps model and effort", () => {
   const tool = (name) => toolDefinitions.find((one) => one.name === name);
   const { effort } = tool("agents_create").inputSchema.properties;
   assert.deepEqual(effort.enum, ["low", "medium", "high", "xhigh", "max"]);
   assert.match(effort.description, /may not have every level/);
-  for (const text of [effort.description, tool("agents_wake").description]) assert.match(text, /except for a Codex agent/);
+  assert.match(tool("agents_wake").description, /requested model and effort again/);
 });
 
 test("agents_create resolves an explicit supervisor, an opt-out and a resumed session", async () => {
@@ -386,6 +386,12 @@ test("elicitation_create asks on the session's machine, or the only one online",
   assert.deepEqual(await refused(otp, "elicitation_create", { message: "m", host: "linux" }), ["target_unavailable", "afterBackoff"]);
   otp.hosts = [{ id: "mac", online: true }, { id: "linux", online: true }];
   assert.deepEqual(await refused(otp, "elicitation_create", { message: "m" }), ["invalid_argument", "never"]);
+});
+
+test("a wake that the machine's onod is too old for is unsupported, not a bad argument", async () => {
+  const otp = account();
+  otp.intercept = called => (called === "agents_wake" ? { code: "unsupported", reason: "r" } : null);
+  assert.deepEqual(await refused(otp, "agents_wake", { agentId: "mac:w1" }), ["unsupported", "never"]);
 });
 
 test("every ono-otp error has a code and retry hint in each tool family", async () => {

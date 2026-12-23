@@ -32,6 +32,7 @@ struct Payload {
     hook_event_name: String,
     session_id: String,
     transcript_path: Option<PathBuf>,
+    model: Option<String>,
     /// Set on every hook about or from a subagent.
     agent_id: Option<String>,
 }
@@ -98,10 +99,18 @@ impl HarnessAdapter for Codex {
         conversation: &Conversation,
     ) -> Result<Launch, HarnessError> {
         let id = launch::resumed(conversation)?;
+        // With only an effort it goes back to the model in its configuration file.
+        let model = match (request.model, request.effort) {
+            (None, Some(_)) => {
+                let own = conversation.model.as_deref();
+                Some(own.ok_or(HarnessError::UnknownModel)?)
+            }
+            (model, _) => model,
+        };
         Ok(self
             .command(&request)?
             .arg("resume")
-            .option("--model", request.model)
+            .option("--model", model)
             .option("-c", effort(&request).as_deref())
             .arg(id)
             .prompt(request.prompt)
@@ -117,6 +126,7 @@ impl HarnessAdapter for Codex {
             common.transcript_path,
             Moment::Other,
         )?;
+        parsed.model = common.model.filter(|model| !model.trim().is_empty());
         parsed.moment = match (name, common.agent_id) {
             ("SubagentStart", Some(agent_id)) => Moment::SubagentStarted { agent_id },
             ("SubagentStop", Some(agent_id)) => Moment::SubagentStopped { agent_id },

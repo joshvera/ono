@@ -21,7 +21,8 @@ effort is the smallest. In each, `ono-worker` is deployed before `onod`, so that
 - [x] `ono-otp`: `Effort` and `effort` on `agents_create`; `Session.requested`; a wake copies it.
 - [x] `ono-mcp`: `effort` in the schema. Its description says that a model may not have every level. `requested` in `agents_get` and `agents_list`.
 - [x] `onod`: `Opening::AgentsCreate.effort`, `Opening::AgentsWake { model, effort }`, `OpenTab.effort`. It says on connect that it knows `effort`; `ono-worker` answers `unsupported` without that.
-- [x] Codex with only an effort: the wake passes neither, and `requested.effort` is `null` afterwards. This has its own test, and the descriptions of `effort` and `agents_wake` say it.
+- [x] Codex with only an effort: `onod` passes the conversation's own model with it, on a wake and for `agents_create` with a `sessionId`. This has its own test with the real Codex.
+- [x] An unanswered open is not repeated to an `onod` that would misread it. It waits for one that knows `effort`.
 - [x] Stored state from before the change reads as `requested: { model: null, effort: null }`.
 - [x] Tests: `effort: "ultra"` is refused and opens nothing. The digest of a call without `effort` is the same as before. The same key with another effort is `idempotencyConflict`.
 - [x] With the real agents and a local model: the level is in the request after a start and after a wake.

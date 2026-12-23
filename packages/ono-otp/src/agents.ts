@@ -2,7 +2,7 @@ import type {
   Command, Commands, HostCommand, MonitorOptions, Opening, Placement, Project, Requested, Session,
 } from "./contract";
 import { submissionKey, invalid, notFound, recipient, type Draft, type Mail, type Refusal, type Signal, type Target } from "#otp/draft";
-import { erase, requestStop } from "#otp/host";
+import { erase, requestStop, understands } from "#otp/host";
 import { deliver, forget, isFull, place } from "#otp/mailbox";
 import { isCoordinator, supervise, superviseByRole, unsupervise } from "#otp/roles";
 
@@ -37,8 +37,9 @@ function open(draft: Draft, plan: Plan, project: Project | null, opening: Openin
   const known = draft.next.hosts.get(host);
   if (!known) return notFound("host", host);
   if (!known.online) return { code: "unavailable", reason: `Host ${host} is offline.` };
-  if (plan.requested.effort !== null && !known.features?.includes("effort")) {
-    return { code: "unsupported", reason: `The onod on ${host} is too old to set an effort. Update ono on that machine.` };
+  if (!understands(known, opening)) {
+    const what = opening.name === "agents_wake" ? "pass a model or an effort on a wake" : "set an effort";
+    return { code: "unsupported", reason: `The onod on ${host} is too old to ${what}. Update ono on that machine.` };
   }
   const id = draft.id("session");
   draft.next.sessions = new Map(draft.next.sessions).set(id, {
@@ -75,9 +76,6 @@ export function create(draft: Draft, opening: Extract<Command, { name: "agents_c
   const workspace = args.workspace ?? resumed?.workspace;
   if (!workspace) return invalid("workspace", "Expected file://<host>/<path>.");
   const requested: Requested = { model: args.model ?? null, effort: args.effort ?? null };
-  if (args.sessionId !== undefined && losesModel(harness, requested)) {
-    return invalid("model", "Codex would forget the conversation's model. Give a model together with effort.");
-  }
   if (typeof args.supervisor === "string") {
     const supervisor = live(draft, args.supervisor);
     if (isRefusal(supervisor)) return supervisor;
@@ -97,10 +95,6 @@ export function create(draft: Draft, opening: Extract<Command, { name: "agents_c
   return undefined;
 }
 
-/** Codex goes back to the model in its configuration file if it resumes with only an effort. */
-const losesModel = (harness: Session["harness"], { model, effort }: Requested) =>
-  harness === "codex" && model === null && effort !== null;
-
 /** A new session on the same conversation. It keeps the project and never the role. */
 export function wake(draft: Draft, opening: Extract<Command, { name: "agents_wake" }>): Refusal {
   const { agentId } = opening.args;
@@ -110,9 +104,7 @@ export function wake(draft: Draft, opening: Extract<Command, { name: "agents_wak
   if (!old.ended || isOpen) return undefined;
   const project = old.assignment.projectId === null ? null
     : draft.next.projects.get(old.assignment.projectId) ?? null;
-  const { harness, workspace, name, emoji, placement } = old;
-  // The new session must not claim an effort that its agent was not given.
-  const requested = losesModel(harness, old.requested) ? { model: null, effort: null } : old.requested;
+  const { harness, workspace, name, emoji, placement, requested } = old;
   const id = open(draft, { harness, workspace, name, emoji, placement, resumedFrom: agentId, requested }, project,
     { name: opening.name, args: { agentId, ...requested } });
   if (typeof id !== "string") return id;

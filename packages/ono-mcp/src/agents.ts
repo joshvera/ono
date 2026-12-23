@@ -85,7 +85,7 @@ export const agentTools = [
       sessionId: id,
       model: describe(string({ min: 1 }), "The harness's own name for a model. Omit to use the agent's own configuration."),
       effort: describe(oneOf(EFFORTS),
-        "How hard the agent thinks. A model may not have every level: the agent then warns in its tab and uses its default, or fails the turn. The agent's requested field shows what was asked for, not what runs. agents_wake passes it again, except for a Codex agent created without a model: give Codex a model as well to keep the effort. With sessionId, Codex needs both."),
+        "How hard the agent thinks. A model may not have every level: the agent then warns in its tab and uses its default, or fails the turn. The agent's requested field shows what was asked for, not what runs. agents_wake passes it again. With sessionId and no model, the conversation keeps its own model."),
       instructions: string({ max: 100_000 }),
       workspace: string({ min: 1 }),
       placement,
@@ -247,7 +247,7 @@ export const extensionTools = [
   define({
     name: "agents_wake",
     description:
-      "Reopen an ended managed agent (<host>:<agentId>) without sending a prompt or interrupting an active turn. The returned agent may have a new ID; use it from then on. It gets the requested model and effort again, except for a Codex agent with an effort and no model: that would lose its model, so it gets neither, and requested.effort is null afterwards.",
+      "Reopen an ended managed agent (<host>:<agentId>) without sending a prompt or interrupting an active turn. The returned agent may have a new ID; use it from then on. It gets the requested model and effort again. Without a requested model it keeps the conversation's own.",
     family: "extension",
     effect: "write",
     input: object({ agentId }),

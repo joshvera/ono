@@ -487,10 +487,37 @@ fn session_file_names_cannot_alias_on_case_insensitive_disks() {
 }
 
 #[test]
+fn a_conversation_keeps_the_last_model_that_a_hook_named() {
+    let mut h = Host::new(Harness::Codex);
+    h.report(Status::Idle);
+    let mut hear = |id: &str, model: Option<&str>| {
+        let conversation = Conversation {
+            id: id.into(),
+            transcript: None,
+            model: model.map(str::to_owned),
+        };
+        h.log.converse("s", conversation, false).unwrap();
+        h.s().conversation().unwrap().model.clone()
+    };
+    assert_eq!(hear("one", Some("a")).as_deref(), Some("a"));
+    assert_eq!(hear("one", Some("b")).as_deref(), Some("b"));
+    assert_eq!(hear("one", None).as_deref(), Some("b"));
+    assert_eq!(hear("two", None), None);
+    assert_eq!(hear("two", Some("c")).as_deref(), Some("c"));
+    let h = h.reopen();
+    assert_eq!(
+        h.s().conversation().unwrap().model.as_deref(),
+        Some("c"),
+        "after a restart"
+    );
+}
+
+#[test]
 fn context_goes_to_each_conversation_once_per_revision() {
     let conversation = |id: &str| Conversation {
         id: id.into(),
         transcript: None,
+        model: None,
     };
     let assigned = |revision| Assignment {
         role: Role::Worker,

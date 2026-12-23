@@ -39,7 +39,7 @@ for (const harness of ["claude", "agy", "pi", "codex"]) {
   });
 }
 
-for (const harness of ["claude", "agy", "pi"]) {
+for (const harness of ["claude", "agy", "pi", "codex"]) {
   test(`a wake of ${harness} keeps an effort without a model`, () => {
     const { args, old, requested } = woken({ harness, effort: "low" });
     assert.deepEqual(args, { agentId: old, model: null, effort: "low" });
@@ -47,22 +47,12 @@ for (const harness of ["claude", "agy", "pi"]) {
   });
 }
 
-test("a wake of Codex with only an effort passes neither, and no longer claims the effort", () => {
-  const { account, args, old, requested } = woken({ harness: "codex", effort: "high" });
-  assert.deepEqual(args, { agentId: old, model: null, effort: null });
-  assert.deepEqual(requested, { model: null, effort: null });
-  // The ended one was given it.
-  assert.deepEqual(account.state.sessions.get(old).requested, { model: null, effort: "high" });
-});
-
-test("Codex takes a lone effort for a new conversation, and refuses it for an old one", () => {
+test("Codex takes a lone effort for an old conversation too, and onod finds its model", () => {
   const { account, session } = woken({ harness: "codex" });
   account.end(session);
   const resume = { ...plan, idempotencyKey: "again", harness: "codex", sessionId: session };
-  assert.equal(account.run("agents_create", { ...resume, effort: "high" }), false);
-  assert.equal(account.refused, "invalid_argument");
-  assert.ok(account.run("agents_create", { ...resume, model: "m", effort: "high" }));
-  assert.deepEqual(requestOf(account).requested, { model: "m", effort: "high" });
+  assert.ok(account.run("agents_create", { ...resume, effort: "high" }));
+  assert.deepEqual(requestOf(account).requested, { model: null, effort: "high" });
 });
 
 test("a host that never said it knows effort opens nothing with one", () => {
@@ -82,6 +72,45 @@ test("a host that never said it knows effort opens nothing with one", () => {
   assert.ok(account.run("agents_create", { ...plan, effort: "max" }));
   assert.deepEqual([account.response.session.id, account.response.created], [old, false]);
 });
+
+test("an onod from before there was an effort is given no wake with a model, but a create with one", () => {
+  const { account, session } = woken({ model: "m" });
+  account.end(session);
+  connect(account);
+  assert.equal(account.run("agents_wake", { agentId: session }), false);
+  assert.equal(account.refused, "unsupported");
+  assert.ok(account.run("agents_create", { ...plan, idempotencyKey: "model", model: "m" }));
+  assert.ok(account.run("agents_create", { ...plan, idempotencyKey: "plain" }));
+  const plain = requestOf(account).session;
+  account.end(plain);
+  assert.ok(account.run("agents_wake", { agentId: plain }));
+});
+
+for (const requested of [{ effort: "high" }, { model: "m" }, { model: "m", effort: "high" }]) {
+  test(`an unanswered open with ${Object.keys(requested)} waits for an onod that understands it`, () => {
+    for (const isWake of [false, true]) {
+      const account = online();
+      account.run("agents_create", { ...plan, ...requested });
+      if (isWake) {
+        const { session } = requestOf(account);
+        const [{ request }] = account.sent("host_command");
+        account.must({ type: "host_result", request, session, result: { type: "ok" } });
+        account.end(session);
+        account.run("agents_wake", { agentId: session });
+      }
+      const [first] = account.sent("host_command");
+      account.offline();
+      connect(account);
+      // Every onod knows a create with a model.
+      const isKnown = !isWake && requested.effort === undefined;
+      assert.deepEqual(account.sent("host_command"), isKnown ? [first] : []);
+      assert.ok(account.state.pendingHostCommands.has(first.request));
+      account.offline();
+      connect(account, ["effort"]);
+      assert.deepEqual(account.sent("host_command"), [first]);
+    }
+  });
+}
 
 test("a call without effort has the digest it always had, and the same key with another effort is a conflict", async () => {
   // Computed before there was an effort.

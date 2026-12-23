@@ -49,8 +49,9 @@ Types: `import type { View } from "ono-worker/view"`. Each field says there what
 Types and the parser are in [`src/protocol.ts`](src/protocol.ts). Each text message is one JSON object, `ono-otp`'s own `HostReport`, `Event`
 and `Effect` wherever there is one.
 
-1. Connect, with the header `ono-features: effort`. It lists by comma what this `onod` knows and an older one would ignore without a word. A create or a wake with an
-   effort is `unsupported` without it. `ono-worker` at once sends every assignment, then whatever has no answer yet.
+1. Connect, with the header `ono-features: effort`. It lists by comma what this `onod` knows and an older one would ignore without a word. Without it, a create with
+   an effort is `unsupported`, and so is a wake with a model or an effort. `ono-worker` at once sends every assignment, then whatever has no answer yet,
+   except for such an open: that waits for an `onod` with the header.
 2. Send `tab_holds`, always, also when empty. Then every event without an acknowledgement in order, every `unresolved` attempt, and every
    known `turn_linked`.
 3. Send the text `ping` every 30 seconds and expect `pong`. A host silent for 90 seconds counts as
