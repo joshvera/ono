@@ -9,6 +9,7 @@ use std::{
     fmt,
     fs::{self, OpenOptions},
     io::{self, Write},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -140,11 +141,7 @@ impl Installer {
         enabled: bool,
     ) -> Result<PathBuf, InstallError> {
         let path = self.target(harness, config_dir)?;
-        let before = match fs::read_to_string(&path) {
-            Ok(text) => Some(text),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(source) => return Err(InstallError::Io { path, source }),
-        };
+        let before = read(&path)?;
         if harness == Harness::Pi {
             return self.apply_extension(path, before, enabled);
         }
@@ -451,14 +448,26 @@ fn is_ours(handler: &Value) -> bool {
         })
 }
 
-fn unexpected(path: &Path, reason: &str) -> InstallError {
+pub(crate) fn unexpected(path: &Path, reason: &str) -> InstallError {
     InstallError::Unexpected {
         path: path.to_owned(),
         reason: reason.to_owned(),
     }
 }
 
-fn parse(path: &Path, text: Option<&str>) -> Result<Map<String, Value>, InstallError> {
+/// None if there is no such file.
+pub(crate) fn read(path: &Path) -> Result<Option<String>, InstallError> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(InstallError::Io {
+            path: path.to_owned(),
+            source,
+        }),
+    }
+}
+
+pub(crate) fn parse(path: &Path, text: Option<&str>) -> Result<Map<String, Value>, InstallError> {
     let Some(text) = text.filter(|text| !text.trim().is_empty()) else {
         return Ok(Map::new());
     };
@@ -470,7 +479,7 @@ fn parse(path: &Path, text: Option<&str>) -> Result<Map<String, Value>, InstallE
 }
 
 /// Follows every link in the part of the path that exists.
-fn resolve(path: &Path) -> Result<PathBuf, InstallError> {
+pub(crate) fn resolve(path: &Path) -> Result<PathBuf, InstallError> {
     let error = |source| InstallError::Io {
         path: path.to_owned(),
         source,
@@ -492,7 +501,7 @@ fn resolve(path: &Path) -> Result<PathBuf, InstallError> {
 }
 
 /// Puts the new text in place in one step, if the file is still what it was.
-fn replace(path: &Path, before: Option<&str>, text: &str) -> Result<(), InstallError> {
+pub(crate) fn replace(path: &Path, before: Option<&str>, text: &str) -> Result<(), InstallError> {
     let error = |source| InstallError::Io {
         path: path.to_owned(),
         source,
@@ -505,12 +514,7 @@ fn replace(path: &Path, before: Option<&str>, text: &str) -> Result<(), InstallE
         create_temporary(directory, &name.to_string_lossy()).map_err(error)?;
     // From here on the file is ours to remove.
     let written = fill(&mut file, path, text).map_err(error).and_then(|()| {
-        let now = match fs::read_to_string(path) {
-            Ok(text) => Some(text),
-            Err(source) if source.kind() == io::ErrorKind::NotFound => None,
-            Err(source) => return Err(error(source)),
-        };
-        if now.as_deref() != before {
+        if read(path)?.as_deref() != before {
             return Err(InstallError::ChangedMeanwhile(path.to_owned()));
         }
         fs::rename(&temporary, path).map_err(error)
@@ -530,7 +534,10 @@ fn create_temporary(directory: &Path, name: &str) -> io::Result<(fs::File, PathB
     let process = std::process::id();
     for attempt in 0..TEMPORARY_NAMES {
         let path = directory.join(format!(".{name}.{process}-{attempt}.ono-tmp"));
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
+        // The harness goes on to keep account details in some of these.
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        match options.open(&path) {
             Ok(file) => return Ok((file, path)),
             Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {}
             Err(source) => return Err(source),

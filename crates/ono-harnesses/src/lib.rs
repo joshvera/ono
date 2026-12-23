@@ -9,6 +9,7 @@ pub mod install;
 mod launch;
 mod pi;
 mod status;
+pub mod trust;
 
 pub use agy::Agy;
 pub use claude::Claude;
