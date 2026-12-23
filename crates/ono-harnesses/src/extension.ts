@@ -6,6 +6,35 @@ const TIMEOUT_MS = 10_000;
 
 type Answer = { ok: boolean; output: string };
 
+// The parts of Pi's extension API used here, so that nothing has to be resolved.
+interface Context {
+  cwd: string;
+  sessionManager: {
+    getSessionId(): string;
+    getSessionFile(): string | undefined;
+  };
+}
+// A person's prompt, or a message with which an extension started the run.
+type PromptEvent =
+  | { messageType: "user"; prompt: string }
+  | { messageType: "custom" };
+interface Message {
+  customType: string;
+  content: string;
+  display: boolean;
+}
+interface Pi {
+  on(event: "session_start", handler: () => void): void;
+  on(event: "session_compact", handler: () => void): void;
+  on(
+    event: "before_agent_start",
+    handler: (
+      event: PromptEvent,
+      ctx: Context,
+    ) => Promise<{ message: Message } | undefined>,
+  ): void;
+}
+
 // Runs `ono hook`. Whatever goes wrong, Pi goes on without it.
 function ask(payload: object): Promise<Answer> {
   return new Promise((resolve) => {
@@ -24,7 +53,7 @@ function ask(payload: object): Promise<Answer> {
   });
 }
 
-export default function (pi: any) {
+export default function (pi: Pi) {
   // The conversation needs its assignment again after each of these.
   let starts = 1;
   let answered = 0;
@@ -34,7 +63,7 @@ export default function (pi: any) {
   pi.on("session_compact", () => {
     starts += 1;
   });
-  pi.on("before_agent_start", async (event: any, ctx: any) => {
+  pi.on("before_agent_start", async (event, ctx) => {
     const current = starts;
     const { ok, output } = await ask({
       hook_event_name: "before_agent_start",
@@ -44,13 +73,13 @@ export default function (pi: any) {
       prompt: event.messageType === "custom" ? null : event.prompt,
       start: answered < current,
     });
-    if (!ok) return;
+    if (!ok) return undefined;
     answered = current;
     try {
-      const { message } = JSON.parse(output);
-      if (message) return { message };
+      const { message }: { message?: Message } = JSON.parse(output);
+      return message && { message };
     } catch {
-      // Nothing to add.
+      return undefined; // Nothing to add.
     }
   });
 }
