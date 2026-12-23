@@ -2,7 +2,7 @@
 use ono_harnesses::event::*;
 use ono_rex::*;
 use onod::{
-    delivery::{Clock, Session, Tab},
+    delivery::{Clock, Place, Session, Tab},
     log::Log,
 };
 use std::{collections::VecDeque, fs, path::PathBuf};
@@ -38,8 +38,13 @@ impl Clock for Time {
         self.0
     }
 }
+/// The one tab, in one of two Rex sessions.
+pub fn tab_in(home: u8) -> TabId {
+    TabId(format!("session:{home}/block:b"))
+}
 #[derive(Default)]
 pub struct Rex {
+    pub home: u8,
     pub records: Records,
     pub pending: VecDeque<Change>,
     pub seq: u64,
@@ -62,6 +67,7 @@ impl Tab for Rex {
             Some(TabRead::NotFound { seq: self.seq })
         } else {
             Some(TabRead::Found {
+                tab: tab_in(self.home),
                 seq: self.seq,
                 records: self.records.clone(),
             })
@@ -136,7 +142,13 @@ impl Host {
     pub fn new(h: Harness) -> Self {
         let dir = Directory::create();
         let mut log = Log::open(&dir.0).unwrap();
-        log.register("s", h, "boot").unwrap();
+        let place = Place {
+            tab: tab_in(0).0,
+            cwd: dir.0.clone(),
+            config_dir: dir.0.clone(),
+            resumed_from: None,
+        };
+        log.place("s", h, "boot", place).unwrap();
         Self {
             dir,
             log,
@@ -204,6 +216,17 @@ impl Host {
         self.log
             .tick("s", "boot", &mut self.tab, &self.time)
             .unwrap()
+    }
+    /// Rex lets go of the tab, or moves it.
+    pub fn block_closes(&mut self) {
+        self.tab.missing = true;
+        self.log.change("s", Change::Hidden).unwrap();
+        self.log.change("s", Change::BlockClosed).unwrap();
+    }
+    pub fn seconds(&mut self, n: u32) {
+        for _ in 0..n {
+            self.tick(1000)
+        }
     }
     pub fn stop(&mut self, t: &str) -> StopResult {
         self.log.stop(&stop(t), &mut self.tab, &self.time).unwrap()

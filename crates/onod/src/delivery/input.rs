@@ -69,8 +69,9 @@ impl Log {
             return Ok(None);
         }
         let records = match tab.read(deadline) {
-            Some(TabRead::Found { records, .. }) => records,
-            Some(TabRead::NotFound { .. }) => {
+            Some(TabRead::Found { tab, records, .. }) if self.session(id)?.is_at(&tab) => records,
+            // Closed or moved, whether or not the events have said so yet.
+            Some(_) => {
                 self.change(id, Change::Hidden)?;
                 return Ok(None);
             }
@@ -248,7 +249,12 @@ impl Log {
             return Ok(());
         }
         if s.closing {
-            if now >= s.retry_at {
+            let retry_at = s.retry_at;
+            let processed = tab.processed_seq();
+            if s.missing.is_some_and(|missing| processed >= missing.seq) {
+                self.update(id, |s| s.take_missing(boot, processed, now))?;
+            }
+            if now >= retry_at {
                 return self.reconcile(id, boot, tab, clock);
             }
             return Ok(());

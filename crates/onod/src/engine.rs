@@ -219,13 +219,13 @@ impl Work {
             Call::Open { target, launch } => {
                 Answer::Open(link::open(&driver, &target, &launch).map(|opened| {
                     let tabs = link::list(&driver).ok();
-                    let root = tabs.and_then(|tabs| tabs.get(&opened.tab)?.root);
+                    let root = tabs.and_then(|tabs| tabs.get(opened.tab.block())?.root);
                     (opened, root)
                 }))
             }
             Call::Close { tab, erase } => Answer::Close {
                 erase,
-                closed: driver.close(&tab),
+                closed: link::close(&driver, &tab),
             },
         };
         Finished {
@@ -256,8 +256,9 @@ pub struct Engine {
     running: BTreeMap<String, Running>,
     rex_error: Option<String>,
     connect_at: u64,
-    /// Live sessions by tab, and the root process of each one's tab.
-    tabs: BTreeMap<TabId, String>,
+    /// Live sessions by their tab's block, and the root process of each one's tab.
+    /// Where the tab is stands in the log.
+    tabs: BTreeMap<String, String>,
     roots: Roots,
     retry_at: BTreeMap<String, u64>,
 }
@@ -287,7 +288,10 @@ impl Engine {
         let tabs = log
             .sessions()
             .filter(|s| !s.ended())
-            .filter_map(|s| Some((TabId(s.place()?.tab.clone()), s.id().to_owned())))
+            .filter_map(|s| {
+                let tab = TabId(s.place()?.tab.clone());
+                Some((tab.block().to_owned(), s.id().to_owned()))
+            })
             .collect();
         let mut engine = Self {
             settings,
@@ -340,6 +344,8 @@ impl Engine {
         self.pump()?;
         let live: Vec<_> = self.tabs.values().cloned().collect();
         self.look()?;
+        // It may have found exits.
+        self.pump()?;
         let asked = self.connecting.is_some() || self.looking.is_some();
         let mut wait = Duration::from_millis(if asked { 20 } else { 200 });
         for id in live {
@@ -488,7 +494,7 @@ impl Engine {
         };
         let result = match (self.opens.take(request, reply, now), opened) {
             (Verdict::Opened(_), Some(opened)) if link.stays(&opened) => {
-                let root = listing.get(&opened.tab).and_then(|l| l.root);
+                let root = listing.get(opened.tab.block()).and_then(|l| l.root);
                 self.follow(request, &session, opened, root, driver)?;
                 HostResult::Ok
             }
@@ -520,15 +526,15 @@ impl Engine {
 
     /// Takes in what is new about the tabs that still belong to a session.
     fn learn(&mut self, listing: Listing) {
-        for (tab, listed) in listing {
-            let Some(id) = self.tabs.get(&tab) else {
+        for (block, listed) in listing {
+            let Some(id) = self.tabs.get(&block) else {
                 continue;
             };
             if let Some(root) = listed.root {
                 self.roots.insert(id.clone(), root);
             }
             if let (Some((seq, exit)), Some(link)) = (listed.exit, &mut self.link) {
-                link.exited(tab, seq, exit);
+                link.exited(block, seq, exit);
             }
         }
     }
@@ -536,7 +542,8 @@ impl Engine {
     fn connect(&mut self) -> io::Result<()> {
         let Some(attempt) = &self.connecting else {
             // `complete` starts over if a tab opened that is not on this list.
-            let tabs: Vec<_> = self.tabs.keys().cloned().collect();
+            let tabs = self.tabs.values().filter_map(|id| self.tab(id).ok()?);
+            let tabs: Vec<_> = tabs.collect();
             let rex = self.settings.rex.clone();
             let (done, attempt) = mpsc::channel();
             thread::spawn(move || {
@@ -604,17 +611,17 @@ impl Engine {
         while let Some(link) = &mut self.link {
             // An unknown tab may turn out to be the one that is being opened.
             let tabs = &self.tabs;
-            let next = link.next(|tab| {
-                let wanted = opening || watched.iter().any(|block| tab.block() == block);
-                wanted && !tabs.contains_key(tab)
+            let next = link.next(|block| {
+                let wanted = opening || watched.iter().any(|w| w == block);
+                wanted && !tabs.contains_key(block)
             });
-            let Some((tab, change, held)) = next else {
+            let Some((block, change, held)) = next else {
                 if let Some(error) = link.broken() {
                     self.disconnect(&error)?;
                 }
                 break;
             };
-            let Some(id) = self.tabs.get(&tab).cloned() else {
+            let Some(id) = self.tabs.get(&block).cloned() else {
                 continue;
             };
             if held {
@@ -835,7 +842,8 @@ impl Engine {
     }
 
     /// Takes in what Rex answered. Anything may have happened meanwhile. None if
-    /// it is not known yet whether there is a tab, as with `Next::Unknown`.
+    /// it is not known yet whether there is a tab, as with `Next::Unknown`. After a
+    /// delete it can stay so until the session has ended.
     pub fn complete(&mut self, finished: Finished) -> io::Result<Option<HostReport>> {
         let Finished {
             request,
@@ -858,14 +866,18 @@ impl Engine {
                 return Ok(result.map(|result| report(&request, &session, result)));
             }
             Answer::Close { erase, closed } => {
-                let gone = !self.known(&session) || {
-                    let session = self.log.session(&session)?;
-                    session.closing() || session.ended()
-                };
+                // Up to Rex's answer.
+                self.pump()?;
+                let ended = !self.known(&session) || self.log.session(&session)?.ended();
                 match closed {
                     Ok(()) => {}
-                    // A hidden tab ends by itself.
-                    Err(e) if gone && e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        // It may be moving, or hidden until somebody brings it back.
+                        // Asked again, onod closes it wherever it is by then.
+                        if !ended {
+                            return Ok(None);
+                        }
+                    }
                     // Closing twice does no harm, so only success is final.
                     Err(e) => {
                         let reason = format!("Rex did not close the tab: {e}");
@@ -905,7 +917,8 @@ impl Engine {
             resumed_from,
         };
         self.log.place(session, harness, &self.boot, place)?;
-        self.tabs.insert(opened.tab.clone(), session.to_owned());
+        self.tabs
+            .insert(opened.tab.block().into(), session.to_owned());
         self.roots
             .extend(root.map(|root| (session.to_owned(), root)));
         self.note(&format!("opened session {session}"));
@@ -977,7 +990,7 @@ impl Engine {
         let target = match &open.placement {
             Placement::Group(group) => Target::Group(group.clone()),
             Placement::SplitWith(other) => match self.log.session(other).map(Session::place) {
-                Ok(Some(place)) if self.tabs.contains_key(&TabId(place.tab.clone())) => {
+                Ok(Some(place)) if self.tabs.values().any(|id| id == other) => {
                     Target::Beside(TabId(place.tab.clone()))
                 }
                 _ => return failed(format!("there is no open session {other}")),
@@ -1205,8 +1218,8 @@ impl Engine {
 /// Tabs that belong to no session.
 pub struct Strays {
     driver: Arc<RexDriver>,
-    /// Those that do.
-    tabs: BTreeSet<TabId>,
+    /// The blocks of those that do.
+    tabs: BTreeSet<String>,
 }
 impl Strays {
     pub fn list(&self) -> io::Result<Vec<StrayTab>> {
@@ -1219,7 +1232,7 @@ impl Strays {
             }
         }
         let tabs = listed?.labels.into_iter();
-        tabs.filter(|(tab, _)| !self.tabs.contains(tab))
+        tabs.filter(|(tab, _)| !self.tabs.contains(tab.block()))
             .map(|(tab, label)| {
                 let (program, cwd) = match self.driver.program(&tab) {
                     Ok(Some(Program { name, cwd })) => (Some(name), cwd),
@@ -1307,7 +1320,7 @@ mod tests {
     use std::time::Instant;
 
     fn until(engine: &mut Engine, what: &str, done: impl Fn(&Engine) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while !done(engine) {
             assert!(Instant::now() < deadline, "waited too long for {what}");
             engine.step().unwrap();
@@ -1694,10 +1707,10 @@ mod tests {
             assert_eq!(engine.complete(finished).unwrap(), None);
             until(&mut engine, &what, |e| e.opens.outcome("r").is_some());
             assert_eq!(answer(&mut engine, &open), HostResult::Ok, "{what}");
-            let mut tabs = engine.tabs.iter().filter(|(_, s)| *s == "s");
-            let (tab, _) = tabs.next().unwrap();
+            assert_eq!(engine.tabs.get(block).unwrap(), "s", "{what}");
+            let tab = engine.tab("s").unwrap().unwrap();
             assert_eq!(tab.block(), block, "{what}");
-            assert_eq!(*tab == opened.tab, change != "move", "{what}");
+            assert_eq!(tab == opened.tab, change != "move", "{what}");
             assert!(!engine.log.session("s").unwrap().ended(), "{what}");
         }
     }
@@ -1716,14 +1729,35 @@ mod tests {
         tab
     }
 
-    /// Lets onod ask where the tab is, and keeps the answer from it for now.
-    fn found_but_not_followed(engine: &mut Engine) {
-        engine.looking = None;
-        engine.look_at = 0;
-        until(engine, "a look", |e| e.looking.is_some());
-        // It takes a few milliseconds. If not, the test sees no race, but passes.
-        thread::sleep(Duration::from_millis(700));
-        assert!(engine.opens.outcome("r").is_none());
+    /// Lets onod ask where the tab is, and holds back the answer. Setting `looking`
+    /// to it hands it over.
+    fn found_but_not_followed(engine: &mut Engine) -> Look {
+        loop {
+            engine.looking = None;
+            engine.look_at = 0;
+            until(engine, "a look", |e| e.looking.is_some());
+            let Look { driver, answer } = engine.looking.take().unwrap();
+            let found = answer.recv_timeout(Duration::from_secs(10)).unwrap();
+            let agent = found
+                .as_ref()
+                .is_ok_and(|f| f.replies.iter().any(|(_, _, opened)| opened.is_some()));
+            // At first the tab runs a copy of Rex.
+            if agent {
+                // No other look until this one is taken in.
+                engine.look_at = u64::MAX;
+                let (done, answer) = mpsc::channel();
+                assert!(done.send(found).is_ok());
+                return Look { driver, answer };
+            }
+        }
+    }
+
+    /// Handles every event that Rex has sent.
+    fn catch_up(engine: &mut Engine) {
+        let seq = engine.link.as_ref().unwrap().driver().tabs().unwrap().seq;
+        until(engine, "the events", |e| {
+            e.link.as_ref().is_some_and(|l| l.taken() >= seq)
+        });
     }
 
     /// Nothing that comes later ends the session either.
@@ -1736,11 +1770,7 @@ mod tests {
             engine.step().unwrap();
             thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(
-            engine.tabs.get(tab).map(String::as_str),
-            Some("s"),
-            "{what}"
-        );
+        assert_eq!(engine.tab("s").unwrap().as_ref(), Some(tab), "{what}");
         let session = engine.log.session("s").unwrap();
         assert!(!session.ended() && !session.closing(), "{what}");
     }
@@ -1752,12 +1782,9 @@ mod tests {
             let what = format!("found first: {found_first}, moved back: {back}");
             let (mut engine, server, state) = connected();
             let tab = heard(&mut engine, &state);
-            if found_first {
-                found_but_not_followed(&mut engine);
-            } else {
-                // Forget a look that has begun.
-                engine.looking = None;
-            }
+            let held = found_first.then(|| found_but_not_followed(&mut engine));
+            // Forget a look that has begun.
+            engine.looking = None;
             let (from, block) = tab.0.split_once('/').unwrap();
             // Rex would drop the old session with its last tab.
             let stays = Launch {
@@ -1775,6 +1802,11 @@ mod tests {
                 move_to(&server, &to, block, from);
                 at = tab;
             }
+            if held.is_some() {
+                catch_up(&mut engine);
+                assert!(engine.opens.outcome("r").is_none());
+                engine.looking = held;
+            }
             followed_at(&mut engine, &at, &what);
         }
     }
@@ -1788,10 +1820,16 @@ mod tests {
             state.join("stop").display()
         );
         std::fs::write(state.join("agent"), script).unwrap();
-        heard(&mut engine, &state);
-        found_but_not_followed(&mut engine);
+        let tab = heard(&mut engine, &state);
+        let held = found_but_not_followed(&mut engine);
         std::fs::write(state.join("stop"), "").unwrap();
-        thread::sleep(Duration::from_millis(500));
+        let driver = Arc::clone(engine.link.as_ref().unwrap().driver());
+        until(&mut engine, "the tab to close", |_| {
+            let read = driver.program_status_records(&tab).unwrap();
+            matches!(read, TabRead::NotFound { .. })
+        });
+        catch_up(&mut engine);
+        engine.looking = Some(held);
         until(&mut engine, "the end", |e| {
             e.log.session("s").is_ok_and(Session::ended)
         });
@@ -1804,6 +1842,208 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    /// An agent that reports whatever is written to `say`, and fails once `stop` is there.
+    fn talker(engine: &mut Engine, state: &Path) -> TabId {
+        let script = format!(
+            "#!/bin/sh\ncd '{}'\nwhile [ ! -e stop ]; do\n\
+             if [ -e say ]; then printf '\\033]7501;state=%s\\007' \"$(cat say)\"; rm say; fi\n\
+             sleep 0.05\ndone\nexit 7\n",
+            state.display()
+        );
+        std::fs::write(state.join("agent"), script).unwrap();
+        let open = work(engine, &command("s", "r", sleeper(state))).run();
+        engine.complete(open).unwrap();
+        say(engine, state, "idle", |s| s.gate_open());
+        engine.tab("s").unwrap().unwrap()
+    }
+
+    fn say(engine: &mut Engine, state: &Path, status: &str, heard: fn(&Session) -> bool) {
+        // In one step, or the agent could read half of it.
+        std::fs::write(state.join("saying"), status).unwrap();
+        std::fs::rename(state.join("saying"), state.join("say")).unwrap();
+        until(engine, status, |e| heard(e.log.session("s").unwrap()));
+    }
+
+    fn end(engine: &Engine) -> Option<(EndReason, bool, Option<ExitEvidence>)> {
+        let events = engine.log.session("s").unwrap().events();
+        events.iter().find_map(|e| match &e.event {
+            Lifecycle::Ended {
+                reason,
+                stranded,
+                evidence,
+            } => Some((*reason, *stranded, evidence.clone())),
+            _ => None,
+        })
+    }
+
+    #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+    fn a_followed_tab_goes_on_in_the_session_it_was_moved_to() {
+        for unseen in [false, true] {
+            let (mut engine, server, state) = connected();
+            let old = talker(&mut engine, &state);
+            say(&mut engine, &state, "working", |s| s.turn().is_some());
+            let turn = engine.log.session("s").unwrap().turn().map(str::to_owned);
+            let to = if unseen {
+                drop(engine);
+                let to = move_away(&server, old.session(), old.block());
+                engine = Engine::open(settings(&state, &server.socket)).unwrap();
+                until(&mut engine, "Rex", |e| e.link.is_some());
+                to
+            } else {
+                move_away(&server, old.session(), old.block())
+            };
+            let new = TabId(format!("{to}/{}", old.block()));
+            catch_up(&mut engine);
+            until(&mut engine, "the tab", |e| {
+                !e.log.session("s").unwrap().closing()
+            });
+            assert_eq!(engine.tab("s").unwrap().as_ref(), Some(&new));
+            let session = engine.log.session("s").unwrap();
+            assert_eq!(session.turn(), turn.as_deref(), "unseen: {unseen}");
+            say(&mut engine, &state, "done", |s| s.gate_open());
+            let delivery = Delivery {
+                message: "m".into(),
+                session: "s".into(),
+                attempt: "a".into(),
+                text: "text".into(),
+            };
+            let typing = DeliveryResult::Busy {
+                state: BusyState::Typing,
+            };
+            assert_eq!(engine.deliver(&delivery).unwrap(), typing);
+            let args = serde_json::json!({"session_id":to,"block_id":new.block(),"args":{}});
+            until(&mut engine, "the prompt on its screen", |_| {
+                let screen = person(&server, "com.superlogical.terminal.format", args.clone());
+                screen.to_string().contains("[ono ")
+            });
+            std::fs::write(state.join("stop"), "").unwrap();
+            until(&mut engine, "the end", |e| end(e).is_some());
+            let crash = (EndReason::Crashed, false, Some(ExitEvidence::ExitCode(7)));
+            assert_eq!(end(&engine), Some(crash));
+        }
+    }
+
+    #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+    fn a_crash_after_a_move_is_told_however_late_its_events_come() {
+        let (mut engine, server, state) = connected();
+        let tab = talker(&mut engine, &state);
+        let driver = Arc::clone(engine.link.as_ref().unwrap().driver());
+        let queue = engine.link.as_ref().unwrap().queue();
+        // onod handles nothing meanwhile.
+        move_away(&server, tab.session(), tab.block());
+        std::fs::write(state.join("stop"), "").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let gone = loop {
+            if let TabRead::NotFound { seq } = driver.program_status_records(&tab).unwrap() {
+                break seq;
+            }
+            assert!(Instant::now() < deadline, "the agent never exited");
+        };
+        let left =
+            |(at, change): &(TabId, Change)| *at == tab && matches!(change, Change::BlockClosed);
+        let stalled = queue.stall(gone, left);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(13) {
+            engine.step().unwrap();
+            assert_eq!(end(&engine), None, "after {:?}", start.elapsed());
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(engine.log.session("s").unwrap().block_closed());
+        queue.go_on(stalled);
+        until(&mut engine, "the end", |e| end(e).is_some());
+        let crash = (EndReason::Crashed, false, Some(ExitEvidence::ExitCode(7)));
+        assert_eq!(end(&engine), Some(crash));
+    }
+
+    #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+    fn a_tab_closed_for_good_ends_after_ten_seconds() {
+        let (mut engine, _server, state) = connected();
+        let tab = talker(&mut engine, &state);
+        let driver = Arc::clone(engine.link.as_ref().unwrap().driver());
+        driver.close(&tab).unwrap();
+        let start = Instant::now();
+        until(&mut engine, "block_closed", |e| {
+            e.log.session("s").unwrap().block_closed()
+        });
+        // It may still be moving, so nobody is told that it is gone.
+        let delete = command("s", "d", Action::Delete { erase: false });
+        let asked = work(&mut engine, &delete).run();
+        assert_eq!(engine.complete(asked).unwrap(), None);
+        until(&mut engine, "the end", |e| end(e).is_some());
+        let waited = start.elapsed();
+        assert!(waited >= Duration::from_secs(10), "{waited:?}");
+        assert!(waited < Duration::from_secs(20), "{waited:?}");
+        assert_eq!(end(&engine), Some((EndReason::Normal, false, None)));
+        assert_eq!(answer(&mut engine, &delete), HostResult::Ok);
+    }
+
+    #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+    fn deleting_a_session_closes_its_tab_even_if_that_has_just_moved() {
+        let (mut engine, server, state) = connected();
+        let tab = talker(&mut engine, &state);
+        let delete = command("s", "d", Action::Delete { erase: false });
+        let closing = work(&mut engine, &delete);
+        move_away(&server, tab.session(), tab.block());
+        let report = engine.complete(closing.run()).unwrap();
+        assert_eq!(report, Some(super::report("d", "s", HostResult::Ok)));
+        assert_eq!(tab_count(&engine), 0);
+        until(&mut engine, "the end", |e| end(e).is_some());
+        assert_eq!(end(&engine), Some((EndReason::Normal, false, None)));
+    }
+
+    /// What onod has heard of the move by then does not matter.
+    #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+    fn a_delete_that_finds_no_tab_during_a_move_is_not_done() {
+        for heard_all in [true, false] {
+            let what = format!("heard all: {heard_all}");
+            let (mut engine, server, state) = connected();
+            let tab = talker(&mut engine, &state);
+            let delete = command("s", "d", Action::Delete { erase: false });
+            let Work {
+                request,
+                session,
+                driver,
+                ..
+            } = work(&mut engine, &delete);
+            move_away(&server, tab.session(), tab.block());
+            // As if Rex had been asked between the two halves of the move.
+            let closed = Err(io::ErrorKind::NotFound.into());
+            let finished = Finished {
+                request,
+                session,
+                driver: Arc::clone(&driver),
+                answer: Answer::Close {
+                    erase: false,
+                    closed,
+                },
+            };
+            let queue = engine.link.as_ref().unwrap().queue();
+            let last = |(at, change): &(TabId, Change)| match change {
+                Change::Returned => heard_all && at.block() == tab.block(),
+                Change::Hidden => !heard_all && *at == tab,
+                _ => false,
+            };
+            let stalled = queue.stall(driver.tabs().unwrap().seq, last);
+            assert_eq!(engine.complete(finished).unwrap(), None, "{what}");
+            queue.go_on(stalled);
+            assert_eq!(tab_count(&engine), 1, "{what}");
+            catch_up(&mut engine);
+            until(&mut engine, "the tab", |e| {
+                !e.log.session("s").unwrap().closing()
+            });
+            let again = work(&mut engine, &delete).run();
+            let report = engine.complete(again).unwrap();
+            let done = super::report("d", "s", HostResult::Ok);
+            assert_eq!(report, Some(done), "{what}");
+            assert_eq!(tab_count(&engine), 0, "{what}");
+        }
     }
 
     /// Moves the window of `block` to a new session, whose id it gives back.
@@ -1911,7 +2151,7 @@ mod tests {
         until(&mut engine, "the turn", |e| {
             e.log.session("s").is_ok_and(|s| s.turn().is_some())
         });
-        let tab = engine.tabs.keys().next().unwrap().clone();
+        let tab = engine.tab("s").unwrap().unwrap();
         let link = engine.link.as_mut().unwrap();
         let tabs = link.driver().reconcile().unwrap().tabs;
         let (record, working) = tabs[&tab].records.first_key_value().unwrap();
@@ -1925,7 +2165,7 @@ mod tests {
             exit_code: 7,
             error: None,
         };
-        link.exited(tab, seq, exit);
+        link.exited(tab.block().into(), seq, exit);
         until(&mut engine, "the end", |e| {
             e.log.session("s").is_ok_and(Session::ended)
         });
@@ -1956,7 +2196,7 @@ mod tests {
                     };
                     let deadline = Instant::now() + Duration::from_secs(10);
                     let kept = loop {
-                        match link::list(driver).unwrap().remove(&opened.tab) {
+                        match link::list(driver).unwrap().remove(opened.tab.block()) {
                             Some(tab) if tab.exit.is_none() => {}
                             other => break other.is_some(),
                         }

@@ -10,6 +10,10 @@ impl TabId {
     pub fn block(&self) -> &str {
         self.0.rsplit('/').next().unwrap_or_default()
     }
+    /// The Rex session that the tab is in, or was when this was learned.
+    pub fn session(&self) -> &str {
+        self.0.split('/').next().unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -115,10 +119,10 @@ pub enum Change {
     /// A window/session close is a gap even if Undo already restored the tab.
     /// On a view change alone, emit Hidden only for a missing tab.
     Hidden,
-    /// Window/session creation or block_owner_changed with reason take.
+    /// Block/window/session creation or block_owner_changed with reason take.
     /// Both Hidden and Returned require a fresh read before accepting input.
     Returned,
-    /// Definitive close, distinct from a tab hidden during the Undo interval.
+    /// The tab has left its session. It is gone, or arrives in another one.
     BlockClosed,
 }
 
@@ -130,12 +134,19 @@ pub struct MuxEvent {
     pub changes: Vec<(TabId, Change)>,
 }
 
-/// The sequence belongs to this connection's attach (or attach_all for a
-/// missing session). It is not a timestamp for individual program records.
+/// The sequence belongs to this connection's answers. NotFound means that no
+/// session listed the tab, which may be on its way from one to another. It is not a timestamp for individual program records.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TabRead {
-    Found { seq: u64, records: Records },
-    NotFound { seq: u64 },
+    Found {
+        /// Where the tab is now.
+        tab: TabId,
+        seq: u64,
+        records: Records,
+    },
+    NotFound {
+        seq: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -226,7 +237,8 @@ pub enum ExitReason {
 
 impl ExitReason {
     /// Use the first terminal event. BlockClosed after ChildExited cannot
-    /// override an observed crash.
+    /// override an observed crash, and alone it counts only once the tab has not
+    /// arrived in another session.
     pub fn observed(change: &Change) -> Option<Self> {
         match change {
             Change::BlockClosed

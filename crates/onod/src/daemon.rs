@@ -114,8 +114,8 @@ impl Daemon {
         change(&self.shared, f)
     }
 
-    /// None if Rex did not say whether a tab opened. Repeat the command until
-    /// there is an answer. It opens nothing twice.
+    /// None if it is not known yet whether a tab opened, or has closed and not only
+    /// moved. Repeat the command until there is an answer. It opens nothing twice.
     pub fn command(&self, command: &HostCommand) -> io::Result<Option<HostReport>> {
         carry_out(&self.shared, command)
     }

@@ -70,13 +70,21 @@ enum View {
         ready: bool,
     },
     Closing {
+        there: bool,
+        moving: bool,
+        home: u8,
+        known_home: u8,
+        late: u8,
+        working: bool,
         closing: bool,
         waiting: bool,
+        heard: bool,
+        quiet: u64,
         ended: bool,
+        reason: u8,
         ready: bool,
         stranded: bool,
         answer: u8,
-        working: bool,
     },
 }
 fn answer(d: DeliveryResult) -> u8 {
@@ -110,6 +118,9 @@ fn stop_answer(r: StopResult) -> u8 {
 struct Driver {
     host: Host,
     answer: u8,
+    moving: bool,
+    /// The kind of event that Rex has sent and onod has not handled.
+    late: u8,
 }
 fn first(h: &Host) -> String {
     h.s()
@@ -134,7 +145,12 @@ impl Driver {
         if model == "links" {
             host.send("a");
         }
-        Self { host, answer: 0 }
+        Self {
+            host,
+            answer: 0,
+            moving: false,
+            late: 0,
+        }
     }
     fn view(&self, model: &str) -> View {
         let h = &self.host;
@@ -216,22 +232,47 @@ impl Driver {
                 answer,
                 ready,
             },
-            "closing" => View::Closing {
-                closing: s.closing(),
-                waiting: s.absence_since().is_some() && !s.ended(),
-                ended: s.ended(),
-                ready,
-                stranded: s
-                    .events()
-                    .iter()
-                    .any(|e| matches!(e.event, Lifecycle::Ended { stranded: true, .. })),
-                answer,
-                working,
-            },
+            "closing" => {
+                let end = s.events().iter().find_map(|e| match &e.event {
+                    Lifecycle::Ended {
+                        reason,
+                        stranded,
+                        evidence,
+                    } => Some((*reason, *stranded, evidence.is_some())),
+                    _ => None,
+                });
+                View::Closing {
+                    there: !h.tab.missing,
+                    moving: self.moving,
+                    home: h.tab.home,
+                    known_home: u8::from(s.place().is_some_and(|p| p.tab == tab_in(1).0)),
+                    late: self.late,
+                    working,
+                    closing: s.closing(),
+                    waiting: s.absence_since().is_some(),
+                    heard: s.block_closed(),
+                    quiet: s.quiet_since().map_or(0, |at| (h.time.0 - at) / 1000 + 1),
+                    ended: s.ended(),
+                    reason: match end {
+                        None => 0,
+                        Some((EndReason::Normal, _, false)) => 1,
+                        Some((EndReason::Crashed, _, false)) => 2,
+                        Some((EndReason::Crashed, _, true)) => 3,
+                        other => panic!("{other:?}"),
+                    },
+                    ready,
+                    stranded: end.is_some_and(|(_, stranded, _)| stranded),
+                    answer,
+                }
+            }
             _ => unreachable!(),
         }
     }
     fn step(mut self, action: &str) -> (Self, &'static str) {
+        if let Some(action) = action.strip_prefix("Closing::") {
+            let took = self.close_or_move(action);
+            return (self, if took { "took" } else { "refused" });
+        }
         let h = &mut self.host;
         let s = h.s();
         let a = action.split_once("::").unwrap().1;
@@ -413,12 +454,6 @@ impl Driver {
                 self.answer = stop_answer(h.stop(&first));
                 h.tab.lost = false;
             }
-            "wait_runs_out" | "behind" if s.absence_since().is_some() && !s.ended() => {
-                h.tab.seq = 1;
-                h.tab.processed = u64::from(a == "wait_runs_out");
-                h.tick(120000)
-            }
-            "turn_starts" if !s.ended() && !working && !s.closing() => h.report(Status::Working),
             "late_wipe" if s.hold().is_some() && s.may_wipe() => {
                 h.queue(RecordId::Main, Status::Working);
                 h.tick(1);
@@ -443,39 +478,127 @@ impl Driver {
                     )
                     .unwrap();
             }
-            "return_working" if s.closing() && !working => {
-                h.tab.missing = false;
+            _ => return (self, "refused"),
+        }
+        (self, "took")
+    }
+}
+impl Driver {
+    /// Whether the action was possible.
+    fn close_or_move(&mut self, action: &str) -> bool {
+        let h = &mut self.host;
+        let s = h.s();
+        let there = !h.tab.missing;
+        let (closing, ended, heard) = (s.closing(), s.ended(), s.block_closed());
+        let (waiting, working) = (s.absence_since().is_some(), s.turn().is_some());
+        let quiet = s.quiet_since().map_or(0, |at| (h.time.0 - at) / 1000 + 1);
+        let at_rest = there && !closing && !ended && self.late == 0;
+        let away = closing && !there && self.late == 0;
+        let in_a_gap = waiting && !heard;
+        let exit = || Change::ChildExited {
+            exit_code: 7,
+            error: None,
+        };
+        match action {
+            "turn_starts" if at_rest && !working => h.report(Status::Working),
+            "turn_ends" if at_rest && working => h.report(Status::Done),
+            "program_exits" if at_rest => {
+                h.tab.missing = true;
+                h.log.change("s", exit()).unwrap();
+            }
+            "handle_window_event" if at_rest => h.log.change("s", Change::Hidden).unwrap(),
+            "read_finds_the_tab" if closing && there => h.read(),
+            "return_working" if closing && there && self.late == 0 && !working => {
                 h.queue(RecordId::Main, Status::Working);
                 h.tab.pending.clear();
                 h.read();
             }
-            "break_stream" if s.absence_since().is_some() => {
+            "person_undoes" if away && in_a_gap => h.tab.missing = false,
+            "handle_block_closed"
+                if !ended && !self.moving && !heard && self.late == 0 && !(waiting && there) =>
+            {
+                if there {
+                    h.block_closes()
+                } else {
+                    h.log.change("s", Change::BlockClosed).unwrap()
+                }
+            }
+            "person_moves" if there && !ended && !waiting && self.late == 0 => {
+                h.block_closes();
+                self.moving = true;
+            }
+            "tab_arrives" if self.moving => {
+                self.moving = false;
+                self.late = 1;
+                h.tab.missing = false;
+                h.tab.home = 1 - h.tab.home;
+                h.tab.seq += 1;
+            }
+            "fails_out_of_sight" if away && (self.moving || in_a_gap) => {
+                self.moving = false;
+                self.late = 2;
+                h.tab.seq += 1;
+            }
+            "hear_arrival" | "hear_exit"
+                if self.late == if action == "hear_exit" { 2 } else { 1 } =>
+            {
+                h.log.change("s", Change::Returned).unwrap();
+                if self.late == 2 {
+                    h.log.change("s", exit()).unwrap();
+                }
+                h.tab.processed = h.tab.seq;
+                self.late = 0;
+            }
+            "second" if away && heard && !(self.moving && quiet == 10) => h.seconds(1),
+            "nine_seconds" if away && heard && quiet == 1 => h.seconds(9),
+            // The next answer is due before this one can count.
+            "second_behind_the_stream" if self.late == 2 && heard => h.seconds(2),
+            "second_without_an_answer" if away && quiet != 0 => {
+                h.tab.timeout = true;
+                h.seconds(1);
+                h.tab.timeout = false;
+            }
+            "skip_a_second" if away && quiet != 0 => h.tick(2000),
+            // Just when the next read is due.
+            "second_answered_late" if away && quiet != 0 => {
+                h.tab.seq += 1;
+                h.seconds(1);
+                h.tab.processed = h.tab.seq;
+                h.seconds(1);
+            }
+            "reconnect" if !ended => {
                 h.log.gap("s").unwrap();
+                h.tab.processed = h.tab.seq;
                 h.tab.missing = true;
-                h.tab.seq = 0;
-                h.tab.processed = 0;
+                self.moving = false;
+                self.late = 0;
+                h.read()
+            }
+            "reconnect_after_a_move" if at_rest => {
+                h.log.gap("s").unwrap();
+                h.tab.home = 1 - h.tab.home;
+                h.read()
+            }
+            "break_stream" if away && in_a_gap => {
+                h.log.gap("s").unwrap();
                 h.time.0 += 120000;
                 h.read();
             }
-            "handle_window_event" if !s.ended() && !s.closing() => {
-                h.log.change("s", Change::Hidden).unwrap()
+            "behind" if away && in_a_gap => {
+                self.late = 3;
+                h.tab.seq += 1;
+                h.tick(120000)
             }
-            "read_finds_the_tab" if s.closing() => {
-                h.tab.missing = false;
-                h.read()
+            "catch_up" if self.late == 3 => {
+                self.late = 0;
+                h.tab.processed = h.tab.seq;
+                h.tick(0)
             }
-            "reconnect" if !s.ended() => {
-                h.log.gap("s").unwrap();
-                h.tab.seq = 0;
-                h.tab.processed = 0;
-                h.tab.missing = true;
-                h.read()
-            }
-            "handle_block_closed" if !s.ended() => h.log.change("s", Change::BlockClosed).unwrap(),
-            "delivery" if s.closing() || s.ended() => self.answer = answer(h.send("a")),
-            _ => return (self, "refused"),
+            "wait_runs_out" if away && waiting => h.tick(120000),
+            "delivery" if closing || ended => self.answer = answer(h.send("a")),
+            _ => return false,
         }
-        (self, "took")
+        true
     }
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
