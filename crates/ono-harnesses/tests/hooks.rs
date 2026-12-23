@@ -3,7 +3,8 @@
 //! was lowered by one: the recorder ran after ono's hook in that call and had
 //! counted the assignment ono had just added.
 use ono_harnesses::{
-    Agy, Claude, Codex, Decision, HarnessAdapter, HarnessError, Hook, Moment, Pi,
+    Agy, Claude, Codex, Conversation, Decision, HarnessAdapter, HarnessError, Hook, LaunchRequest,
+    Moment, Pi,
     event::{Assignment, Role},
 };
 use serde::Deserialize;
@@ -97,17 +98,43 @@ impl Drop for Transcript {
     }
 }
 
+fn resume(adapter: &Agy, conversation: &str) {
+    let request = LaunchRequest {
+        cwd: Path::new("/work"),
+        prompt: None,
+        model: None,
+        conversation_id: None,
+        config_dir: Path::new("/config"),
+    };
+    let conversation = Conversation {
+        id: conversation.into(),
+        transcript: None,
+    };
+    adapter.resume(request, &conversation).unwrap();
+}
+
 fn pre_invocation(number: u64, steps: u64, input: &str, transcript: &Path) -> Hook {
+    invoke(&Agy::default(), "c", number, steps, input, transcript)
+}
+
+fn invoke(
+    adapter: &Agy,
+    root: &str,
+    number: u64,
+    steps: u64,
+    input: &str,
+    transcript: &Path,
+) -> Hook {
     let payload = json!({
         "hookEventName": "PreInvocation",
         "conversationId": "c",
-        "rootConversationId": "c",
+        "rootConversationId": root,
         "transcriptPath": transcript,
         "invocationNum": number,
         "initialNumSteps": steps,
         "lastUserInput": input,
     });
-    Agy::default()
+    adapter
         .parse_hook("PreInvocation", payload.to_string().as_bytes())
         .unwrap()
 }
@@ -293,6 +320,15 @@ fn agy_reads_compactions_and_its_own_turns_from_the_transcript() {
         if let Some(transcript) = &transcript {
             recorded.payload["transcriptPath"] = json!(transcript.0);
         }
+        // This prompt came with the relaunch.
+        if recorded.event == "PreInvocation"
+            && recorded.payload["lastUserInput"] == "--plain resumed"
+        {
+            resume(
+                &adapter,
+                recorded.payload["conversationId"].as_str().unwrap(),
+            );
+        }
         let hook = parse(&adapter, &recorded);
         if recorded.event == "Stop" {
             continue;
@@ -328,8 +364,8 @@ fn agy_reads_compactions_and_its_own_turns_from_the_transcript() {
         ("live2", "Start", "plain second"),
         ("live2", "Start", ""),
         ("live2", "Prompt", "plain third"),
-        // Resumed with ono's text still in the conversation.
-        ("live2", "Prompt", "--plain resumed"),
+        // Resumed. ono's text is still there, but a resume always counts as a start.
+        ("live2", "Start", "--plain resumed"),
     ];
     let seen: Vec<_> = seen
         .iter()
@@ -367,6 +403,47 @@ fn agy_resuming_a_conversation_that_never_had_an_assignment_starts() {
     let hook = pre_invocation(0, 1, "hi", &transcript.0);
     assert_eq!(Agy::default().moment(&hook), Moment::Start);
     assert_eq!(Agy::default().submitted_prompt(&hook), Some("hi"));
+}
+
+#[test]
+fn agys_first_prompt_after_a_resume_is_a_start_and_the_next_is_not() {
+    let adapter = Agy::default();
+    let mut recorded = recorded("hooks-agy.jsonl")
+        .into_iter()
+        .find(|recorded| {
+            recorded.event == "PreInvocation"
+                && recorded.payload["lastUserInput"] == "--plain resumed"
+        })
+        .unwrap();
+    let conversation = recorded.payload["conversationId"].as_str().unwrap();
+    let transcript = Transcript::at(conversation, recorded.steps.unwrap());
+    resume(&adapter, conversation);
+    recorded.payload["transcriptPath"] = json!(transcript.0);
+
+    let hook = parse(&adapter, &recorded);
+    assert_eq!(adapter.moment(&hook), Moment::Start);
+    assert_eq!(adapter.submitted_prompt(&hook), Some("--plain resumed"));
+    assert!(adapter.project_context(&hook, &assignment("")).is_ok());
+
+    let hook = parse(&adapter, &recorded);
+    assert_eq!(adapter.moment(&hook), Moment::Prompt);
+    assert_eq!(adapter.submitted_prompt(&hook), Some("--plain resumed"));
+}
+
+#[test]
+fn an_agy_resume_waits_for_a_call_that_can_take_the_assignment() {
+    let assigned = Transcript::new(&[ASSIGNED, &USER.replace(":0,", ":2,"), ""].join("\n"));
+    let adapter = Agy::default();
+    resume(&adapter, "other");
+    resume(&adapter, "c");
+    let call = |root, input| invoke(&adapter, root, 0, 3, input, &assigned.0);
+
+    let subagent = call("parent", "hi");
+    assert!(matches!(adapter.moment(&subagent), Moment::Foreign { .. }));
+    assert_eq!(adapter.moment(&call("c", "/compact")), Moment::Other);
+    assert_eq!(adapter.moment(&call("c", "hi")), Moment::Start);
+    // The other conversation's resume says nothing about this one.
+    assert_eq!(adapter.moment(&call("c", "hi")), Moment::Prompt);
 }
 
 #[test]

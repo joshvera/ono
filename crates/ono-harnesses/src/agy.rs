@@ -12,22 +12,29 @@ use ono_rex::Launch;
 use serde::Deserialize;
 use serde_json::json;
 use std::{
+    collections::BTreeSet,
     ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
 };
 
 /// `agy` has no setting for its configuration, so `config_dir` is a whole `HOME`.
+///
+/// Keep one adapter, or clones of it, for `resume` and for the hooks: no hook
+/// says that a conversation was resumed, so the adapter remembers it. If `onod`
+/// restarts in between, it has forgotten the injected revision as well, and the
+/// next prompt gets the assignment anyway.
 #[derive(Debug, Clone)]
 pub struct Agy {
-    pub program: OsString,
+    program: OsString,
+    /// Conversations that have not had their first model call since a resume.
+    resumed: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl Default for Agy {
     fn default() -> Self {
-        Self {
-            program: "agy".into(),
-        }
+        Self::new("agy")
     }
 }
 
@@ -49,7 +56,36 @@ struct PreInvocation {
     last_user_input: String,
 }
 
+impl PreInvocation {
+    /// Whatever is added to this call is summarized away with the rest.
+    fn compacts(&self) -> bool {
+        self.invocation_num == 0 && self.last_user_input.trim() == "/compact"
+    }
+}
+
 impl Agy {
+    pub fn new(program: impl Into<OsString>) -> Self {
+        Self {
+            program: program.into(),
+            resumed: Arc::default(),
+        }
+    }
+
+    fn mark_resumed(&self, conversation: &str) {
+        self.resumed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(conversation.to_owned());
+    }
+
+    /// True once after each resume.
+    fn take_resumed(&self, conversation: &str) -> bool {
+        self.resumed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(conversation)
+    }
+
     fn command(&self, request: &LaunchRequest<'_>) -> Result<Command, HarnessError> {
         Ok(Command::new(&self.program, request)?
             .env("HOME", request.config_dir)
@@ -62,8 +98,7 @@ impl Agy {
 /// transcript, which is up to date at this point, shows both.
 fn before_invocation(call: PreInvocation, transcript: Option<&Path>) -> (Moment, Option<String>) {
     let first = call.invocation_num == 0;
-    if first && call.last_user_input.trim() == "/compact" {
-        // Whatever is added now is summarized away with the rest.
+    if call.compacts() {
         return (Moment::Other, Some(call.last_user_input));
     }
     let history = transcript.and_then(|path| History::read(path, call.initial_num_steps).ok());
@@ -186,11 +221,14 @@ impl HarnessAdapter for Agy {
         conversation: &Conversation,
     ) -> Result<Launch, HarnessError> {
         let id = launch::resumed(conversation)?;
-        Ok(self
+        let launch = self
             .command(&request)?
             .option("--conversation", Some(id))
             .option("--prompt-interactive", prompt(&request))
-            .finish())
+            .finish();
+        // If the tab never opens, the mark only adds the assignment once more.
+        self.mark_resumed(id);
+        Ok(launch)
     }
 
     fn parse_hook(&self, name: &str, payload: &[u8]) -> Result<Hook, HarnessError> {
@@ -215,8 +253,13 @@ impl HarnessAdapter for Agy {
             "SessionStart" => parsed.moment = Moment::Start,
             "PreInvocation" => {
                 let call: PreInvocation = hook::payload(name, payload)?;
+                let compacts = call.compacts();
                 (parsed.moment, parsed.prompt) =
                     before_invocation(call, parsed.transcript.as_deref());
+                // `/compact` takes no context, so the mark waits for the next call.
+                if !compacts && self.take_resumed(&parsed.conversation) {
+                    parsed.moment = Moment::Start;
+                }
             }
             _ => {}
         }
