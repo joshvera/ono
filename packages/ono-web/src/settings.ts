@@ -1,7 +1,11 @@
-// Where ono-worker is and the token for it. Kept in sessionStorage only, so closing the tab forgets both.
-import { fields, text } from "#web/parse";
+// Where ono-worker is and how to get in. Kept in sessionStorage only, so closing the tab forgets both.
+import { fields, nullable, text } from "#web/parse";
 
-export type Credentials = { endpoint: string; token: string };
+export type Credentials = {
+  endpoint: string;
+  /** Null to rely on the browser's Cloudflare Access session instead. */
+  token: string | null;
+};
 type Checked = { ok: true; value: Credentials } | { ok: false; field: "endpoint" | "token"; reason: string };
 
 const KEY = "ono-web.credentials";
@@ -9,8 +13,26 @@ const KEY = "ono-web.credentials";
 type Open = () => Storage;
 const LOCAL = new Set(["localhost", "127.0.0.1"]);
 
-/** The messages never repeat what was typed, since it may be the token in the wrong field. */
-export function checkCredentials(endpoint: string, token: string): Checked {
+/** The worker for each place where ono-web is served behind Cloudflare Access. There, nobody has to enter anything. */
+const WORKERS = new Map([["https://ono.joshvera.dev", "https://ono-api.joshvera.dev"]]);
+
+export function defaultCredentials(origin: string): Credentials | null {
+  const endpoint = WORKERS.get(origin);
+  return endpoint === undefined ? null : { endpoint, token: null };
+}
+
+/** The worker sends the browser back here. On the way, Access asks whoever is not signed in. */
+export const signInUrl = (endpoint: string): string => `${endpoint}/api/signin`;
+
+/** A token travels alone. Without one, the browser adds the cookie of its Access session. */
+export const proofOf = ({ token }: Credentials): { headers: Record<string, string>; credentials: RequestCredentials } =>
+  token === null ? { headers: {}, credentials: "include" } : { headers: { authorization: `Bearer ${token}` }, credentials: "omit" };
+
+/**
+ * An empty token means the Access session. The messages never repeat what was typed, since it may be the token in
+ * the wrong field.
+ */
+export function checkCredentials(endpoint: string, token: string | null): Checked {
   const typed = endpoint.trim();
   const url = URL.parse(/^[a-z][a-z0-9+.-]*:\/\//i.test(typed) ? typed : `https://${typed}`);
   const bad = (reason: string): Checked => ({ ok: false, field: "endpoint", reason });
@@ -21,14 +43,15 @@ export function checkCredentials(endpoint: string, token: string): Checked {
   if (url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
     return bad("Enter only the address, without a path, a login or anything after it.");
   }
-  if (!/^[\x21-\x7e]+$/.test(token.trim())) return { ok: false, field: "token", reason: "Enter the viewer token, without spaces." };
-  return { ok: true, value: { endpoint: url.origin, token: token.trim() } };
+  const given = token?.trim() || null;
+  if (given !== null && !/^[\x21-\x7e]+$/.test(given)) return { ok: false, field: "token", reason: "Enter the viewer token, without spaces." };
+  return { ok: true, value: { endpoint: url.origin, token: given } };
 }
 
 export function loadCredentials(open: Open): Credentials | null {
   try {
     const get = fields(JSON.parse(open().getItem(KEY) ?? "null"), "credentials");
-    const checked = checkCredentials(get("endpoint", text), get("token", text));
+    const checked = checkCredentials(get("endpoint", text), get("token", nullable(text)));
     return checked.ok ? checked.value : null;
   } catch {
     // Nothing stored, damaged, or storage is blocked. Ask again.

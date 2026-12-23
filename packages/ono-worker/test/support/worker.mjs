@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { Miniflare } from "miniflare";
+import { Miniflare, Response } from "miniflare";
+import { CF_ACCESS, Signer, TEAM } from "./cloudflare-access.mjs";
 import { Onod } from "./onod.ts";
 
 const { outputFiles: [bundle] } = await build({
@@ -44,8 +45,16 @@ export async function eventually(look, what = "the expected state", ms = 5_000) 
 export const acknowledged = onod => eventually(() => onod.unacknowledged.length === 0, "every event to be acknowledged");
 
 export class Worker {
-  static async start(t) {
+  /** What signs for Cloudflare Access unless a test says otherwise. */
+  static signer = new Signer("key-1");
+  /** The keys that Access lists, or a status to answer with instead. */
+  certs = [Worker.signer.jwk];
+  /** Every address that the worker itself asked. */
+  asked = [];
+
+  static async start(t, { cfAccess = CF_ACCESS } = {}) {
     const worker = new Worker();
+    worker.#cfAccess = cfAccess;
     worker.directory = await mkdtemp(join(tmpdir(), "ono-worker-"));
     await worker.#boot();
     t.after(async () => {
@@ -56,6 +65,7 @@ export class Worker {
   }
 
   #flare;
+  #cfAccess;
   #calls = 0;
 
   async #boot() {
@@ -69,11 +79,19 @@ export class Worker {
           ACCOUNTS: { type: "durable-object", worker: "ono", exportName: "Account" },
           ONO_ACCESS: { type: "text", value: ACCESS },
           WEB_ORIGIN: { type: "text", value: WEB },
+          ...(this.#cfAccess === null ? {} : { CF_ACCESS: { type: "text", value: this.#cfAccess } }),
         },
         exports: { Account: { type: "durable-object", storage: "sqlite" } },
-      } }],
+      }, dev: { outboundService: { type: "fetcher", handler: request => this.#answerWorker(request) } } }],
     });
     await this.#flare.ready;
+  }
+
+  /** The only network that the worker can reach. */
+  #answerWorker({ url }) {
+    this.asked.push(url);
+    if (url !== `https://${TEAM}/cdn-cgi/access/certs`) return new Response(null, { status: 404 });
+    return Array.isArray(this.certs) ? Response.json({ keys: this.certs, public_certs: [] }) : new Response(null, { status: this.certs });
   }
 
   /** The process is gone, with every connection. Only what is on disk comes back. */

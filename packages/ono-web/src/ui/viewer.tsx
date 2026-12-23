@@ -20,7 +20,7 @@ const TITLES: Record<Section, string> = {
   projects: "Projects", sessions: "Sessions", deliveries: "Deliveries", tabs: "Tabs", inbox: "Inbox",
 };
 
-type Props = { credentials: Credentials; onLeave: (endpoint: string, refusal: Refusal | null) => void };
+type Props = { credentials: Credentials; onLeave: (credentials: Credentials, refusal: Refusal | null) => void };
 
 export function Viewer({ credentials, onLeave }: Props) {
   const [connection] = useState(() => new Connection(credentials));
@@ -53,7 +53,7 @@ export function Viewer({ credentials, onLeave }: Props) {
   const { link, view, seen } = snapshot;
   const refusal = link.type === "refused" ? link.refusal : null;
   useEffect(() => {
-    if (refusal) onLeave(credentials.endpoint, refusal);
+    if (refusal) onLeave(credentials, refusal);
   }, [refusal, credentials, onLeave]);
 
   const counts = view && countAttention(view, seen, now);
@@ -74,8 +74,8 @@ export function Viewer({ credentials, onLeave }: Props) {
           );
         })}
       </nav>
-      <LinkStatus snapshot={snapshot} endpoint={credentials.endpoint} onRetry={() => connection.wake()}
-        onLeave={() => onLeave(credentials.endpoint, null)} />
+      <LinkStatus snapshot={snapshot} credentials={credentials} onRetry={() => connection.wake()}
+        onLeave={() => onLeave(credentials, null)} />
       <main data-section={route.section}>
         {view ? (
           <LiveProvider value={{ view, seen, now, isLive: link.type === "live", api }}><Content route={route} /></LiveProvider>
