@@ -314,6 +314,16 @@ it runs long, ship Claude Code and Codex and let the other two follow.
     - [ ] Stop Rex for 20 seconds in the middle of a move. The session goes on.
     - [ ] Detach a tab from its window. The session goes on.
   - [ ] Refuse an open, and break the connection before it is sent. `failed` at once, and a retry opens a tab.
+- [ ] Recover deliveries that end as `unconfirmed` without need (RFD section 2, "Writing a prompt"; [measurements](../research/2026-12-23-delivery-recovery-and-composer-wipe.md)).
+  The rules are in `specs/delivery.spock`. The drive models of `onod` and `ono-otp` do not have them yet.
+  - [ ] Let Rex answer the read before the first Enter only after two seconds. The prompt is sent once. With no answer for more than ten seconds it is `unconfirmed`, and no key was pressed.
+  - [ ] Let Claude Code finish a background task between the paste and the Enter. The prompt is sent after that turn.
+  - [ ] Change the pasted text by hand during such a wait. `onod` presses nothing more.
+  - [ ] Hold back the prompt hook until the attempt is `unconfirmed`, then until it is `dirty`, and across a restart of `onod`. The message is delivered each time, without a person.
+  - [ ] The same after `resend`: before the new paste, and between that paste and its Enter. The message is taken once. `packages/ono-otp/src/mailbox.ts` ignores `taken` for an unresolved attempt today.
+  - [ ] Clear a `dirty` tab with each of the four agents and a text of 3 and of 40 lines in the composer. The next prompt arrives alone. With Codex and 450 lines the tab stays `dirty`.
+  - [ ] Paste behind a person's draft, and two texts into one prompt. Every attempt in it is delivered. A prompt that quotes only an opening marker delivers nothing.
+  - [ ] Deliver a text with tabs, Windows line endings and `</pasted_content>` in it to all four.
 
 ## Phase 3: the worker
 
@@ -342,8 +352,8 @@ it runs long, ship Claude Code and Codex and let the other two follow.
   - [ ] End a session with an unresolved delivery, and hand over while its host is offline. The message
     reaches the new orchestrator in both cases.
   - [ ] Release an unconfirmed message, clear the tab, and hand the role back before the other orchestrator
-    has taken it. The message is still pending and arrives as a new attempt. A late hook, settle or clear
-    for the old attempt changes nothing. A message already taken is not sent again.
+    has taken it. The message is still pending and arrives as a new attempt. A late settle or clear
+    for the old attempt changes nothing. A late hook for it marks the message delivered, and it is not typed again. Nor is any message already taken.
   - [ ] Deliver one more message than the mailbox can hold, one at a time, to an idle orchestrator. All are
     accepted.
   - [ ] `interrupt` with other mail waiting: the turn ends, then the interrupting prompt comes first. Cancel a
