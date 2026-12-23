@@ -41,8 +41,9 @@ Pi also lowered `max` to the budget of `high` on the test model without a word, 
 | `agy` | kept | **lost**: `low` became the default, `high` |
 | Pi | kept | kept |
 
-Codex resumed with only an effort went back to the **model** in its configuration file. So pass both on a resume, or neither. Codex 0.180.0 does the same. Its hooks name the
-conversation's current `model`, all but `SessionEnd`, so `onod` can pass it with the effort.
+Codex resumed with only an effort went back to the **model** in its configuration file. So pass both on a resume, or neither. Codex 0.180.0 does the same. Its transcript
+has the model in a `turn_context` for each turn and in a `thread_settings_applied` for a change. A plain resume goes on with the last one, also if no turn followed the change.
+All resumes write to the same file.
 
 `agy` takes a first interactive prompt only through `--prompt-interactive`. A positional one exits with 2.
 

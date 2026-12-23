@@ -3,7 +3,11 @@ use ono_harnesses::{
     event::Effort,
 };
 use ono_rex::Launch;
-use std::path::Path;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU32, Ordering},
+};
 
 fn request(prompt: Option<&str>) -> LaunchRequest<'_> {
     LaunchRequest {
@@ -20,7 +24,6 @@ fn conversation() -> Conversation {
     Conversation {
         id: "c1".into(),
         transcript: Some("/t/c1.jsonl".into()),
-        model: Some("own".into()),
     }
 }
 
@@ -121,6 +124,7 @@ fn pi_resumes_the_file_and_reads_no_prompt_as_one() {
 /// The arguments of a start and of a resume, both with a prompt.
 fn both<A: HarnessAdapter>(
     adapter: &A,
+    old: &Conversation,
     model: Option<&str>,
     effort: Option<Effort>,
 ) -> [String; 2] {
@@ -130,12 +134,54 @@ fn both<A: HarnessAdapter>(
         ..request(Some("hi"))
     };
     let start = adapter.launch(request()).unwrap();
-    let resume = adapter.resume(request(), &conversation()).unwrap();
+    let resume = adapter.resume(request(), old).unwrap();
     [args(&start).join(" "), args(&resume).join(" ")]
+}
+
+/// What Codex writes into a transcript for a turn, and for a change of the settings.
+fn turn(model: &str) -> String {
+    format!(
+        r#"{{"ordinal":5,"type":"turn_context","payload":{{"turn_id":"t","model":"{model}"}}}}"#
+    )
+}
+fn settings(conversation: &str, model: &str) -> String {
+    format!(
+        r#"{{"type":"event_msg","payload":{{"type":"thread_settings_applied","thread_id":"{conversation}","thread_settings":{{"model":"{model}"}}}}}}"#
+    )
+}
+fn said(text: &str) -> String {
+    format!(r#"{{"type":"response_item","payload":{{"type":"message","content":"{text}"}}}}"#)
+}
+
+struct Transcript(PathBuf);
+impl Transcript {
+    fn new(lines: &[String]) -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let name = format!(
+            "ono-launch-{}-{}.jsonl",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let path = std::env::temp_dir().join(name);
+        fs::write(&path, lines.join("\n") + "\n").unwrap();
+        Self(path)
+    }
+    fn conversation(&self) -> Conversation {
+        Conversation {
+            id: "c1".into(),
+            transcript: Some(self.0.clone()),
+        }
+    }
+}
+impl Drop for Transcript {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 #[test]
 fn an_effort_follows_the_model_on_a_start_and_a_resume() {
+    let transcript = Transcript::new(&[turn("own")]);
     for (effort, word) in [
         (Effort::Low, "low"),
         (Effort::Medium, "medium"),
@@ -147,17 +193,22 @@ fn an_effort_follows_the_model_on_a_start_and_a_resume() {
         let codex = format!(r#"-c model_reasoning_effort="{word}""#);
         for (model, flag) in [(Some("m"), "--model m "), (None, "")] {
             assert_eq!(
-                both(&Claude::default(), model, Some(effort)),
+                both(&Claude::default(), &conversation(), model, Some(effort)),
                 [
                     format!("{flag}--effort {word} -- hi"),
                     format!("--resume c1 {flag}--effort {word} -- hi"),
                 ]
             );
             assert_eq!(
-                both(&Codex::default(), model, Some(effort)),
+                both(
+                    &Codex::default(),
+                    &transcript.conversation(),
+                    model,
+                    Some(effort)
+                ),
                 [
                     format!("--no-daemon {flag}{codex} -- hi"),
-                    // It would forget its own model.
+                    // It would forget the conversation's model.
                     format!(
                         "--no-daemon resume --model {} {codex} c1 -- hi",
                         model.unwrap_or("own")
@@ -165,14 +216,14 @@ fn an_effort_follows_the_model_on_a_start_and_a_resume() {
                 ]
             );
             assert_eq!(
-                both(&Agy::default(), model, Some(effort)),
+                both(&Agy::default(), &conversation(), model, Some(effort)),
                 [
                     format!("{flag}--effort {word} --prompt-interactive hi"),
                     format!("{flag}--effort {word} --conversation c1 --prompt-interactive hi"),
                 ]
             );
             assert_eq!(
-                both(&Pi::default(), model, Some(effort)),
+                both(&Pi::default(), &conversation(), model, Some(effort)),
                 [
                     format!("{flag}--thinking {word} -- hi"),
                     format!("{flag}--thinking {word} --session /t/c1.jsonl -- hi"),
@@ -183,28 +234,71 @@ fn an_effort_follows_the_model_on_a_start_and_a_resume() {
 }
 
 #[test]
-fn codex_is_given_an_effort_for_an_old_conversation_only_with_a_model() {
-    let unknown = Conversation {
-        model: None,
-        ..conversation()
-    };
-    let resume = |model, effort| {
+fn codex_with_only_an_effort_goes_on_with_the_last_model_of_the_conversation() {
+    let resume = |old: &Conversation| {
         let request = LaunchRequest {
-            model,
-            effort,
+            model: None,
+            effort: Some(Effort::High),
             ..request(None)
         };
-        Codex::default().resume(request, &unknown)
+        Codex::default().resume(request, old)
     };
-    assert!(matches!(
-        resume(None, Some(Effort::High)),
-        Err(HarnessError::UnknownModel)
-    ));
-    assert!(resume(Some("m"), Some(Effort::High)).is_ok());
-    assert_eq!(
-        args(&resume(None, None).unwrap()),
-        ["--no-daemon", "resume", "c1"]
-    );
+    let model = |lines: &[String]| match resume(&Transcript::new(lines).conversation()) {
+        Ok(launch) => Some(args(&launch)[3].to_owned()),
+        Err(HarnessError::UnknownModel) => None,
+        Err(error) => panic!("{error}"),
+    };
+    let long = said(&"x".repeat(3 * 1024 * 1024));
+    let cut = turn("cut")[..40].to_owned();
+    for (lines, expected) in [
+        (vec![turn("a"), said("hi")], Some("a")),
+        (vec![turn("a"), turn("b")], Some("b")),
+        // Changed after the last turn.
+        (vec![turn("a"), settings("c1", "b")], Some("b")),
+        (vec![settings("c1", "b"), turn("a")], Some("a")),
+        // Another conversation's settings, as those of a subagent.
+        (vec![turn("a"), settings("c2", "b")], Some("a")),
+        // Text that looks like it is not it.
+        (vec![turn("a"), said("turn_context model b")], Some("a")),
+        (vec![turn("a"), long.clone()], Some("a")),
+        (vec![turn("a"), cut], Some("a")),
+        // The last one says nothing, so an older one could be wrong.
+        (vec![turn("a"), turn("")], None),
+        (
+            vec![turn("a"), r#"{"type":"turn_context","payload":{}}"#.into()],
+            None,
+        ),
+        (vec![said("hi")], None),
+        (vec![], None),
+    ] {
+        assert_eq!(
+            model(&lines).as_deref(),
+            expected,
+            "{:.300}",
+            lines.concat()
+        );
+    }
+
+    for transcript in [None, Some("/nowhere".into()), Some(std::env::temp_dir())] {
+        let old = Conversation {
+            id: "c1".into(),
+            transcript,
+        };
+        assert!(matches!(resume(&old), Err(HarnessError::UnknownModel)));
+        // Nothing has to be known if a model is given, or nothing is.
+        for (model, effort) in [
+            (Some("m"), Some(Effort::High)),
+            (Some("m"), None),
+            (None, None),
+        ] {
+            let request = LaunchRequest {
+                model,
+                effort,
+                ..request(None)
+            };
+            assert!(Codex::default().resume(request, &old).is_ok());
+        }
+    }
 }
 
 #[test]
@@ -241,7 +335,6 @@ fn an_id_that_cannot_be_honored_is_an_error() {
         let flag = Conversation {
             id: id.into(),
             transcript: None,
-            model: None,
         };
         for result in [
             Claude::default().resume(request(None), &flag),

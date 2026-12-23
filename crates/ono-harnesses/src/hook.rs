@@ -15,7 +15,6 @@ pub struct Hook {
     pub(crate) prompt: Option<String>,
     pub(crate) approval: Option<Approval>,
     pub(crate) resumed: bool,
-    pub(crate) model: Option<String>,
 }
 
 #[derive(Debug)]
@@ -50,7 +49,7 @@ pub enum HarnessError {
     InvalidConversationId(String),
     /// Only Claude Code takes an ID chosen by onod.
     ConversationIdNotSupported,
-    /// Codex was given an effort for a conversation whose model nobody knows.
+    /// Codex was given an effort for a conversation whose model cannot be read.
     UnknownModel,
 }
 
@@ -132,7 +131,6 @@ impl Hook {
             prompt: None,
             approval: None,
             resumed: false,
-            model: None,
         })
     }
 
@@ -140,12 +138,6 @@ impl Hook {
     /// Only Codex's hooks are asked, since its tabs can share a daemon.
     pub fn resumed(&self) -> bool {
         self.resumed
-    }
-
-    /// The model that the conversation uses now. Only Codex's hooks are asked, since
-    /// only Codex has to be told it again.
-    pub fn model(&self) -> Option<&str> {
-        self.model.as_deref()
     }
 
     /// Start, clear and prompt hooks are the ones whose text reaches the model.

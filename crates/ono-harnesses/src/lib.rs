@@ -49,8 +49,6 @@ pub struct LaunchRequest<'a> {
 pub struct Conversation {
     pub id: String,
     pub transcript: Option<PathBuf>,
-    /// The one it last used, where the hooks say so. Only Codex's are asked.
-    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

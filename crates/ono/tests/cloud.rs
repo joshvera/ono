@@ -414,10 +414,13 @@ impl Team {
         self.rig.until_ready(session(agent));
         self.until_status(agent, "idle");
     }
-    /// Ends the agent and wakes it. Returns the new one.
-    fn wake(&self, agent: &str) -> Value {
+    fn end(&self, agent: &str) {
         self.rig.signal(session(agent), "-HUP");
         self.until_status(agent, "unavailable");
+    }
+    /// Ends the agent and wakes it. Returns the new one.
+    fn wake(&self, agent: &str) -> Value {
+        self.end(agent);
         let woken = self.cloud.tool("agents_wake", &json!({"agentId": agent}))["agent"].clone();
         assert_ne!(woken["id"], agent);
         self.until_rested(woken["id"].as_str().unwrap());
@@ -506,8 +509,7 @@ fn codex_with_only_an_effort_keeps_the_model_of_its_conversation() {
     );
 
     // The same for a new agent that goes on with the conversation at another level.
-    team.rig.signal(session(woken), "-HUP");
-    team.until_status(woken, "unavailable");
+    team.end(woken);
     let resumed = team.create("resumed", &json!({"effort": "low", "sessionId": woken}));
     team.until_rested(&resumed);
     assert_eq!(
@@ -522,4 +524,76 @@ fn codex_with_only_an_effort_keeps_the_model_of_its_conversation() {
         thought(&team.rig, "Start of new."),
         (json!("gpt-6.2-sol"), json!("low"))
     );
+}
+
+/// Each `ono` session on a conversation can change its model, and an older one must not bring its own back.
+#[test]
+#[ignore = "needs rex, node and codex"]
+fn codex_with_only_an_effort_keeps_a_model_that_a_newer_session_chose() {
+    let mut team = Team::of(Rig::start(Harness::Codex));
+    let first = team.create("first", &json!({"effort": "high"}));
+    team.until_rested(&first);
+    assert_eq!(thought(&team.rig, "Start of first.").0, "e2e-model");
+    team.end(&first);
+    let newer = json!({"sessionId": first, "model": "gpt-6.2-sol"});
+    let newer = team.create("newer", &newer);
+    team.until_rested(&newer);
+    assert_eq!(thought(&team.rig, "Start of newer.").0, "gpt-6.2-sol");
+    team.end(&newer);
+
+    for restarted in [false, true] {
+        if restarted {
+            team.rig.stop_daemon();
+            team.rig.start_daemon();
+        }
+        let name = format!("resumed-{restarted}");
+        let resumed = team.create(&name, &json!({"sessionId": first, "effort": "low"}));
+        team.until_rested(&resumed);
+        assert_eq!(
+            thought(&team.rig, &format!("Start of {name}.")),
+            (json!("gpt-6.2-sol"), json!("low"))
+        );
+        team.end(&resumed);
+
+        let woken = team.cloud.tool("agents_wake", &json!({"agentId": first}))["agent"].clone();
+        let id = woken["id"].as_str().unwrap();
+        team.until_rested(id);
+        let prompt = format!("Woken, restarted: {restarted}.");
+        team.prompt(id, &name, &prompt);
+        team.until_state(id, &name, "completed");
+        assert_eq!(
+            thought(&team.rig, &prompt),
+            (json!("gpt-6.2-sol"), json!("high"))
+        );
+        team.end(id);
+    }
+}
+
+/// Where the model was changed and no turn followed, Codex itself decides what the conversation goes on with.
+#[test]
+#[ignore = "needs rex, node and codex"]
+fn codex_with_only_an_effort_uses_the_model_that_a_plain_resume_would() {
+    let team = Team::of(Rig::start(Harness::Codex));
+    let [plain, thinking] =
+        [("plain", json!({})), ("thinking", json!({"effort": "low"}))].map(|(name, asked)| {
+            let first = team.create(&format!("{name}-first"), &json!({}));
+            team.until_rested(&first);
+            thought(&team.rig, &format!("Start of {name}-first."));
+            team.until_status(&first, "idle");
+            team.end(&first);
+            let mut silent = team.plan(&format!("{name}-silent"));
+            silent["sessionId"] = json!(first);
+            silent["model"] = json!("gpt-6.2-sol");
+            let silent = team.cloud.tool("agents_create", &silent)["agent"].clone();
+            let silent = silent["id"].as_str().unwrap();
+            team.until_rested(silent);
+            team.end(silent);
+
+            let mut asked = asked;
+            asked["sessionId"] = json!(first);
+            let last = team.create(&format!("{name}-last"), &asked);
+            team.until_rested(&last);
+            thought(&team.rig, &format!("Start of {name}-last.")).0
+        });
+    assert_eq!(thinking, plain);
 }

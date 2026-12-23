@@ -180,9 +180,9 @@ not what runs: the agent can fall back, and a person can switch in the tab. `nul
 **A wake passes both again.** Claude Code and `agy` forget the effort on resume, and Codex forgets the *model* if it gets only an effort. So `ono-otp` copies `requested` to the new session, and
 `Opening::AgentsWake { model, effort }` carries it.
 
-**An effort alone changes only the effort.** That has to hold for an old conversation too, on a wake and for `agents_create` with a `sessionId`. Codex's hooks name the model, so `onod` stores the last one
-with the conversation and passes it with the effort. `requested.model` stays `null`, since nobody asked for it. If `onod` does not know the model, which can only be so for a conversation from before this change, the open
-fails and says to give one. A new conversation gets the configured model.
+**An effort alone changes only the effort.** That has to hold for an old conversation too, on a wake and for `agents_create` with a `sessionId`. Codex writes the model into its transcript for each turn
+and each change, so its adapter reads the last one there and passes it with the effort. `onod` keeps no copy: the model belongs to the conversation, which other sessions, or a person outside `ono`, can go on with and change.
+`requested.model` stays `null`, since nobody asked for it. If the transcript does not tell, the open fails and says to give a model. A new conversation gets the configured one.
 
 **Not included.** `agents_configure` stays refused, since `onod` cannot change an open agent. Its `thinkingLevel` keeps its name. Defaults per project can follow if coordinators keep repeating themselves.
 

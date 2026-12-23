@@ -11,7 +11,12 @@ use crate::{
 use ono_rex::Launch;
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use std::{ffi::OsString, path::PathBuf};
+use std::{
+    ffi::OsString,
+    fs::{self, File},
+    io::{self, Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+};
 
 /// `config_dir` is `CODEX_HOME`.
 #[derive(Debug, Clone)]
@@ -32,7 +37,6 @@ struct Payload {
     hook_event_name: String,
     session_id: String,
     transcript_path: Option<PathBuf>,
-    model: Option<String>,
     /// Set on every hook about or from a subagent.
     agent_id: Option<String>,
 }
@@ -75,6 +79,75 @@ fn effort(request: &LaunchRequest<'_>) -> Option<String> {
     Some(format!("model_reasoning_effort=\"{effort}\""))
 }
 
+/// A line of the transcript. Two kinds name the model that the conversation goes on with:
+/// one for each turn, and one for each change of the settings.
+#[derive(Deserialize)]
+struct Line {
+    #[serde(rename = "type")]
+    kind: String,
+    payload: LinePayload,
+}
+#[derive(Deserialize)]
+struct LinePayload {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    thread_id: Option<String>,
+    model: Option<String>,
+    thread_settings: Option<Settings>,
+}
+#[derive(Deserialize)]
+struct Settings {
+    model: Option<String>,
+}
+
+/// How much of the transcript's end is read at first, and at most.
+const TAIL: u64 = 1024 * 1024;
+const MAX_TAIL: u64 = 64 * TAIL;
+
+/// The model that the conversation used last. Codex writes it down whoever runs it, so
+/// this also knows of other tabs, and of changes while onod was not running.
+fn model_of(conversation: &str, transcript: &Path) -> io::Result<Option<String>> {
+    if !fs::metadata(transcript)?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut file = File::open(transcript)?;
+    let length = file.metadata()?.len();
+    let mut tail = TAIL;
+    loop {
+        let start = length.saturating_sub(tail);
+        file.seek(SeekFrom::Start(start))?;
+        let mut text = Vec::new();
+        (&file).take(length - start).read_to_end(&mut text)?;
+        // The first line may be cut off. It does not parse, and more is read then.
+        let lines = text.rsplit(|byte| *byte == b'\n');
+        let last = lines
+            .filter_map(|line| serde_json::from_slice::<Line>(line).ok())
+            .find_map(|line| named(conversation, line));
+        if let Some(model) = last {
+            return Ok(model.filter(|model| !model.trim().is_empty()));
+        }
+        if start == 0 || tail >= MAX_TAIL {
+            return Ok(None);
+        }
+        tail *= 8;
+    }
+}
+
+/// None if this line is about something else. A line that should name the model and
+/// does not leaves it unknown, or an older one would be taken for the last.
+fn named(conversation: &str, Line { kind, payload }: Line) -> Option<Option<String>> {
+    if payload.thread_id.is_some_and(|id| id != conversation) {
+        return None;
+    }
+    match (kind.as_str(), payload.kind.as_deref()) {
+        ("turn_context", _) => Some(payload.model),
+        ("event_msg", Some("thread_settings_applied")) => {
+            Some(payload.thread_settings.and_then(|settings| settings.model))
+        }
+        _ => None,
+    }
+}
+
 impl HarnessAdapter for Codex {
     type Error = HarnessError;
     type Hook = Hook;
@@ -102,15 +175,16 @@ impl HarnessAdapter for Codex {
         // With only an effort it goes back to the model in its configuration file.
         let model = match (request.model, request.effort) {
             (None, Some(_)) => {
-                let own = conversation.model.as_deref();
+                let own = conversation.transcript.as_deref();
+                let own = own.and_then(|path| model_of(id, path).ok().flatten());
                 Some(own.ok_or(HarnessError::UnknownModel)?)
             }
-            (model, _) => model,
+            (model, _) => model.map(str::to_owned),
         };
         Ok(self
             .command(&request)?
             .arg("resume")
-            .option("--model", model)
+            .option("--model", model.as_deref())
             .option("-c", effort(&request).as_deref())
             .arg(id)
             .prompt(request.prompt)
@@ -126,7 +200,6 @@ impl HarnessAdapter for Codex {
             common.transcript_path,
             Moment::Other,
         )?;
-        parsed.model = common.model.filter(|model| !model.trim().is_empty());
         parsed.moment = match (name, common.agent_id) {
             ("SubagentStart", Some(agent_id)) => Moment::SubagentStarted { agent_id },
             ("SubagentStop", Some(agent_id)) => Moment::SubagentStopped { agent_id },

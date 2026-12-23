@@ -159,7 +159,6 @@ impl<A: HarnessAdapter<Error = HarnessError, Hook = Hook>> HarnessAdapterObject 
             conversation: Conversation {
                 id: self.conversation_id(&hook).to_owned(),
                 transcript: self.transcript_path(&hook),
-                model: hook.model().map(str::to_owned),
             },
             hook,
         })
@@ -1260,7 +1259,6 @@ impl Engine {
         Ok(Some(ono_harnesses::Conversation {
             id: conversation.id.clone(),
             transcript: conversation.transcript.clone(),
-            model: conversation.model.clone(),
         }))
     }
 
