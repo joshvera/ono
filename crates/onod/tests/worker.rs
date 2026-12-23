@@ -3,7 +3,7 @@
 //! `crates/ono/tests/cloud.rs` has the real one.
 mod common;
 use common::*;
-use ono_harnesses::event::*;
+use ono_harnesses::{Moment, event::*};
 use ono_rex::Status;
 use onod::{
     daemon::Daemon,
@@ -516,6 +516,25 @@ fn a_refused_token_is_tried_again_later_and_a_new_link_at_once() {
     let linked = Instant::now();
     machine.accept(OTHER).holds();
     assert!(linked.elapsed() < Duration::from_secs(3), "waited it out");
+}
+
+/// It is deployed after onod.
+#[test]
+fn a_worker_that_still_says_coordinator_can_assign_the_role() {
+    let machine = Machine::linked(Some(Host::new(Harness::Claude)));
+    let mut worker = machine.accept(TOKEN);
+    worker.holds();
+    worker.say(&json!({"type": "assign", "session": "s", "assignment": {
+        "role": "coordinator", "projectId": "p", "projectName": "Ono", "instructions": "", "revision": 1,
+    }}));
+    worker.nothing_more();
+    let daemon = machine.daemon.as_ref().unwrap();
+    let role = daemon.with(|e| {
+        let session = e.log().session("s")?;
+        Ok(session.context(&Moment::Start, false).map(|a| a.role))
+    });
+    assert_eq!(role.unwrap(), Some(Role::Orchestrator));
+    assert!(!machine.journal().contains("cannot read a message"));
 }
 
 #[test]

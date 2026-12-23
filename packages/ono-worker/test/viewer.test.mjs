@@ -30,10 +30,10 @@ test("the view names projects, sessions and roles, and holds no digest", async t
   const { worker: cloud, project, boss, crew: [worker] } = await team(t);
   const view = await cloud.view();
   const [shown] = view.projects;
-  assert.deepEqual([shown.id, shown.name, shown.coordinator, shown.vacancyReason, shown.waiting],
+  assert.deepEqual([shown.id, shown.name, shown.orchestrator, shown.vacancyReason, shown.waiting],
     [project.id, "Ono", boss.session, null, 0]);
   assert.deepEqual(view.sessions.map(({ agentId, name, role, status, projectId }) => [agentId, name, role, status, projectId]), [
-    [boss.agentId, "boss", "coordinator", "idle", project.id], [worker.agentId, "worker1", "worker", "idle", project.id],
+    [boss.agentId, "boss", "orchestrator", "idle", project.id], [worker.agentId, "worker1", "worker", "idle", project.id],
   ]);
   assert.doesNotMatch(JSON.stringify(view), /digest/);
 });
@@ -48,7 +48,7 @@ test("the stream sends a whole view at once and again after each change, across 
   const asking = await until(stream, ({ approvals }) => approvals.length === 1);
   assert.equal(asking.approvals[0].on, "Run rm?");
   boss.end("crashed");
-  const vacant = await until(stream, ({ projects: [project] }) => project.coordinator === null);
+  const vacant = await until(stream, ({ projects: [project] }) => project.orchestrator === null);
   assert.equal(vacant.projects[0].vacancyReason, "crashed");
   await stream.return();
 });

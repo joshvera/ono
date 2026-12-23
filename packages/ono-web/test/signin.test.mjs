@@ -20,10 +20,10 @@ test("where Access is set up, whoever is signed in sees everything at once and c
   // This one goes to /mcp, where Access adds nothing and only the cookie speaks.
   boss.end("crashed");
   await page.press("Promote worker1");
-  await page.shows("worker1 becomes the coordinator of Ono");
+  await page.shows("worker1 becomes the orchestrator of Ono");
   await page.press("Promote worker1");
-  await page.hides("has no coordinator");
-  assert.equal((await cloud.view()).projects[0].coordinator, worker.session);
+  await page.hides("has no orchestrator");
+  assert.equal((await cloud.view()).projects[0].orchestrator, worker.session);
 });
 
 test("when the session has ended, it says so and links to the sign-in, and does not go on trying", async t => {

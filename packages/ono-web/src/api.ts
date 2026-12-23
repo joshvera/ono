@@ -46,12 +46,12 @@ export class Api {
   }
 
   /**
-   * "coordinate" fills a vacant role and is refused if someone filled it first. "promote" hands it over.
+   * "assign" fills a vacant role and is refused if someone filled it first. "promote" hands it over.
    * The revision refuses either one if projects changed since the view.
    */
-  coordinate(args: { projectId: string; session: string; mode: "coordinate" | "promote"; revision: number }): Promise<Outcome> {
+  orchestrate(args: { projectId: string; session: string; mode: "assign" | "promote"; revision: number }): Promise<Outcome> {
     return this.#post("/mcp", {
-      jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "projects_coordinate", arguments: args },
+      jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "projects_orchestrate", arguments: args },
     }, toolOutcome);
   }
 

@@ -28,14 +28,14 @@ test("a refusal says what happened, also with a code that is new", async () => {
 });
 
 test("a tool that failed inside a 200 is not a success", async () => {
-  const args = { projectId: "p", session: "mac:s", mode: "coordinate", revision: 3 };
+  const args = { projectId: "p", session: "mac:s", mode: "assign", revision: 3 };
   const tool = body => answering(() => Response.json({ jsonrpc: "2.0", id: 1, ...body }));
   const failed = retry => ({ result: { isError: true, structuredContent: { error: { code: "conflict", message: "Projects changed.", retry } } } });
-  assert.deepEqual(await tool(failed("safe")).api.coordinate(args), { type: "refused", message: "Projects changed." });
-  assert.deepEqual(await tool(failed("unknown")).api.coordinate(args), { type: "unknown" });
-  assert.equal((await tool({ error: { code: -32602, message: "x" } }).api.coordinate(args)).type, "refused");
-  assert.deepEqual(await tool({ result: {} }).api.coordinate(args), { type: "unknown" });
+  assert.deepEqual(await tool(failed("safe")).api.orchestrate(args), { type: "refused", message: "Projects changed." });
+  assert.deepEqual(await tool(failed("unknown")).api.orchestrate(args), { type: "unknown" });
+  assert.equal((await tool({ error: { code: -32602, message: "x" } }).api.orchestrate(args)).type, "refused");
+  assert.deepEqual(await tool({ result: {} }).api.orchestrate(args), { type: "unknown" });
   const works = tool({ result: { structuredContent: { project: {} } } });
-  assert.deepEqual(await works.api.coordinate(args), { type: "done" });
-  assert.deepEqual(works.calls[0][1].params, { name: "projects_coordinate", arguments: args });
+  assert.deepEqual(await works.api.orchestrate(args), { type: "done" });
+  assert.deepEqual(works.calls[0][1].params, { name: "projects_orchestrate", arguments: args });
 });

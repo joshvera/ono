@@ -18,7 +18,7 @@ Behind [Cloudflare Access](../ono-worker/README.md#cloudflare-access) nobody nee
 
 | Section | What needs a person |
 |---|---|
-| Projects | A project without a coordinator, why, and who could be promoted |
+| Projects | A project without an orchestrator, why, and who could be promoted |
 | Sessions | Every session by project, with its status, its holds, and a page of its own |
 | Deliveries | Messages that may not have arrived: `read`, `resend` or `release` |
 | Tabs | `held`, `dirty` and stuck `submitted` tabs to `clear`, and stops that did not work |

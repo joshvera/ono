@@ -74,7 +74,7 @@ test("every field of a busy account is read back as it was, after every input", 
   assert.ok(record);
   account.state = machine.state;
   same(new Store(storage).load(), account.state);
-  const { projectId, coordinator, worker } = account;
+  const { projectId, orchestrator, worker } = account;
   const other = account.open(projectId);
   const seen = new Set();
   const note = () => {
@@ -90,14 +90,14 @@ test("every field of a busy account is read back as it was, after every input", 
   };
 
   // An attempt with a link and an outcome that waits out a handover.
-  account.ready(coordinator);
-  account.prompt(coordinator, "linked");
+  account.ready(orchestrator);
+  account.prompt(orchestrator, "linked");
   const { key } = account.state.inFlight.at(-1);
   account.promote(projectId, other);
-  const turn = account.tell(coordinator, { type: "working" });
+  const turn = account.tell(orchestrator, { type: "working" });
   account.must({ type: "turn_linked", key, turn });
   assert.equal(account.state.inFlight.find(pending => pending.key.attempt === key.attempt).turn, turn);
-  account.tell(coordinator, completed(turn));
+  account.tell(orchestrator, completed(turn));
 
   // A block on the main record has null as its key, next to one with a name.
   account.tell(worker, { type: "working" });
@@ -148,6 +148,102 @@ test("a session stored before it had a request reads as one that asked for nothi
   const loaded = new Store(storage).load();
   assert.deepEqual(loaded.sessions.get(account.worker), { ...old, requested: { model: null, effort: null } });
   same([...loaded.sessions.keys()], [...account.state.sessions.keys()]);
+});
+
+// ─── Rows from before the rename to orchestrator ─────────────────────────────
+
+const dump = (storage, table = "entries") =>
+  storage.db.prepare(`SELECT position, field, key, value FROM ${table} ORDER BY position`).all().map(row => ({ ...row }));
+const plant = (storage, rows) => {
+  const insert = storage.db.prepare("INSERT INTO entries (position, field, key, value) VALUES (?, ?, ?, ?)");
+  for (const [position, field, key, value] of rows) insert.run(position, field, key, JSON.stringify(value));
+};
+/** The tables as the version before the rename left them. */
+const before = rows => {
+  const storage = new Storage();
+  storage.db.exec(`
+    CREATE TABLE entries (
+      position INTEGER PRIMARY KEY, field TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, UNIQUE (field, key)
+    );
+    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+  `);
+  plant(storage, rows);
+  return storage;
+};
+
+// What a person wrote may contain the old name, also as if it were a field.
+const WORDS = 'coordinator {"coordinatorOf":"p"} "role":"coordinator"';
+const mailTo = (target, message) => ({ delivery: "followUp", message, target, text: WORDS, createdAt: 1, source:
+  { type: "prompt", agentId: "boss", requestId: WORDS, digest: "d" } });
+const pendingTo = (target, attempt) => ({ mail: mailTo(target, "m"), key: { message: "m", session: "boss", attempt }, startedAt: 1,
+  turn: null, outcome: null });
+const sessionWith = (id, role) => ({ id, name: WORDS, requested: { model: null, effort: null },
+  assignment: { role, projectId: "p", projectName: WORDS, instructions: WORDS, revision: 4 },
+  blocks: { $: "map", of: [[null, { on: "coordinator", eventId: "e" }]] } });
+/** Every kind of row that names the role, not in the order of their keys, between rows that do not. */
+const rowsWith = ({ holder, role, of }) => [
+  [2, "revision", "", 7],
+  [3, "projects", "p", { id: "p", name: WORDS, instructions: WORDS, [holder]: { session: "boss" }, vacancyReason: null }],
+  [5, "projects", "a", { id: "a", name: "coordinator", instructions: "", [holder]: "vacant", vacancyReason: "crashed" }],
+  [6, "sessions", "w", sessionWith("w", "worker")],
+  [7, "sessions", "boss", sessionWith("boss", role)],
+  [8, "supervisions", "s2", { id: "s2", worker: "w", target: { [of]: "p" }, createdAt: 1, updatedAt: 1 }],
+  [9, "supervisions", "s1", { id: "s1", worker: "w", target: { session: "boss" }, createdAt: 1, updatedAt: 1 }],
+  [12, "mailbox", "1", mailTo({ [of]: "p" }, "first")],
+  [13, "mailbox", "0", mailTo({ session: "w" }, "second")],
+  [14, "mailbox", "2", mailTo({ [of]: "a" }, "third")],
+  [15, "inFlight", "0", pendingTo({ [of]: "p" }, "in flight")],
+  [16, "unresolved", "0", pendingTo({ [of]: "p" }, "unresolved")],
+  [17, "retained", "0", { mail: mailTo({ [of]: "p" }, "retained"), expiresAt: 9 }],
+  [18, "seenEvents", "coordinator", true],
+];
+const OLD = rowsWith({ holder: "coordinator", role: "coordinator", of: "coordinatorOf" });
+const NEW = rowsWith({ holder: "orchestrator", role: "orchestrator", of: "orchestratorOf" });
+const asRows = rows => rows.map(([position, field, key, value]) => ({ position, field, key, value: JSON.stringify(value) }));
+
+test("rows that say coordinator are converted in place, and what people wrote stays", () => {
+  const storage = before(OLD);
+  const state = new Store(storage).load();
+  assert.deepEqual(dump(storage), asRows(NEW));
+  assert.deepEqual(state.mailbox.map(({ message }) => message), ["first", "second", "third"]);
+  assert.deepEqual([...state.projects.values()].map(({ orchestrator }) => orchestrator), [{ session: "boss" }, "vacant"]);
+  assert.equal(state.sessions.get("boss").assignment.role, "orchestrator");
+  assert.equal(state.sessions.get("boss").blocks.get(null).on, "coordinator");
+  assert.equal(state.projects.get("p").instructions, WORDS);
+});
+
+test("the old rows are kept as they were", () => {
+  const storage = before(OLD);
+  new Store(storage);
+  const touched = new Set(["projects", "sessions", "supervisions", "mailbox", "inFlight", "unresolved", "retained"]);
+  assert.deepEqual(dump(storage, "entries_before_rename"), asRows(OLD).filter(({ field }) => touched.has(field)));
+});
+
+test("rows are converted once: a later start changes neither them nor the copy", () => {
+  const storage = before(OLD);
+  new Store(storage);
+  // No version writes this any more. It shows whether anyone looks.
+  storage.db.prepare("DELETE FROM entries WHERE field = 'supervisions'").run();
+  plant(storage, OLD.filter(([, field]) => field === "supervisions"));
+  const [rows, copy] = [dump(storage), dump(storage, "entries_before_rename")];
+  new Store(storage);
+  assert.deepEqual(dump(storage), rows);
+  assert.deepEqual(dump(storage, "entries_before_rename"), copy);
+});
+
+test("a row that cannot be converted leaves everything to the version before, and a later start converts it", () => {
+  const damaged = OLD.map(row => row[1] === "retained" ? [...row.slice(0, 3), { expiresAt: 9 }] : row);
+  const storage = before(damaged);
+  assert.throws(() => new Store(storage), /a stored mail is not an object/);
+  assert.deepEqual(dump(storage), asRows(damaged));
+  const tables = storage.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all();
+  assert.deepEqual(tables.map(({ name }) => name), ["entries", "meta"]);
+  assert.deepEqual(storage.db.prepare("SELECT key FROM meta").all(), []);
+
+  storage.db.prepare("DELETE FROM entries WHERE field = 'retained'").run();
+  plant(storage, OLD.filter(([, field]) => field === "retained"));
+  new Store(storage);
+  assert.deepEqual(dump(storage), asRows(NEW));
 });
 
 test("lists shrink from the front and maps keep their order", () => {

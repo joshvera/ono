@@ -105,24 +105,24 @@ test("busy typing does not refuse a turn, which may be the one being typed", () 
 
 test("an interrupt stops the open turn once and goes ahead of all the session's mail", () => {
   const account = Account.team();
-  const { coordinator, worker } = account;
-  const turn = account.tell(coordinator, { type: "working" });
+  const { orchestrator, worker } = account;
+  const turn = account.tell(orchestrator, { type: "working" });
   account.tell(worker, completed("t"));
-  account.prompt(coordinator, "later");
-  account.prompt(coordinator, "urgent", "interrupt");
-  assert.deepEqual(account.effects, [{ type: "stop", stop: { session: coordinator, turn } }]);
-  account.prompt(coordinator, "urgent too", "interrupt");
+  account.prompt(orchestrator, "later");
+  account.prompt(orchestrator, "urgent", "interrupt");
+  assert.deepEqual(account.effects, [{ type: "stop", stop: { session: orchestrator, turn } }]);
+  account.prompt(orchestrator, "urgent too", "interrupt");
   assert.deepEqual(account.effects, []);
   assert.deepEqual(account.texts().map(text => text.slice(0, 12)), ["urgent", "urgent too", "[Supervision", "later"]);
-  account.tell(coordinator, { ...completed(turn), outcome: "interrupted" });
+  account.tell(orchestrator, { ...completed(turn), outcome: "interrupted" });
   assert.deepEqual(account.sent("deliver"), []);
-  account.ready(coordinator);
+  account.ready(orchestrator);
   assert.equal(account.delivery().text, "urgent");
 });
 
-test("more messages than the mailbox holds reach an idle coordinator one at a time", () => {
+test("more messages than the mailbox holds reach an idle orchestrator one at a time", () => {
   const account = Account.team();
-  const { coordinator } = account;
+  const { orchestrator } = account;
   const limited = input => {
     const n = account.events++;
     const result = transition(account.state, prepare(input), { now: 1e6 + n, inputId: `limited${n}`, mailboxLimit: 1 });
@@ -131,8 +131,8 @@ test("more messages than the mailbox holds reach an idle coordinator one at a ti
     account.effects = result.value.effects;
   };
   for (const requestId of ["a", "b", "c"]) {
-    account.ready(coordinator);
-    limited({ type: "command", command: { name: "agents_prompt", args: { agentId: coordinator, requestId, text: requestId } } });
+    account.ready(orchestrator);
+    limited({ type: "command", command: { name: "agents_prompt", args: { agentId: orchestrator, requestId, text: requestId } } });
     limited({ type: "reply", key: account.delivery().key, result: delivered });
     assert.equal(account.status(requestId), "delivered");
   }

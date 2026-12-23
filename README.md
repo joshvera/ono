@@ -10,11 +10,11 @@ Run coding agents in terminal tabs you own, and let them supervise each other.
 | Piece | Runs | Does |
 |---|---|---|
 | `ono` / `onod` | your machine | Opens agents in [Rex](docs/rfds/RFD0001-ono-sendai-architecture.md#2-ono-and-onod-the-host) tabs, reports when each is ready, working, blocked or ended, and types a prompt only when the agent can take it. |
-| `ono-worker` | Cloudflare | Owns projects, the coordinator role, supervision and the one durable mailbox. Speaks the Managed Agents MCP. |
+| `ono-worker` | Cloudflare | Owns projects, the orchestrator role, supervision and the one durable mailbox. Speaks the Managed Agents MCP. |
 | `ono-web`, `ono-ios` | browser, phone | Read transcripts and answer approvals. Deployed separately. |
 
-A tab is a session: close the tab and the session ends. A project's mail belongs to its coordinator
-*role*, so closing the coordinator's tab loses nothing; the next coordinator gets it.
+A tab is a session: close the tab and the session ends. A project's mail belongs to its orchestrator
+*role*, so closing the orchestrator's tab loses nothing; the next orchestrator gets it.
 
 ## Read
 

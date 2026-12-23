@@ -34,7 +34,7 @@ struct Signal {
 struct Otp {
     phase: Map<Session, Phase>,
     ready: Set<Session>,
-    coordinator: Option<Session>,
+    orchestrator: Option<Session>,
     deleting: Set<Session>,
     // Oldest first. A message leaves only when its reader took it.
     mailbox: Seq<Signal>,
@@ -50,7 +50,7 @@ impl Otp {
         Otp {
             phase: {s -> Resting for s: Session},
             ready: {},
-            coordinator: None,
+            orchestrator: None,
             deleting: {},
             mailbox: [],
             seen: {},
@@ -109,7 +109,7 @@ impl Otp {
             ..self,
             seen: self.seen | {m},
         };
-        if self.coordinator == Some(m.worker) {
+        if self.orchestrator == Some(m.worker) {
             known
         } else {
             Otp {
@@ -119,9 +119,9 @@ impl Otp {
         }
     }
 
-    // A ready coordinator gets the oldest message at once, and is not ready until its tab says so.
+    // A ready orchestrator gets the oldest message at once, and is not ready until its tab says so.
     fn dispatch(self) -> Otp {
-        match self.coordinator {
+        match self.orchestrator {
             Some(c) => if c in self.ready && self.mailbox.len() > 0 {
                 Otp {
                     ..self,
@@ -192,7 +192,7 @@ impl Otp {
         };
         let over = Otp {
             ..heard.is(s, Ended),
-            coordinator: if self.coordinator == Some(s) { None } else { self.coordinator },
+            orchestrator: if self.orchestrator == Some(s) { None } else { self.orchestrator },
             out: heard.out.update(s, None),
         };
         over.dispatch()
@@ -226,11 +226,11 @@ impl Otp {
     }
 
     action promote(self, s: Session) -> Otp {
-        require self.coordinator != Some(s) && self.phase[s] != Ended && !(s in self.deleting);
+        require self.orchestrator != Some(s) && self.phase[s] != Ended && !(s in self.deleting);
         let own = {m for m in Otp::members(self.mailbox) if m.worker == s};
         let now = Otp {
             ..self.forget(own),
-            coordinator: Some(s),
+            orchestrator: Some(s),
             answer: Accepted,
         };
         now.dispatch()
@@ -238,7 +238,7 @@ impl Otp {
 
     action delete_agent(self, s: Session) -> Otp {
         require self.phase[s] != Ended && !(s in self.deleting);
-        if self.coordinator == Some(s) {
+        if self.orchestrator == Some(s) {
             Self {
                 ..self,
                 answer: Protected,
@@ -252,14 +252,14 @@ impl Otp {
         }
     }
 
-    // Only the coordinator settles. An answer from one that was replaced changes nothing.
+    // Only the orchestrator settles. An answer from one that was replaced changes nothing.
     action answer_delivered(self, s: Session) -> Otp {
         require let Some(m) = self.out[s];
         let now = Otp {
             ..self,
             answer: Accepted,
         };
-        if self.coordinator == Some(s) { now.forget({m}).dispatch() } else { now }
+        if self.orchestrator == Some(s) { now.forget({m}).dispatch() } else { now }
     }
 
     action answer_busy(self, s: Session) -> Otp {
@@ -311,7 +311,7 @@ impl Otp {
 
     fn no_self_supervision(self) -> Bool {
         all m in Otp::members(self.mailbox) {
-            self.coordinator != Some(m.worker)
+            self.orchestrator != Some(m.worker)
         }
     }
 
@@ -321,8 +321,8 @@ impl Otp {
         }
     }
 
-    fn ended_coordinator_leaves_vacancy(self) -> Bool {
-        match self.coordinator {
+    fn ended_orchestrator_leaves_vacancy(self) -> Bool {
+        match self.orchestrator {
             Some(c) => self.phase[c] != Ended,
             None => true,
         }
@@ -332,8 +332,8 @@ impl Otp {
     fn no_outcome_is_lost(self, next: Otp) -> Bool {
         all m in Otp::members(self.mailbox) - Otp::members(next.mailbox) {
             m.kind == NeedsPerson
-            || next.coordinator == Some(m.worker)
-            || match self.coordinator {
+            || next.orchestrator == Some(m.worker)
+            || match self.orchestrator {
                 Some(c) => self.out[c] == Some(m),
                 None => false,
             }
@@ -342,7 +342,7 @@ impl Otp {
 }
 
 model mailbox {
-    // A worker and two coordinators, so that a handover passes on mail about the third.
+    // A worker and two orchestrators, so that a handover passes on mail about the third.
     type Session = {s1, s2, s3};
     const TURNS = 1;
     init = Otp::init;
@@ -350,13 +350,13 @@ model mailbox {
     invariants = [
         Otp::no_self_supervision,
         Otp::no_stale_blocked,
-        Otp::ended_coordinator_leaves_vacancy,
+        Otp::ended_orchestrator_leaves_vacancy,
     ];
     step_properties = [Otp::no_outcome_is_lost];
     deadlock = false;
 }
 
-model coordinator_succession {
+model orchestrator_succession {
     ..mailbox;
     next = Otp::next_succession;
 }
@@ -394,9 +394,9 @@ test blocked_arrives_after_the_outcome {
     expect = diverges;
 }
 
-test coordinator_supervises_itself {
+test orchestrator_supervises_itself {
     ..mailbox_drive;
-    args = ["mailbox", "coordinator_supervises_itself"];
+    args = ["mailbox", "orchestrator_supervises_itself"];
     expect = diverges;
 }
 
@@ -436,9 +436,9 @@ test vacant_project_drops_signals {
     expect = diverges;
 }
 
-test ended_coordinator_keeps_role {
+test ended_orchestrator_keeps_role {
     ..mailbox_drive;
-    args = ["mailbox", "ended_coordinator_keeps_role"];
+    args = ["mailbox", "ended_orchestrator_keeps_role"];
     expect = diverges;
 }
 
@@ -454,20 +454,20 @@ test reopening_revives_an_ended_session {
     expect = diverges;
 }
 
-test coordinator_succession_drive {
+test orchestrator_succession_drive {
     ..mailbox_drive;
-    model = coordinator_succession;
+    model = orchestrator_succession;
     seeds = 128;
 }
 
 test receipt_ignores_the_session {
-    ..coordinator_succession_drive;
+    ..orchestrator_succession_drive;
     args = ["mailbox", "receipt_ignores_the_session"];
     expect = diverges;
 }
 
-test old_coordinator_settles {
-    ..coordinator_succession_drive;
-    args = ["mailbox", "old_coordinator_settles"];
+test old_orchestrator_settles {
+    ..orchestrator_succession_drive;
+    args = ["mailbox", "old_orchestrator_settles"];
     expect = diverges;
 }

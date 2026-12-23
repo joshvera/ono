@@ -22,7 +22,7 @@ export type Project = {
   archived: boolean;
   pinned: boolean;
   icon: string;
-  coordinator: "vacant" | { session: string };
+  orchestrator: "vacant" | { session: string };
   vacancyReason: EndReason | "moved" | null;
 };
 
@@ -58,7 +58,7 @@ export type Session = {
   archived: boolean;
 };
 
-type Target = { session: string } | { coordinatorOf: string };
+type Target = { session: string } | { orchestratorOf: string };
 type Signal = "completed" | "failed" | "blocked";
 export type MonitorOptions = { on?: readonly Signal[]; once?: boolean; delivery?: "followUp" | "steer" };
 export type Supervision = MonitorOptions & { id: string; worker: string; target: Target; createdAt: number; updatedAt: number };
@@ -144,7 +144,7 @@ export type State = {
 export type ContractError =
   | { code: "already_exists" | "archived" | "not_a_member" | "session_in_other_project" | "forbidden" | "idempotencyConflict" }
   | { code: "not_found"; resource: "host" | "project" | "session" | "submission" | "supervision"; id: string }
-  | { code: "coordinator_protected" | "session_ended" | "host_offline"; session: string }
+  | { code: "orchestrator_protected" | "session_ended" | "host_offline"; session: string }
   | { code: "mailbox_full"; target: Target }
   | { code: "revision_conflict"; current: number }
   | { code: "sequence_gap"; session: string; expected: number }
@@ -183,7 +183,7 @@ export type Commands = {
   projects_create: Operation<Revision & ProjectFields & { name: string; sessions?: readonly string[] }, Project>;
   projects_update: Operation<Revision & ProjectId & ProjectFields & { archived?: boolean }, Project>;
   projects_move: Operation<Revision & { sessions: readonly string[]; projectId: string | null }, readonly Session[]>;
-  projects_coordinate: Operation<Revision & ProjectId & { session: string; mode?: "coordinate" | "promote" }, Project>;
+  projects_orchestrate: Operation<Revision & ProjectId & { session: string; mode?: "assign" | "promote" }, Project>;
   agents_create: Operation<AgentFields & {
     digest: string;
     idempotencyKey: string;

@@ -4,7 +4,7 @@ import type {
 import { submissionKey, invalid, notFound, recipient, type Draft, type Mail, type Refusal, type Signal, type Target } from "#otp/draft";
 import { erase, requestStop, understands } from "#otp/host";
 import { deliver, forget, isFull, place } from "#otp/mailbox";
-import { isCoordinator, supervise, superviseByRole, unsupervise } from "#otp/roles";
+import { isOrchestrator, supervise, superviseByRole, unsupervise } from "#otp/roles";
 
 type Args<K extends keyof Commands> = Commands[K]["args"];
 
@@ -90,7 +90,7 @@ export function create(draft: Draft, opening: Extract<Command, { name: "agents_c
   if (session) draft.response = { session, created: true };
   // Registered with the session, so no event can come before its supervisor.
   const target: Target | null = typeof args.supervisor === "string" ? { session: args.supervisor }
-    : args.supervisor === undefined && project ? { coordinatorOf: project.id } : null;
+    : args.supervisor === undefined && project ? { orchestratorOf: project.id } : null;
   if (target) supervise(draft, id, target, monitor(args.superviseOn, args.superviseOnce, args.superviseDelivery));
   return undefined;
 }
@@ -135,7 +135,7 @@ export function remove(draft: Draft, request: Extract<Command, { name: "agents_d
   if (projectId !== undefined && session.assignment.projectId !== projectId) {
     return { code: "forbidden" };
   }
-  if (isCoordinator(draft, agentId)) return { code: "coordinator_protected", session: agentId };
+  if (isOrchestrator(draft, agentId)) return { code: "orchestrator_protected", session: agentId };
   if (session.ended) {
     if (mode === "erase") erase(draft, agentId);
     else draft.session(agentId, { archived: true });
@@ -163,9 +163,9 @@ export function prompt(draft: Draft, args: Args<"agents_prompt">): Refusal {
   const session = live(draft, agentId);
   if (isRefusal(session)) return session;
   const project = session.assignment.projectId;
-  // The coordinator's mail belongs to the role. Only an immediate turn is for this session alone.
-  const target = project && delivery !== "turn" && isCoordinator(draft, agentId)
-    ? { coordinatorOf: project } : { session: agentId };
+  // The orchestrator's mail belongs to the role. Only an immediate turn is for this session alone.
+  const target = project && delivery !== "turn" && isOrchestrator(draft, agentId)
+    ? { orchestratorOf: project } : { session: agentId };
   const mail: Mail = {
     delivery, message, target, text, createdAt: draft.now,
     source: { type: "prompt", quiet: args.quiet ?? false, agentId, requestId, digest: args.digest },

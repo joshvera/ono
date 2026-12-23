@@ -78,7 +78,7 @@ function mailbox(): Fixture {
     world.state.inFlight.find(({ key }) => key.session === sessions.id(session));
   const send = (input: Parameters<World["must"]>[0]) => {
     world.send(input);
-    answer = { sequence_gap: "Gap", coordinator_protected: "Protected" }[world.refused ?? ""]
+    answer = { sequence_gap: "Gap", orchestrator_protected: "Protected" }[world.refused ?? ""]
       ?? world.refused ?? "Accepted";
   };
   const hears = (session: string, event: Lifecycle, id = `other${others++}`) => {
@@ -135,10 +135,10 @@ function mailbox(): Fixture {
           return true;
         case "promote": {
           const session = world.state.sessions.get(sessions.id(s));
-          const holder = world.state.projects.get(project)?.coordinator;
+          const holder = world.state.projects.get(project)?.orchestrator;
           if (session?.ended || session?.archived) return false;
           if (typeof holder === "object" && holder.session === sessions.id(s)) return false;
-          send({ type: "command", command: { name: "projects_coordinate", args: { projectId: project, session: sessions.id(s) } } });
+          send({ type: "command", command: { name: "projects_orchestrate", args: { projectId: project, session: sessions.id(s) } } });
           return true;
         }
         case "delete_agent":
@@ -159,13 +159,13 @@ function mailbox(): Fixture {
     snapshot() {
       const { state } = world;
       const eventOf = (message: string) => signal(message.slice(0, message.indexOf(".")));
-      const holder = state.projects.get(project)?.coordinator ?? "vacant";
+      const holder = state.projects.get(project)?.orchestrator ?? "vacant";
       const which = (test: (id: string) => boolean | undefined) =>
         sessions.names().filter(s => test(sessions.id(s)));
       return {
         phase: sessions.names().map(s => [s, phase(s)]),
         ready: which(id => state.sessions.get(id)?.ready),
-        coordinator: holder === "vacant" ? "None" : { Some: sessions.of(holder.session) },
+        orchestrator: holder === "vacant" ? "None" : { Some: sessions.of(holder.session) },
         deleting: which(id => state.sessions.get(id)?.archived),
         mailbox: state.mailbox.map(({ message }) => eventOf(message)),
         seen: [...state.seenEvents].filter(id => id.includes("/")).map(signal),
@@ -206,7 +206,7 @@ function delivery(): Fixture {
     world.state.inFlight.find(({ mail }) => mail.source.type === "prompt" && mail.source.requestId === text(message));
   const unresolved = (message: Json | undefined) =>
     world.state.unresolved.find(({ mail }) => mail.source.type === "prompt" && mail.source.requestId === text(message));
-  const holds = () => world.state.projects.get(project)?.coordinator;
+  const holds = () => world.state.projects.get(project)?.orchestrator;
   const isHere = () => {
     const holder = holds();
     return typeof holder === "object" && holder.session === here;
@@ -292,7 +292,7 @@ function delivery(): Fixture {
         case "hand_over":
         case "role_returns":
           if (isHere() !== (action === "hand_over") || (action === "role_returns" && !room())) return false;
-          send({ type: "command", command: { name: "projects_coordinate", args: {
+          send({ type: "command", command: { name: "projects_orchestrate", args: {
             projectId: project, session: action === "hand_over" ? elsewhere : here,
           } } });
           return true;
@@ -524,9 +524,9 @@ function blocks(): Fixture {
   const world = new World();
   world.online();
   const project = world.project("p");
-  const coordinator = world.open(project);
+  const orchestrator = world.open(project);
   const worker = world.open(project);
-  world.promote(project, coordinator);
+  world.promote(project, orchestrator);
   const records = new Map<string, string | null>([["Main", null], ["Other", "hooks"]]);
   let others = 0;
 
@@ -564,7 +564,7 @@ function blocks(): Fixture {
           return true;
         case "give_up": {
           if (!world.state.mailbox.length || world.state.unresolved.length) return false;
-          world.hears(coordinator, `other${others++}`, { type: "ready" });
+          world.hears(orchestrator, `other${others++}`, { type: "ready" });
           const [sent] = world.effects.flatMap(effect => effect.type === "deliver" ? [effect.delivery] : []);
           if (!sent) throw new Error("nothing was delivered");
           const { message, session, attempt } = sent;

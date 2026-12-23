@@ -68,10 +68,10 @@ impl Team {
         self.until_status(&agent, "idle");
         agent
     }
-    fn coordinator(&self) -> String {
+    fn orchestrator(&self) -> String {
         let agent = self.open("boss");
         let role = json!({"projectId": self.project, "session": agent});
-        self.cloud.tool("projects_coordinate", &role);
+        self.cloud.tool("projects_orchestrate", &role);
         agent
     }
 
@@ -133,7 +133,7 @@ impl Team {
 #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
 fn agents_are_opened_prompted_supervised_stopped_and_deleted_over_mcp() {
     let team = Team::new();
-    let boss = team.coordinator();
+    let boss = team.orchestrator();
     let worker = team.open("builder");
     // Both have been opened, and their `ready` is stored.
     team.until_acknowledged();
@@ -146,7 +146,7 @@ fn agents_are_opened_prompted_supervised_stopped_and_deleted_over_mcp() {
     // The project was assigned before the tab existed.
     assert_eq!(team.given("Keep builds green."), 2);
 
-    // The coordinator is at rest again before the next signal, or it would only queue.
+    // The orchestrator is at rest again before the next signal, or it would only queue.
     team.until_status(&boss, "idle");
     team.prompt(&worker, "second", "HOLD on");
     team.until_status(&worker, "working");
@@ -191,7 +191,7 @@ fn agents_are_opened_prompted_supervised_stopped_and_deleted_over_mcp() {
 #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
 fn a_prompt_whose_answer_is_lost_is_typed_once_and_its_events_come_again() {
     let mut team = Team::new();
-    let boss = team.coordinator();
+    let boss = team.orchestrator();
     let worker = team.open("builder");
     team.until_acknowledged();
 
@@ -330,13 +330,13 @@ fn an_open_that_onod_did_not_see_the_end_of_is_answered_once_it_knows() {
 
 const SIGNAL: &str = "[Supervision: completed] builder";
 
-/// The coordinator and its worker are both the real `agy`.
+/// The orchestrator and its worker are both the real `agy`.
 #[test]
 #[ignore = "needs rex, node and agy"]
 fn a_supervised_agy_reports_its_turns_and_takes_a_prompt_after_a_cancel() {
     let team = Team::of(Rig::start(Harness::Agy));
     let rig = &team.rig;
-    let boss = team.coordinator();
+    let boss = team.orchestrator();
     let worker = team.open("builder");
     let look = || {
         let found = team.cloud.tool("agents_get", &json!({"agentId": worker}))["agent"].clone();
@@ -351,7 +351,7 @@ fn a_supervised_agy_reports_its_turns_and_takes_a_prompt_after_a_cancel() {
         });
     };
 
-    // The end of a turn reaches the coordinator's own model. Its status is right all the while.
+    // The end of a turn reaches the orchestrator's own model. Its status is right all the while.
     rig.hold_model_for("Build it.");
     team.prompt(&worker, "first", "Build it.");
     until_status("working");
@@ -366,7 +366,7 @@ fn a_supervised_agy_reports_its_turns_and_takes_a_prompt_after_a_cancel() {
     rig.hold_model_for(SIGNAL);
     team.until_state(&worker, "first", "completed");
     until_status("idle");
-    // Both agents ask the same model. The one that is busy with the signal is the coordinator.
+    // Both agents ask the same model. The one that is busy with the signal is the orchestrator.
     rig.wait_for_model(SIGNAL);
     team.until_status(&boss, "working");
     let looked = Instant::now();

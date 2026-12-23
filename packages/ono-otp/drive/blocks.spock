@@ -1,7 +1,7 @@
 // Several status records in one tab. specs/ono-otp.spock replaces a waiting block by worker and has
 // no `unblocked`; here a block is replaced by record, which is what ono-otp does.
 //
-// One worker, and a coordinator that takes a message only to give up on it.
+// One worker, and an orchestrator that takes a message only to give up on it.
 
 const EVENTS: Int;
 
@@ -108,7 +108,7 @@ impl Blocks {
         }
     }
 
-    // The coordinator's tab opens, and the attempt at the oldest message is given up on.
+    // The orchestrator's tab opens, and the attempt at the oldest message is given up on.
     action give_up(self) -> Blocks {
         require self.mailbox.len() > 0 && self.unresolved == None;
         Self {

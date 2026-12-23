@@ -4,7 +4,7 @@ import { isRecord, json, list, Malformed, object, oneOf, text } from "#worker/pa
 import type { Parse } from "#worker/parse";
 
 export type Principal =
-  /** A coordinator's MCP configuration. It cannot do what only a person may. */
+  /** An orchestrator's MCP configuration. It cannot do what only a person may. */
   | { account: string; role: "mcp" }
   /** The person, in ono-web. */
   | { account: string; role: "viewer" }

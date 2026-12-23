@@ -4,25 +4,25 @@ import { dropOwnMail, forget, place, releaseMisdirected } from "#otp/mailbox";
 import { finish } from "#otp/outcomes";
 import { format } from "#otp/signals";
 
-// ─── The coordinator is a role ───────────────────────────────────────────────
+// ─── The orchestrator is a role ───────────────────────────────────────────────
 
-export function isCoordinator(draft: Draft, session: string): boolean {
+export function isOrchestrator(draft: Draft, session: string): boolean {
   const project = draft.next.sessions.get(session)?.assignment.projectId;
   if (!project) return false;
-  const coordinator = draft.next.projects.get(project)?.coordinator ?? "vacant";
-  return coordinator !== "vacant" && coordinator.session === session;
+  const orchestrator = draft.next.projects.get(project)?.orchestrator ?? "vacant";
+  return orchestrator !== "vacant" && orchestrator.session === session;
 }
 
 export function vacate(draft: Draft, project: string, reason: EndReason | "moved"): void {
-  draft.project(project, { coordinator: "vacant", vacancyReason: reason });
+  draft.project(project, { orchestrator: "vacant", vacancyReason: reason });
   releaseMisdirected(draft);
 }
 
 /** Fill the role or hand it over. Waiting mail follows the role, except mail about its new holder. */
 export function promote(draft: Draft, project: string, session: string): void {
-  const old = draft.next.projects.get(project)?.coordinator ?? "vacant";
-  draft.project(project, { coordinator: { session }, vacancyReason: null });
-  draft.assign(session, { role: "coordinator" });
+  const old = draft.next.projects.get(project)?.orchestrator ?? "vacant";
+  draft.project(project, { orchestrator: { session }, vacancyReason: null });
+  draft.assign(session, { role: "orchestrator" });
   if (old !== "vacant") {
     draft.assign(old.session, { role: "worker" });
     superviseByRole(draft, old.session, project);
@@ -48,7 +48,7 @@ const isSupervised = (draft: Draft, worker: string, target: Target) =>
   [...draft.next.supervisions.values()].some(other => other.worker === worker && sameTarget(other.target, target));
 
 export function superviseByRole(draft: Draft, worker: string, project: string): void {
-  const target = { coordinatorOf: project };
+  const target = { orchestratorOf: project };
   if (!isSupervised(draft, worker, target)) supervise(draft, worker, target, {});
 }
 
@@ -92,7 +92,7 @@ export function end(draft: Draft, id: string, ended: Extract<Lifecycle, { type: 
   draft.next.unplaced = new Map([...draft.next.unplaced].filter(([, o]) => o.key.session !== id));
   draft.next.origins = new Map([...draft.next.origins].filter(([, o]) => o.key.session !== id));
   const project = session.assignment.projectId;
-  const held = isCoordinator(draft, id);
+  const held = isOrchestrator(draft, id);
   draft.session(id, {
     ended, ready: false, activeTurn: null, awaitingSubagents: new Map(), blocks: new Map(),
   });
@@ -101,7 +101,7 @@ export function end(draft: Draft, id: string, ended: Extract<Lifecycle, { type: 
   draft.next.stops = draft.next.stops.filter(({ stop }) => stop.session !== id);
 
   unsupervise(draft, other => other.worker === id);
-  const role = project ? { coordinatorOf: project } : null;
+  const role = project ? { orchestratorOf: project } : null;
   for (const { id: supervision, target, worker, ...options } of draft.next.supervisions.values()) {
     if (!role || !("session" in target) || target.session !== id) continue;
     draft.next.supervisions = without(draft.next.supervisions, supervision);
@@ -109,7 +109,7 @@ export function end(draft: Draft, id: string, ended: Extract<Lifecycle, { type: 
   }
 
   if (project && held) {
-    draft.project(project, { coordinator: "vacant", vacancyReason: ended.reason });
+    draft.project(project, { orchestrator: "vacant", vacancyReason: ended.reason });
     draft.next.revision += 1;
   }
   releaseMisdirected(draft);

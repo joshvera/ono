@@ -16,7 +16,7 @@ The Cloudflare Worker of RFD 0001: one Durable Object per account runs `ono-otp`
 
 Send a token as `Authorization: Bearer <token>`, never in the URL. A person can be a `viewer` without one, through
 [Cloudflare Access](#cloudflare-access). An agent holds the `mcp` token, so settling,
-clearing and answering are closed to it. A viewer may call the MCP tools too, for example `projects_coordinate` to fill a
+clearing and answering are closed to it. A viewer may call the MCP tools too, for example `projects_orchestrate` to fill a
 vacant role.
 
 ## Access
@@ -71,7 +71,7 @@ The addresses here are those in the two `wrangler.jsonc` files. In the [dashboar
 4. Under **Advanced settings > Cross-Origin Resource Sharing (CORS) settings**, turn on **Bypass options requests to origin**.
    A browser sends no cookie with a preflight, so Access would refuse each one. The worker answers them, for `WEB_ORIGIN` only.
 5. Under **Advanced settings > Cookie settings**, leave **Eager redirect cookie** on and **Cookie Path Attribute** off. The first sets the
-   worker's cookie at sign-in. The second would keep it from `/mcp`, where `ono-web` fills a vacant coordinator role. **HttpOnly** can
+   worker's cookie at sign-in. The second would keep it from `/mcp`, where `ono-web` fills a vacant orchestrator role. **HttpOnly** can
    be on, and **SameSite** can be `Lax`.
 6. Save, and copy the **Application Audience (AUD) Tag** from **Additional settings**.
 
@@ -144,6 +144,8 @@ and `Effect` wherever there is one.
 - **Sending is allowed to fail.** The state keeps each request until its answer arrives, and every connection starts by sending them again.
 - **State is stored by entry**, not as one value, because a value may have at most 2 MB and `seenEvents` only grows. The fields come from
   `ono-otp`'s `empty`, so a new one needs no change here. A new field of a session does: `src/store.ts` fills in what older ones lack.
+- **Rows from before the rename to orchestrator are rewritten once**, when the object starts (`src/orchestrator-rename.ts`). An older version of this Worker
+  cannot read them afterwards, so do not roll back past it. The old rows stay in the table `entries_before_rename` until that file is removed.
 - **After a crash or a deploy every host is offline** until it connects again. After hibernation the connections are still there.
 - **A tool call waits for the host**: 30 seconds for an open, a delete or a new configuration, 15 for a `turn`, 10 for a stop. After that it answers with what is
   known: the session as `starting`, the submission as queued, the stop as `uncertain`. The request itself stays in force.

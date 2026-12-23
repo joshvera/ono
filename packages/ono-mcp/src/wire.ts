@@ -49,10 +49,10 @@ export function wireRef(session: Session) {
   return { id: address(session.host, session.id), host: session.host, hostId: session.host, sessionId: session.id };
 }
 
-// members must include the coordinator, which always belongs to its project.
+// members must include the orchestrator, which always belongs to its project.
 export function wireProject(project: Project, members: readonly Session[]) {
-  const { coordinator } = project;
-  const holder = coordinator === "vacant" ? undefined : members.find(({ id }) => id === coordinator.session);
+  const { orchestrator } = project;
+  const holder = orchestrator === "vacant" ? undefined : members.find(({ id }) => id === orchestrator.session);
   return {
     id: project.id,
     name: project.name,
@@ -60,7 +60,7 @@ export function wireProject(project: Project, members: readonly Session[]) {
     instructions: project.instructions,
     pinned: project.pinned,
     archived: project.archived,
-    coordinator: holder ? wireRef(holder) : "vacant",
+    orchestrator: holder ? wireRef(holder) : "vacant",
     sessions: members.map(wireRef),
   };
 }

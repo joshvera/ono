@@ -37,8 +37,8 @@ export type ProjectView = {
   harness: Harness | null;
   placement: Placement | null;
   /** The session that has the role. Null is vacant: the project needs a person to choose one. */
-  coordinator: string | null;
-  /** Why the last coordinator lost the role. Null if there never was one, or if there is one now. */
+  orchestrator: string | null;
+  /** Why the last orchestrator lost the role. Null if there never was one, or if there is one now. */
   vacancyReason: EndReason | "moved" | null;
   /** Messages that wait for the role. */
   waiting: number;
@@ -109,10 +109,10 @@ export function view(state: State, questions: readonly Question[]): View {
   return {
     revision: state.revision,
     hosts: [...state.hosts.values()].map(({ id, online }) => ({ id, online })),
-    projects: [...state.projects.values()].map(({ coordinator, ...project }) => ({
+    projects: [...state.projects.values()].map(({ orchestrator, ...project }) => ({
       ...project,
-      coordinator: coordinator === "vacant" ? null : coordinator.session,
-      waiting: state.mailbox.filter(({ target }) => "coordinatorOf" in target && target.coordinatorOf === project.id).length,
+      orchestrator: orchestrator === "vacant" ? null : orchestrator.session,
+      waiting: state.mailbox.filter(({ target }) => "orchestratorOf" in target && target.orchestratorOf === project.id).length,
     })),
     sessions: sessions.map(session => ({
       id: session.id, agentId: address(session.id), host: session.host, name: session.name, emoji: session.emoji,

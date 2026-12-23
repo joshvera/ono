@@ -17,7 +17,7 @@ export function supervision(single = false) {
   const [{ request }] = w.state.pendingHostCommands.values();
   w.must({ type: "host_result", session: worker, request, result: { type: "ok" } });
   w.promote(project, readers.R1);
-  const holder = () => w.state.projects.get(project).coordinator.session === readers.R1 ? "R1" : "R2";
+  const holder = () => w.state.projects.get(project).orchestrator.session === readers.R1 ? "R1" : "R2";
   let turn = 0, origin = "Asked", phase = "Idle", has_blocked = false, rest_told = false;
   let key, answer, receipt;
   const linked = () => w.state.origins.has(JSON.stringify([worker, String(turn)]));

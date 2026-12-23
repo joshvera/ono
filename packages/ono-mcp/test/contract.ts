@@ -4,7 +4,7 @@ import type { CancelResult, ContractError, Effect, Input, Otp, Placement, Sessio
 
 export async function create(otp: Otp, placement: Placement): Promise<Session | null> {
   const project = await otp.query("projects_get", { name: "Ono" });
-  if (!project.ok || project.value.project.coordinator === "vacant") return null;
+  if (!project.ok || project.value.project.orchestrator === "vacant") return null;
   const agent = await otp.command("agents_create", await withDigest({
     projectId: project.value.project.id, idempotencyKey: "first", placement, prompt: "Review",
   }));

@@ -210,7 +210,10 @@ pub struct Assignment {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
-    Coordinator,
+    /// The old name is in checkpoints and in what an older worker sends. Remove the
+    /// alias once every worker is deployed and no checkpoint has it.
+    #[serde(alias = "coordinator")]
+    Orchestrator,
     Worker,
 }
 

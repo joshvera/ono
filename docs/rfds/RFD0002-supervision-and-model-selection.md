@@ -9,10 +9,10 @@
 
 ## Summary
 
-A coordinator is woken for turns it does not care about, and for turns it has already read. It also cannot choose how hard a worker thinks.
+An orchestrator is woken for turns it does not care about, and for turns it has already read. It also cannot choose how hard a worker thinks.
 
 1. **A prompt can say that nobody waits for it.** `agents_prompt { quiet: true }` silences the `completed` of the turn that took it, and nothing else.
-2. **Waiting completions become one message**, and those the coordinator has already read are struck from it.
+2. **Waiting completions become one message**, and those the orchestrator has already read are struck from it.
 3. **`agents_create` takes `effort`** next to `model`. Both are stored as requested and passed again on a wake.
 
 The rule behind 1 and 2: **a completed turn signals unless there is a recorded reason that it need not.** Anything forgotten, late or lost causes one signal
@@ -26,8 +26,8 @@ Four causes of noise, and what handles each:
 |---|---|
 | The worker acknowledges a message that needed no answer | `quiet` |
 | The worker waits for its own background job | nothing new in Claude Code and `agy`: Rex keeps them at `working`, so the turn is still open |
-| Several turns end while the coordinator is busy | merging (section 2) |
-| The coordinator has read the result already | receipts (section 2) |
+| Several turns end while the orchestrator is busy | merging (section 2) |
+| The orchestrator has read the result already | receipts (section 2) |
 
 `onod` takes turns from Rex's status, not from the raw `Stop` hook, so the second case is solved by RFD 0001 already. Codex reports `done` with a job still
 running and does not go on by itself afterwards, so there the signal is right: somebody has to prompt it.
@@ -46,7 +46,7 @@ quiet submission started it, there is no signal. These still signal:
 `idempotencyConflict`. The first prompt of `agents_create` cannot be quiet: to not hear about a worker, do not supervise it. If a person types into a quiet
 turn, it stays quiet. They have the tab in front of them.
 
-**Signals name their request.** A signal about a turn that took a known submission says so: `Turn … completed, for request …`. So a coordinator with several requests
+**Signals name their request.** A signal about a turn that took a known submission says so: `Turn … completed, for request …`. So an orchestrator with several requests
 out can tell which one is done.
 
 ### `superviseOnce` lasts until a turn completes
@@ -82,14 +82,14 @@ With `superviseOnce`, a supervision covers one assignment: the worker is watched
 
 ### A job that never ends
 
-The other side of trusting Rex: an agent that leaves a development server running stays `working` for good, and its coordinator hears nothing. So `onod` reports that
+The other side of trusting Rex: an agent that leaves a development server running stays `working` for good, and its orchestrator hears nothing. So `onod` reports that
 an agent is resting:
 
 - Claude Code's `Stop` hook lists running `background_tasks`, and `agy`'s says `fullyIdle: false`. If ten minutes pass after such a hook with the turn still open
   and no later prompt or model-call hook, `onod` sends `resting { turn }`, once per turn.
 - `ono-otp` makes it `[Supervision: completed]`, saying that the agent has stopped but its background jobs still run. It does not end the turn or use up `once`,
   and `quiet` does not silence it.
-- The gate stays closed, since the turn is open. The coordinator can read the session, or stop the turn.
+- The gate stays closed, since the turn is open. The orchestrator can read the session, or stop the turn.
 
 This is a hint from a hook, not state. If the hook is lost, nothing else changes. Ten minutes is a guess, to be adjusted with use.
 
@@ -100,16 +100,16 @@ This is a hint from a hook, not state. If the hook is lost, nothing else changes
 When a `completed` signal is stored and the last waiting message about the same worker, under the same supervision, is about completed turns too, the turn joins
 that message. The message keeps its place and names every turn and request, up to twenty. Then a new one begins.
 
-- **Only into the last one.** With `completed 1, failed 2` waiting, turn 3 gets a message of its own. Otherwise the coordinator would hear of 3 before 2.
+- **Only into the last one.** With `completed 1, failed 2` waiting, turn 3 gets a message of its own. Otherwise the orchestrator would hear of 3 before 2.
 - **Only without an open attempt.** `onod` may have typed the text already, and a turn added now would count as delivered without being in it. This
-  includes attempts on an earlier coordinator and unconfirmed ones.
+  includes attempts on an earlier orchestrator and unconfirmed ones.
 
-`Busy` with nothing typed leaves the attempt open today, to be repeated under the same id. A message that met a busy coordinator once could then never
+`Busy` with nothing typed leaves the attempt open today, to be repeated under the same id. A message that met a busy orchestrator once could then never
 merge. So `Busy`, unless it means "still typing", closes the attempt, and the next one gets a new id. The checklist has this rule modeled in `delivery.spock` before it is built.
 
 ### Receipts
 
-A read counts only if the coordinator's own conversation has it. `ono-worker` cannot know that: MCP callers share the account's token, so it does not see who asks, and
+A read counts only if the orchestrator's own conversation has it. `ono-worker` cannot know that: MCP callers share the account's token, so it does not see who asks, and
 an answer can be lost on the way. The hook in the reader's tab can tell both.
 
 1. An answer that shows how a turn ended closes with a **record**, on a line of its own and at most 512 bytes long. It names the worker, the turn, the outcome, the request if there is
@@ -127,7 +127,7 @@ The details matter:
   length. Receipts therefore stay off for a harness until the tests below pass for it.
 - **It strikes exactly the turn named**, not all earlier ones. Reading turn 5 says nothing about turn 3.
 - **It strikes only plain completions.** Not a failure, a block, a rest, or a turn with a question or running subagents.
-- **It counts for whoever holds the role when it is handled.** If the role changes hands before that, the new coordinator still gets the signal. If the turn was struck before, it is settled, like a
+- **It counts for whoever holds the role when it is handled.** If the role changes hands before that, the new orchestrator still gets the signal. If the turn was struck before, it is settled, like a
   signal that was delivered before a handover, and is not sent again.
 - **A subagent's read does not count**, since its parent may never hear of it.
 - **Messages with an open attempt stay as they are.**
@@ -145,7 +145,7 @@ The details matter:
 |---|---|
 | Claude Code, Codex | the hook after a tool call, once tested |
 | Pi | the extension's `tool_result`, only for the outermost tool: a `codemode` script can drop an answer. Once tested |
-| `agy` | none: its hook does not show the answer. An `agy` coordinator gets merging only. |
+| `agy` | none: its hook does not show the answer. An `agy` orchestrator gets merging only. |
 
 ## 3. Model and effort
 
@@ -185,7 +185,7 @@ and each change, so its adapter reads the last one there and passes it with the 
 `requested.model` stays `null`, since nobody asked for it. The transcript has to be this conversation's, by its first line, and in the Codex home that the agent gets.
 Codex does not promise the format, so a line after the last model that is damaged or not as expected makes the open fail and say to give a model. An older model is never taken instead. A new conversation gets the configured one.
 
-**Not included.** `agents_configure` stays refused, since `onod` cannot change an open agent. Its `thinkingLevel` keeps its name. Defaults per project can follow if coordinators keep repeating themselves.
+**Not included.** `agents_configure` stays refused, since `onod` cannot change an open agent. Its `thinkingLevel` keeps its name. Defaults per project can follow if orchestrators keep repeating themselves.
 
 **Old daemons.** `onod` ignores fields it does not know, so one from before this change would open the agent without the effort and say nothing. `onod` therefore says when it connects that it knows `effort`, and
 without that `ono-worker` answers `unsupported`, for a create with an effort and for a wake that has a model or an effort to pass, since such an `onod` ignores both on a wake. An open that was sent and has no answer is not repeated to such an `onod` either.
@@ -194,7 +194,7 @@ It waits, with its request ID, for one that knows `effort`: the machine may have
 
 ## 4. What the model checks
 
-`specs/supervision-v2.spock` is separate from `ono-otp.spock`, which already has 40 million states. It has one worker with two turns, or three where stated, and two sessions that take the coordinator role in turn. It takes from
+`specs/supervision-v2.spock` is separate from `ono-otp.spock`, which already has 40 million states. It has one worker with two turns, or three where stated, and two sessions that take the orchestrator role in turn. It takes from
 `ono-otp.spock` that events arrive once and in order. Section 3 has no concurrency and is not modeled.
 
 Four models are searched in full and hold:
@@ -210,7 +210,7 @@ Nineteen more each drop one rule and must fail:
 
 | Rule dropped | What breaks |
 |---|---|
-| Quiet turns are silent | one wakes the coordinator |
+| Quiet turns are silent | one wakes the orchestrator |
 | Quiet covers only plain completions (two models) | a failure, or a question, is lost |
 | Turns that nobody asked for signal | a turn that a person started is lost |
 | A merged message keeps the older turns | the older turn is lost |
@@ -227,7 +227,7 @@ Nineteen more each drop one rule and must fail:
 | `once` outlasts a block | the completion after it is lost |
 | `once` outlasts a turn that may be a quiet one | the requested completion after it is lost |
 | The doubt about a quiet attempt outlasts a resend or a release | the same |
-| Long rests are reported | the coordinator never hears of the agent |
+| Long rests are reported | the orchestrator never hears of the agent |
 
 Three show that the interesting cases happen: three turns in one message, a read that saves a message, and a failure that keeps its place between two completions.
 
@@ -237,8 +237,8 @@ explicit supervisors; crashes; how a record is compared, and that the hook and t
 ## 5. Alternatives
 
 - **Signal only turns that answer a request.** Drops turns that a person or the agent started, and any whose link is late. The control for it fails after one turn.
-- **Signal only when the worker says it is finished**, with a tool like `agents_report`. A worker that forgets leaves its coordinator waiting forever, and one that reports too early silences the real end. It can be added on top later, as more detail in a signal.
+- **Signal only when the worker says it is finished**, with a tool like `agents_report`. A worker that forgets leaves its orchestrator waiting forever, and one that reports too early silences the real end. It can be added on top later, as more detail in a signal.
 - **A cursor: everything up to the last read turn is read.** Simpler to store, and loses the unread turn before it.
 - **Count a read when the answer is sent.** Needs no hooks, and loses the turn if the answer is lost or somebody else asked.
-- **Hold signals back for a while, to merge more.** Delays every signal for the sake of a few. A coordinator that is ready gets its message at once, as today.
+- **Hold signals back for a while, to merge more.** Delays every signal for the sake of a few. An orchestrator that is ready gets its message at once, as today.
 - **One digest of all workers.** Fewer prompts still, but one unconfirmed delivery would then hold up news of every worker. Worth another look if merging by worker is not enough.

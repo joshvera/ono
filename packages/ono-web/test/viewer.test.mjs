@@ -89,27 +89,27 @@ test("a vacancy is announced with its reason, and a promotion from here fills it
   const { worker: cloud, project, boss, crew: [worker] } = await team(t);
   const page = await Page.open(t, cloud);
   await page.shows(/Ono.*boss.*Idle/);
-  assert.equal(page.row("no coordinator"), null);
+  assert.equal(page.row("no orchestrator"), null);
   boss.end("crashed");
-  await page.shows("A project has no coordinator");
-  await page.shows("The last coordinator crashed.");
+  await page.shows("A project has no orchestrator");
+  await page.shows("The last orchestrator crashed.");
   await eventually(() => page.document.title.startsWith("(1) "), "the count in the title");
   assert.equal(page.find("Promote boss"), null, "a session that ended cannot lead");
   await page.press("Promote worker1");
-  await page.shows("worker1 becomes the coordinator of Ono");
+  await page.shows("worker1 becomes the orchestrator of Ono");
   assert.equal(page.requests.some(({ path }) => path === "/mcp"), false, "nothing is sent before confirming");
   await page.press("Promote worker1");
-  await page.hides("has no coordinator");
-  assert.equal((await cloud.view()).projects[0].coordinator, worker.session);
+  await page.hides("has no orchestrator");
+  assert.equal((await cloud.view()).projects[0].orchestrator, worker.session);
   const { body } = page.requests.find(({ path }) => path === "/mcp");
-  assert.deepEqual([body.params.arguments.projectId, body.params.arguments.mode], [project.id, "coordinate"]);
+  assert.deepEqual([body.params.arguments.projectId, body.params.arguments.mode], [project.id, "assign"]);
 });
 
 test("each session shows its derived status and holds, and its page says where the transcript is", async t => {
   const { worker: cloud, onod, boss, crew: [first, second] } = await team(t, 2);
   const page = await Page.open(t, cloud, { path: "/sessions" });
   const row = name => page.row(name)?.textContent ?? "";
-  await eventually(() => /Idle/.test(row("worker1")) && /Coordinator/.test(row("boss")), "idle rows");
+  await eventually(() => /Idle/.test(row("worker1")) && /Orchestrator/.test(row("boss")), "idle rows");
   first.work();
   await eventually(() => /Working/.test(row("worker1")), "working");
   first.block(null, "Run rm?");
@@ -164,7 +164,7 @@ test("an unresolved delivery is settled with read, resend or release, each after
   await freeTab();
   await got(worker, "one", "two", "two");
   worker.finish();
-  // Not until every session rests: the coordinator starts a turn on the signal about this one.
+  // Not until every session rests: the orchestrator starts a turn on the signal about this one.
   await acknowledged(onod);
 
   await lose(run, worker, "three");
@@ -266,12 +266,12 @@ test("a promotion being confirmed does not follow its session into another proje
   await toFirst();
   const page = await Page.open(t, cloud, { path: `/sessions/${encodeURIComponent(worker.agentId)}` });
   await page.press("Promote worker1");
-  await page.shows("becomes the coordinator of First");
+  await page.shows("becomes the orchestrator of First");
   await toSecond();
   await eventually(() => /Project\s*Second/.test(page.document.querySelector(".about").textContent));
-  assert.doesNotMatch(page.text, /becomes the coordinator of/);
+  assert.doesNotMatch(page.text, /becomes the orchestrator of/);
   await page.press("Promote worker1");
-  await page.shows("becomes the coordinator of Second");
+  await page.shows("becomes the orchestrator of Second");
   assert.ok(page.requests.every(({ path }) => path !== "/mcp"));
 });
 

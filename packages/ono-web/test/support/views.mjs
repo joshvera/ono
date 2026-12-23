@@ -5,7 +5,7 @@ export const session = (id, more = {}) => ({
 });
 export const project = (id, more = {}) => ({
   id, name: id, icon: "folder", instructions: "", pinned: false, archived: false, harness: null, placement: null,
-  coordinator: null, vacancyReason: null, waiting: 0, ...more,
+  orchestrator: null, vacancyReason: null, waiting: 0, ...more,
 });
 export const view = (more = {}) => ({
   revision: 1, hosts: [{ id: "mac", online: true }], projects: [], sessions: [], approvals: [], questions: [],

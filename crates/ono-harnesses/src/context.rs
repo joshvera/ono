@@ -13,7 +13,7 @@ pub(crate) fn has_assignment(text: &str) -> bool {
 /// prompt it types.
 pub fn assignment_text(assignment: &Assignment) -> String {
     let role = match assignment.role {
-        Role::Coordinator => "coordinator",
+        Role::Orchestrator => "orchestrator",
         Role::Worker => "worker",
     };
     let project = match (&assignment.project_name, &assignment.project_id) {

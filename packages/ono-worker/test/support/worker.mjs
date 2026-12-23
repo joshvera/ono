@@ -112,6 +112,12 @@ export class Worker {
     return rows.map(({ value }) => JSON.parse(value));
   }
 
+  /** Runs SQL on the account's storage. */
+  async sql(query, ...params) {
+    const storage = await this.#flare.unsafeGetDurableObjectStorage("ono", "Account", { name: "vera" });
+    return storage.exec(query, ...params);
+  }
+
   fetch(path, { token, headers, ...init } = {}) {
     return this.#flare.dispatchFetch(URL_BASE + path, {
       ...init, headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...headers },
@@ -180,7 +186,7 @@ export class Worker {
   }
 }
 
-/** A project with a coordinator and workers, all at rest on one host. */
+/** A project with an orchestrator and workers, all at rest on one host. */
 export async function team(t, workers = 1) {
   const worker = await Worker.start(t);
   const onod = await worker.host();
@@ -200,14 +206,14 @@ export async function team(t, workers = 1) {
     await acknowledged(onod);
     return turn;
   };
-  const promote = tab => worker.tool("projects_coordinate", { projectId: project.id, session: tab.agentId });
+  const promote = tab => worker.tool("projects_orchestrate", { projectId: project.id, session: tab.agentId });
   const boss = await open("boss");
   await promote(boss);
   const crew = [];
   for (let n = 1; n <= workers; n++) crew.push(await open(`worker${n}`));
   const vacancy = async () => {
     const found = (await worker.view()).projects.find(({ id }) => id === project.id);
-    return found.coordinator === null ? found.vacancyReason : null;
+    return found.orchestrator === null ? found.vacancyReason : null;
   };
   let requests = 0;
   const prompt = (tab, text, delivery) => worker.tool("agents_prompt", {
