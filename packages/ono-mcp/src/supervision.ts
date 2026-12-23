@@ -74,7 +74,7 @@ export const supervisionTools = [
     input: object({ supervisor, worker }, {
       on: describe(signals, 'Events to deliver (default: ["completed", "blocked", "failed"]).'),
       delivery: describe(signalDelivery, 'Delivery mode for signals (default: "followUp").'),
-      once: describe(boolean, "Remove this supervision after the first delivered signal (default: false)."),
+      once: describe(boolean, "Remove after the first plain completion known not to be quiet. Blocks, failures and rests keep it. If `on` omits completed, it lasts until the worker's session ends."),
     }),
     async run(account, args) {
       const [from, to] = await Promise.all([account.session(args.supervisor), account.session(args.worker)]);

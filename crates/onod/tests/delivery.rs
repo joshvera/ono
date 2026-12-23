@@ -517,13 +517,57 @@ fn stale_read_with_missing_record_cannot_send_input() {
     assert!(h.s().gate_open());
 }
 
+fn hook(h: &mut Host, moment: Moment) {
+    h.log.hook("s", moment, None, &mut h.tab, &h.time).unwrap();
+}
+
+fn rests(h: &Host, turn: &str) -> usize {
+    h.s()
+        .events()
+        .iter()
+        .filter(|e| matches!(&e.event, Lifecycle::Resting { turn: t } if t == turn))
+        .count()
+}
+
+#[test]
+fn resting_is_disarmed_by_a_stop_without_background_work() {
+    let (mut h, turn) = working();
+    hook(&mut h, Moment::Stopped { background: true });
+    hook(&mut h, Moment::Stopped { background: false });
+    h.tick(600_000);
+    assert_eq!(rests(&h, &turn), 0);
+}
+
+#[test]
+fn resting_is_disarmed_by_an_agy_model_call() {
+    let mut h = Host::new(Harness::Agy);
+    h.report(Status::Idle);
+    h.report(Status::Working);
+    let turn = h.s().turn().unwrap().to_owned();
+    hook(&mut h, Moment::Stopped { background: true });
+    hook(&mut h, Moment::Other);
+    h.tick(600_000);
+    assert_eq!(rests(&h, &turn), 0);
+}
+
+#[test]
+fn resting_is_reported_only_once_per_turn_across_restart() {
+    let (mut h, turn) = working();
+    hook(&mut h, Moment::Stopped { background: true });
+    h.tick(600_000);
+    assert_eq!(rests(&h, &turn), 1);
+    let mut h = h.reopen();
+    h.read();
+    assert_eq!(h.s().turn(), Some(turn.as_str()));
+    hook(&mut h, Moment::Stopped { background: true });
+    h.tick(600_000);
+    assert_eq!(rests(&h, &turn), 1);
+}
+
 #[test]
 fn resting_needs_ten_minutes_of_silence_in_one_process_and_keeps_the_turn_open() {
     let (mut h, turn) = working();
     let stop = Moment::Stopped { background: true };
-    let hook = |h: &mut Host, moment| {
-        h.log.hook("s", moment, None, &mut h.tab, &h.time).unwrap();
-    };
     hook(&mut h, stop.clone());
     h.tick(599_999);
     hook(&mut h, Moment::AgentPrompt);
@@ -532,20 +576,13 @@ fn resting_needs_ten_minutes_of_silence_in_one_process_and_keeps_the_turn_open()
     let mut h = h.reopen();
     h.read();
     h.tick(600_000);
-    let rests = |h: &Host| {
-        h.s()
-            .events()
-            .iter()
-            .filter(|e| matches!(&e.event,Lifecycle::Resting { turn:t } if *t==turn))
-            .count()
-    };
-    assert_eq!(rests(&h), 0);
+    assert_eq!(rests(&h, &turn), 0);
     hook(&mut h, stop.clone());
     h.tick(600_000);
-    assert_eq!(rests(&h), 1);
+    assert_eq!(rests(&h, &turn), 1);
     hook(&mut h, stop);
     h.tick(600_000);
-    assert_eq!(rests(&h), 1);
+    assert_eq!(rests(&h, &turn), 1);
     assert_eq!(h.s().turn(), Some(turn.as_str()));
     assert!(!h.s().gate_open());
 }

@@ -93,7 +93,7 @@ export const agentTools = [
         "Optional supervisor agent ID (<host>:<sessionId>). Defaults to the project's coordinator role when projectId is set; pass null to opt out."),
       superviseOn: describe(signals, 'Optional events for supervisor (default: ["completed", "blocked", "failed"]).'),
       superviseDelivery: describe(signalDelivery, 'Optional delivery mode for supervision signals (default: "followUp").'),
-      superviseOnce: describe(boolean, "Optional one-shot flag for supervision (default: false)."),
+      superviseOnce: describe(boolean, "Remove after the first plain completion known not to be quiet. Blocks, failures and rests keep it. If `superviseOn` omits completed, it lasts until the worker's session ends."),
     }),
     async run(account, args) {
       const { harness: chosen, sessionId, workspace, placement: place, supervisor, ...rest } = args;
