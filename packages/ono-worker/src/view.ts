@@ -53,6 +53,7 @@ export type SessionView = {
   emoji: string;
   harness: Harness;
   workspace: string;
+  placement: Placement | null;
   status: SessionStatus;
   role: Role;
   projectId: string | null;
@@ -115,7 +116,7 @@ export function view(state: State, questions: readonly Question[]): View {
     })),
     sessions: sessions.map(session => ({
       id: session.id, agentId: address(session.id), host: session.host, name: session.name, emoji: session.emoji,
-      harness: session.harness, workspace: session.workspace, status: sessionStatus(session),
+      harness: session.harness, workspace: session.workspace, placement: session.placement, status: sessionStatus(session),
       role: session.assignment.role, projectId: session.assignment.projectId, createdAt: session.createdAt,
       resumedFrom: session.resumedFrom, turn: session.activeTurn,
       subagents: [...session.awaitingSubagents.values()].reduce((sum, left) => sum + left, 0),

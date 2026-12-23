@@ -1,7 +1,7 @@
 // Complete values with only the interesting part written out in a test.
 export const session = (id, more = {}) => ({
   id, agentId: `mac:${id}`, host: "mac", name: id, emoji: "🤖", harness: "claude", workspace: "/w", status: "idle",
-  role: "worker", projectId: "p", createdAt: 0, resumedFrom: null, turn: null, subagents: 0, ended: null, waiting: 0, ...more,
+  placement: null, role: "worker", projectId: "p", createdAt: 0, resumedFrom: null, turn: null, subagents: 0, ended: null, waiting: 0, ...more,
 });
 export const project = (id, more = {}) => ({
   id, name: id, icon: "folder", instructions: "", pinned: false, archived: false, harness: null, placement: null,

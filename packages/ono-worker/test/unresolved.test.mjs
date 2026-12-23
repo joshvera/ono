@@ -134,6 +134,7 @@ test("a handover while the host is offline: the message reaches the new coordina
   });
   const next = linux.tab(agent.id.slice("linux:".length));
   next.ready();
+  await acknowledged(linux);
   boss.takes = false;
   worker.work();
   worker.finish();
@@ -170,7 +171,7 @@ test("release, clear, and the role comes back: a new attempt, and nothing late a
     return uncleared.length === 1 && uncleared;
   });
   await cloud.post("/api/clear", clear);
-  await eventually(() => boss.gate.state === "free");
+  await eventually(async () => (await cloud.view()).uncleared.length === 0, "the clear to reach the worker");
   boss.takes = true;
   await promote(boss);
   await got(boss, "completed", "completed");
@@ -180,16 +181,21 @@ test("release, clear, and the role comes back: a new attempt, and nothing late a
   await acknowledged(onod);
   const before = await cloud.view();
   onod.say({ type: "turn_linked", key: old, turn: "long gone" });
+  worker.ready(); // The late link has no ack. Wait for the following event on the same socket.
+  await acknowledged(onod);
   assert.deepEqual(await cloud.post("/api/settle", { ...old, action: "resend" }), [409, "stale_attempt"]);
   assert.deepEqual(await cloud.post("/api/clear", clear), [409, "stale_clear"]);
-  await quiet();
   const { revision: _before, ...was } = before;
   const { revision: _after, ...is } = await cloud.view();
   assert.deepEqual(is, was);
-  // Taken already, so it is not sent again to anyone.
+  // Keep boss busy until the handover drops next's own completion. Only boss's new
+  // completion should reach next, never the already taken signal about worker.
   next.finish();
-  boss.finish();
+  await acknowledged(onod);
   await promote(next);
-  await quiet();
+  const turn = boss.finish();
+  await acknowledged(onod);
+  await got(next, "completed");
+  assert.ok(next.texts[0].includes(`Turn ${turn} completed.`), next.texts[0]);
   assert.deepEqual([boss.pasted.length, next.pasted.length], [2, 1]);
 });

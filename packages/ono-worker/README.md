@@ -35,6 +35,7 @@ if `ono-web` is served from another origin. No other origin may call.
 
 Types: `import type { View } from "ono-worker/view"`. Each field says there what it means and how to answer it.
 
+- Each session includes its opening `placement` (a group, a split target session ID, or `null`). Only a null placement falls back to the project default in the viewer.
 - `EventSource` cannot send a token. Read `/api/view/stream` with `fetch`. Its events are called `view`, and a comment comes
   every 25 seconds. After a break, connect again: the first event has everything.
 - `approvals` only shows what waits. Answer it in the agent's tab: the contract has no message for an approval's decision yet.

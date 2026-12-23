@@ -85,9 +85,18 @@ export const shownProjects = ({ projects }: View) =>
 
 // ─── Sessions ────────────────────────────────────────────────────────────────
 
-export type Group = { id: string; project: ProjectView | null; sessions: readonly SessionView[] };
+export type Group = { id: string; project: ProjectView | null; placement: SessionView["placement"]; sessions: SessionView[] };
 
-/** By project, as projects are listed, then those without one. Coordinator first, then open ones, newest first. */
+export function tabPlacement(session: SessionView, project: ProjectView | null | undefined) {
+  return session.placement ?? project?.placement ?? null;
+}
+
+export function placementLabel(placement: SessionView["placement"]) {
+  if (!placement) return null;
+  return placement.group === undefined ? `Split with ${placement.splitWith}` : `Group ${placement.group}`;
+}
+
+/** Within each project, list placements in order of their first matching tab (coordinator first). */
 export function groupSessions(view: View, filter = ""): Group[] {
   const words = filter.toLowerCase().split(/\s+/).filter(Boolean);
   const groups = new Map<string, { project: ProjectView | null; sessions: SessionView[] }>();
@@ -98,15 +107,24 @@ export function groupSessions(view: View, filter = ""): Group[] {
     const group = groups.get(session.projectId ?? "") ?? loose;
     const haystack = [
       session.name, session.host, session.workspace, session.id, STATUS[session.status], HARNESS[session.harness],
-      group.project?.name ?? "",
+      group.project?.name ?? "", placementLabel(tabPlacement(session, group.project)),
     ].join("\n").toLowerCase();
     if (words.every(word => haystack.includes(word))) group.sessions.push(session);
   }
   groups.set("", loose);
   const rank = ({ role, ended }: SessionView) => ended ? 2 : role === "coordinator" ? 0 : 1;
-  return [...groups].filter(([, { sessions }]) => sessions.length > 0).map(([id, { project, sessions }]) => ({
-    id, project, sessions: sessions.sort((a, b) => rank(a) - rank(b) || b.createdAt - a.createdAt || a.id.localeCompare(b.id)),
-  }));
+  return [...groups].flatMap(([id, { project, sessions }]) => {
+    const placements = new Map<string, Group>();
+    sessions.sort((a, b) => rank(a) - rank(b) || b.createdAt - a.createdAt || a.id.localeCompare(b.id));
+    for (const session of sessions) {
+      const placement = tabPlacement(session, project);
+      const key = JSON.stringify([id, placement]);
+      const group = placements.get(key);
+      if (group) group.sessions.push(session);
+      else placements.set(key, { id: key, project, placement, sessions: [session] });
+    }
+    return [...placements.values()];
+  });
 }
 
 // ─── Counts ──────────────────────────────────────────────────────────────────
