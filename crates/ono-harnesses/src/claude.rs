@@ -73,7 +73,19 @@ fn as_typed(prompt: String) -> String {
 
 impl Claude {
     fn command(&self, request: &LaunchRequest<'_>) -> Result<Command, HarnessError> {
-        Ok(Command::new(&self.program, request)?.env("CLAUDE_CONFIG_DIR", request.config_dir))
+        let mut command = Command::new(&self.program, request)?;
+        // Setting CLAUDE_CONFIG_DIR to ~/.claude makes Claude Code read
+        // ~/.claude/.claude.json instead of ~/.claude.json, losing onboarding
+        // and trusted-folder state. Only export it for isolated directories.
+        let is_default = std::env::var_os("HOME").is_some_and(|home| {
+            let default = PathBuf::from(home).join(".claude");
+            let resolve = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
+            resolve(request.config_dir) == resolve(&default)
+        });
+        if !is_default {
+            command = command.env("CLAUDE_CONFIG_DIR", request.config_dir);
+        }
+        Ok(command)
     }
 }
 
