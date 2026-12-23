@@ -56,5 +56,5 @@ including changes available to `Tab::pending` within a read budget. Schedule
 `tick` for Enter, retry, wipe and absence deadlines. A missing Rex reply
 must never be replaced with cached records. Send the worker a fresh
 `replay` on connection, pending unresolved attempts and events in sequence,
-then live reports. The executable, connection routing and real adapter
-integration are Phase 2 work.
+then live reports. `src/engine.rs` does this for one Rex connection, and
+`crates/ono/tests` runs it with a real Rex server.

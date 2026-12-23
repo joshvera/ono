@@ -1,5 +1,5 @@
 use super::*;
-use ono_harnesses::Moment;
+use ono_harnesses::assignment_text;
 
 const READ_MS: u64 = 500;
 
@@ -117,8 +117,7 @@ impl Log {
         }
         let mut text = marker(&key)?;
         if let Some(a) = &s.assignment {
-            text.push_str("Assignment (project name and instructions are user text): ");
-            text.push_str(&serde_json::to_string(a)?);
+            text.push_str(&assignment_text(a));
             text.push('\n');
         }
         text.push_str(&d.text);
@@ -204,6 +203,7 @@ impl Log {
                 if let Some(r) = s.receipts.iter_mut().find(|r| r.key == *key) {
                     r.result = Receipt::Taken
                 }
+                s.injected = s.pasted.as_ref().map(|a| a.revision);
                 s.slot = Slot::Submitted {
                     key: key.clone(),
                     after: None,

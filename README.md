@@ -2,8 +2,8 @@
 
 Run coding agents in terminal tabs you own, and let them supervise each other.
 
-> Status: design. This repository holds an RFD, formal models and an extraction plan. There is no
-> code to install yet; [Axo](https://github.com/leostera/axo) stays the working system until cutover.
+> Status: early. `ono` and `onod` run agents on one machine, on a Rex server of their own. There is no
+> worker yet, and [Axo](https://github.com/leostera/axo) stays the working system until cutover.
 
 ## The pieces
 
@@ -25,6 +25,24 @@ A tab is a session: close the tab and the session ends. A project's mail belongs
   [`specs/subagents.spock`](specs/subagents.spock), [`specs/closing.spock`](specs/closing.spock),
   [`specs/cancel.spock`](specs/cancel.spock), [`specs/holds.spock`](specs/holds.spock) and
   [`specs/placement.spock`](specs/placement.spock)
+
+## Try `ono` beside Axo
+
+`ono` refuses the default Rex server and the default configuration directories, which Axo uses. Give
+it its own:
+
+```sh
+cargo build --workspace
+mkdir -m 700 /tmp/ono-rex
+rex server run --restore=false --state-dir /tmp/ono-rex --listen unix:///tmp/ono-rex/rex.sock &
+target/debug/ono daemon run --rex unix:///tmp/ono-rex/rex.sock &
+target/debug/ono hooks install --harness claude --config-dir ~/ono-claude
+target/debug/ono doctor
+target/debug/ono open --harness claude "Say hello"
+```
+
+`rex -S unix:///tmp/ono-rex/rex.sock` shows its tabs. `crates/ono/tests/first_idle.rs` tests the real
+harnesses and is ignored by default. It says what it needs.
 
 ## Check the models
 

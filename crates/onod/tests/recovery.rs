@@ -2,7 +2,7 @@ mod common;
 use common::*;
 use ono_harnesses::{Moment, event::*};
 use ono_rex::*;
-use onod::log::Log;
+use onod::{delivery::Conversation, log::Log};
 use std::{
     io::{BufRead, BufReader, Write},
     process::{Command, Stdio},
@@ -337,4 +337,112 @@ fn session_file_names_cannot_alias_on_case_insensitive_disks() {
     let h = h.reopen();
     assert_eq!(h.log.sessions().count(), 2);
     assert_eq!(h.s().events().len(), 1);
+}
+
+#[test]
+fn context_goes_to_each_conversation_once_per_revision() {
+    let conversation = |id: &str| Conversation {
+        id: id.into(),
+        transcript: None,
+    };
+    let assigned = |revision| Assignment {
+        role: Role::Worker,
+        project_id: None,
+        project_name: None,
+        instructions: "rules".into(),
+        revision,
+    };
+    let due = |h: &Host, moment| h.s().context(&moment, false).map(|a| a.revision);
+    let mut h = Host::new(Harness::Claude);
+    h.report(Status::Idle);
+    assert_eq!(due(&h, Moment::Start), None, "nothing is assigned");
+    h.log.assign("s", assigned(1)).unwrap();
+    h.log.converse("s", conversation("one"), false).unwrap();
+    assert_eq!(due(&h, Moment::Start), Some(1));
+    h.log.injected("s", 1).unwrap();
+    assert_eq!(due(&h, Moment::Prompt), None);
+    assert_eq!(due(&h, Moment::Clear), Some(1));
+    h.log.converse("s", conversation("two"), false).unwrap();
+    assert_eq!(due(&h, Moment::Prompt), Some(1), "another conversation");
+    h.log.injected("s", 1).unwrap();
+    // onod may have missed a clear or a compaction.
+    let mut h = h.reopen();
+    h.read();
+    assert_eq!(due(&h, Moment::Prompt), Some(1));
+    // During our own turn the hooks repeat what was pasted with it.
+    h.send("a");
+    h.log.assign("s", assigned(2)).unwrap();
+    assert!(h.take());
+    assert_eq!(due(&h, Moment::Clear), Some(1));
+    h.report(Status::Working);
+    h.report(Status::Done);
+    assert_eq!(due(&h, Moment::Prompt), Some(2));
+}
+
+#[test]
+fn an_erased_session_stays_until_its_last_event_is_acknowledged() {
+    let mut h = Host::new(Harness::Claude);
+    h.report(Status::Idle);
+    h.log.erase("s").unwrap();
+    h.log.change("s", Change::BlockClosed).unwrap();
+    assert!(h.s().ended());
+    let mut h = h.reopen();
+    let events: Vec<_> = h.s().events().iter().map(|e| e.id.clone()).collect();
+    for event in &events {
+        assert!(h.log.session("s").is_ok());
+        assert!(h.log.acknowledge("s", event).unwrap());
+    }
+    assert!(h.log.session("s").is_err());
+    let h = h.reopen();
+    assert_eq!(h.log.sessions().count(), 0);
+}
+
+#[test]
+fn no_approval_outlives_the_hook_that_waited_for_it() {
+    let mut h = Host::new(Harness::Claude);
+    h.report(Status::Idle);
+    h.log.approval("s", true).unwrap();
+    assert!(!h.s().gate_open());
+    let mut h = h.reopen();
+    h.read();
+    assert!(h.s().gate_open());
+}
+
+#[test]
+fn a_report_as_old_as_the_known_one_changes_nothing() {
+    let mut h = Host::new(Harness::Claude);
+    h.report(Status::Idle);
+    let mut h = h.reopen();
+    h.queue(RecordId::Main, Status::Working);
+    h.tab.pending.clear();
+    h.read();
+    let known = h.s().records().clone();
+    let turn = h.s().turn().map(str::to_owned);
+    let events = h.s().events().clone();
+    assert!(turn.is_some());
+    for status in [
+        Status::Done,
+        Status::Idle,
+        Status::Error,
+        Status::Blocked { kind: "ask".into() },
+    ] {
+        for held in [true, false] {
+            let change = Change::Reported {
+                record: RecordId::Main,
+                report: Report {
+                    status: status.clone(),
+                    updated_at: h.tab.stamp,
+                },
+            };
+            if held {
+                h.log.held_change("s", change).unwrap();
+            } else {
+                h.log.change("s", change).unwrap();
+            }
+            assert_eq!(h.s().records(), &known, "{status:?}, held: {held}");
+            assert_eq!(h.s().turn(), turn.as_deref());
+            assert_eq!(h.s().events(), &events);
+            assert!(!h.s().gate_open());
+        }
+    }
 }

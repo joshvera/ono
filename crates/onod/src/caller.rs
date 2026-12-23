@@ -1,0 +1,237 @@
+//! Which session a hook belongs to: the one whose tab's root process it descends from.
+//!
+//! Any process of this user can reach the socket and claim anything, and tools
+//! inherit `REX_BLOCK`. A process cannot change its ancestry, so only that counts.
+use crate::process::ProcessIdentity;
+use std::{
+    collections::BTreeMap,
+    ffi::OsStr,
+    io,
+    os::{fd::AsRawFd, unix::net::UnixStream},
+    path::PathBuf,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+/// A shell, a runtime and a tool or two are typical. No agent's chain is this long.
+const MAX_ANCESTRY: usize = 64;
+
+/// The process that connected, unless its pid already names a later one.
+pub fn connected(stream: &UnixStream) -> io::Result<Option<ProcessIdentity>> {
+    let (uid, pid) = credentials(stream)?;
+    // SAFETY: geteuid has no preconditions.
+    if uid != unsafe { libc::geteuid() } {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(still_the_process(pid, SystemTime::now()))
+}
+
+fn still_the_process(pid: u32, connected_at: SystemTime) -> Option<ProcessIdentity> {
+    let process = ProcessIdentity::of(pid)?;
+    let connected_at = connected_at.duration_since(UNIX_EPOCH).ok()?;
+    (Duration::from_micros(process.started) <= connected_at).then_some(process)
+}
+
+#[cfg(target_vendor = "apple")]
+fn credentials(stream: &UnixStream) -> io::Result<(libc::uid_t, u32)> {
+    let (mut uid, mut gid) = (0, 0);
+    // SAFETY: both pointers are valid for this call.
+    if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut pid: libc::pid_t = 0;
+    let mut length = size_of::<libc::pid_t>() as libc::socklen_t;
+    // SAFETY: LOCAL_PEERPID writes one pid_t into a buffer of that size.
+    let status = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&raw mut pid).cast(),
+            &mut length,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((uid, u32::try_from(pid).map_err(io::Error::other)?))
+}
+
+#[cfg(target_os = "linux")]
+fn credentials(stream: &UnixStream) -> io::Result<(libc::uid_t, u32)> {
+    let mut peer = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut length = size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: SO_PEERCRED writes one ucred into a buffer of that size.
+    let status = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut peer).cast(),
+            &mut length,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((peer.uid, u32::try_from(peer.pid).map_err(io::Error::other)?))
+}
+
+/// The root processes of the tabs onod knows, by session.
+pub type Roots = BTreeMap<String, ProcessIdentity>;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The process has gone, or the kernel did not say which it was.
+    Unidentified,
+    /// It runs in no tab of a session.
+    NoTab,
+    /// Another agent, started by the tab's own, sent it.
+    Nested,
+}
+
+/// The session of the nearest tab above `caller`, if the tab's own agent sent the hook.
+pub fn session_of(caller: Option<ProcessIdentity>, roots: &Roots) -> Result<&str, Refusal> {
+    let mut process = caller.ok_or(Refusal::Unidentified)?;
+    let mut programs = Vec::new();
+    for _ in 0..MAX_ANCESTRY {
+        programs.push(process.program());
+        if let Some((session, _)) = roots.iter().find(|(_, root)| **root == process) {
+            return if is_nested(&programs) {
+                Err(Refusal::Nested)
+            } else {
+                Ok(session)
+            };
+        }
+        match process.parent() {
+            Some(parent) if parent.pid > 1 && parent != process => process = parent,
+            _ => break,
+        }
+    }
+    Err(Refusal::NoTab)
+}
+
+/// Whether the agent that ran the hook runs under another copy of itself, as
+/// `claude -p` in an agent's shell does. Another harness is told apart by name.
+///
+/// `programs` leads from `ono hook` up to the tab's root. The agent is the first
+/// one after it that is no shell. None of the four starts itself a second time,
+/// so the same program further up is another agent.
+fn is_nested(programs: &[Option<PathBuf>]) -> bool {
+    let above_hook = programs.get(1..).unwrap_or_default();
+    let mut agents = above_hook.iter().skip_while(|p| is_shell(p.as_deref()));
+    let Some(Some(agent)) = agents.next() else {
+        return false;
+    };
+    agents.any(|program| program.as_ref() == Some(agent))
+}
+
+fn is_shell(program: Option<&std::path::Path>) -> bool {
+    let name = program.and_then(|p| p.file_name()).and_then(OsStr::to_str);
+    matches!(name, Some("sh" | "bash" | "zsh" | "dash" | "fish" | "ksh"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Child, Command};
+
+    /// `sh`, standing in for a tab's root, starts `sleep`, standing in for a hook.
+    struct Pane(Child, ProcessIdentity);
+    impl Pane {
+        fn start() -> Self {
+            let pane = Command::new("/bin/sh")
+                .args(["-c", "/bin/sleep 30; :"])
+                .spawn()
+                .unwrap();
+            let tool = first_child(pane.id());
+            Self(pane, tool)
+        }
+        fn root(&self) -> ProcessIdentity {
+            ProcessIdentity::of(self.0.id()).unwrap()
+        }
+    }
+    fn first_child(pid: u32) -> ProcessIdentity {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let found = Command::new("pgrep")
+                .args(["-P", &pid.to_string()])
+                .output()
+                .unwrap();
+            let child = String::from_utf8_lossy(&found.stdout).trim().parse().ok();
+            if let Some(child) = child.and_then(ProcessIdentity::of) {
+                return child;
+            }
+            assert!(std::time::Instant::now() < deadline, "sh started nothing");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    impl Drop for Pane {
+        fn drop(&mut self) {
+            let tool = i32::try_from(self.1.pid).unwrap();
+            // SAFETY: signals the process this test started and has not lost.
+            unsafe { libc::kill(tool, libc::SIGKILL) };
+            self.0.wait().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_hook_belongs_to_the_tab_it_descends_from_and_to_no_other() {
+        let (mine, other) = (Pane::start(), Pane::start());
+        let roots = Roots::from([("mine".into(), mine.root())]);
+        assert_eq!(session_of(Some(mine.1), &roots), Ok("mine"));
+        assert_eq!(session_of(Some(other.1), &roots), Err(Refusal::NoTab));
+        assert_eq!(session_of(None, &roots), Err(Refusal::Unidentified));
+        let reused = ProcessIdentity {
+            started: mine.root().started + 1,
+            ..mine.root()
+        };
+        let roots = Roots::from([("mine".into(), reused)]);
+        assert_eq!(session_of(Some(mine.1), &roots), Err(Refusal::NoTab));
+    }
+
+    #[test]
+    fn a_pid_that_names_a_later_process_is_no_caller() {
+        let pane = Pane::start();
+        let started = UNIX_EPOCH + Duration::from_micros(pane.root().started);
+        let second = Duration::from_secs(1);
+        let pid = pane.root().pid;
+        assert_eq!(still_the_process(pid, started + second), Some(pane.root()));
+        assert_eq!(still_the_process(pid, started - second), None);
+    }
+
+    #[test]
+    fn only_a_second_copy_of_the_agent_is_nested() {
+        let chain = |programs: &[&str]| {
+            let programs: Vec<_> = programs
+                .iter()
+                .map(|p| (!p.is_empty()).then(|| PathBuf::from(p)))
+                .collect();
+            is_nested(&programs)
+        };
+        // An empty name is a process of another user, such as `login`.
+        for own in [
+            &["/ono", "/bin/sh", "/claude"][..],
+            &["/ono", "/claude"],
+            &["/ono", "/bin/sh", "/claude", "/bin/zsh", ""],
+            &["/ono", "/bin/sh", "/codex", "/node"],
+            &["/ono", "/node"],
+            &["/ono", "/bin/sh"],
+        ] {
+            assert!(!chain(own), "{own:?}");
+        }
+        for nested in [
+            &["/ono", "/bin/sh", "/claude", "/bin/zsh", "/claude"][..],
+            &[
+                "/ono", "/bin/sh", "/codex", "/node", "/bin/sh", "/codex", "/node",
+            ],
+            &["/ono", "/node", "/bin/bash", "/node"],
+            &["/ono", "/node", "/node"],
+        ] {
+            assert!(chain(nested), "{nested:?}");
+        }
+    }
+}

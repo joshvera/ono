@@ -4,12 +4,13 @@ mod input;
 mod status;
 
 use crate::log::Log;
-use ono_harnesses::event::*;
+use ono_harnesses::{Moment, event::*};
 use ono_rex::{Change, RecordId, Records, Report, Status, TabRead};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io,
+    path::PathBuf,
 };
 
 pub trait Clock {
@@ -70,10 +71,32 @@ struct Turn {
     agents: BTreeSet<String>,
 }
 
+/// Where a session runs, fixed when its tab opens.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Place {
+    /// Rex's `session:<id>/block:<id>`, kept verbatim.
+    pub tab: String,
+    pub cwd: PathBuf,
+    pub config_dir: PathBuf,
+    pub resumed_from: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Conversation {
+    pub id: String,
+    pub transcript: Option<PathBuf>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Session {
     id: String,
     harness: Harness,
+    #[serde(default)]
+    place: Option<Place>,
+    #[serde(default)]
+    conversation: Option<Conversation>,
+    /// Forget the session once it has ended and its events are acknowledged.
+    #[serde(default)]
+    erased: bool,
     boot: String,
     sequence: u32,
     next_id: u64,
@@ -94,6 +117,9 @@ pub struct Session {
     links: Vec<(Unresolved, String)>,
     assignment: Option<Assignment>,
     pasted: Option<Assignment>,
+    /// The assignment revision that the conversation is known to hold.
+    #[serde(skip)]
+    injected: Option<u32>,
     stops: BTreeMap<String, StopResult>,
     lost: BTreeSet<String>,
     #[serde(skip)]
@@ -112,6 +138,9 @@ impl Session {
         Self {
             id: id.into(),
             harness,
+            place: None,
+            conversation: None,
+            erased: false,
             boot: boot.into(),
             sequence: 0,
             next_id: 0,
@@ -131,6 +160,7 @@ impl Session {
             links: vec![],
             assignment: None,
             pasted: None,
+            injected: None,
             stops: BTreeMap::new(),
             lost: BTreeSet::new(),
             absence: None,
@@ -142,6 +172,46 @@ impl Session {
     }
     pub fn id(&self) -> &str {
         &self.id
+    }
+    pub fn harness(&self) -> Harness {
+        self.harness
+    }
+    pub fn place(&self) -> Option<&Place> {
+        self.place.as_ref()
+    }
+    pub(crate) fn placed(mut self, place: Place) -> Self {
+        self.place = Some(place);
+        self
+    }
+    pub fn conversation(&self) -> Option<&Conversation> {
+        self.conversation.as_ref()
+    }
+    pub(crate) fn erase(&mut self) {
+        self.erased = true
+    }
+    pub(crate) fn erasable(&self) -> bool {
+        self.erased && self.ended && self.events.is_empty()
+    }
+    /// Why nothing can be typed now, or None if the gate is open.
+    pub fn waiting_for(&self) -> Option<BusyState> {
+        self.busy()
+    }
+    /// Rex did not answer a read that this session still needs.
+    pub fn wants_read(&self) -> bool {
+        self.unavailable || matches!(self.slot, Slot::Submitted { after: None, .. })
+    }
+    /// What an accepted hook has to tell the model. A prompt that onod typed
+    /// carries its assignment, and until its turn is over the hooks repeat that
+    /// one, whatever has changed since.
+    pub fn context(&self, moment: &Moment, typed: bool) -> Option<&Assignment> {
+        let assignment = self.pasted.as_ref().or(self.assignment.as_ref())?;
+        let adds = match moment {
+            Moment::Start | Moment::Prompt if typed => false,
+            Moment::Start | Moment::Clear => true,
+            Moment::Prompt => self.injected != Some(assignment.revision),
+            _ => false,
+        };
+        adds.then_some(assignment)
     }
     pub fn ended(&self) -> bool {
         self.ended
@@ -285,14 +355,6 @@ impl Session {
             _ => None,
         }
     }
-    fn refresh(&mut self) -> io::Result<()> {
-        let open = !self.ended && self.busy().is_none();
-        if open && !self.gate {
-            self.emit(Lifecycle::Ready)?;
-        }
-        self.gate = open;
-        Ok(())
-    }
 }
 fn main(records: &Records) -> Option<&Report> {
     records.get(&RecordId::Main)
@@ -307,6 +369,32 @@ impl Log {
     pub fn assign(&mut self, id: &str, assignment: Assignment) -> io::Result<()> {
         self.update(id, |s| {
             s.assignment = Some(assignment);
+            Ok(())
+        })
+    }
+    /// Every hook carries the conversation's ID. Another one holds none of our
+    /// text, except what this very hook confirmed (`typed`).
+    pub fn converse(
+        &mut self,
+        id: &str,
+        conversation: Conversation,
+        typed: bool,
+    ) -> io::Result<()> {
+        if self.session(id)?.conversation.as_ref() == Some(&conversation) {
+            return Ok(());
+        }
+        self.update(id, |s| {
+            if !typed && s.conversation.as_ref().map(|c| &c.id) != Some(&conversation.id) {
+                s.injected = None;
+            }
+            s.conversation = Some(conversation);
+            Ok(())
+        })
+    }
+    /// Call once the hook that carried this revision has had its answer.
+    pub fn injected(&mut self, id: &str, revision: u32) -> io::Result<()> {
+        self.update(id, |s| {
+            s.injected = Some(revision);
             Ok(())
         })
     }

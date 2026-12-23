@@ -1,0 +1,118 @@
+//! `ono hooks install|status|remove`.
+use crate::{
+    Outcome,
+    args::Args,
+    config::{self, Config, HarnessConfig, State},
+};
+use ono_harnesses::{event::Harness, install::Installer};
+use std::{fs, path::Path, process::ExitCode};
+
+const USAGE: &str = "\
+usage: ono hooks install --harness NAME --config-dir DIR
+       ono hooks remove --harness NAME
+       ono hooks status
+
+NAME is claude, codex, agy or pi. DIR is what the agent will run with: its
+CLAUDE_CONFIG_DIR or CODEX_HOME, or a whole HOME for agy and pi. The default
+directories are refused while Axo uses them.";
+
+pub fn run(mut args: Args) -> Outcome {
+    if args.help(USAGE) {
+        return Ok(ExitCode::SUCCESS);
+    }
+    let action = args.next_word();
+    let state = State::from(&mut args)?;
+    let mut config = state.load()?;
+    match action.as_deref() {
+        Some("install") => {
+            let harness = required(&mut args)?;
+            let config_dir = args
+                .path("--config-dir")?
+                .ok_or("--config-dir is missing")?;
+            args.done()?;
+            let hooks = installer()?
+                .install(harness, &config_dir)
+                .map_err(|e| e.to_string())?;
+            println!("installed ono's hooks in {}", hooks.display());
+            let entry = HarnessConfig { config_dir, hooks };
+            config
+                .harnesses
+                .insert(config::name(harness).to_owned(), entry);
+            state.save(&config)?;
+        }
+        Some("remove") => {
+            let harness = required(&mut args)?;
+            args.done()?;
+            let name = config::name(harness);
+            let entry = config
+                .harnesses
+                .get(name)
+                .ok_or_else(|| format!("ono's hooks are not installed for {name}"))?;
+            let hooks = installer()?
+                .uninstall(harness, &entry.config_dir)
+                .map_err(|e| e.to_string())?;
+            println!("removed ono's hooks from {}", hooks.display());
+            config.harnesses.remove(name);
+            state.save(&config)?;
+        }
+        Some("status") => {
+            args.done()?;
+            let mut good = true;
+            for (line, ok) in check(&config) {
+                println!("{line}");
+                good &= ok;
+            }
+            return Ok(if good {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            });
+        }
+        _ => return Err(USAGE.into()),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn required(args: &mut Args) -> Result<Harness, String> {
+    config::harness(&args.option("--harness")?.ok_or("--harness is missing")?)
+}
+
+/// The hooks run this very program, wherever it is now.
+fn installer() -> Result<Installer, String> {
+    let ono = std::env::current_exe().map_err(|e| e.to_string())?;
+    Installer::new(&ono, &config::home()?).map_err(|e| e.to_string())
+}
+
+/// A line for each configured harness, and whether its hooks are in place.
+pub fn check(config: &Config) -> Vec<(String, bool)> {
+    if config.harnesses.is_empty() {
+        return vec![("no hooks are installed".into(), false)];
+    }
+    config
+        .harnesses
+        .iter()
+        .map(|(name, entry)| {
+            let file = entry.hooks.display();
+            match find(&entry.hooks, name) {
+                Ok(()) => (format!("{name}: hooks are in {file}"), true),
+                Err(problem) => (format!("{name}: {problem} in {file}"), false),
+            }
+        })
+        .collect()
+}
+
+fn find(file: &Path, name: &str) -> Result<(), String> {
+    let text = fs::read_to_string(file).map_err(|e| format!("cannot read the hooks ({e})"))?;
+    let ono = std::env::current_exe().map_err(|e| e.to_string())?;
+    let ours = match name {
+        "pi" => text.starts_with("// Installed by ono."),
+        _ => text.contains(&format!(" hook --harness {name} --event ")),
+    };
+    if !ours {
+        return Err("ono's hooks are missing".into());
+    }
+    if !text.contains(&*ono.to_string_lossy()) {
+        return Err("the hooks run another copy of ono".into());
+    }
+    Ok(())
+}

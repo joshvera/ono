@@ -1,7 +1,7 @@
 //! A transaction replaces one session image (outbox and checkpoint together).
 //! Only the directory lock owner writes. A failed publish poisons that owner:
 //! after a rename followed by a failed sync only reopening can resolve the commit.
-use crate::delivery::Session;
+use crate::delivery::{Place, Session};
 use ono_harnesses::event::*;
 use std::{
     collections::BTreeMap,
@@ -50,6 +50,11 @@ impl Log {
         log.reports.clear();
         Ok(log)
     }
+    /// Lets another process open the log. Nothing can be written here any more.
+    pub(crate) fn close(&mut self) -> io::Result<()> {
+        self.poisoned = true;
+        self.directory.unlock()
+    }
     fn file(&self, id: &str) -> io::Result<PathBuf> {
         if id.is_empty() || id.contains(['/', '\0']) {
             return Err(io::Error::new(
@@ -68,26 +73,42 @@ impl Log {
         }
         self.publish(Session::new(id, harness, boot))
     }
+    /// The first commit of a session whose tab has just opened.
+    pub fn place(
+        &mut self,
+        id: &str,
+        harness: Harness,
+        boot: &str,
+        place: Place,
+    ) -> io::Result<()> {
+        if self.sessions.contains_key(id) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        self.publish(Session::new(id, harness, boot).placed(place))
+    }
+    /// Keep the session until it has ended and the worker has all its events.
+    pub fn erase(&mut self, id: &str) -> io::Result<()> {
+        self.update(id, |s| {
+            s.erase();
+            Ok(())
+        })?;
+        self.sweep(id)
+    }
+    fn sweep(&mut self, id: &str) -> io::Result<()> {
+        if self.session(id)?.erasable() {
+            fs::remove_file(self.file(id)?)?;
+            self.directory.sync_all()?;
+            self.sessions.remove(id);
+        }
+        Ok(())
+    }
     fn publish(&mut self, state: Session) -> io::Result<()> {
         if self.poisoned {
             return Err(io::Error::other("reopen log after sync failure"));
         }
         let file = self.file(state.id())?;
-        let temp = self.path.join(".pending");
-        match fs::remove_file(&temp) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-        let mut writer = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)?;
-        writer.write_all(&serde_json::to_vec(&state)?)?;
-        writer.sync_all()?;
-        fs::rename(temp, file)?;
         self.poisoned = true;
-        self.directory.sync_all()?;
+        replace(&self.directory, &file, &serde_json::to_vec(&state)?)?;
         self.poisoned = false;
         if let Some(old) = self.sessions.get(state.id()) {
             self.reports.extend(state.changes_since(old));
@@ -116,7 +137,9 @@ impl Log {
     }
     /// Deliver from the head. Duplicate and out-of-order acks consume nothing.
     pub fn acknowledge(&mut self, id: &str, event: &str) -> io::Result<bool> {
-        self.update(id, |s| Ok(s.ack(event)))
+        let taken = self.update(id, |s| Ok(s.ack(event)))?;
+        self.sweep(id)?;
+        Ok(taken)
     }
     pub fn drain_reports(&mut self) -> Vec<HostReport> {
         std::mem::take(&mut self.reports)
@@ -133,5 +156,51 @@ impl Log {
     }
     pub fn unresolved(&self) -> impl Iterator<Item = &Unresolved> {
         self.sessions().flat_map(Session::unresolved)
+    }
+}
+
+impl Drop for Log {
+    /// Closing the file is not enough while a child process that is just being
+    /// started still has a copy of it.
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+/// Replaces a file in one step. The directory's lock holder is the only writer.
+/// After an error only reading the file again tells which version it holds.
+pub(crate) fn replace(directory: &File, file: &Path, bytes: &[u8]) -> io::Result<()> {
+    let temp = file.with_extension("pending");
+    match fs::remove_file(&temp) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut writer = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)?;
+    writer.write_all(bytes)?;
+    writer.sync_all()?;
+    fs::rename(temp, file)?;
+    directory.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_lock_ends_with_the_log_even_if_a_child_process_has_a_copy() {
+        let dir = std::env::temp_dir().join(format!("onod-lock-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let log = Log::open(&dir).unwrap();
+        // What a child holds between its fork and its exec.
+        let copy = log.directory.try_clone().unwrap();
+        assert!(Log::open(&dir).is_err());
+        drop(log);
+        assert!(Log::open(&dir).is_ok());
+        drop(copy);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

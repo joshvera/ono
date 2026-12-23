@@ -1,16 +1,24 @@
 // Compile an isolated copy with one selectable fault per design rule. Never
 // change the checkout, driver inputs, observations or positive build.
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 
+const files = {
+  input: "crates/onod/src/delivery/input.rs",
+  mod: "crates/onod/src/delivery/mod.rs",
+  status: "crates/onod/src/delivery/status.rs",
+  log: "crates/onod/src/log/mod.rs",
+  // The status table that onod asks about turns and the gate.
+  table: "crates/ono-harnesses/src/status.rs",
+};
 // [module, unique expression, replacement]
 const rules = {
-  hidden_report_blocks_typing: ["status", "s.apply(records, true)", "s.apply(s.records.clone(), true)"],
+  hidden_report_blocks_typing: ["status", "s.reopen(records)", "s.reopen(s.records.clone())"],
   typing_without_reading: ["input", "if enters < 2 && self.checked_read(id, tab, clock, deadline)?.is_some()", "if enters < 2"],
   a_later_stop_wipes_held_text: ["input", "if s.hold.is_none() {", "if true {"],
   undo_before_the_event_is_handled: ["status", "Change::Hidden | Change::Returned => self.hide()", "Change::Hidden | Change::Returned => Ok(())"],
-  unchanged_tab_is_not_ready_again: ["status", "s.apply(records, true)", "if s.records==records{Ok(())}else{s.apply(records,true)}"],
+  unchanged_tab_is_not_ready_again: ["status", "s.reopen(records)", "if s.records==records{s.closing=false;s.read_since_connect=true;Ok(())}else{s.reopen(records)}"],
   wait_goes_on_after_a_gap: ["status", "self.absence = None;\n        self.retry_at", "self.retry_at"],
   wiping_after_a_later_turn_began: ["input", "let wiped = s.wipe == Some(at)\n                && read\n                    == Some(Report {\n                        status: Status::Idle,\n                        updated_at: at,\n                    })", "let wiped = read.is_some()"],
   any_turn_lifts_the_hold: ["input", "if self.session(id)?.ended\n            || matches!", "if matches!(moment,Moment::AgentPrompt){self.update(id,|s|{s.hold=None;s.refresh()})?;} if self.session(id)?.ended || matches!"],
@@ -19,14 +27,14 @@ const rules = {
   clear_hook_excuses_the_next_turn: ["input", "if self.session(id)?.ended\n            || matches!", "if matches!(moment,Moment::Clear){self.update(id,|s|{s.hold=None;s.refresh()})?;} if self.session(id)?.ended || matches!"],
   old_clear_after_an_unseen_turn: ["status", "self.hold = Some(id.clone());", "self.hold.get_or_insert(id.clone());"],
   pasting_on_old_reports: ["input", "if s.records == records", "if true"],
-  restart_forgets_the_text: ["status", "idle && self.harness == Harness::Claude", "!gap && idle && self.harness == Harness::Claude"],
+  restart_forgets_the_text: ["status", "if held {", "if held && !gap {"],
   reconnect_tells_nothing: ["log", "self.sessions().flat_map(Session::holds).collect()", "Vec::new()"],
   lifting_is_not_told: ["mod", "out.push(HostReport::TabHold {\n                change: ClearState::Freed { key },\n            });", "();"],
   hold_is_told_only_to_mail: ["mod", "out.push(HostReport::TabHold {\n                change: ClearState::Active(h),\n            });", "();"],
   link_from_a_late_read: ["input", "s.confirmation(report, false)", "s.confirmation(report, true)"],
   link_survives_a_gap: ["status", "self.expecting = None;\n        self.abandon();", "self.abandon();"],
   link_survives_another_prompt: ["input", "s.expecting = None;", "();"],
-  new_idle_proves_the_turn: ["status", "Some(Status::Blocked { .. } | Status::Done | Status::Error)", "Some(Status::Idle | Status::Blocked { .. } | Status::Done | Status::Error)"],
+  new_idle_proves_the_turn: ["status", "Status::Blocked { .. } | Status::Done | Status::Error", "Status::Idle | Status::Blocked { .. } | Status::Done | Status::Error"],
   tab_is_free_once_taken: ["input", "report.status == Status::Working {\n                if link", "true {\n                if link"],
   old_report_confirms_the_turn: ["input", "if confirmed || !marked", "if confirmed { let old=main(&self.session(id)?.records).cloned(); if let Some(r)=old{self.update(id,|s|s.confirmation(r,true))?;} return Ok(true); } if !marked"],
   settling_frees_the_tab: ["mod", "Slot::Dirty(key.clone())", "Slot::Free"],
@@ -41,21 +49,21 @@ const rules = {
   escape_during_a_question: ["input", "blocked(&s.records) || s.approval", "false"],
   key_before_writing_it_down: ["input", "s.stops.insert(turn.clone(), StopResult::Uncertain);", "() ;"],
   lost_reply_counts_as_not_sent: ["input", "return Ok(StopResult::Uncertain)", "return Ok(StopResult::Unavailable)"],
-  id_survives_a_gap: ["status", "&& let Some(t) = self.turn.take()", "&& false && let Some(t) = self.turn.take()"],
-  question_after_a_gap_hides_the_id: ["status", "&& !t.published", "&& !t.published && !(t.possible && !gap)"],
-  interrupted_tab_stays_free: ["status", "idle && self.harness == Harness::Claude", "false"],
-  every_interruption_is_wiped: ["status", "self.sent.as_ref() == Some(&turn)", "true"],
+  id_survives_a_gap: ["table", "if now == before {", "if now == before || !matches!(state.turn, Turn::Closed) && matches!(now.map(|r| &r.status), Some(Status::Working | Status::Blocked { .. })) {"],
+  question_after_a_gap_hides_the_id: ["table", "state.turn = Turn::PossiblyOpen {\n                id: id.clone(),\n                published: true,\n            };\n            Some(Lifecycle::Working)", "None"],
+  interrupted_tab_stays_free: ["status", "if held {", "if false {"],
+  every_interruption_is_wiped: ["status", "self.sent.as_ref() == Some(turn)", "true"],
   any_clear_lifts_the_hold: ["mod", "h == s.hold.as_ref()", "true"],
   uncertain_escape_allows_a_wipe: ["input", "if !tab.escape()", "if !tab.escape() && false"],
   wipe_survives_a_gap: ["status", "self.sent = None;\n        self.wipe = None;", "self.sent=self.stops.iter().find(|(_,r)|**r==StopResult::Sent).map(|(id,_)|id.clone());"],
-  hidden_counts_as_ended: ["status", "Change::Returned => self.hide()", "Change::Returned => self.end(EndReason::Normal,None)"],
+  hidden_counts_as_ended: ["status", "Change::Returned => self.hide()", "Change::Returned => self.end(EndReason::Normal,false,None)"],
   start_does_not_wait: ["status", "now.saturating_sub(start) >= 120_000", "true"],
-  returned_tab_is_not_read: ["status", "s.apply(records, true)", "Ok(())"],
-  closed_turn_is_not_stranded: ["status", "self.turn.is_some() || !self.read_since_connect", "!self.read_since_connect"],
+  returned_tab_is_not_read: ["status", "s.reopen(records)", "{s.closing=false;s.read_since_connect=true;Ok(())}"],
+  closed_turn_is_not_stranded: ["table", "!matches!(state.turn, Turn::Closed) || !was_read(state.tab)", "!was_read(state.tab)"],
   reconnect_does_not_wait: ["status", "!s.read_since_connect && tab.processed_seq() >= seq", "false"],
   wait_goes_on_after_a_return: ["status", "s.absence = None;", "();"],
   wait_ends_behind_the_stream: ["status", "tab.processed_seq() >= seq", "true"],
-  missing_after_a_gap_is_not_stranded: ["status", "self.turn.is_some() || !self.read_since_connect", "self.turn.is_some()"],
+  missing_after_a_gap_is_not_stranded: ["table", "!matches!(state.turn, Turn::Closed) || !was_read(state.tab)", "!matches!(state.turn, Turn::Closed)"],
 };
 
 process.chdir(resolve(import.meta.dirname, "../../.."));
@@ -72,21 +80,34 @@ function put(path, data) {
   mkdirSync(dirname(to), { recursive: true });
   if (!existsSync(to) || read(to) !== data) writeFileSync(to, data);
 }
-put("Cargo.toml", read("Cargo.toml").replace(/^members = .*$/m, 'members = ["crates/onod"]'));
+put("Cargo.toml", read("Cargo.toml").replace(/^members = .*$/m, 'members = ["crates/onod"]\nexclude = ["crates/ono-harnesses"]'));
 put("Cargo.lock", read("Cargo.lock"));
-const base = "crates/onod";
-const manifest = read(base + "/Cargo.toml")
-  .replace('name = "onod"', 'name = "' + pkg + '"')
-  .replaceAll('"../ono-', '"' + resolve("crates") + '/ono-');
-put(base + "/Cargo.toml", manifest + '\n[lib]\nname = "onod"\n');
-for (const path of ["src/lib.rs", "src/log/mod.rs", "src/delivery/mod.rs", "src/delivery/input.rs", "src/delivery/status.rs", "examples/drive.rs", "tests/common/mod.rs"]) {
-  let source = read(base + "/" + path);
-  if (path === (moduleName === "log" ? "src/log/mod.rs" : "src/delivery/" + moduleName + ".rs")) {
+const target = files[moduleName];
+const tree = dir => readdirSync(dir, { recursive: true, withFileTypes: true })
+  .filter(entry => entry.isFile()).map(entry => entry.parentPath + "/" + entry.name);
+function copy(path, to = path) {
+  let source = read(path);
+  if (path === target) {
     if (source.split(before).length !== 2) throw new Error("stale mutation: " + fault);
-    source = source.replace(before, after);
+    source = source.replace(before, () => after);
   }
-  put(base + "/" + path.replace("examples/drive.rs", "examples/" + example + ".rs"), source);
+  put(to, source);
 }
+const absolute = manifest => manifest.replaceAll('"../ono-', '"' + resolve("crates") + "/ono-");
+let manifest = absolute(read("crates/onod/Cargo.toml"))
+  .replace('name = "onod"', 'name = "' + pkg + '"');
+if (moduleName === "table") {
+  const table = "crates/ono-harnesses";
+  put(table + "/Cargo.toml", absolute(read(table + "/Cargo.toml"))
+    .replace('name = "ono-harnesses"', 'name = "table-' + fault + '"') + '\n[lib]\nname = "ono_harnesses"\n');
+  tree(table + "/src").forEach(path => copy(path));
+  manifest = manifest.replace(/^ono-harnesses = .*$/m,
+    'ono-harnesses = { package = "table-' + fault + '", path = "../ono-harnesses" }');
+}
+put("crates/onod/Cargo.toml", manifest + '\n[lib]\nname = "onod"\n');
+tree("crates/onod/src").forEach(path => copy(path));
+copy("crates/onod/examples/drive.rs", "crates/onod/examples/" + example + ".rs");
+copy("crates/onod/tests/common/mod.rs");
 const build = spawnSync("cargo", ["run", "-q", "--offline", "--manifest-path", root + "/Cargo.toml",
   "--target-dir", resolve("target/onod-drive/build"), "-p", pkg, "--example", example, "--", model],
   { stdio: "inherit", env: { ...process.env, RUSTFLAGS: "-Awarnings" } });

@@ -1,0 +1,205 @@
+//! `ono daemon`: onod as a LaunchAgent, or in the foreground.
+use crate::{
+    Outcome,
+    args::Args,
+    client::Client,
+    config::{self, State},
+};
+use onod::{
+    daemon,
+    engine::Settings,
+    ipc::{Request, Response},
+};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, ExitCode},
+};
+
+const LABEL: &str = "dev.ono-sendai.onod";
+const USAGE: &str = "\
+usage: ono daemon install [--rex SOCKET]   start onod now and at every login
+       ono daemon restart                  no tab notices
+       ono daemon status
+       ono daemon remove
+       ono daemon run [--rex SOCKET]       run it here until it is interrupted
+
+SOCKET is the Unix socket of a Rex server of ono's own, from
+`rex server run --listen unix://SOCKET --state-dir DIR`. The default server is
+refused while Axo watches it. It is remembered after the first time.";
+
+pub fn run(mut args: Args) -> Outcome {
+    if args.help(USAGE) {
+        return Ok(ExitCode::SUCCESS);
+    }
+    let action = args.next_word();
+    let state = State::from(&mut args)?;
+    match action.as_deref() {
+        Some("run") => {
+            let rex = rex(&state, &mut args)?;
+            args.done()?;
+            let settings = Settings {
+                state: state.0,
+                rex,
+            };
+            daemon::run(settings, &config::home()?).map_err(|e| format!("onod: {e}"))?;
+        }
+        Some("install") => {
+            rex(&state, &mut args)?;
+            args.done()?;
+            install(&state)?;
+        }
+        Some("restart") => {
+            args.done()?;
+            launchctl(&["kickstart", "-k", &service()?])?;
+        }
+        Some("remove") => {
+            args.done()?;
+            launchctl(&["bootout", &service()?])?;
+            let plist = plist_path()?;
+            fs::remove_file(&plist).map_err(|e| format!("{}: {e}", plist.display()))?;
+        }
+        Some("status") => {
+            args.done()?;
+            match Client::connect(&state)?.ask(&Request::Status)? {
+                Response::Status { status } => {
+                    println!("onod {} runs as pid {}", status.version, status.pid);
+                    println!("{} open sessions", status.sessions);
+                    match &status.rex_error {
+                        None => println!("connected to Rex at {}", status.rex.display()),
+                        Some(e) => println!("no Rex at {}: {e}", status.rex.display()),
+                    }
+                }
+                other => return Err(format!("unexpected answer from onod: {other:?}")),
+            }
+        }
+        _ => return Err(USAGE.into()),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `--rex`, which is then remembered, or the remembered one.
+fn rex(state: &State, args: &mut Args) -> Result<PathBuf, String> {
+    let mut config = state.load()?;
+    if let Some(given) = args.option("--rex")? {
+        let path = given.strip_prefix("unix://").unwrap_or(&given);
+        let path = crate::args::absolute(path)?;
+        daemon::allowed_rex(&path, &config::home()?)?;
+        if config.rex.as_ref() != Some(&path) {
+            config.rex = Some(path);
+            state.save(&config)?;
+        }
+    }
+    config.rex.ok_or_else(|| "--rex is missing".into())
+}
+
+fn install(state: &State) -> Result<(), String> {
+    let ono = std::env::current_exe().map_err(|e| e.to_string())?;
+    let path = plist_path()?;
+    let write = || {
+        if let Some(directory) = path.parent() {
+            fs::create_dir_all(directory)?;
+        }
+        fs::write(&path, plist(&ono, &state.0))
+    };
+    write().map_err(|e: std::io::Error| format!("{}: {e}", path.display()))?;
+    // An older one would keep its old arguments.
+    let _ = launchctl(&["bootout", &service()?]);
+    launchctl(&["bootstrap", &domain()?, &path.to_string_lossy()])?;
+    println!("onod runs now and at every login");
+    Ok(())
+}
+
+fn plist_path() -> Result<PathBuf, String> {
+    Ok(config::home()?.join(format!("Library/LaunchAgents/{LABEL}.plist")))
+}
+
+fn plist(ono: &Path, state: &Path) -> String {
+    let text = |path: &Path| {
+        path.to_string_lossy()
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    let (ono, errors, state) = (text(ono), text(&state.join("onod.stderr.log")), text(state));
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{ono}</string>
+    <string>daemon</string>
+    <string>run</string>
+    <string>--state</string>
+    <string>{state}</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardErrorPath</key>
+  <string>{errors}</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+fn domain() -> Result<String, String> {
+    let output = Command::new("/usr/bin/id")
+        .arg("-u")
+        .output()
+        .map_err(|e| format!("id: {e}"))?;
+    Ok(format!(
+        "gui/{}",
+        String::from_utf8_lossy(&output.stdout).trim()
+    ))
+}
+
+fn service() -> Result<String, String> {
+    Ok(format!("{}/{LABEL}", domain()?))
+}
+
+fn launchctl(args: &[&str]) -> Result<(), String> {
+    if !cfg!(target_vendor = "apple") {
+        return Err("there is no launchd here; run `ono daemon run` under your own".into());
+    }
+    let output = Command::new("/bin/launchctl")
+        .args(args)
+        .output()
+        .map_err(|e| format!("launchctl: {e}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let error = String::from_utf8_lossy(&output.stderr);
+    Err(format!("launchctl {}: {}", args.join(" "), error.trim()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg_attr(not(target_vendor = "apple"), ignore = "requires plutil")]
+    fn the_plist_is_valid_whatever_the_paths_hold() {
+        let text = plist(
+            Path::new("/a & b/ono"),
+            Path::new("/Application Support/<x>"),
+        );
+        let file = std::env::temp_dir().join(format!("ono-plist-{}", std::process::id()));
+        fs::write(&file, text).unwrap();
+        let output = Command::new("/usr/bin/plutil")
+            .args(["-extract", "ProgramArguments", "json", "-o", "-"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        fs::remove_file(file).unwrap();
+        let arguments: Vec<String> = serde_json::from_slice(&output.stdout).unwrap();
+        let state = "/Application Support/<x>";
+        assert_eq!(arguments, ["/a & b/ono", "daemon", "run", "--state", state]);
+    }
+}
