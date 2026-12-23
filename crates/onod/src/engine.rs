@@ -699,11 +699,13 @@ impl Engine {
                 match &mut self.link {
                     Some(link) if Arc::ptr_eq(link.driver(), &driver) => link.adopt(opened),
                     // The next connection has to know the tab from the start.
-                    link => {
+                    Some(_) => {
+                        self.disconnect(&io::Error::other("a tab opened during a reconnect"))?;
+                    }
+                    // Only a session with a gap is read again after connecting.
+                    None => {
                         self.connecting = None;
-                        if link.is_some() {
-                            self.disconnect(&io::Error::other("a tab opened during a reconnect"))?;
-                        }
+                        self.log.gap(&session)?;
                     }
                 }
                 HostResult::Ok
@@ -1023,6 +1025,7 @@ impl Private for std::fs::DirBuilder {
 mod tests {
     use super::*;
     use crate::link::support::Server;
+    use ono_rex::{RecordId, Status, TabRead};
     use std::time::Instant;
 
     fn until(engine: &mut Engine, what: &str, done: impl Fn(&Engine) -> bool) {
@@ -1105,30 +1108,51 @@ mod tests {
     #[test]
     #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
     fn a_tab_that_opens_while_rex_reconnects_is_followed() {
-        let (mut engine, _server, state) = connected();
-        let open = command("s", "r", sleeper(&state));
-        let finished = work(&mut engine, &open).run();
-        // Meanwhile nothing else runs for this session or request.
-        let delete = command("s", "other", Action::Delete { erase: false });
-        assert!(matches!(engine.begin(&delete).unwrap(), Next::Wait));
-        assert!(matches!(engine.begin(&open).unwrap(), Next::Wait));
-        engine.disconnect(&io::Error::other("test")).unwrap();
-        until(&mut engine, "Rex again", |e| e.link.is_some());
+        for reconnected in [true, false] {
+            let (mut engine, _server, state) = connected();
+            // It reports once, so only a read can show that to the next connection.
+            let script =
+                "#!/bin/sh\nprintf '\\033]7501;state=working\\007'\nwhile :; do sleep 1; done\n";
+            std::fs::write(state.join("agent"), script).unwrap();
+            let open = command("s", "r", sleeper(&state));
+            let work_open = work(&mut engine, &open);
+            let driver = Arc::clone(&work_open.driver);
+            let finished = work_open.run();
+            let Ok(Some((opened, _))) = &finished.answer else {
+                panic!("the tab did not open");
+            };
+            until(&mut engine, "the agent's report", |_| {
+                let read = driver.program_status_records(&opened.tab).unwrap();
+                matches!(read, TabRead::Found { records, .. } if !records.is_empty())
+            });
+            // Meanwhile nothing else runs for this session or request.
+            let delete = command("s", "other", Action::Delete { erase: false });
+            assert!(matches!(engine.begin(&delete).unwrap(), Next::Wait));
+            assert!(matches!(engine.begin(&open).unwrap(), Next::Wait));
+            engine.disconnect(&io::Error::other("test")).unwrap();
+            if reconnected {
+                until(&mut engine, "Rex again", |e| e.link.is_some());
+            }
 
-        let report = engine.complete(finished).unwrap();
-        assert_eq!(report, super::report("r", "s", HostResult::Ok));
-        assert!(
-            engine.link.is_none(),
-            "the new connection was not told of the tab"
-        );
-        until(&mut engine, "the tab", |e| {
-            e.link.is_some() && !e.log.session("s").unwrap().closing()
-        });
-        let closing = work(&mut engine, &delete).run();
-        engine.complete(closing).unwrap();
-        until(&mut engine, "the end", |e| {
-            e.log.session("s").unwrap().ended()
-        });
+            let report = engine.complete(finished).unwrap();
+            assert_eq!(report, super::report("r", "s", HostResult::Ok));
+            assert!(
+                engine.link.is_none(),
+                "the new connection was not told of the tab"
+            );
+            let what = format!("the turn, reconnected first: {reconnected}");
+            until(&mut engine, &what, |e| {
+                e.log.session("s").unwrap().turn().is_some()
+            });
+            let session = engine.log.session("s").unwrap();
+            assert!(!session.closing());
+            assert_eq!(session.records()[&RecordId::Main].status, Status::Working);
+            let closing = work(&mut engine, &delete).run();
+            engine.complete(closing).unwrap();
+            until(&mut engine, "the end", |e| {
+                e.log.session("s").unwrap().ended()
+            });
+        }
     }
 
     #[test]
