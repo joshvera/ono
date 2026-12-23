@@ -180,6 +180,11 @@ impl Cancel {
                     ..now,
                     answer: NotLinked,
                 }
+            } else if self.outcome != Open {
+                Self {
+                    ..now,
+                    answer: Stopping(Over),
+                }
             } else {
                 now.stop(self.link)
             },

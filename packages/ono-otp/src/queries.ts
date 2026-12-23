@@ -92,8 +92,12 @@ export function cancelled(state: State, agentId: string, submissionId?: string):
     case "queued":
     case "unconfirmed": return { ok: true, value: { status: "unconfirmed" } };
     case "delivered": {
-      const { key, turn } = found.value;
-      return turn === null ? { ok: true, value: { status: "not_linked" } } : stopped(state, key.session, turn);
+      const { key, turn, outcome } = found.value;
+      if (turn === null) return { ok: true, value: { status: "not_linked" } };
+      if (outcome !== null) {
+        return { ok: true, value: { status: "stop", stop: { session: key.session, turn }, result: "already_over" } };
+      }
+      return stopped(state, key.session, turn);
     }
   }
 }

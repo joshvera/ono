@@ -211,7 +211,9 @@ function hostResult(draft: Draft, input: Extract<HostReport, { type: "host_resul
     case "agents_delete":
       if (result.type === "failed") draft.session(session, { archived: false });
       else if (command.args.mode === "erase") {
-        if (draft.next.sessions.get(session)?.ended) erase(draft, session);
+        const target = draft.next.sessions.get(session);
+        if (!target) return undefined;
+        if (target.ended) erase(draft, session);
         else draft.next.pendingHostCommands = new Map(draft.next.pendingHostCommands).set(request, { ...pending, confirmed: true });
       }
       return undefined;

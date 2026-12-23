@@ -1,7 +1,7 @@
 // Orders that cross two rules, which each drive model alone cannot reach.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { cancelled, submission } from "#otp/queries";
+import { cancelled, sessionStatus, submission } from "#otp/queries";
 import { Account, completed } from "./helpers.mjs";
 
 // ─── Erasing needs both the end and onod's success ───────────────────────────
@@ -53,6 +53,18 @@ test("a confirmed erase waits for the end, without resending on reconnect", () =
   assert.deepEqual(account.sent("host_command"), []);
   assert.equal(account.kept(), undefined);
   assert.equal(account.waits(), false);
+});
+
+test("a second erase success after removal leaves no pending confirmation", () => {
+  const account = erasing();
+  const { session } = account;
+  assert.ok(account.run("agents_delete", { agentId: session, mode: "erase" }));
+  const [{ request }] = account.sent("host_command");
+  account.result("ok");
+  account.end(session);
+  assert.equal(account.kept(), undefined);
+  account.must({ type: "host_result", request, session, result: { type: "ok" } });
+  assert.equal(account.state.pendingHostCommands.size, 0);
 });
 
 test("a failed erase before the end leaves an ordinary session, which can then end", () => {
@@ -293,6 +305,46 @@ test("one requestId fans out to two addressed agents with distinct receipts", ()
   assert.equal(submission(account.state, coordinator, "shared").value.status, "queued");
 });
 
+test("a question dismissed after a gap ends the published turn without a ready event", () => {
+  const account = Account.team();
+  const { worker } = account;
+  account.prompt(worker, "m", "turn");
+  const { key } = account.delivery();
+  const turn = account.tell(worker, { type: "working" });
+  account.must({ type: "turn_linked", key, turn });
+  account.offline();
+  account.online();
+  account.tell(worker, { type: "blocked", record: null, on: "permission" });
+  account.tell(worker, { type: "unblocked", record: null });
+  // onod never published a new working ID while the question was open.
+  account.hears(worker, "fresh", { ...completed("fresh"), outcome: "unknown" });
+  const session = account.state.sessions.get(worker);
+  assert.equal(session.activeTurn, null);
+  assert.equal(sessionStatus(session), "idle");
+  assert.equal(submission(account.state, worker, "m").value.outcome, "unknown");
+  assert.ok(account.run("agents_cancel", { agentId: worker }));
+  assert.deepEqual(account.sent("stop"), []);
+});
+
+for (const online of [true, false]) {
+  test(`cancelling a late link answers already_over locally (online=${online})`, () => {
+    const account = Account.team();
+    const { worker } = account;
+    account.prompt(worker, "m", "turn");
+    const { key } = account.delivery();
+    account.answer(key, { type: "delivered" });
+    const turn = account.tell(worker, { type: "working" });
+    account.tell(worker, completed(turn));
+    account.must({ type: "turn_linked", key, turn });
+    if (!online) account.offline();
+    assert.ok(account.run("agents_cancel", { agentId: worker, submissionId: "m" }), account.refused);
+    assert.deepEqual(account.sent("stop"), []);
+    assert.deepEqual(cancelled(account.state, worker, "m"), {
+      ok: true, value: { status: "stop", stop: { session: worker, turn }, result: "already_over" },
+    });
+  });
+}
+
 test("a delayed link uses only its own end and releases history after the last link", () => {
   const account = Account.team();
   const { worker } = account;
@@ -308,8 +360,6 @@ test("a delayed link uses only its own end and releases history after the last l
   const second = send("two");
   const turn = account.tell(worker, { type: "working" });
   account.hears(worker, "other", { type: "working" });
-  account.tell(worker, completed(turn));
-  assert.equal(account.state.sessions.get(worker).activeTurn, "other");
   account.tell(worker, { ...completed("other"), outcome: "errored" });
   account.ready(worker);
   assert.equal(read("one").outcome, null);
@@ -319,8 +369,6 @@ test("a delayed link uses only its own end and releases history after the last l
   account.must({ type: "turn_linked", key: second, turn: "other" });
   assert.equal(read("two").outcome, "errored");
   assert.equal(account.state.endedTurns.size, 0);
-  account.tell(worker, completed(turn));
-  account.tell(worker, completed("other"));
   const third = send("three");
   account.must({ type: "turn_linked", key: third, turn: "open" });
   send("four");

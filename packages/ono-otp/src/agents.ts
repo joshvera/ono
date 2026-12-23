@@ -196,6 +196,7 @@ export function cancel(draft: Draft, { agentId, submissionId }: Args<"agents_can
   }
   // Without a link nothing is pressed: the turn that is open now may be another one.
   if (submission.status !== "delivered" || submission.turn === null) return undefined;
+  if (submission.outcome !== null) return undefined;
   return stop(draft, submission.key.session, submission.turn);
 }
 

@@ -49,10 +49,15 @@ function apply(draft: Draft, session: Session, { id, event }: Event): void {
       break;
     case "turn_ended":
       finish(draft, worker, event.turn, event.outcome);
+      // After a gap onod can close the main turn under an unpublished ID.
+      if (session.activeTurn !== null && session.activeTurn !== event.turn) {
+        finish(draft, worker, session.activeTurn, "unknown");
+        draft.next.stops = turnIsOver(draft.next, worker, session.activeTurn, draft.now);
+      }
       replaceBlocks(draft, worker, null);
       draft.session(worker, {
         ready: false,
-        activeTurn: session.activeTurn === event.turn ? null : session.activeTurn,
+        activeTurn: null,
         blocks: without(session.blocks, null),
         awaitingSubagents: typeof event.subagents === "number" && event.subagents > 0
           ? new Map(session.awaitingSubagents).set(event.turn, event.subagents) : session.awaitingSubagents,
