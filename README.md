@@ -21,11 +21,13 @@ A tab is a session: close the tab and the session ends. A project's mail belongs
 - [RFD 0001: architecture](docs/rfds/RFD0001-ono-sendai-architecture.md), with the `Axo.app` triage
 - [Implementation checklist](docs/rfds/RFD0001-implementation-checklist.md): what moves from Axo, in what order
 - [RFD 0002: quieter supervision, and choosing a model](docs/rfds/RFD0002-supervision-and-model-selection.md), with its [checklist](docs/rfds/RFD0002-implementation-checklist.md)
+- [RFD 0003: adopting a tab, and one name for an agent and its tab](docs/rfds/RFD0003-tab-adoption-and-rename-sync.md), with its [checklist](docs/rfds/RFD0003-implementation-checklist.md)
 - [`specs/ono-otp.spock`](specs/ono-otp.spock), [`specs/delivery.spock`](specs/delivery.spock),
   [`specs/stop.spock`](specs/stop.spock), [`specs/composer.spock`](specs/composer.spock),
   [`specs/subagents.spock`](specs/subagents.spock), [`specs/closing.spock`](specs/closing.spock),
   [`specs/cancel.spock`](specs/cancel.spock), [`specs/holds.spock`](specs/holds.spock), [`specs/open.spock`](specs/open.spock),
-  [`specs/placement.spock`](specs/placement.spock) and [`specs/supervision-v2.spock`](specs/supervision-v2.spock)
+  [`specs/placement.spock`](specs/placement.spock), [`specs/supervision-v2.spock`](specs/supervision-v2.spock)
+  and [`specs/adoption-and-rename.spock`](specs/adoption-and-rename.spock)
 
 ## Try `ono` beside Axo
 
