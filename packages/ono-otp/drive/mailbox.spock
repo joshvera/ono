@@ -1,0 +1,473 @@
+// ono-otp's half of specs/ono-otp.spock, driven against the shipped transition.
+//
+// The host and its tabs belong to the driver: it numbers events, and only sends what onod could.
+// Every field is read back from ono-otp's state. There is one record per session here, so a block is
+// replaced by worker, as in the design model. blocks.spock has several records.
+
+type Session;
+
+const TURNS: Int;
+
+type Kind =
+    | NeedsPerson
+    | Completed
+    | Failed
+
+type Phase =
+    | Resting
+    | Working
+    | Blocked
+    | Ended
+
+// How the last input was answered.
+type Answer =
+    | Accepted
+    | Gap
+    | Protected
+
+struct Signal {
+    worker: Session,
+    turn: Int,
+    kind: Kind,
+}
+
+struct Otp {
+    phase: Map<Session, Phase>,
+    ready: Set<Session>,
+    coordinator: Option<Session>,
+    deleting: Set<Session>,
+    // Oldest first. A message leaves only when its reader took it.
+    mailbox: Seq<Signal>,
+    // Signals and endings, whether or not anyone had to hear of them.
+    seen: Set<Signal>,
+    // The message each session has an unanswered attempt at.
+    out: Map<Session, Option<Signal>>,
+    answer: Answer,
+}
+
+impl Otp {
+    action init() -> Otp {
+        Otp {
+            phase: {s -> Resting for s: Session},
+            ready: {},
+            coordinator: None,
+            deleting: {},
+            mailbox: [],
+            seen: {},
+            out: {s -> None for s: Session},
+            answer: Accepted,
+        }
+    }
+
+    // The turn that runs, or would run next.
+    fn turn(self, s: Session) -> Int {
+        {m for m in self.seen if m.worker == s && m.kind == Completed}.len() + 1
+    }
+
+    fn signal(self, s: Session, kind: Kind) -> Signal {
+        Signal { worker: s, turn: self.turn(s), kind }
+    }
+
+    fn removing(q: Seq<Signal>, gone: Set<Signal>) -> Seq<Signal> {
+        if q.len() == 0 {
+            []
+        } else {
+            if q.head() in gone {
+                Otp::removing(q.tail(), gone)
+            } else {
+                [q.head()] ++ Otp::removing(q.tail(), gone)
+            }
+        }
+    }
+
+    fn members(q: Seq<Signal>) -> Set<Signal> {
+        if q.len() == 0 { {} } else { {q.head()} | Otp::members(q.tail()) }
+    }
+
+    fn forget(self, gone: Set<Signal>) -> Otp {
+        Otp {
+            ..self,
+            mailbox: Otp::removing(self.mailbox, gone),
+            out:
+                {
+                    s -> match self.out[s] {
+                        Some(m) => if m in gone { None } else { Some(m) },
+                        None => None,
+                    } for s: Session
+                },
+        }
+    }
+
+    fn replace_blocks(self, s: Session) -> Otp {
+        self.forget(
+            {m for m in Otp::members(self.mailbox) if m.worker == s && m.kind == NeedsPerson}
+        )
+    }
+
+    fn enqueue(self, m: Signal) -> Otp {
+        let known = Otp {
+            ..self,
+            seen: self.seen | {m},
+        };
+        if self.coordinator == Some(m.worker) {
+            known
+        } else {
+            Otp {
+                ..known,
+                mailbox: self.mailbox.push(m),
+            }
+        }
+    }
+
+    // A ready coordinator gets the oldest message at once, and is not ready until its tab says so.
+    fn dispatch(self) -> Otp {
+        match self.coordinator {
+            Some(c) => if c in self.ready && self.mailbox.len() > 0 {
+                Otp {
+                    ..self,
+                    ready: self.ready - {c},
+                    out: self.out.update(c, Some(self.mailbox.head())),
+                }
+            } else {
+                self
+            },
+            None => self,
+        }
+    }
+
+    fn is(self, s: Session, phase: Phase) -> Otp {
+        Otp {
+            ..self,
+            phase: self.phase.update(s, phase),
+            ready: self.ready - {s},
+            answer: Accepted,
+        }
+    }
+
+    action start_turn(self, s: Session) -> Otp {
+        require self.phase[s] == Resting && self.turn(s) <= TURNS;
+        self.is(s, Working)
+    }
+
+    // One block for each turn, so that a signal has one name.
+    action block_on_person(self, s: Session) -> Otp {
+        require self.phase[s] == Working && !(self.signal(s, NeedsPerson) in self.seen);
+        self.is(s, Blocked).enqueue(self.signal(s, NeedsPerson)).dispatch()
+    }
+
+    action person_answers(self, s: Session) -> Otp {
+        require self.phase[s] == Blocked;
+        self.is(s, Working).replace_blocks(s).dispatch()
+    }
+
+    action finish_turn(self, s: Session) -> Otp {
+        require self.phase[s] == Working;
+        self.is(s, Resting).enqueue(self.signal(s, Completed)).dispatch()
+    }
+
+    // The gate opens. An attempt without an answer is repeated, which shows as the same `out`.
+    action become_ready(self, s: Session) -> Otp {
+        require self.phase[s] == Resting;
+        let now = Otp {
+            ..self,
+            ready: self.ready | {s},
+            answer: Accepted,
+        };
+        now.dispatch()
+    }
+
+    // A normal end between turns is silent. The signal is stored before the role is given up.
+    action end_tab(self, s: Session, crashed: Bool) -> Otp {
+        require self.phase[s] != Ended;
+        let m = self.signal(s, Failed);
+        let stranded = self.phase[s] != Resting;
+        let cleared = self.replace_blocks(s);
+        let heard = if stranded || crashed {
+            cleared.enqueue(m)
+        } else {
+            Otp {
+                ..cleared,
+                seen: cleared.seen | {m},
+            }
+        };
+        let over = Otp {
+            ..heard.is(s, Ended),
+            coordinator: if self.coordinator == Some(s) { None } else { self.coordinator },
+            out: heard.out.update(s, None),
+        };
+        over.dispatch()
+    }
+
+    // The acknowledgement was lost, so onod sends the event again.
+    action resend(self, m: Signal) -> Otp {
+        require m in self.seen;
+        Self {
+            ..self,
+            answer: Accepted,
+        }
+    }
+
+    // The end of a turn overtakes an earlier event.
+    action arrive_early(self, s: Session) -> Otp {
+        require self.phase[s] == Working;
+        Self {
+            ..self,
+            answer: Gap,
+        }
+    }
+
+    // `ended` is final.
+    action work_after_the_end(self, s: Session) -> Otp {
+        require self.phase[s] == Ended;
+        Self {
+            ..self,
+            answer: Accepted,
+        }
+    }
+
+    action promote(self, s: Session) -> Otp {
+        require self.coordinator != Some(s) && self.phase[s] != Ended && !(s in self.deleting);
+        let own = {m for m in Otp::members(self.mailbox) if m.worker == s};
+        let now = Otp {
+            ..self.forget(own),
+            coordinator: Some(s),
+            answer: Accepted,
+        };
+        now.dispatch()
+    }
+
+    action delete_agent(self, s: Session) -> Otp {
+        require self.phase[s] != Ended && !(s in self.deleting);
+        if self.coordinator == Some(s) {
+            Self {
+                ..self,
+                answer: Protected,
+            }
+        } else {
+            Self {
+                ..self,
+                deleting: self.deleting | {s},
+                answer: Accepted,
+            }
+        }
+    }
+
+    // Only the coordinator settles. An answer from one that was replaced changes nothing.
+    action answer_delivered(self, s: Session) -> Otp {
+        require let Some(m) = self.out[s];
+        let now = Otp {
+            ..self,
+            answer: Accepted,
+        };
+        if self.coordinator == Some(s) { now.forget({m}).dispatch() } else { now }
+    }
+
+    action answer_busy(self, s: Session) -> Otp {
+        require self.out[s] != None;
+        Self {
+            ..self,
+            ready: self.ready - {s},
+            answer: Accepted,
+        }
+    }
+
+    action next(self) -> Otp {
+        any {
+            any s: Session {
+                self.start_turn(s),
+                self.block_on_person(s),
+                self.person_answers(s),
+                self.finish_turn(s),
+                self.become_ready(s),
+                self.end_tab(s, true),
+                self.end_tab(s, false),
+                self.arrive_early(s),
+                self.work_after_the_end(s),
+                self.promote(s),
+                self.delete_agent(s),
+                self.answer_delivered(s),
+                self.answer_busy(s),
+            },
+            any m in self.seen {
+                self.resend(m)
+            },
+        }
+    }
+
+    // Role succession: turns, handovers and answers, so that runs often reach an attempt whose session has
+    // lost the role.
+    action next_succession(self) -> Otp {
+        any s: Session {
+            self.start_turn(s),
+            self.finish_turn(s),
+            self.become_ready(s),
+            self.promote(s),
+            self.answer_delivered(s),
+            self.answer_busy(s),
+        }
+    }
+
+    // ─── What the design model asks of this half ─────────────────────────────
+
+    fn no_self_supervision(self) -> Bool {
+        all m in Otp::members(self.mailbox) {
+            self.coordinator != Some(m.worker)
+        }
+    }
+
+    fn no_stale_blocked(self) -> Bool {
+        all m in Otp::members(self.mailbox) {
+            m.kind == NeedsPerson ==> self.phase[m.worker] == Blocked
+        }
+    }
+
+    fn ended_coordinator_leaves_vacancy(self) -> Bool {
+        match self.coordinator {
+            Some(c) => self.phase[c] != Ended,
+            None => true,
+        }
+    }
+
+    // An outcome leaves the mailbox only when its reader took it, or its worker got the role.
+    fn no_outcome_is_lost(self, next: Otp) -> Bool {
+        all m in Otp::members(self.mailbox) - Otp::members(next.mailbox) {
+            m.kind == NeedsPerson
+            || next.coordinator == Some(m.worker)
+            || match self.coordinator {
+                Some(c) => self.out[c] == Some(m),
+                None => false,
+            }
+        }
+    }
+}
+
+model mailbox {
+    // A worker and two coordinators, so that a handover passes on mail about the third.
+    type Session = {s1, s2, s3};
+    const TURNS = 1;
+    init = Otp::init;
+    next = Otp::next;
+    invariants = [
+        Otp::no_self_supervision,
+        Otp::no_stale_blocked,
+        Otp::ended_coordinator_leaves_vacancy,
+    ];
+    step_properties = [Otp::no_outcome_is_lost];
+    deadlock = false;
+}
+
+model coordinator_succession {
+    ..mailbox;
+    next = Otp::next_succession;
+}
+
+test mailbox_drive {
+    model = mailbox;
+    mode = drive;
+    runtime = node;
+    entry = "drive/driver.mjs";
+    args = ["mailbox"];
+    seeds = 64;
+    steps = 40;
+    coverage = strict;
+    disabled_every = 4;
+    expect = ok;
+}
+
+// Each control breaks one rule in the shipped code as it loads (mutations.mjs).
+
+test settled_when_busy {
+    ..mailbox_drive;
+    args = ["mailbox", "settled_when_busy"];
+    expect = diverges;
+}
+
+test blocked_is_not_reported {
+    ..mailbox_drive;
+    args = ["mailbox", "blocked_is_not_reported"];
+    expect = diverges;
+}
+
+test blocked_arrives_after_the_outcome {
+    ..mailbox_drive;
+    args = ["mailbox", "blocked_arrives_after_the_outcome"];
+    expect = diverges;
+}
+
+test coordinator_supervises_itself {
+    ..mailbox_drive;
+    args = ["mailbox", "coordinator_supervises_itself"];
+    expect = diverges;
+}
+
+test promotion_keeps_own_mail {
+    ..mailbox_drive;
+    args = ["mailbox", "promotion_keeps_own_mail"];
+    expect = diverges;
+}
+
+test resent_event_is_not_recognized {
+    ..mailbox_drive;
+    args = ["mailbox", "resent_event_is_not_recognized"];
+    expect = diverges;
+}
+
+test closing_mid_turn_is_silent {
+    ..mailbox_drive;
+    args = ["mailbox", "closing_mid_turn_is_silent"];
+    expect = diverges;
+}
+
+test ended_overtakes_failed {
+    ..mailbox_drive;
+    args = ["mailbox", "ended_overtakes_failed"];
+    expect = diverges;
+}
+
+test coalescing_drops_an_outcome {
+    ..mailbox_drive;
+    args = ["mailbox", "coalescing_drops_an_outcome"];
+    expect = diverges;
+}
+
+test vacant_project_drops_signals {
+    ..mailbox_drive;
+    args = ["mailbox", "vacant_project_drops_signals"];
+    expect = diverges;
+}
+
+test ended_coordinator_keeps_role {
+    ..mailbox_drive;
+    args = ["mailbox", "ended_coordinator_keeps_role"];
+    expect = diverges;
+}
+
+test delete_vacates_the_role {
+    ..mailbox_drive;
+    args = ["mailbox", "delete_vacates_the_role"];
+    expect = diverges;
+}
+
+test reopening_revives_an_ended_session {
+    ..mailbox_drive;
+    args = ["mailbox", "reopening_revives_an_ended_session"];
+    expect = diverges;
+}
+
+test coordinator_succession_drive {
+    ..mailbox_drive;
+    model = coordinator_succession;
+    seeds = 128;
+}
+
+test receipt_ignores_the_session {
+    ..coordinator_succession_drive;
+    args = ["mailbox", "receipt_ignores_the_session"];
+    expect = diverges;
+}
+
+test old_coordinator_settles {
+    ..coordinator_succession_drive;
+    args = ["mailbox", "old_coordinator_settles"];
+    expect = diverges;
+}

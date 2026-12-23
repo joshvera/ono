@@ -1,0 +1,222 @@
+// Several status records in one tab. specs/ono-otp.spock replaces a waiting block by worker and has
+// no `unblocked`; here a block is replaced by record, which is what ono-otp does.
+//
+// One worker, and a coordinator that takes a message only to give up on it.
+
+const EVENTS: Int;
+
+type Record =
+    | Main
+    | Other
+
+// A signal is named by the number of the event that caused it.
+type Note =
+    | Block(Record, Int)
+    | Outcome(Int)
+
+struct Blocks {
+    count: 0..=EVENTS,
+    // The event that blocked each record now, or 0.
+    blocked: Map<Record, Int>,
+    mailbox: Seq<Note>,
+    unresolved: Option<Note>,
+    ended: Bool,
+}
+
+impl Blocks {
+    action init() -> Blocks {
+        Blocks {
+            count: 0,
+            blocked: {Main -> 0, Other -> 0},
+            mailbox: [],
+            unresolved: None,
+            ended: false,
+        }
+    }
+
+    fn number(n: Note) -> Int {
+        match n {
+            Block(_, i) => i,
+            Outcome(i) => i,
+        }
+    }
+
+    fn without(q: Seq<Note>, r: Record) -> Seq<Note> {
+        if q.len() == 0 {
+            []
+        } else {
+            let rest = Blocks::without(q.tail(), r);
+            match q.head() {
+                Block(s, _) => if s == r { rest } else { [q.head()] ++ rest },
+                Outcome(_) => [q.head()] ++ rest,
+            }
+        }
+    }
+
+    fn by_age(q: Seq<Note>, n: Note) -> Seq<Note> {
+        if q.len() == 0 {
+            [n]
+        } else {
+            if Blocks::number(q.head()) > Blocks::number(n) {
+                [n] ++ q
+            } else {
+                [q.head()] ++ Blocks::by_age(q.tail(), n)
+            }
+        }
+    }
+
+    // The first report, or a new question on a record that was already blocked.
+    action block(self, r: Record) -> Blocks {
+        require !self.ended && self.count < EVENTS;
+        let n = self.count + 1;
+        Self {
+            ..self,
+            count: n,
+            blocked: self.blocked.update(r, n),
+            mailbox: Blocks::without(self.mailbox, r).push(Block(r, n)),
+        }
+    }
+
+    action unblock(self, r: Record) -> Blocks {
+        require !self.ended && self.blocked[r] != 0;
+        Self {
+            ..self,
+            blocked: self.blocked.update(r, 0),
+            mailbox: Blocks::without(self.mailbox, r),
+        }
+    }
+
+    // The turn follows the main record only. Another record still waits for its person.
+    action finish_turn(self) -> Blocks {
+        require !self.ended && self.count < EVENTS;
+        let n = self.count + 1;
+        Self {
+            ..self,
+            count: n,
+            blocked: self.blocked.update(Main, 0),
+            mailbox: Blocks::without(self.mailbox, Main).push(Outcome(n)),
+        }
+    }
+
+    action end_tab(self) -> Blocks {
+        require !self.ended;
+        Self {
+            ..self,
+            blocked: {Main -> 0, Other -> 0},
+            mailbox: Blocks::without(Blocks::without(self.mailbox, Main), Other),
+            ended: true,
+        }
+    }
+
+    // The coordinator's tab opens, and the attempt at the oldest message is given up on.
+    action give_up(self) -> Blocks {
+        require self.mailbox.len() > 0 && self.unresolved == None;
+        Self {
+            ..self,
+            mailbox: self.mailbox.tail(),
+            unresolved: Some(self.mailbox.head()),
+        }
+    }
+
+    // An outcome always comes back, to its place by age. A block only if nothing replaced it.
+    action release(self) -> Blocks {
+        require let Some(n) = self.unresolved;
+        let stands = match n {
+            Block(r, i) => self.blocked[r] == i,
+            Outcome(_) => true,
+        };
+        Self {
+            ..self,
+            unresolved: None,
+            mailbox: if stands { Blocks::by_age(self.mailbox, n) } else { self.mailbox },
+        }
+    }
+
+    action next(self) -> Blocks {
+        any {
+            any r: Record { self.block(r), self.unblock(r) },
+            self.finish_turn(),
+            self.end_tab(),
+            self.give_up(),
+            self.release(),
+        }
+    }
+
+    fn waits(q: Seq<Note>, n: Note) -> Bool {
+        q.len() > 0 && (q.head() == n || Blocks::waits(q.tail(), n))
+    }
+
+    // A record that is blocked now has its own message, whatever happened to the others.
+    fn every_block_is_told(self) -> Bool {
+        all r: Record {
+            self.blocked[r] != 0
+            ==> Blocks::waits(self.mailbox, Block(r, self.blocked[r]))
+            || self.unresolved == Some(Block(r, self.blocked[r]))
+        }
+    }
+}
+
+model blocks {
+    const EVENTS = 5;
+    init = Blocks::init;
+    next = Blocks::next;
+    invariants = [Blocks::every_block_is_told];
+    deadlock = false;
+}
+
+test blocks_drive {
+    model = blocks;
+    mode = drive;
+    runtime = node;
+    entry = "drive/driver.mjs";
+    args = ["blocks"];
+    seeds = 64;
+    steps = 40;
+    coverage = strict;
+    disabled_every = 4;
+    expect = ok;
+}
+
+// Each control breaks one rule in the shipped code as it loads (mutations.mjs).
+
+test blocks_are_replaced_by_worker {
+    ..blocks_drive;
+    args = ["blocks", "blocks_are_replaced_by_worker"];
+    expect = diverges;
+}
+
+test second_block_waits_beside_the_first {
+    ..blocks_drive;
+    args = ["blocks", "second_block_waits_beside_the_first"];
+    expect = diverges;
+}
+
+test unblocked_mail_stays {
+    ..blocks_drive;
+    args = ["blocks", "unblocked_mail_stays"];
+    expect = diverges;
+}
+
+test turn_end_leaves_the_main_block {
+    ..blocks_drive;
+    args = ["blocks", "turn_end_leaves_the_main_block"];
+    expect = diverges;
+}
+
+test turn_end_clears_every_block {
+    ..blocks_drive;
+    args = ["blocks", "turn_end_clears_every_block"];
+    expect = diverges;
+}
+
+test ended_session_leaves_blocks {
+    ..blocks_drive;
+    args = ["blocks", "ended_session_leaves_blocks"];
+    expect = diverges;
+}
+
+test released_block_is_not_checked {
+    ..blocks_drive;
+    args = ["blocks", "released_block_is_not_checked"];
+    expect = diverges;
+}

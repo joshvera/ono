@@ -1,0 +1,288 @@
+// ono-worker's half of specs/cancel.spock and specs/stop.spock: which turn a cancel names, and how often
+// it asks. onod finds the link and presses the key; here both are inputs.
+//
+// One session, one message to it that is already waiting, and the turns the session runs.
+
+const TURNS: Int;
+
+type Turn = 1..=TURNS;
+
+type Message =
+    | Queued
+    | Out
+    | Unconfirmed
+    | Delivered
+    | Cancelled
+
+// `Refused` is `blocked` or `unavailable`: Esc was certainly not pressed.
+type Stop =
+    | Never
+    | Asked
+    | Sent
+    | Uncertain
+    | Refused
+    | Lost
+    | Over
+
+type Answer =
+    | Nothing
+    | WasCancelled
+    | WasUnconfirmed
+    | NotLinked
+    | Pending
+    | Stopping(Stop)
+
+struct Cancel {
+    // How many turns onod has announced, and the one open now, or 0.
+    turns: 0..=TURNS,
+    current: 0..=TURNS,
+    message: Message,
+    link: 0..=TURNS,
+    stops: Map<Turn, Stop>,
+    // The turns this step asked onod to stop.
+    sent: Set<Turn>,
+    answer: Answer,
+}
+
+impl Cancel {
+    action init() -> Cancel {
+        Cancel {
+            turns: 0,
+            current: 0,
+            message: Queued,
+            link: 0,
+            stops: {t -> Never for t: Turn},
+            sent: {},
+            answer: Nothing,
+        }
+    }
+
+    fn quiet(self) -> Cancel {
+        Cancel {
+            ..self,
+            sent: {},
+            answer: Nothing,
+        }
+    }
+
+    action gate_opens(self) -> Cancel {
+        require self.current == 0 && self.message == Queued;
+        Self {
+            ..self.quiet(),
+            message: Out,
+        }
+    }
+
+    action message_is_taken(self) -> Cancel {
+        require self.message == Out;
+        Self {
+            ..self.quiet(),
+            message: Delivered,
+        }
+    }
+
+    action message_is_given_up(self) -> Cancel {
+        require self.message == Out;
+        Self {
+            ..self.quiet(),
+            message: Unconfirmed,
+        }
+    }
+
+    // Before or after the answer to the delivery, and perhaps after the turn is over. It never changes.
+    action link_arrives(self, t: Turn) -> Cancel {
+        require t <= self.turns && (self.message == Out || self.message == Delivered);
+        Self {
+            ..self.quiet(),
+            message: Delivered,
+            link: if self.link == 0 { t } else { self.link },
+        }
+    }
+
+    // Also while one is open: after a gap, onod gives the turn it sees a new id.
+    action turn_starts(self) -> Cancel {
+        require self.turns < TURNS;
+        Self {
+            ..self.quiet(),
+            turns: self.turns + 1,
+            current: self.turns + 1,
+        }
+    }
+
+    action turn_ends(self) -> Cancel {
+        require self.current != 0;
+        let t = self.current;
+        Self {
+            ..self.quiet(),
+            current: 0,
+            stops:
+                if self.stops[t] != Never || self.link == t {
+                    self.stops.update(t, Over)
+                } else {
+                    self.stops
+                },
+        }
+    }
+
+    // Asks once. Only a refusal allows another request.
+    fn stop(self, t: Turn) -> Cancel {
+        let known = self.stops[t];
+        if known == Never || known == Refused {
+            Cancel {
+                ..self,
+                stops: self.stops.update(t, Asked),
+                sent: {t},
+                answer: Pending,
+            }
+        } else {
+            Cancel {
+                ..self,
+                answer: if known == Asked { Pending } else { Stopping(known) },
+            }
+        }
+    }
+
+    action cancel_message(self) -> Cancel {
+        let now = self.quiet();
+        match self.message {
+            Queued => Self {
+                ..now,
+                message: Cancelled,
+                answer: WasCancelled,
+            },
+            Cancelled => Self {
+                ..now,
+                answer: WasCancelled,
+            },
+            Delivered => if self.link == 0 {
+                Self {
+                    ..now,
+                    answer: NotLinked,
+                }
+            } else {
+                now.stop(self.link)
+            },
+            // The text may be in the composer.
+            _ => Self {
+                ..now,
+                answer: WasUnconfirmed,
+            },
+        }
+    }
+
+    action cancel_whatever_is_open(self) -> Cancel {
+        let now = self.quiet();
+        if self.current == 0 {
+            Self {
+                ..now,
+                answer: NotLinked,
+            }
+        } else {
+            now.stop(self.current)
+        }
+    }
+
+    // Once a turn is over, a late answer about its Esc changes nothing.
+    action stop_is_answered(self, t: Turn, result: Stop) -> Cancel {
+        require self.stops[t] == Asked || self.stops[t] == Over;
+        require result != Never && result != Asked;
+        Self {
+            ..self.quiet(),
+            stops: if self.stops[t] == Asked { self.stops.update(t, result) } else { self.stops },
+        }
+    }
+
+    action reconnect(self) -> Cancel {
+        Self {
+            ..self.quiet(),
+            sent: {t for t: Turn if self.stops[t] == Asked},
+        }
+    }
+
+    action next(self) -> Cancel {
+        any {
+            self.gate_opens(),
+            self.message_is_taken(),
+            self.message_is_given_up(),
+            self.turn_starts(),
+            self.turn_ends(),
+            self.cancel_message(),
+            self.cancel_whatever_is_open(),
+            self.reconnect(),
+            any t: Turn {
+                self.link_arrives(t),
+                self.stop_is_answered(t, Sent),
+                self.stop_is_answered(t, Uncertain),
+                self.stop_is_answered(t, Refused),
+                self.stop_is_answered(t, Lost),
+                self.stop_is_answered(t, Over),
+            },
+        }
+    }
+
+    // A stop that may have been pressed is never asked for again.
+    fn escape_is_asked_for_once(self, next: Cancel) -> Bool {
+        all t in next.sent {
+            self.stops[t] == Never || self.stops[t] == Refused || self.stops[t] == Asked
+        }
+    }
+}
+
+model cancel {
+    const TURNS = 3;
+    init = Cancel::init;
+    next = Cancel::next;
+    step_properties = [Cancel::escape_is_asked_for_once];
+    deadlock = false;
+}
+
+test cancel_drive {
+    model = cancel;
+    mode = drive;
+    runtime = node;
+    entry = "drive/driver.mjs";
+    args = ["cancel"];
+    seeds = 64;
+    steps = 40;
+    coverage = strict;
+    disabled_every = 4;
+    expect = ok;
+}
+
+// Each control breaks one rule in the shipped code as it loads (mutations.mjs).
+
+test cancel_stops_whatever_runs {
+    ..cancel_drive;
+    args = ["cancel", "cancel_stops_whatever_runs"];
+    expect = diverges;
+}
+
+test cancel_without_a_link_guesses {
+    ..cancel_drive;
+    args = ["cancel", "cancel_without_a_link_guesses"];
+    expect = diverges;
+}
+
+test escape_is_pressed_twice {
+    ..cancel_drive;
+    args = ["cancel", "escape_is_pressed_twice"];
+    expect = diverges;
+}
+
+test refused_stop_is_final {
+    ..cancel_drive;
+    args = ["cancel", "refused_stop_is_final"];
+    expect = diverges;
+}
+
+test finished_turn_is_stopped {
+    ..cancel_drive;
+    args = ["cancel", "finished_turn_is_stopped"];
+    expect = diverges;
+}
+
+test attempt_in_progress_is_cancelled {
+    ..cancel_drive;
+    args = ["cancel", "attempt_in_progress_is_cancelled"];
+    expect = diverges;
+}

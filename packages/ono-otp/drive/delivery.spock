@@ -1,0 +1,392 @@
+// ono-worker's steps of specs/delivery.spock: attempts, answers, settling, clearing and the role.
+//
+// Two messages for a project's coordinator. `here` means that the session whose tab we follow has the
+// role; otherwise another session has it, whose tab never opens, so mail waits for it. onod and the tab
+// belong to the driver. Attempts are numbered in the order ono-otp first sends them.
+
+type Message;
+
+const LAST: Int;
+
+type Attempt = 1..=LAST;
+
+type Mail =
+    | Unsent
+    | Waiting
+    | Out(Attempt)
+    | Unresolved(Attempt)
+    | Delivered(Attempt)
+
+type Settle =
+    | Read
+    | Resend
+    | Release
+
+type Answer =
+    | Accepted
+    | Stale
+
+struct Worker {
+    mail: Map<Message, Mail>,
+    // Every message by age, and those still in the mailbox.
+    asked: Seq<Message>,
+    mailbox: Seq<Message>,
+    here: Bool,
+    ready: Bool,
+    used: 0..=LAST,
+    // 0 if nothing of ours is known to be in the composer.
+    dirty: 0..=LAST,
+    settles: Set<Attempt>,
+    clearing: Bool,
+    // What this step sent to onod.
+    typed: Seq<Attempt>,
+    settling: Set<Attempt>,
+    answer: Answer,
+}
+
+impl Worker {
+    action init() -> Worker {
+        Worker {
+            mail: {m -> Unsent for m: Message},
+            asked: [],
+            mailbox: [],
+            here: true,
+            ready: false,
+            used: 0,
+            dirty: 0,
+            settles: {},
+            clearing: false,
+            typed: [],
+            settling: {},
+            answer: Accepted,
+        }
+    }
+
+    fn quiet(self) -> Worker {
+        Worker {
+            ..self,
+            typed: [],
+            settling: {},
+            answer: Accepted,
+        }
+    }
+
+    fn waiting(self, q: Seq<Message>) -> Seq<Message> {
+        if q.len() == 0 {
+            []
+        } else {
+            let rest = self.waiting(q.tail());
+            match self.mail[q.head()] {
+                Waiting => [q.head()] ++ rest,
+                Out(_) => [q.head()] ++ rest,
+                _ => rest,
+            }
+        }
+    }
+
+    fn attempt(self, m: Message) -> Int {
+        match self.mail[m] {
+            Out(a) => a,
+            _ => 0,
+        }
+    }
+
+    // Send the oldest message: the same attempt if it has one without a final answer, or a new one.
+    fn type_next(self) -> Worker {
+        let m = self.mailbox.head();
+        let old = self.attempt(m);
+        let a = if old == 0 { self.used + 1 } else { old };
+        Worker {
+            ..self,
+            mail: self.mail.update(m, Out(a)),
+            used: if old == 0 { a } else { self.used },
+            typed: [a],
+            ready: false,
+        }
+    }
+
+    // Sorts the mailbox by age, then dispatches.
+    fn done(self) -> Worker {
+        let now = Worker {
+            ..self,
+            mailbox: self.waiting(self.asked),
+        };
+        if now.here && now.ready && now.mailbox.len() > 0 { now.type_next() } else { now }
+    }
+
+    action prompt(self, m: Message) -> Worker {
+        require self.mail[m] == Unsent && self.used < LAST;
+        let now = Worker {
+            ..self.quiet(),
+            mail: self.mail.update(m, Waiting),
+            asked: self.asked.push(m),
+        };
+        now.done()
+    }
+
+    // The gate is open only if nothing of ours is in the tab.
+    action gate_opens(self) -> Worker {
+        require self.used < LAST && self.dirty == 0 && self.settles == {};
+        require all m: Message {
+            match self.mail[m] {
+                Unresolved(_) => false,
+                _ => true,
+            }
+        };
+        let now = Worker {
+            ..self.quiet(),
+            ready: true,
+        };
+        now.done()
+    }
+
+    // The reply was lost, or never sent. The same attempt goes again, and so do settles.
+    action reconnect(self) -> Worker {
+        let now = Worker {
+            ..self.quiet(),
+            settling: self.settles,
+        };
+        let open = {m for m: Message if self.attempt(m) != 0};
+        if self.here && open != {} { now.type_next() } else { now }
+    }
+
+    // An answer from a session that lost the role settles nothing: the new one has not seen it.
+    action answer_delivered(self, m: Message) -> Worker {
+        require let Out(a) = self.mail[m];
+        let now = Worker {
+            ..self.quiet(),
+            mail: if self.here { self.mail.update(m, Delivered(a)) } else { self.mail },
+        };
+        now.done()
+    }
+
+    action answer_busy(self, m: Message) -> Worker {
+        require self.attempt(m) != 0;
+        Self {
+            ..self.quiet(),
+            ready: false,
+        }
+    }
+
+    // onod abandoned the attempt, and says so in its answer or by itself. Either way the tab is closed. Only a person decides, unless
+    // the session has lost the role.
+    action answer_unconfirmed(self, m: Message, by_itself: Bool) -> Worker {
+        require let Out(a) = self.mail[m];
+        let now = Worker {
+            ..self.quiet(),
+            ready: false,
+        };
+        if self.here {
+            Worker {
+                ..now,
+                mail: self.mail.update(m, Unresolved(a)),
+            }.done()
+        } else {
+            Worker {
+                ..now,
+                mail: self.mail.update(m, Waiting),
+                settles: self.settles | {a},
+                settling: {a},
+            }.done()
+        }
+    }
+
+    // Moves the message at once, and never frees the tab.
+    action settle(self, m: Message, to: Settle) -> Worker {
+        require let Unresolved(a) = self.mail[m];
+        let now = Worker {
+            ..self.quiet(),
+            mail: self.mail.update(m, if to == Read { Delivered(a) } else { Waiting }),
+            settles: self.settles | {a},
+            settling: {a},
+        };
+        now.done()
+    }
+
+    action settle_again(self, a: Attempt) -> Worker {
+        require a in self.settles;
+        Self {
+            ..self.quiet(),
+            answer: Stale,
+        }
+    }
+
+    action settle_arrives(self, a: Attempt) -> Worker {
+        require a in self.settles;
+        Self {
+            ..self.quiet(),
+            settles: self.settles - {a},
+            dirty: a,
+            ready: false,
+        }
+    }
+
+    // A clear names its attempt.
+    action person_clears(self, a: Attempt) -> Worker {
+        require a <= self.used;
+        Self {
+            ..self.quiet(),
+            clearing: self.clearing || self.dirty == a,
+            answer: if self.dirty == a { Accepted } else { Stale },
+        }
+    }
+
+    action clear_arrives(self) -> Worker {
+        require self.clearing && self.used < LAST;
+        let now = Worker {
+            ..self.quiet(),
+            clearing: false,
+            dirty: 0,
+            ready: true,
+        };
+        now.done()
+    }
+
+    // A delayed report about an earlier attempt.
+    action old_attempt_is_freed(self, a: Attempt) -> Worker {
+        require a <= self.used && a != self.dirty && !(a in self.settles);
+        self.quiet()
+    }
+
+    // Unresolved mail goes with the role. An attempt without an answer stays known, in case it returns.
+    action hand_over(self) -> Worker {
+        require self.here;
+        let open = {
+            a for a: Attempt if exists m: Message {
+                self.mail[m] == Unresolved(a)
+            }
+        };
+        let now = Worker {
+            ..self.quiet(),
+            here: false,
+            mail:
+                {
+                    m -> match self.mail[m] {
+                        Unresolved(_) => Waiting,
+                        _ => self.mail[m],
+                    } for m: Message
+                },
+            settles: self.settles | open,
+            settling: open,
+        };
+        now.done()
+    }
+
+    action role_returns(self) -> Worker {
+        require !self.here && self.used < LAST;
+        let now = Worker {
+            ..self.quiet(),
+            here: true,
+        };
+        now.done()
+    }
+
+    action next(self) -> Worker {
+        any {
+            any m: Message {
+                self.prompt(m),
+                self.answer_delivered(m),
+                self.answer_busy(m),
+                self.answer_unconfirmed(m, true),
+                self.answer_unconfirmed(m, false),
+                self.settle(m, Read),
+                self.settle(m, Resend),
+                self.settle(m, Release),
+            },
+            any a: Attempt {
+                self.settle_again(a),
+                self.settle_arrives(a),
+                self.person_clears(a),
+                self.old_attempt_is_freed(a),
+            },
+            self.gate_opens(),
+            self.reconnect(),
+            self.clear_arrives(),
+            self.hand_over(),
+            self.role_returns(),
+        }
+    }
+
+    // A new attempt goes out only with an open gate and nothing unresolved of the same message.
+    fn nothing_is_typed_over_our_text(self, next: Worker) -> Bool {
+        next.used > self.used ==> next.dirty == 0 && next.settles == {}
+    }
+}
+
+model delivery {
+    type Message = {m1, m2};
+    const LAST = 4;
+    init = Worker::init;
+    next = Worker::next;
+    step_properties = [Worker::nothing_is_typed_over_our_text];
+    deadlock = false;
+}
+
+test delivery_drive {
+    model = delivery;
+    mode = drive;
+    runtime = node;
+    entry = "drive/driver.mjs";
+    args = ["delivery"];
+    seeds = 64;
+    steps = 40;
+    coverage = strict;
+    disabled_every = 4;
+    expect = ok;
+}
+
+// Each control breaks one rule in the shipped code as it loads (mutations.mjs).
+
+test attempt_id_is_reused {
+    ..delivery_drive;
+    args = ["delivery", "attempt_id_is_reused"];
+    expect = diverges;
+}
+
+test retry_is_a_new_attempt {
+    ..delivery_drive;
+    args = ["delivery", "retry_is_a_new_attempt"];
+    expect = diverges;
+}
+
+test settling_frees_the_tab {
+    ..delivery_drive;
+    args = ["delivery", "settling_frees_the_tab"];
+    expect = diverges;
+}
+
+test any_clear_is_sent {
+    ..delivery_drive;
+    args = ["delivery", "any_clear_is_sent"];
+    expect = diverges;
+}
+
+test any_clear_frees_the_tab {
+    ..delivery_drive;
+    args = ["delivery", "any_clear_frees_the_tab"];
+    expect = diverges;
+}
+
+test unconfirmed_is_sent_again {
+    ..delivery_drive;
+    args = ["delivery", "unconfirmed_is_sent_again"];
+    expect = diverges;
+}
+
+test handover_leaves_unresolved_behind {
+    ..delivery_drive;
+    args = ["delivery", "handover_leaves_unresolved_behind"];
+    expect = diverges;
+}
+
+test settle_is_not_repeated {
+    ..delivery_drive;
+    args = ["delivery", "settle_is_not_repeated"];
+    expect = diverges;
+}
+
+test read_message_comes_back {
+    ..delivery_drive;
+    args = ["delivery", "read_message_comes_back"];
+    expect = diverges;
+}

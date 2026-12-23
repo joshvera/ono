@@ -1,0 +1,120 @@
+// specs/placement.spock without the tab itself. ono-otp never hears that a person dragged a tab,
+// so `moving_a_tab_refiles_it` has no code here to break.
+
+type Project;
+
+type Group;
+
+const PROJECT_DEFAULT: Map<Project, Option<Group>>;
+const NAMED_AFTER: Map<Project, Group>;
+
+struct Placed {
+    owner: Option<Project>,
+    // What the request asked for, read from the command that onod gets.
+    asked: Option<Group>,
+    group: Option<Group>,
+}
+
+impl Placed {
+    action init() -> Placed {
+        Placed { owner: None, asked: None, group: None }
+    }
+
+    fn default_group(p: Project) -> Group {
+        match PROJECT_DEFAULT[p] {
+            Some(g) => g,
+            None => NAMED_AFTER[p],
+        }
+    }
+
+    action spawn(self, p: Project, asked: Option<Group>) -> Placed {
+        require self.group == None;
+        let chosen = match asked {
+            Some(g) => g,
+            None => Placed::default_group(p),
+        };
+        Self { owner: Some(p), asked, group: Some(chosen) }
+    }
+
+    action refile(self, p: Project) -> Placed {
+        require self.group != None && self.owner != Some(p);
+        Self {
+            ..self,
+            owner: Some(p),
+        }
+    }
+
+    action leave(self) -> Placed {
+        require self.owner != None;
+        Self {
+            ..self,
+            owner: None,
+        }
+    }
+
+    action next(self) -> Placed {
+        any {
+            any p: Project {
+                self.spawn(p, None),
+                any g: Group {
+                    self.spawn(p, Some(g))
+                },
+                self.refile(p),
+            },
+            self.leave(),
+        }
+    }
+
+    fn explicit_placement_is_honored(self) -> Bool {
+        self.asked != None ==> self.group == self.asked
+    }
+
+    fn ownership_and_placement_change_apart(self, next: Placed) -> Bool {
+        self.group == None || self.group == next.group
+    }
+}
+
+model placement {
+    type Project = {p1, p2};
+    type Group = {g1, g2, g3};
+    const PROJECT_DEFAULT = {p1 -> None, p2 -> Some(g3)};
+    const NAMED_AFTER = {p1 -> g1, p2 -> g2};
+    init = Placed::init;
+    next = Placed::next;
+    invariants = [Placed::explicit_placement_is_honored];
+    step_properties = [Placed::ownership_and_placement_change_apart];
+    deadlock = false;
+}
+
+test placement_drive {
+    model = placement;
+    mode = drive;
+    runtime = node;
+    entry = "drive/driver.mjs";
+    args = ["placement"];
+    seeds = 64;
+    steps = 40;
+    coverage = strict;
+    disabled_every = 4;
+    expect = ok;
+}
+
+// Each control breaks one rule in the shipped code as it loads (mutations.mjs).
+
+test refiling_moves_the_tab {
+    ..placement_drive;
+    args = ["placement", "refiling_moves_the_tab"];
+    expect = diverges;
+}
+
+test project_default_is_ignored {
+    ..placement_drive;
+    args = ["placement", "project_default_is_ignored"];
+    expect = diverges;
+}
+
+test project_default_overrides_request {
+    ..placement_drive;
+    args = ["placement", "project_default_overrides_request"];
+    expect = diverges;
+}
