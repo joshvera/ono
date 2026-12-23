@@ -523,26 +523,56 @@ prompts must not carry secrets. That is already true of transcripts.
 
 ### An open without an answer
 
-`onod` writes an open down before it asks Rex. If Rex refuses, or the connection fails before the request that opens the
-tab was sent, there is no tab, and `onod` answers `failed`. If the answer is lost, or `onod` stops meanwhile, there may be
-one. Then `onod` sends no `host_result` yet: to `ono-otp`, `failed` means that no tab exists, and it would open a second one.
+If Rex opens a tab but its answer is lost, `onod` must not say `failed`: to `ono-otp` that means no tab exists, and it
+opens a second one while the first agent keeps running. Nor does a missing tab prove anything. Rex can carry out a request after its connection is
+gone, and a closed tab stays hidden for a minute ([measurements](../research/2026-12-22-opens-without-an-answer.md)).
 
-- Each open has a random mark, written down with it. The request that opens the tab carries it twice: as the tab's label and as
-  Rex's `idempotency_key`. After reconnecting, `onod` looks for the label. If exactly one tab has it, `onod` follows that tab and answers `ok`.
-- A missing tab proves nothing yet, since Rex can still carry out a request whose connection is gone. So `onod` uses the key
-  itself, to open a placeholder. If the first request got the key, Rex gives back its tab. If not, the placeholder opens, and the first
-  request can only get the placeholder as its answer.
-- Rex does not show which of the two it was: a person can rename a tab, and one that Undo can bring back looks like one that is gone. So
-  the placeholder writes its own `REX_BLOCK` to a file in the state folder, and closes after five seconds. `onod` answers `failed` only if that is the block that Rex
-  returned for the key. The file stays until the answer is stored.
-- Until then, a repeated request opens nothing, and a delete of that session waits as well. If several tabs have the label, the
-  tab already belongs to a session, or the returned tab is hidden, `onod` never guesses, and the request stays open.
-- One limit: Rex promises to remember a key only for "a short time". Measured, it knew one after 330 seconds but not after 620.
-  If it has forgotten the key, a tab that a person has renamed or that waits for Undo counts as one that never opened, and a request that
-  Rex carries out only then opens a tab after all.
+**`failed` is said at once in two cases only:** the request that opens the tab was never sent, or Rex itself answered it with an error. A new
+group is created first, empty, by a request of its own. Launching the agent together with `session.create` would put it out of the key's reach, since each method has its own keys.
+If its answer is lost, no agent can be running. At worst two groups then have the same name, and `onod` takes the first.
 
-Rex keeps the tab of a program that fails within its first moments, and tells how it ended. `onod` reads that too, so an agent
-that failed at launch has `ended` even if `onod` missed the event. A later exit closes the tab.
+`onod` writes the open down before it sends the request for the tab, with the time, a random key, the method (new tab or split) and Rex's `instance_id`. After any other failure, or a restart of `onod`, the open
+is **unanswered**. No `host_result` is sent, a repeated command opens nothing, and a delete of that session waits.
+
+**Rex's `idempotency_key` settles it.** The first request that uses a key gets a new block, and every later one gets that same block as its answer.
+So `onod` sends the same method with the same key again, this time to open a placeholder. The placeholder is `ono` itself: it adds its
+own `REX_BLOCK` to a file for this open and exits after five seconds, since a tab that is gone at once breaks the event stream. Either the open had the key, and its tab is the answer, or the placeholder has it now, and the open
+can no longer get a tab.
+
+| The block in the answer | `onod` |
+|---|---|
+| has its id in the file | `failed`, if the key could be trusted: it is the placeholder |
+| is listed, and runs a program that is neither `ono` nor still `rex` | `ok`: it is the tab, under whatever name and in whatever session it is now |
+| is gone for good | `failed`, if the key could be trusted: whichever it was, no tab is left |
+| anything else, such as hidden | asks again later |
+
+- **Gone for good** means one of two things. Either the event stream has not broken since the answer and the last event about the block is `block_closed`, with no `block_created` after it, once `onod` has caught up
+  to a list it asked for afterwards that lacks the block. Or the block was missing for the whole two-minute wait of "A closed tab can come back". `block_closed`
+  alone is not enough: moving a tab to another session sends it too, followed by `block_created` with the same id. The first way is safe only if no list can be taken between those two events. Until that
+  has been checked on the wire, `onod` always uses the wait. Rex
+  gives the same answer for a hidden block and for one that is gone, so the answer alone does not tell.
+- **Another id in the file proves nothing.** Rex can start a placeholder and then fail the request, which leaves the key unused. Two placeholders can then
+  run at once, so each adds a line and none overwrites the other's. The file is deleted only once the outcome is stored.
+- **Names prove nothing.** A person can rename the tab, even to the placeholder's name, rename the placeholder, or give another tab the
+  same label. The label is only there for people. Rex shows `rex` as the program for the first moments of every tab, so `onod` waits until that has changed.
+- **The list is `session.list_blocks` of every session.** `session.view` leaves out a tab that was detached from its window. A block counts as missing only
+  if every session answered and no `block_created` or `window_created` arrived meanwhile. Otherwise it may have moved into a session already read, and `onod` lists again.
+- **The key can be trusted** if the answer came within four minutes of sending the open, counting time asleep, and `instance_id` was still the same then. That is
+  decided once, when the answer arrives. `onod` may act on it later, since a placeholder that got the key in time has already ruled the tab out. An answer lost in a restart of `onod` is asked for again. Rex
+  forgets keys after a while, and all of them when it restarts, but a restart can bring the tab back.
+- **After that, `onod` never says `failed` by itself.** It still says `ok` if the answer is the tab. Otherwise the open stays unanswered, `ono ls` shows it, and a
+  person settles it with `ono settle <session> --no-tab`. If the tab is still there, they close it for good first. The command lists every tab that
+  belongs to no session, detached ones too, and lists again after two minutes, in case one was hidden for Undo. It answers `failed` only after the person has confirmed
+  that none of them is the agent. **`onod` cannot check this.** If the person is wrong, a retry starts a second agent beside the first.
+
+Three assumptions about Rex remain. It promises only the last:
+
+- It remembers a key for more than four minutes (measured: about ten; documented: "a short time"), counted from the key's first use.
+- It carries out no request later than four minutes after it was sent. Otherwise a tab can still open after `failed`. No upper bound was measured.
+- If it answers an open with an error, no agent is left running. Rex documents that it closes whatever it had started.
+
+Two limits: an agent that ended before `onod` found its tab counts as `failed`, so its work may be done twice. And a tab whose
+program failed at once names no program, so it stays unanswered until someone closes it.
 
 ### Which tab a hook belongs to
 
@@ -575,7 +605,7 @@ process. `onod` logs every hook it refuses, with the reason. Axo hit each of the
 2. return the current reports of a tab on request;
 3. tell a program's exit code from a closed tab, in order with its reports;
 4. paste text, and press Enter, Esc and Ctrl+C, each as a call of its own that says whether the key was confirmed;
-5. label a tab in the request that opens it, list the labels, and open only one tab for requests with the same key.
+5. open only one tab for requests with the same key, answer each of them with that tab, tell which program a tab runs, and tell when it has restarted.
 
 It never falls back to reading the screen. `ono open` refuses a multiplexer without a driver.
 
@@ -908,7 +938,7 @@ RFD0102 and are not listed. `AxoDaemonManager` (1,802 lines, a separate package)
 
 ## 7. What the models check
 
-`node tools/spock/check.mjs` runs 103 models with Spock v0.18.0. Twelve are searched in full and hold:
+`node tools/spock/check.mjs` runs 126 models with Spock v0.18.0. Fourteen are searched in full and hold:
 
 | Model | States | Shows |
 |---|--:|---|
@@ -923,9 +953,11 @@ RFD0102 and are not listed. `AxoDaemonManager` (1,802 lines, a separate package)
 | `cancel` | 1,747 | One message and up to four turns, for agents that report `working` before their prompt hook or after it, with Esc, other prompts, late reads and gaps: a message is only ever linked to the turn it started, a cancel stops that turn or nothing, and without a gap or a late read a running message is linked. It leaves out how the link reaches `ono-worker` |
 | `holds` | 82 | Up to four holds in one tab, with broken connections: whenever `ono-worker` is connected and has heard everything, it shows the hold there is, or none |
 | `closing` | 18,332 | One tab with up to four turns that a person closes and brings back, with late events, `onod` restarts and broken streams: an ended session has no open tab; once `onod` has caught up, it knows the current turn of every open tab, and a resting one can take a prompt and has said `ready`; a turn that began in view and was cut off is stranded, and a tab at rest that was watched throughout is not; and a tab that is gone is always noticed. It takes for granted that `onod` waits longer than Rex keeps a tab, that it can tell when it has caught up, which is what `seq` is for, and that Rex's status events arrive in order with its others |
+| `open_without_answer` | 278,932 | One open whose answer can be lost, while a person renames, moves, closes and brings back its tab, another tab has its label, and `onod` and Rex restart: after `failed` its tab is not there, not even hidden, and none appears later; `onod` follows no other tab and no placeholder; and an outcome never changes. It does not open the second tab itself: `failed` stands for it. It takes for granted the three assumptions named in section 2, that a person who settles an open is right, that Rex names a tab's program correctly and never uses a block id twice, that no line in the file is lost, and that `onod` can tell when a block is gone for good |
+| `lost_answers_are_settled` | 6,094 | The same in time and without restarts: every lost answer is settled. That needs a repeated request to be answered at some point, each placeholder to write its id or go away, and `onod` to look at a tab while it is shown, even if a person keeps hiding it |
 | `placement` | 35 | Ownership and placement change independently; an explicit placement is honored, then the project's default, then its name |
 
-Eighty more each remove one rule, or one assumption about the agents or the person, and must fail in the stated way:
+Ninety-six more each remove one rule, or one assumption about the agents or the person, and must fail in the stated way:
 
 | Rule removed | What breaks |
 |---|---|
@@ -1003,19 +1035,36 @@ Eighty more each remove one rule, or one assumption about the agents or the pers
 | The wait ends only once `onod` has caught up | the same |
 | A read after a gap counts as the latest report | nothing is ever typed into the tab again |
 | A tab that opens again says `ready` | its mail waits although it rests |
+| An open that got no answer is not `failed` | a second tab opens beside the first |
+| It is written down before it is sent | the same, if `onod` restarts |
+| Its key is used again, not just its label looked for | the same, if Rex is late or the tab was renamed |
+| The placeholder uses the same method | the same, since Rex keeps keys apart by method |
+| A tab with the placeholder's name can be the real one | the same |
+| A missing tab is not gone | the same, once a person undoes the close |
+| A tab that was moved is not gone | the same |
+| Only the id in the answer counts, not just any in the file | the same |
+| An old key proves nothing | the same |
+| A key from before a restart of Rex proves nothing | the same |
+| Rex remembers a key for as long as `onod` trusts it (assumed) | the same |
+| Rex carries out no request later than that (assumed) | the same |
+| An open that Rex answers with an error leaves no agent (assumed) | the same |
+| A person who settles an open is right (assumed) | the same |
+| A label proves nothing | `onod` follows someone else's tab |
+| `onod` checks the program before it follows a tab | it follows a placeholder |
 | Refiling leaves the tab alone | the tab moves |
 | Moving a tab leaves the project alone | the project changes |
 | Explicit placement wins | the request is ignored |
 | The project's default comes before its name | the default is ignored |
 
-The last eleven are witnesses. Nine show that the case is reached at all: a message is cancelled, a second hold is shown, a closed tab comes back, an Esc is sent, a notice names an
+The last sixteen are witnesses. Twelve show that the case is reached at all: a request that Rex carries out after `failed` opens nothing, a trusted answer is used after the four minutes, a hidden tab is followed once it is back, a message is cancelled, a second hold is shown, a closed tab comes back, an Esc is sent, a notice names an
 earlier turn while another runs, a tab `onod` emptied is
 prompted again, a coordinator does end
 with mail waiting, a session spawned, readied and then promoted does receive it, and a message that
-was given up on and released is delivered after the role comes back. The other two show limits: one turn can
-get two Escs after a gap, and, as section 2 says, a turn can pass unseen while `onod` is down.
+was given up on and released is delivered after the role comes back. The other four show limits: one turn can
+get two Escs after a gap, and, as section 2 says, a turn can pass unseen while `onod` is down, an agent that has ended can be reported as `failed`,
+and an open can be left for a person to settle.
 
-**Not modeled:** a hidden tab together with a delivery, whether Esc works, a stop together with a delivery, when a hook is answered, explicit supervisors, mailbox limits and ordering, launch prompts, more than one
+**Not modeled:** how `onod` tells that a block is gone while it moves between sessions, a tab whose program fails at once, a hidden tab together with a delivery, whether Esc works, a stop together with a delivery, when a hook is answered, explicit supervisors, mailbox limits and ordering, launch prompts, more than one
 project or host, questions in Codex, subagents that start others, how a person's prompt hook lifts a hold, the hold together with the delivery states, a dialog that opens between the read and the key, a question in the middle of a managed turn and
 `blocked` as proof after a gap, a queue of more than two late status events, whether a stuck tab
 is ever freed, delivery and the mailbox in one model, which tab a hook belongs to, several status records in one tab, a question before the first turn, project context, repeated or faked reports and the extra
