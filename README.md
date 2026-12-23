@@ -2,8 +2,8 @@
 
 Run coding agents in terminal tabs you own, and let them supervise each other.
 
-> Status: early. `ono` and `onod` run agents on one machine, on a Rex server of their own. There is no
-> worker yet, and [Axo](https://github.com/leostera/axo) stays the working system until cutover.
+> Status: early. `ono` and `onod` run agents on one machine, on a Rex server of their own, and `ono link`
+> connects them to an `ono-worker`. None is deployed yet, and [Axo](https://github.com/leostera/axo) stays the working system until cutover.
 
 ## The pieces
 
@@ -43,6 +43,26 @@ target/debug/ono open --harness claude "Say hello"
 
 `rex -S unix:///tmp/ono-rex/rex.sock` shows its tabs. `crates/ono/tests/first_idle.rs` tests the real
 harnesses and is ignored by default. It says what it needs.
+
+## Link a machine to a worker
+
+[`packages/ono-worker`](packages/ono-worker/README.md) says how to make a token and give the worker its hash.
+The token goes in on stdin, so that no history or process list has it:
+
+```sh
+pnpm --silent --filter ono-worker token vera host mac | target/debug/ono link --worker https://ono-worker.example.workers.dev --host mac
+target/debug/ono daemon status
+```
+
+`ono link` asks for an administrator's password, because an agent could run it too. With `--no-sudo` it
+prints the command for an administrator instead. `onod` connects only once that has been run.
+
+To test all of it on this machine, with the real worker in `workerd`:
+
+```sh
+pnpm install
+cargo test -p ono --test cloud
+```
 
 ## Check the models
 
