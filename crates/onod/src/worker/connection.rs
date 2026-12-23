@@ -48,6 +48,10 @@ const ASK_AGAIN: Duration = Duration::from_millis(500);
 /// The worker's close code for a host that connected twice.
 const REPLACED: u16 = 4409;
 
+/// What this onod knows that an older one would ignore without a word. It is in the
+/// handshake, since the worker repeats its commands before onod has said anything.
+const FEATURES: (&str, &str) = ("ono-features", "effort");
+
 type Tls = MaybeTlsStream<TcpStream>;
 pub(super) struct Socket {
     web: WebSocket<Tls>,
@@ -78,6 +82,10 @@ pub(super) fn open(link: &Link) -> Result<Socket, String> {
         .map_err(|_| "the token does not fit in a header")?;
     token.set_sensitive(true);
     request.headers_mut().insert(AUTHORIZATION, token);
+    let (name, features) = FEATURES;
+    request
+        .headers_mut()
+        .insert(name, HeaderValue::from_static(features));
     let waiting = tcp.try_clone().map_err(|e| e.to_string())?;
     let (web, _) = tungstenite::client_tls(request, waiting).map_err(|error| match error {
         HandshakeError::Failure(Error::Http(response)) => match response.status() {

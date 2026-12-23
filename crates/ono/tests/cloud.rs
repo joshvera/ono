@@ -1,10 +1,15 @@
 //! From an MCP client to an agent's tab and back: the real ono-worker in `workerd`, the real
 //! onod linked to it, and a Rex server of its own around a scripted agent.
 //! Needs `rex`, Node and `pnpm install`. Nothing leaves this machine.
+//!
+//! The ignored ones have a real harness in the tab, with a stand-in for its model. They need the
+//! harnesses on the `PATH`, as the programs themselves and not a version manager's shim:
+//!
+//!     cargo test -p ono --test cloud -- --ignored
 #![cfg(unix)]
 mod support;
 
-use ono_harnesses::event::Lifecycle;
+use ono_harnesses::event::{Harness, Lifecycle};
 use serde_json::{Value, json};
 use std::{
     fs, thread,
@@ -26,9 +31,18 @@ fn session(agent: &str) -> &str {
     agent.strip_prefix("mac:").unwrap()
 }
 
+fn wire_name(harness: Harness) -> &'static str {
+    match harness {
+        Harness::Claude => "claude-code",
+        other => support::name(other),
+    }
+}
+
 impl Team {
     fn new() -> Self {
-        let rig = Rig::scripted();
+        Self::of(Rig::scripted())
+    }
+    fn of(rig: Rig) -> Self {
         let cloud = Cloud::linked_to(&rig);
         let project = json!({"name": "Ono", "instructions": "Keep builds green."});
         let made = cloud.tool("projects_create", &project);
@@ -43,7 +57,7 @@ impl Team {
     fn plan(&self, name: &str) -> Value {
         let work = self.rig.file("");
         json!({
-            "idempotencyKey": format!("create-{name}"), "harness": "claude-code", "name": name,
+            "idempotencyKey": format!("create-{name}"), "harness": wire_name(self.rig.harness()), "name": name,
             "workspace": format!("file://mac{}", work.display()), "projectId": self.project,
         })
     }
@@ -77,9 +91,20 @@ impl Team {
         self.cloud.tool("agents_submission", &args)["submission"].clone()
     }
     fn until_state(&self, agent: &str, request: &str, state: &str) {
-        until(&format!("{request} to be {state}"), PATIENCE, || {
-            (self.submission(agent, request)["state"] == state).then_some(())
-        });
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let found = self.submission(agent, request);
+            if found["state"] == state {
+                return;
+            }
+            let is_over = matches!(found["state"].as_str(), Some("completed" | "failed"));
+            assert!(
+                !is_over && Instant::now() < deadline,
+                "{request} is not {state}: {found}\n{}",
+                self.rig.explain(session(agent))
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// The prompts that agents were given with this in them.
@@ -301,4 +326,286 @@ fn an_open_that_onod_did_not_see_the_end_of_is_answered_once_it_knows() {
     let sessions = team.rig.with(|e| Ok(e.sessions()));
     assert_eq!(sessions.len(), 1, "{sessions:?}");
     assert_eq!(team.cloud.view()["sessions"].as_array().unwrap().len(), 1);
+}
+
+const SIGNAL: &str = "[Supervision: completed] builder";
+
+/// The coordinator and its worker are both the real `agy`.
+#[test]
+#[ignore = "needs rex, node and agy"]
+fn a_supervised_agy_reports_its_turns_and_takes_a_prompt_after_a_cancel() {
+    let team = Team::of(Rig::start(Harness::Agy));
+    let rig = &team.rig;
+    let boss = team.coordinator();
+    let worker = team.open("builder");
+    let look = || {
+        let found = team.cloud.tool("agents_get", &json!({"agentId": worker}))["agent"].clone();
+        assert_eq!(found["harness"], "agy", "{found}");
+        found["status"].as_str().unwrap().to_owned()
+    };
+    let until_status = |status: &str| {
+        until(&format!("agy to be {status}"), PATIENCE, || {
+            let now = look();
+            assert!(matches!(&*now, "idle" | "working"), "{now}");
+            (now == status).then_some(())
+        });
+    };
+
+    // The end of a turn reaches the coordinator's own model. Its status is right all the while.
+    rig.hold_model_for("Build it.");
+    team.prompt(&worker, "first", "Build it.");
+    until_status("working");
+    rig.wait_for_model("Build it.");
+    let looked = Instant::now();
+    while looked.elapsed() < Duration::from_secs(5) {
+        assert_eq!(look(), "working");
+        thread::sleep(Duration::from_millis(100));
+    }
+    // agy can say `blocked` while it starts slowly, and that is a signal too.
+    assert_eq!(rig.asked(SIGNAL), 0);
+    rig.hold_model_for(SIGNAL);
+    team.until_state(&worker, "first", "completed");
+    until_status("idle");
+    // Both agents ask the same model. The one that is busy with the signal is the coordinator.
+    rig.wait_for_model(SIGNAL);
+    team.until_status(&boss, "working");
+    let looked = Instant::now();
+    while looked.elapsed() < Duration::from_secs(2) {
+        assert_eq!(look(), "idle");
+        thread::sleep(Duration::from_millis(100));
+    }
+    team.until_status(&boss, "working");
+    rig.release_model();
+    team.until_status(&boss, "idle");
+
+    // The model still says nothing when the turn is over, so it was the cancel that ended it.
+    rig.hold_model_for("Never finish this.");
+    team.prompt(&worker, "second", "Never finish this.");
+    until_status("working");
+    rig.wait_for_model("Never finish this.");
+    let args = json!({"agentId": worker, "submissionId": "prompt-second"});
+    let stopped = team.cloud.tool("agents_cancel", &args);
+    assert_eq!(stopped["stopped"], true, "{stopped}");
+    until_status("idle");
+    team.until_state(&worker, "second", "failed");
+    let second = team.submission(&worker, "second");
+    assert_eq!(second["error"]["code"], "interrupted", "{second}");
+    rig.release_model();
+
+    // `turn` is refused by an agent that cannot take it at once.
+    let args = json!({
+        "agentId": worker, "requestId": "prompt-third", "text": "Now this.", "delivery": "turn",
+    });
+    team.cloud.tool("agents_prompt", &args);
+    team.until_state(&worker, "third", "completed");
+    until_status("idle");
+    assert!(rig.asked("Now this.") > 0);
+    team.until_acknowledged();
+}
+
+/// The model and the effort in the agent's own request with this prompt.
+fn thought(rig: &Rig, prompt: &str) -> (Value, Value) {
+    // One for a title has the prompt as well, and can come first. It offers no tools.
+    let request: Value = until(prompt, PATIENCE, || {
+        let request = rig.request_of(prompt);
+        let own = request.contains(r#""tools":[{"#);
+        own.then(|| serde_json::from_str(&request).unwrap())
+    });
+    let effort = match rig.harness() {
+        Harness::Claude => &request["output_config"]["effort"],
+        Harness::Codex => &request["reasoning"]["effort"],
+        Harness::Agy => &request["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+        Harness::Pi => &request["thinking"]["budget_tokens"],
+    };
+    (request["model"].clone(), effort.clone())
+}
+
+impl Team {
+    /// Codex asks a person about new hooks, in every new home.
+    fn until_rested(&self, agent: &str) {
+        self.rig.until_ready(session(agent));
+        self.until_status(agent, "idle");
+    }
+    fn end(&self, agent: &str) {
+        self.rig.signal(session(agent), "-HUP");
+        self.until_status(agent, "unavailable");
+    }
+    /// Ends the agent and wakes it. Returns the new one.
+    fn wake(&self, agent: &str) -> Value {
+        self.end(agent);
+        let woken = self.cloud.tool("agents_wake", &json!({"agentId": agent}))["agent"].clone();
+        assert_ne!(woken["id"], agent);
+        self.until_rested(woken["id"].as_str().unwrap());
+        woken
+    }
+    fn create(&self, name: &str, asked: &Value) -> String {
+        let mut plan = self.plan(name);
+        plan["prompt"] = json!(format!("Start of {name}."));
+        for (field, value) in asked.as_object().unwrap() {
+            plan[field] = value.clone();
+        }
+        let made = self.cloud.tool("agents_create", &plan)["agent"].clone();
+        made["id"].as_str().unwrap().to_owned()
+    }
+}
+
+/// `given` is how the harness puts this effort in its request. It must not be the default.
+fn effort_after_a_start_and_a_wake(harness: Harness, model: &str, effort: &str, given: &Value) {
+    let team = Team::of(Rig::start(harness));
+    let requested = json!({"model": model, "effort": effort});
+    let agent = team.create("thinker", &requested);
+    team.until_rested(&agent);
+    let expected = (json!(model.rsplit('/').next()), given.clone());
+    assert_eq!(thought(&team.rig, "Start of thinker."), expected);
+
+    let woken = team.wake(&agent);
+    assert_eq!(woken["requested"], requested);
+    let woken = woken["id"].as_str().unwrap();
+    team.prompt(woken, "again", "After the wake.");
+    team.until_state(woken, "again", "completed");
+    assert_eq!(thought(&team.rig, "After the wake."), expected);
+
+    // Without an effort the harness decides, so the above was no accident.
+    let plain = team.create("plain", &json!({"model": model}));
+    team.until_rested(&plain);
+    let (_, default) = thought(&team.rig, "Start of plain.");
+    assert_ne!(&default, given, "{effort} is the default here");
+}
+
+#[test]
+#[ignore = "needs rex, node and claude"]
+fn claude_code_thinks_as_asked_after_a_start_and_a_wake() {
+    effort_after_a_start_and_a_wake(Harness::Claude, "claude-opus-5-6", "low", &json!("low"));
+}
+
+#[test]
+#[ignore = "needs rex, node and codex"]
+fn codex_thinks_as_asked_after_a_start_and_a_wake() {
+    effort_after_a_start_and_a_wake(Harness::Codex, "gpt-6.2-sol", "xhigh", &json!("xhigh"));
+}
+
+#[test]
+#[ignore = "needs rex, node and agy"]
+fn agy_thinks_as_asked_after_a_start_and_a_wake() {
+    effort_after_a_start_and_a_wake(Harness::Agy, "gemini-4-neon", "low", &json!("LOW"));
+}
+
+#[test]
+#[ignore = "needs rex, node and pi"]
+fn pi_thinks_as_asked_after_a_start_and_a_wake() {
+    effort_after_a_start_and_a_wake(Harness::Pi, "fake/thinker", "low", &json!(2048));
+}
+
+/// An effort alone would send Codex back to the model in its configuration.
+#[test]
+#[ignore = "needs rex, node and codex"]
+fn codex_with_only_an_effort_keeps_the_model_of_its_conversation() {
+    let team = Team::of(Rig::start(Harness::Codex));
+    let agent = team.create("alone", &json!({"effort": "high"}));
+    team.until_rested(&agent);
+    let (model, effort) = thought(&team.rig, "Start of alone.");
+    assert_eq!((&model, &effort), (&json!("e2e-model"), &json!("high")));
+    // Since then the person has chosen another model for new conversations.
+    let config = team.rig.config().join("config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, text.replacen("e2e-model", "gpt-6.2-sol", 1)).unwrap();
+
+    let woken = team.wake(&agent);
+    assert_eq!(woken["requested"], json!({"model": null, "effort": "high"}));
+    let woken = woken["id"].as_str().unwrap();
+    team.prompt(woken, "again", "After the wake.");
+    team.until_state(woken, "again", "completed");
+    assert_eq!(
+        thought(&team.rig, "After the wake."),
+        (model.clone(), json!("high"))
+    );
+
+    // The same for a new agent that goes on with the conversation at another level.
+    team.end(woken);
+    let resumed = team.create("resumed", &json!({"effort": "low", "sessionId": woken}));
+    team.until_rested(&resumed);
+    assert_eq!(
+        thought(&team.rig, "Start of resumed."),
+        (model, json!("low"))
+    );
+
+    // A new conversation follows the configuration.
+    let new = team.create("new", &json!({"effort": "low"}));
+    team.until_rested(&new);
+    assert_eq!(
+        thought(&team.rig, "Start of new."),
+        (json!("gpt-6.2-sol"), json!("low"))
+    );
+}
+
+/// Each `ono` session on a conversation can change its model, and an older one must not bring its own back.
+#[test]
+#[ignore = "needs rex, node and codex"]
+fn codex_with_only_an_effort_keeps_a_model_that_a_newer_session_chose() {
+    let mut team = Team::of(Rig::start(Harness::Codex));
+    let first = team.create("first", &json!({"effort": "high"}));
+    team.until_rested(&first);
+    assert_eq!(thought(&team.rig, "Start of first.").0, "e2e-model");
+    team.end(&first);
+    let newer = json!({"sessionId": first, "model": "gpt-6.2-sol"});
+    let newer = team.create("newer", &newer);
+    team.until_rested(&newer);
+    assert_eq!(thought(&team.rig, "Start of newer.").0, "gpt-6.2-sol");
+    team.end(&newer);
+
+    for restarted in [false, true] {
+        if restarted {
+            team.rig.stop_daemon();
+            team.rig.start_daemon();
+        }
+        let name = format!("resumed-{restarted}");
+        let resumed = team.create(&name, &json!({"sessionId": first, "effort": "low"}));
+        team.until_rested(&resumed);
+        assert_eq!(
+            thought(&team.rig, &format!("Start of {name}.")),
+            (json!("gpt-6.2-sol"), json!("low"))
+        );
+        team.end(&resumed);
+
+        let woken = team.cloud.tool("agents_wake", &json!({"agentId": first}))["agent"].clone();
+        let id = woken["id"].as_str().unwrap();
+        team.until_rested(id);
+        let prompt = format!("Woken, restarted: {restarted}.");
+        team.prompt(id, &name, &prompt);
+        team.until_state(id, &name, "completed");
+        assert_eq!(
+            thought(&team.rig, &prompt),
+            (json!("gpt-6.2-sol"), json!("high"))
+        );
+        team.end(id);
+    }
+}
+
+/// Where the model was changed and no turn followed, Codex itself decides what the conversation goes on with.
+#[test]
+#[ignore = "needs rex, node and codex"]
+fn codex_with_only_an_effort_uses_the_model_that_a_plain_resume_would() {
+    let team = Team::of(Rig::start(Harness::Codex));
+    let [plain, thinking] =
+        [("plain", json!({})), ("thinking", json!({"effort": "low"}))].map(|(name, asked)| {
+            let first = team.create(&format!("{name}-first"), &json!({}));
+            team.until_rested(&first);
+            thought(&team.rig, &format!("Start of {name}-first."));
+            team.until_status(&first, "idle");
+            team.end(&first);
+            let mut silent = team.plan(&format!("{name}-silent"));
+            silent["sessionId"] = json!(first);
+            silent["model"] = json!("gpt-6.2-sol");
+            let silent = team.cloud.tool("agents_create", &silent)["agent"].clone();
+            let silent = silent["id"].as_str().unwrap();
+            team.until_rested(silent);
+            team.end(silent);
+
+            let mut asked = asked;
+            asked["sessionId"] = json!(first);
+            let last = team.create(&format!("{name}-last"), &asked);
+            team.until_rested(&last);
+            thought(&team.rig, &format!("Start of {name}-last.")).0
+        });
+    assert_eq!(thinking, plain);
 }

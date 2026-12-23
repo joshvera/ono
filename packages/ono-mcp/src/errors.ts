@@ -124,7 +124,8 @@ function contractError(tool: string, family: Family, error: ContractError): Tool
     case "invalid_argument":
       return { code: codes.invalid, message: `${error.field}: ${error.reason}`, retry: "never" };
     case "unsupported":
-      return { code: codes.unsupported, message: error.reason, retry: "never" };
+      // Axo's wake has no such answer. The machine is what has to change here, not the arguments.
+      return { code: tool === "agents_wake" ? "unsupported" : codes.unsupported, message: error.reason, retry: "never" };
     case "unavailable":
       return { code: codes.unavailable, message: error.reason, retry: codes.later };
     // These answer host reports. Reaching a tool call means ono-otp is at fault.

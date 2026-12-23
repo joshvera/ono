@@ -103,6 +103,7 @@ fn resume(adapter: &Agy, conversation: &str) {
         cwd: Path::new("/work"),
         prompt: None,
         model: None,
+        effort: None,
         conversation_id: None,
         config_dir: Path::new("/config"),
     };
@@ -150,9 +151,13 @@ fn every_recorded_payload_parses_and_names_its_conversation() {
         for recorded in recorded(file) {
             let hook = parse(&adapter, &recorded);
             assert_eq!(adapter.conversation_id(&hook), recorded.payload[id]);
+            // Codex names a new subagent's own transcript there.
+            let is_other = adapter.harness() == ono_harnesses::event::Harness::Codex
+                && recorded.payload["agent_id"].is_string();
+            let path = recorded.payload[transcript].as_str().map(Path::new);
             assert_eq!(
                 adapter.transcript_path(&hook).as_deref(),
-                recorded.payload[transcript].as_str().map(Path::new)
+                path.filter(|_| !is_other)
             );
         }
     }

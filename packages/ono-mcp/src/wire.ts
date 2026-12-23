@@ -1,8 +1,11 @@
-import type { Harness, Project, Session, Submission } from "ono-otp/contract";
+import type { Effort, Harness, Project, Session, Submission } from "ono-otp/contract";
 import { sessionStatus } from "ono-otp/queries";
 
 export const HARNESSES = ["claude-code", "codex", "agy", "pi"] as const;
 export type WireHarness = (typeof HARNESSES)[number];
+
+/** The levels that all four harnesses know. */
+export const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const satisfies readonly Effort[];
 
 export function toHarness(harness: WireHarness): Harness {
   return harness === "claude-code" ? "claude" : harness;
@@ -33,6 +36,7 @@ export function wireAgent(session: Session) {
     harness: fromHarness(session.harness),
     status: sessionStatus(session),
     workspace: wireWorkspace(session),
+    requested: session.requested,
   };
 }
 

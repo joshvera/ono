@@ -6,7 +6,7 @@ use crate::{
     ipc::{OpenTab, Placement},
 };
 use ono_harnesses::event::{
-    Assignment, Clear, Delivery, DeliveryResult, Event, Harness, HostReport, Settle, Stop,
+    Assignment, Clear, Delivery, DeliveryResult, Effort, Event, Harness, HostReport, Settle, Stop,
     Unresolved,
 };
 use serde::{Deserialize, Serialize};
@@ -125,8 +125,13 @@ enum Opening {
     AgentsCreate {
         prompt: Option<String>,
         model: Option<String>,
+        effort: Option<Effort>,
     },
-    AgentsWake {},
+    /// What the ended session was opened with, as far as it is to be passed again.
+    AgentsWake {
+        model: Option<String>,
+        effort: Option<Effort>,
+    },
 }
 #[derive(Debug, Deserialize)]
 #[serde(tag = "name", content = "args", rename_all = "snake_case")]
@@ -198,9 +203,13 @@ impl Open {
         let cwd = rest
             .and_then(|rest| rest.find('/').map(|at| &rest[at..]))
             .ok_or_else(|| format!("{} is not file://<host>/<path>", self.workspace))?;
-        let (prompt, model) = match self.command {
-            Opening::AgentsCreate { prompt, model } => (prompt, model),
-            Opening::AgentsWake {} => (None, None),
+        let (prompt, model, effort) = match self.command {
+            Opening::AgentsCreate {
+                prompt,
+                model,
+                effort,
+            } => (prompt, model, effort),
+            Opening::AgentsWake { model, effort } => (None, model, effort),
         };
         Ok(OpenTab {
             harness: self.harness,
@@ -213,6 +222,7 @@ impl Open {
             },
             prompt,
             model,
+            effort,
             resumed_from: self.resumed_from,
             program: Some(program),
             env: BTreeMap::from([("PATH".into(), path.clone())]),
@@ -263,8 +273,7 @@ mod tests {
     #[test]
     fn an_open_goes_where_the_worker_says_with_this_machines_own_settings() {
         let create = r#"{"name":"agents_create","args":{"digest":"d","idempotencyKey":"k",
-            "prompt":"hello","model":"m","superviseOn":["failed"]}}"#;
-        let wake = r#"{"name":"agents_wake","args":{"agentId":"old"}}"#;
+            "prompt":"hello","model":"m","effort":"xhigh","superviseOn":["failed"]}}"#;
         for (placement, expected) in [
             ("null", Placement::Group("ono".into())),
             (r#"{"group":"Ono"}"#, Placement::Group("Ono".into())),
@@ -278,11 +287,37 @@ mod tests {
             assert_eq!(tab.config_dir, std::path::Path::new("/config"));
             assert_eq!(tab.prompt.as_deref(), Some("hello"));
             assert_eq!(tab.model.as_deref(), Some("m"));
+            assert_eq!(tab.effort, Some(Effort::Xhigh));
         }
-        let Action::Open(tab) = action(&open(wake, "null"), configured()) else {
-            panic!("no open for a wake");
-        };
-        assert_eq!(tab.prompt, None);
+        for (args, model, effort) in [
+            // From a worker that does not know the two yet.
+            (r#"{"agentId":"old"}"#, None, None),
+            (
+                r#"{"agentId":"old","model":null,"effort":null}"#,
+                None,
+                None,
+            ),
+            (
+                r#"{"agentId":"old","model":"m","effort":"low"}"#,
+                Some("m"),
+                Some(Effort::Low),
+            ),
+        ] {
+            let wake = format!(r#"{{"name":"agents_wake","args":{args}}}"#);
+            let Action::Open(tab) = action(&open(&wake, "null"), configured()) else {
+                panic!("no open for a wake");
+            };
+            assert_eq!(tab.prompt, None);
+            assert_eq!((tab.model.as_deref(), tab.effort), (model, effort));
+        }
+    }
+
+    #[test]
+    fn a_level_that_not_every_harness_knows_opens_nothing() {
+        for name in ["agents_create", "agents_wake"] {
+            let command = format!(r#"{{"name":"{name}","args":{{"effort":"ultra"}}}}"#);
+            assert!(serde_json::from_str::<WorkerMessage>(&open(&command, "null")).is_err());
+        }
     }
 
     #[test]

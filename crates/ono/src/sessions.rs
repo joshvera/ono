@@ -83,6 +83,7 @@ pub fn open(mut args: Args) -> Outcome {
         placement,
         prompt: (!words.is_empty()).then(|| words.join(" ")),
         model,
+        effort: None,
         resumed_from,
         program: Some(program),
         env,

@@ -10,7 +10,7 @@ use ono_harnesses::event::{
     Subagents,
 };
 use serde_json::json;
-use std::{fs, process::Command, time::Duration};
+use std::{fs, time::Duration};
 use support::{App, Rig, mail};
 
 /// Types a prompt and waits until its turn is over and `onod` is ready for the next.
@@ -141,21 +141,6 @@ fn end(rig: &Rig, id: &str) -> (EndReason, bool) {
     })
 }
 
-/// Sends a signal to the program that Rex started in the tab.
-fn signal(rig: &Rig, id: &str, signal: &str) {
-    let (session, block) = rig.pane(id);
-    let args = [
-        "block", "call", "-s", &session, "-b", &block, "process", "{}",
-    ];
-    let output = rig.rex(&args);
-    let process: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let pid = process["child"]["pid"].as_u64().expect("a root process");
-    let kill = Command::new("/bin/kill")
-        .args([signal, &pid.to_string()])
-        .status();
-    assert!(kill.unwrap().success());
-}
-
 fn in_a_turn(rig: &Rig, id: &str) {
     rig.hold_model();
     rig.say(id, "Goes on.");
@@ -188,8 +173,8 @@ fn ends(harness: Harness) {
     assert!(matches!(last, Lifecycle::Ended { .. }), "{last:?}");
 
     let [killed, hung_up, closed] = [(); 3].map(|()| ready());
-    signal(&rig, &killed, "-9");
-    signal(&rig, &hung_up, "-HUP");
+    rig.signal(&killed, "-9");
+    rig.signal(&hung_up, "-HUP");
     let (session, block) = rig.pane(&closed);
     let close = json!({"session_id": session, "block_id": block, "undoable": false});
     App::attached_to(&rig, &closed).call("block.close", close);
@@ -201,8 +186,8 @@ fn ends(harness: Harness) {
     for id in [&killed, &hung_up] {
         in_a_turn(&rig, id);
     }
-    signal(&rig, &killed, "-9");
-    signal(&rig, &hung_up, "-HUP");
+    rig.signal(&killed, "-9");
+    rig.signal(&hung_up, "-HUP");
     assert_eq!(end(&rig, &killed), (EndReason::Crashed, true));
     // Codex leaves the turn open. The others still report something, but no end of it.
     let (stranded, outcomes) = match harness {
@@ -223,7 +208,7 @@ fn context_after_a_resume(harness: Harness) {
     rig.until_ready(&old);
     let before = rig.assign(&old, 1);
     ask(&rig, &old, "Prompt one.");
-    signal(&rig, &old, "-HUP");
+    rig.signal(&old, "-HUP");
     end(&rig, &old);
     let id = rig.ono_ok(&["open", "--resume", &old]);
     rig.until_ready(&id);

@@ -130,7 +130,9 @@ const server = createServer(async (req, res) => {
     return json(res, { data: [], models: [] });
   }
   const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  const request = JSON.stringify(body);
+  // Gemini has the model in the path.
+  const model = /\/models\/([^/:]+)/.exec(path)?.[1];
+  const request = JSON.stringify({ model, ...body });
   appendFileSync(log, `${request}\n`);
   count += 1;
   if (held(request)) {

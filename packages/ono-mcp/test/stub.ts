@@ -16,6 +16,7 @@ const missing = (resource: Resource, id: string) => no({ code: "not_found", reso
 export function session(fields: Partial<Session> & { id: string }): Session {
   return {
     createdAt: 1, host: "mac", name: fields.id, emoji: "", harness: "claude", workspace: "/work", resumedFrom: null,
+    requested: { model: null, effort: null },
     assignment: { role: "worker", projectId: null, projectName: null, instructions: "", revision: 0 },
     placement: null, sequence: 1, ready: true, activeTurn: null, awaitingSubagents: new Map(), blocks: new Map(),
     ended: null, archived: false, ...fields,
@@ -159,6 +160,7 @@ export class Stub implements Otp {
       return ok({ created: true, session: this.add({
         id, name: args.name ?? id, emoji: args.emoji ?? "", harness: args.harness ?? "claude",
         workspace: args.workspace ?? "/home", ready: false, sequence: 0,
+        requested: { model: args.model ?? null, effort: args.effort ?? null },
       }, projectId) });
     },
     agents_update: ({ agentId, ...fields }) => this.#update(agentId, fields),

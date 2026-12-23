@@ -49,6 +49,8 @@ pub enum HarnessError {
     InvalidConversationId(String),
     /// Only Claude Code takes an ID chosen by onod.
     ConversationIdNotSupported,
+    /// Codex was given an effort for a conversation whose model cannot be read.
+    UnknownModel,
 }
 
 impl fmt::Display for HarnessError {
@@ -76,6 +78,10 @@ impl fmt::Display for HarnessError {
             Self::ConversationIdNotSupported => {
                 write!(f, "this harness chooses its conversation ID itself")
             }
+            Self::UnknownModel => write!(
+                f,
+                "the conversation's model is not known, and Codex would change it: give a model with the effort"
+            ),
         }
     }
 }

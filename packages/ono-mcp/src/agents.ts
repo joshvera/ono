@@ -8,7 +8,7 @@ import { projectId } from "#src/projects";
 import { agentId, array, boolean, describe, either, id, integer, isRecord, key, nullable, object, oneOf, string } from "#src/schema";
 import { signalDelivery, signals, wireSupervision } from "#src/supervision";
 import { define } from "#src/tool";
-import { address, fromHarness, HARNESSES, parseAddress, toHarness, wireAgent, wireSubmission } from "#src/wire";
+import { address, EFFORTS, fromHarness, HARNESSES, parseAddress, toHarness, wireAgent, wireSubmission } from "#src/wire";
 
 const text = string({ min: 1, max: 100_000 });
 const name = string({ min: 1, max: 80 });
@@ -83,7 +83,9 @@ export const agentTools = [
       harness: describe(harness, "Omit to use the project's configured harness. Otherwise required."),
       name, emoji,
       sessionId: id,
-      model: string({ min: 1 }),
+      model: describe(string({ min: 1 }), "The harness's own name for a model. Omit to use the agent's own configuration."),
+      effort: describe(oneOf(EFFORTS),
+        "How hard the agent thinks. A model may not have every level: the agent then warns in its tab and uses its default, or fails the turn. The agent's requested field shows what was asked for, not what runs. agents_wake passes it again. With sessionId and no model, the conversation keeps its own model."),
       instructions: string({ max: 100_000 }),
       workspace: string({ min: 1 }),
       placement,
@@ -245,7 +247,7 @@ export const extensionTools = [
   define({
     name: "agents_wake",
     description:
-      "Reopen an ended managed agent (<host>:<agentId>) without sending a prompt or interrupting an active turn. The returned agent may have a new ID; use it from then on.",
+      "Reopen an ended managed agent (<host>:<agentId>) without sending a prompt or interrupting an active turn. The returned agent may have a new ID; use it from then on. It gets the requested model and effort again. Without a requested model it keeps the conversation's own.",
     family: "extension",
     effect: "write",
     input: object({ agentId }),

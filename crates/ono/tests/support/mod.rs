@@ -216,7 +216,10 @@ trust_level = "trusted"
                     "baseUrl": model,
                     "api": "anthropic-messages",
                     "apiKey": "e2e-key",
-                    "models": [{"id": "fake-1", "contextWindow": 200000, "maxTokens": 8000}],
+                    "models": [
+                        {"id": "fake-1", "contextWindow": 200000, "maxTokens": 8000},
+                        {"id": "thinker", "contextWindow": 200000, "maxTokens": 64000, "reasoning": true},
+                    ],
                 }}}),
             );
             write(
@@ -714,6 +717,21 @@ impl Rig {
             (session.to_owned(), block.to_owned())
         });
         pane.clone()
+    }
+
+    /// Sends a signal to the program that Rex started in the tab.
+    pub fn signal(&self, id: &str, signal: &str) {
+        let (session, block) = self.pane(id);
+        let args = [
+            "block", "call", "-s", &session, "-b", &block, "process", "{}",
+        ];
+        let output = self.rex(&args);
+        let process: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let pid = process["child"]["pid"].as_u64().expect("a root process");
+        let kill = Command::new("/bin/kill")
+            .args([signal, &pid.to_string()])
+            .status();
+        assert!(kill.unwrap().success());
     }
 
     pub fn screen(&self, id: &str) -> String {

@@ -1,11 +1,12 @@
-import type { Command, Commands, HostCommand, Placement, Project, Session, MonitorOptions } from "./contract";
+import type {
+  Command, Commands, HostCommand, MonitorOptions, Opening, Placement, Project, Requested, Session,
+} from "./contract";
 import { submissionKey, invalid, notFound, recipient, type Draft, type Mail, type Refusal, type Signal, type Target } from "#otp/draft";
-import { erase, requestStop } from "#otp/host";
+import { erase, requestStop, understands } from "#otp/host";
 import { deliver, forget, isFull, place } from "#otp/mailbox";
 import { isCoordinator, supervise, superviseByRole, unsupervise } from "#otp/roles";
 
 type Args<K extends keyof Commands> = Commands[K]["args"];
-type Opening = Extract<Command, { name: "agents_create" | "agents_wake" }>;
 
 const live = (draft: Draft, id: string): Session | Refusal => {
   const session = draft.next.sessions.get(id);
@@ -28,7 +29,7 @@ export function placementOf(asked: Placement | null | undefined, project: Projec
   return asked ?? project?.placement ?? (project ? { group: project.name } : null);
 }
 
-type Plan = Pick<Session, "harness" | "workspace" | "name" | "emoji" | "placement" | "resumedFrom">;
+type Plan = Pick<Session, "harness" | "workspace" | "name" | "emoji" | "placement" | "resumedFrom" | "requested">;
 
 function open(draft: Draft, plan: Plan, project: Project | null, opening: Opening): string | Refusal {
   const host = hostOf(plan.workspace);
@@ -36,6 +37,10 @@ function open(draft: Draft, plan: Plan, project: Project | null, opening: Openin
   const known = draft.next.hosts.get(host);
   if (!known) return notFound("host", host);
   if (!known.online) return { code: "unavailable", reason: `Host ${host} is offline.` };
+  if (!understands(known, opening)) {
+    const what = opening.name === "agents_wake" ? "pass a model or an effort on a wake" : "set an effort";
+    return { code: "unsupported", reason: `The onod on ${host} is too old to ${what}. Update ono on that machine.` };
+  }
   const id = draft.id("session");
   draft.next.sessions = new Map(draft.next.sessions).set(id, {
     ...plan, id, host, createdAt: draft.now, sequence: 0, ready: false, activeTurn: null, awaitingSubagents: new Map(),
@@ -70,13 +75,14 @@ export function create(draft: Draft, opening: Extract<Command, { name: "agents_c
   if (!harness) return invalid("harness", "Neither the request nor the project names a harness.");
   const workspace = args.workspace ?? resumed?.workspace;
   if (!workspace) return invalid("workspace", "Expected file://<host>/<path>.");
+  const requested: Requested = { model: args.model ?? null, effort: args.effort ?? null };
   if (typeof args.supervisor === "string") {
     const supervisor = live(draft, args.supervisor);
     if (isRefusal(supervisor)) return supervisor;
   }
   const id = open(draft, {
     harness, workspace, name: args.name ?? "", emoji: args.emoji ?? "",
-    placement: placementOf(args.placement, project), resumedFrom: args.sessionId ?? null,
+    placement: placementOf(args.placement, project), resumedFrom: args.sessionId ?? null, requested,
   }, project, opening);
   if (typeof id !== "string") return id;
   draft.next.creations = new Map(draft.next.creations).set(args.idempotencyKey, { session: id, digest: args.digest });
@@ -98,8 +104,9 @@ export function wake(draft: Draft, opening: Extract<Command, { name: "agents_wak
   if (!old.ended || isOpen) return undefined;
   const project = old.assignment.projectId === null ? null
     : draft.next.projects.get(old.assignment.projectId) ?? null;
-  const { harness, workspace, name, emoji, placement } = old;
-  const id = open(draft, { harness, workspace, name, emoji, placement, resumedFrom: agentId }, project, opening);
+  const { harness, workspace, name, emoji, placement, requested } = old;
+  const id = open(draft, { harness, workspace, name, emoji, placement, resumedFrom: agentId, requested }, project,
+    { name: opening.name, args: { agentId, ...requested } });
   if (typeof id !== "string") return id;
   if (project) superviseByRole(draft, id, project.id);
   return undefined;

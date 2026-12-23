@@ -329,6 +329,7 @@ fn tab(rig: &Rig) -> OpenTab {
         placement: Placement::Group("tests".into()),
         prompt: None,
         model: None,
+        effort: None,
         resumed_from: None,
         program: Some(rig.agent()),
         env: Default::default(),

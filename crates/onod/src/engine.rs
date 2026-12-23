@@ -1203,6 +1203,7 @@ impl Engine {
             cwd: &open.cwd,
             prompt: open.prompt.as_deref(),
             model: open.model.as_deref(),
+            effort: open.effort,
             conversation_id: chosen.as_deref(),
             config_dir: &open.config_dir,
         };
@@ -1338,7 +1339,14 @@ impl Engine {
         if shared && typed {
             self.tie(&parsed.conversation.id, &id)?;
         }
-        self.log.converse(&id, parsed.conversation, typed)?;
+        // A subagent's hook has the conversation's ID, but nothing else of it for sure.
+        let is_own = !matches!(
+            parsed.moment,
+            Moment::SubagentStarted { .. } | Moment::SubagentStopped { .. }
+        );
+        if is_own {
+            self.log.converse(&id, parsed.conversation, typed)?;
+        }
         let Some(assignment) = self.log.session(&id)?.context(&parsed.moment, typed) else {
             return nothing;
         };
@@ -1634,6 +1642,7 @@ mod tests {
             placement: Placement::Group("tests".into()),
             prompt: None,
             model: None,
+            effort: None,
             resumed_from: None,
             // It takes any arguments, and stays.
             program: Some(state.join("agent")),
@@ -1893,6 +1902,47 @@ mod tests {
             engine.deliver(&delivery).unwrap(),
             DeliveryResult::Delivered
         );
+    }
+
+    #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+    fn a_subagent_does_not_replace_the_transcript_of_the_conversation() {
+        let (mut engine, _server, state) = connected();
+        let Action::Open(mut open) = sleeper(&state) else {
+            panic!("no open");
+        };
+        open.harness = Harness::Codex;
+        let mut finished = work(&mut engine, &command("s", "r", Action::Open(open))).run();
+        // The test process stands in for the agent.
+        if let Answer::Open(Ok((_, root))) = &mut finished.answer {
+            *root = ProcessIdentity::of(std::process::id());
+        }
+        engine.complete(finished).unwrap();
+        let caller = ProcessIdentity::of(std::process::id());
+        for (event, transcript, agent) in [
+            ("SessionStart", "/parent.jsonl", None),
+            ("SubagentStart", "/child.jsonl", Some("child")),
+            ("SubagentStop", "/parent.jsonl", Some("child")),
+        ] {
+            let mut payload = serde_json::json!({
+                "hook_event_name": event,
+                "session_id": "parent",
+                "transcript_path": transcript,
+                "source": "startup",
+            });
+            if let Some(agent) = agent {
+                payload["agent_id"] = agent.into();
+            }
+            let payload = serde_json::to_vec(&payload).unwrap();
+            engine
+                .hook(caller, Harness::Codex, event, &payload)
+                .unwrap();
+            let session = engine.log.session("s").unwrap();
+            let conversation = session.conversation().unwrap();
+            assert_eq!(conversation.id, "parent", "{event}");
+            let expected = Some(Path::new("/parent.jsonl"));
+            assert_eq!(conversation.transcript.as_deref(), expected, "{event}");
+        }
     }
 
     /// Rex carried the open out, but its answer never came.
@@ -2232,10 +2282,11 @@ mod tests {
     }
 
     /// An agent that reports whatever is written to `say`, and fails once `stop` is there.
+    /// It takes the file away first, or it could remove the next one unread.
     fn talker(engine: &mut Engine, state: &Path) -> TabId {
         let script = format!(
             "#!/bin/sh\ncd '{}'\nwhile [ ! -e stop ]; do\n\
-             if [ -e say ]; then printf '\\033]7501;state=%s\\007' \"$(cat say)\"; rm say; fi\n\
+             if [ -e say ]; then mv say said; printf '\\033]7501;state=%s\\007' \"$(cat said)\"; fi\n\
              sleep 0.05\ndone\nexit 7\n",
             state.display()
         );

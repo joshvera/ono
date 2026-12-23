@@ -1,7 +1,7 @@
 // One account: its state, its hosts' connections, and the HTTP interface to both.
 import { DurableObject } from "cloudflare:workers";
 import type { DurableObjectState, WebSocket } from "@cloudflare/workers-types";
-import type { Command, ContractError, Effect, Input, Result } from "ono-otp/contract";
+import type { Command, ContractError, Effect, HostFeature, Input, Result } from "ono-otp/contract";
 import { introduced } from "#worker/access";
 import type { Principal } from "#worker/access";
 import { Machine } from "#worker/machine";
@@ -9,7 +9,7 @@ import type { Applied } from "#worker/machine";
 import { handleMcp } from "#worker/mcp";
 import { AccountOtp } from "#worker/otp";
 import { json, Malformed, object, oneOf, text } from "#worker/parse";
-import { answer, clear, CLOSE, parseHostMessage, sessionsOf, SILENCE_MS } from "#worker/protocol";
+import { answer, clear, CLOSE, FEATURES_HEADER, featuresOf, parseHostMessage, sessionsOf, SILENCE_MS } from "#worker/protocol";
 import type { Answer, HostMessage, WorkerMessage } from "#worker/protocol";
 import { Questions } from "#worker/questions";
 import type { Question } from "#worker/questions";
@@ -67,7 +67,7 @@ export class Account extends DurableObject {
     if (asked !== undefined) {
       if (principal.role !== "host" || principal.host !== asked) return refuse({ code: "forbidden" }, 403);
       if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return refuse({ code: "upgrade_required" }, 426);
-      return this.#connect(principal.host);
+      return this.#connect(principal.host, featuresOf(request.headers.get(FEATURES_HEADER)));
     }
     if (principal.role === "host") return refuse({ code: "forbidden" }, 403);
     if (pathname === "/mcp") return handleMcp(request, this.#otp);
@@ -167,7 +167,7 @@ export class Account extends DurableObject {
 
   // ─── Hosts ─────────────────────────────────────────────────────────────────
 
-  #connect(host: string): Response {
+  #connect(host: string, features: readonly HostFeature[]): Response {
     const { 0: client, 1: server } = new WebSocketPair();
     const old = this.#socket(host);
     if (old) this.#retire(old, CLOSE.replaced, "This host connected again.");
@@ -175,7 +175,7 @@ export class Account extends DurableObject {
     server.serializeAttachment({ host, since: Date.now(), retired: false } satisfies Link);
     try {
       // Sends everything without an answer again, before the host says anything.
-      this.#apply({ type: "connection", host: { id: host, online: true } });
+      this.#apply({ type: "connection", host: { id: host, online: true, features } });
     } catch (error) {
       this.#retire(server, 1011, "The connection could not be stored.");
       throw error;

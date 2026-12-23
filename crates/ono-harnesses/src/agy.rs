@@ -90,7 +90,8 @@ impl Agy {
     fn command(&self, request: &LaunchRequest<'_>) -> Result<Command, HarnessError> {
         Ok(Command::new(&self.program, request)?
             .env("HOME", request.config_dir)
-            .option("--model", request.model))
+            .option("--model", request.model)
+            .effort("--effort", request.effort))
     }
 }
 

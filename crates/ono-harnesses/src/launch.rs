@@ -1,5 +1,5 @@
 //! What the four command lines have in common.
-use crate::{Conversation, LaunchRequest, hook::HarnessError};
+use crate::{Conversation, LaunchRequest, event::Effort, hook::HarnessError};
 use ono_rex::Launch;
 use std::{collections::BTreeMap, ffi::OsString, path::Path};
 
@@ -45,6 +45,10 @@ impl Command {
             Some(value) => self.arg(name).arg(value),
             None => self,
         }
+    }
+
+    pub(crate) fn effort(self, name: &str, effort: Option<Effort>) -> Self {
+        self.option(name, effort.map(Effort::as_str))
     }
 
     /// The prompt as the last argument. `--` keeps one that starts with a dash,

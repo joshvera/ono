@@ -167,7 +167,7 @@ These are the levels that all four agents know. The others (`off`, `none`, `mini
 **The path.** `agents_create` args, then `Opening::AgentsCreate { prompt, model, effort }`, `OpenTab.effort`, `LaunchRequest.effort: Option<Effort>`. `Effort` is an enum in
 `ono-harnesses`, and each adapter maps it, for a start and a resume.
 
-**What is refused.** Another value is `invalid_argument` before anything opens. That check has to be ours: in an interactive tab none of the four refuses a bad effort. They
+**What is refused.** Another value is refused before anything opens. The codes in this section are those of `ono-otp`. The `agents_*` tools that Axo has too show `invalid_argument` as `unsupported`, as Axo does. `agents_wake` shows `unsupported` as it is. That check has to be ours: in an interactive tab none of the four refuses a bad effort. They
 warn and use their default, or pass it on.
 
 **What is not refused.** Whether this model has this level. `ono` has no catalog yet, and copying one would age badly. `gemini-4-neon` has no `max`, for example, and `agy` then
@@ -178,13 +178,19 @@ decides: a failed turn, a failed open, or a default with a warning.
 not what runs: the agent can fall back, and a person can switch in the tab. `null` means that the agent's own configuration decides. This replaces the deferral of `Session.model` in RFD 0001.
 
 **A wake passes both again.** Claude Code and `agy` forget the effort on resume, and Codex forgets the *model* if it gets only an effort. So `ono-otp` copies `requested` to the new session, and
-`Opening::AgentsWake { model, effort }` carries it. If only an effort was requested, a Codex wake passes neither, and `requested.effort`
-becomes `null`, so that the session does not claim more than was asked of the agent. The descriptions of `effort` and of `agents_wake` name this exception: give Codex a model as well to keep the effort.
+`Opening::AgentsWake { model, effort }` carries it.
+
+**An effort alone changes only the effort.** That has to hold for an old conversation too, on a wake and for `agents_create` with a `sessionId`. Codex writes the model into its transcript for each turn
+and each change, so its adapter reads the last one there and passes it with the effort. `onod` keeps no copy: the model belongs to the conversation, which other sessions, or a person outside `ono`, can go on with and change.
+`requested.model` stays `null`, since nobody asked for it. The transcript has to be this conversation's, by its first line, and in the Codex home that the agent gets.
+Codex does not promise the format, so a line after the last model that is damaged or not as expected makes the open fail and say to give a model. An older model is never taken instead. A new conversation gets the configured one.
 
 **Not included.** `agents_configure` stays refused, since `onod` cannot change an open agent. Its `thinkingLevel` keeps its name. Defaults per project can follow if coordinators keep repeating themselves.
 
 **Old daemons.** `onod` ignores fields it does not know, so one from before this change would open the agent without the effort and say nothing. `onod` therefore says when it connects that it knows `effort`, and
-without that `ono-worker` answers `unsupported`.
+without that `ono-worker` answers `unsupported`, for a create with an effort and for a wake that has a model or an effort to pass, since such an `onod` ignores both on a wake. An open that was sent and has no answer is not repeated to such an `onod` either.
+It waits, with its request ID, for one that knows `effort`: the machine may have been downgraded meanwhile, and the answer may only have been lost. `onod` says so in a header of the handshake, `ono-features: effort`, because the worker repeats its open commands before
+`onod` has said anything.
 
 ## 4. What the model checks
 

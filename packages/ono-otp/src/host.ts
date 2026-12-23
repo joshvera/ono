@@ -1,4 +1,4 @@
-import type { ActiveHold, Clear, DeliveryResult, Host, HostReport, Settle, State, Stop, Unresolved } from "./contract";
+import type { ActiveHold, Clear, DeliveryResult, Host, HostCommand, HostReport, Settle, State, Stop, Unresolved } from "./contract";
 import { notFound, sameKey, without, type Draft, type Refusal } from "#otp/draft";
 import { replaceHostHolds } from "#otp/holds";
 import { abandoned, busy, forget, receive, resolve, taken } from "#otp/mailbox";
@@ -251,6 +251,14 @@ export function eraseEnded(draft: Draft, session: string): void {
 
 // ─── Connections and time ────────────────────────────────────────────────────
 
+/** An onod from before there was an effort would drop it without a word, and on a wake the model as well. */
+export function understands(host: Host, command: HostCommand["command"]): boolean {
+  if (command.name !== "agents_create" && command.name !== "agents_wake") return true;
+  const { model, effort } = command.args;
+  const isNew = (effort ?? null) !== null || (command.name === "agents_wake" && (model ?? null) !== null);
+  return !isNew || host.features?.includes("effort") === true;
+}
+
 /** On every connection, say again whatever has no answer. Assignments go ahead of any prompt. */
 export function connect(draft: Draft, host: Host): Refusal {
   draft.next.hosts = new Map(draft.next.hosts).set(host.id, host);
@@ -262,7 +270,8 @@ export function connect(draft: Draft, host: Host): Refusal {
     draft.retries.add(id);
   }
   for (const { confirmed, ...command } of draft.next.pendingHostCommands.values()) {
-    if (!confirmed && command.host === host.id) draft.effects.push(command);
+    // The answer may only have been lost, so an open that this onod would misread waits for the next one.
+    if (!confirmed && command.host === host.id && understands(host, command.command)) draft.effects.push(command);
   }
   for (const settle of draft.next.pendingSettles) {
     if (here(settle.session)) draft.effects.push({ type: "settle", settle });
