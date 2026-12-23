@@ -1,0 +1,20 @@
+// spock test starts this with a model name and, for a control, the rule to break.
+import { createInterface } from "node:readline";
+import { breakRule } from "./mutations.mjs";
+
+const [model, broken] = process.argv.slice(2);
+if (broken) breakRule(broken);
+// Loaded after the hook, so that the broken rule is in every module.
+const { fixtures } = await import("./fixtures.ts");
+const make = fixtures[model];
+if (!make) throw new Error(`unknown model ${model}`);
+
+let fixture = make();
+for await (const line of createInterface({ input: process.stdin })) {
+  const request = JSON.parse(line);
+  if (request.op === "quit") break;
+  let outcome;
+  if (request.op === "reset") fixture = make();
+  else outcome = fixture.step(request.action.split("::").pop(), request.args) ? "took" : "refused";
+  console.log(JSON.stringify({ outcome, state: fixture.snapshot() }));
+}

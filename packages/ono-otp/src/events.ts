@@ -1,0 +1,88 @@
+import type { Event, Session, State } from "./contract";
+import { linkOf, notFound, without, type Draft, type Refusal } from "#otp/draft";
+import { eraseEnded } from "#otp/host";
+import { replaceBlocks } from "#otp/mailbox";
+import { end, signal } from "#otp/roles";
+import { describe } from "#otp/signals";
+
+/** One session's events in order, each once. The acknowledgement lets onod forget it. */
+export function ingest(draft: Draft, event: Event): Refusal {
+  const ack = () => draft.effects.push({ type: "ack_event", session: event.session, id: event.id });
+  // Before the session lookup: a resent event can outlive an erased session.
+  if (draft.next.seenEvents.has(event.id)) {
+    ack();
+    return undefined;
+  }
+  const session = draft.next.sessions.get(event.session);
+  if (!session) return notFound("session", event.session);
+  const expected = session.sequence + 1;
+  if (event.sequence !== expected) return { code: "sequence_gap", session: session.id, expected };
+  draft.next.seenEvents = new Set(draft.next.seenEvents).add(event.id);
+  draft.session(session.id, { sequence: expected });
+  if (!session.ended) apply(draft, session, event);
+  ack();
+  return undefined;
+}
+
+function apply(draft: Draft, session: Session, { id, event }: Event): void {
+  const worker = session.id;
+  // What a later event replaces goes before the event's own signal is stored.
+  switch (event.type) {
+    case "ready":
+      draft.session(worker, { ready: true });
+      draft.retries.add(worker);
+      break;
+    case "working":
+      draft.session(worker, { ready: false, activeTurn: id });
+      break;
+    case "blocked":
+      replaceBlocks(draft, worker, event.record);
+      draft.session(worker, {
+        ready: false, blocks: new Map(session.blocks).set(event.record, { on: event.on, eventId: id }),
+      });
+      break;
+    case "unblocked":
+      replaceBlocks(draft, worker, event.record);
+      draft.session(worker, { blocks: without(session.blocks, event.record) });
+      break;
+    case "turn_ended":
+      replaceBlocks(draft, worker, null);
+      draft.session(worker, {
+        ready: false,
+        activeTurn: null,
+        blocks: without(session.blocks, null),
+        awaitingSubagents: typeof event.subagents === "number" && event.subagents > 0
+          ? new Map(session.awaitingSubagents).set(event.turn, event.subagents) : session.awaitingSubagents,
+      });
+      draft.next.stops = turnIsOver(draft.next, worker, event.turn, draft.now);
+      break;
+    case "subagents_ended":
+      draft.session(worker, { awaitingSubagents: without(session.awaitingSubagents, event.turn) });
+      break;
+    case "ended":
+      replaceBlocks(draft, worker, undefined);
+      break;
+  }
+  const heard = describe(event);
+  if (heard) {
+    signal(draft, session, id, heard.kind, heard.detail, event.type === "blocked" ? event.record : null);
+  }
+  if (event.type === "ended") {
+    end(draft, worker, event);
+    eraseEnded(draft, worker);
+  }
+}
+
+/** Remember the end of a turn that someone stopped or can still ask to stop. */
+function turnIsOver(state: State, session: string, turn: string, now: number): State["stops"] {
+  const known = state.stops.find(({ stop }) => stop.session === session && stop.turn === turn);
+  const linked = [...state.submissions.values()].some(submission =>
+    submission.status === "delivered" && submission.key.session === session && submission.turn === turn)
+    || [...state.inFlight, ...state.unresolved].some(pending =>
+      pending.key.session === session && linkOf(pending) === turn);
+  if (!known && !linked) return state.stops;
+  return [
+    ...state.stops.filter(other => other !== known),
+    { stop: { session, turn }, requestedAt: known?.requestedAt ?? now, result: "already_over" },
+  ];
+}

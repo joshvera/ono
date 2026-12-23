@@ -1,0 +1,68 @@
+import type { Command, Input, State, Transition } from "./contract";
+import * as agents from "#otp/agents";
+import { Draft, notFound, type Refusal } from "#otp/draft";
+import { ingest } from "#otp/events";
+import * as host from "#otp/host";
+import { dispatch, schedule } from "#otp/mailbox";
+import * as projects from "#otp/projects";
+
+export const empty: State = {
+  revision: 0, hosts: new Map(), projects: new Map(), sessions: new Map(), supervisions: new Map(),
+  seenEvents: new Set(), submissions: new Map(), creations: new Map(), mailbox: [], inFlight: [],
+  unresolved: [], uncleared: [], stops: [], pendingHostCommands: new Map(), pendingSettles: [],
+  pendingClears: [], pendingConfirmations: [], retained: [],
+};
+
+/** Pure: the caller persists the state, then carries out the effects in order. */
+export const transition: Transition = (state, input, context) => {
+  const draft = new Draft(state, context);
+  const error = apply(draft, input);
+  if (error) return { ok: false, error };
+  dispatch(draft);
+  schedule(draft, input.type === "alarm");
+  return { ok: true, value: { state: draft.next, effects: draft.effects } };
+};
+
+function apply(draft: Draft, input: Input): Refusal {
+  switch (input.type) {
+    case "command": return run(draft, input.command);
+    case "connection": return host.connect(draft, input.host);
+    case "event": return ingest(draft, input.event);
+    case "reply": return host.reply(draft, input.key, input.result);
+    case "unresolved": return host.unresolved(draft, input.key);
+    case "settle": return host.settle(draft, input.settle);
+    case "clear": return host.clear(draft, input.clear);
+    case "alarm": return host.wake(draft);
+    default: return host.report(draft, input);
+  }
+}
+
+function run(draft: Draft, command: Command): Refusal {
+  switch (command.name) {
+    case "projects_create": return projects.create(draft, command.args);
+    case "projects_update": return projects.update(draft, command.args);
+    case "projects_move": return projects.move(draft, command.args);
+    case "projects_coordinate": return projects.coordinate(draft, command.args);
+    case "agents_create": return agents.create(draft, command);
+    case "agents_update": return agents.update(draft, command.args);
+    case "agents_configure": return agents.configure(draft, command);
+    case "agents_prompt": return agents.prompt(draft, command.args);
+    case "agents_cancel": return agents.cancel(draft, command.args);
+    case "agents_delete": return agents.remove(draft, command);
+    case "agents_wake": return agents.wake(draft, command);
+    case "agents_supervise": return agents.watch(draft, command.args);
+    case "agents_unsupervise": return agents.unwatch(draft, command.args);
+    case "elicitation_create": {
+      const { host: named, sessionId } = command.args;
+      const target = named ?? (sessionId === undefined ? undefined : draft.next.sessions.get(sessionId)?.host);
+      if (target === undefined) {
+        return sessionId === undefined ? notFound("host", "") : notFound("session", sessionId);
+      }
+      const known = draft.next.hosts.get(target);
+      if (!known) return notFound("host", target);
+      if (!known.online) return { code: "unavailable", reason: `Host ${target} is offline.` };
+      draft.effects.push({ type: "elicit", host: target, command });
+      return undefined;
+    }
+  }
+}

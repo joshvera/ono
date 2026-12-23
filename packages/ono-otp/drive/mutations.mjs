@@ -1,0 +1,76 @@
+// One broken rule each: [source file, expression that occurs once, replacement].
+// Names follow the controls in specs/ where the design model has the same rule.
+import { registerHooks } from "node:module";
+
+export const mutations = {
+  // mailbox.spock
+  settled_when_busy: ["host", 'const pending = busy(draft, key, state === "typing");', "taken(draft, key, null); const pending = undefined;"],
+  receipt_ignores_the_session: ["mailbox", "key.message === mail.message && key.session === session", "key.message === mail.message"],
+  old_coordinator_settles: ["mailbox", "if (!isCurrent(draft.next, pending)) {\n    // The link", "if (false) {\n    // The link"],
+  blocked_is_not_reported: ["events", "if (heard) {", 'if (heard && heard.kind !== "blocked") {'],
+  blocked_arrives_after_the_outcome: ["events", "if (event.sequence !== expected)", "if (false)"],
+  coordinator_supervises_itself: ["mailbox", "&& recipient(state, target) === source.worker", "&& false"],
+  promotion_keeps_own_mail: ["roles", "dropOwnMail(draft);", ""],
+  resent_event_is_not_recognized: ["events", "if (draft.next.seenEvents.has(event.id))", "if (false)"],
+  closing_mid_turn_is_silent: ["signals", '!event.stranded && event.reason !== "crashed"', 'event.reason !== "crashed"'],
+  ended_overtakes_failed: ["events", "if (heard) {", 'if (event.type === "ended") end(draft, worker, event);\n  if (heard) {'],
+  coalescing_drops_an_outcome: ["mailbox", 'source.type !== "signal" || source.kind !== "blocked" || source.worker !== worker', 'source.type !== "signal" || source.worker !== worker'],
+  vacant_project_drops_signals: ["mailbox", "const { source } = queued;", "const { source } = queued; if (recipient(draft.next, target) === null) return false;"],
+  ended_coordinator_keeps_role: ["roles", "if (project && held)", "if (false)"],
+  delete_vacates_the_role: ["agents", "if (isCoordinator(draft, agentId)) return", "if (false) return"],
+  reopening_revives_an_ended_session: ["events", "if (!session.ended) apply", "apply"],
+  // delivery.spock
+  attempt_id_is_reused: ["mailbox", 'attempt: draft.id("attempt")', "attempt: mail.message"],
+  retry_is_a_new_attempt: ["mailbox", "let pending = draft.next.inFlight.find(", "let pending = [].find("],
+  settling_frees_the_tab: ["host", "gate(draft, key.session, gateOpen);", "gate(draft, key.session, true);"],
+  any_clear_is_sent: ["host", "if (!first) return { code: \"stale_clear\", key: asked };\n  const key: Clear = second ? { ...first, ...second } : first;", "const key = asked;"],
+  any_clear_frees_the_tab: ["host", "clear.hold === key.hold : clear.attempt === key.attempt", "clear.hold === key.hold : true"],
+  unconfirmed_is_sent_again: ["mailbox", "draft.next.unresolved = [...draft.next.unresolved, pending];", "place(draft, pending.mail); return;"],
+  handover_leaves_unresolved_behind: ["roles", "dropOwnMail(draft);\n  releaseMisdirected(draft);", "dropOwnMail(draft);"],
+  settle_is_not_repeated: ["host", "for (const settle of draft.next.pendingSettles)", "for (const settle of [])"],
+  read_message_comes_back: ["mailbox", 'if (action === "read")', "if (false)"],
+  // cancel.spock
+  cancel_stops_whatever_runs: ["agents", "return stop(draft, submission.key.session, submission.turn);", "return stop(draft, submission.key.session, draft.next.sessions.get(submission.key.session).activeTurn ?? submission.turn);"],
+  cancel_without_a_link_guesses: ["agents", 'if (submission.status !== "delivered" || submission.turn === null) return undefined;\n  return', 'if (submission.status !== "delivered") return undefined;\n  submission.turn ??= draft.next.sessions.get(agentId).activeTurn;\n  return'],
+  escape_is_pressed_twice: ["host", "if (old && (old.result === null || !mayStop(old.result))) return;", ""],
+  refused_stop_is_final: ["host", 'result === null || result === "blocked" || result === "unavailable"', "result === null"],
+  finished_turn_is_stopped: ["events", "draft.next.stops = turnIsOver(draft.next, worker, event.turn, draft.now);", ""],
+  attempt_in_progress_is_cancelled: ["agents", "if (!mail || draft.next.inFlight.some(({ key }) => key.message === mail.message))", "if (!mail)"],
+  // holds.spock
+  reconnect_keeps_old_holds: ["holds", "...state.uncleared.filter(hold => !belongsToHost(hold))", "...state.uncleared"],
+  snapshot_replaces_every_host: ["holds", "...state.uncleared.filter(hold => !belongsToHost(hold)),", ""],
+  snapshot_claims_another_host: ["holds", "...report.holds.filter(belongsToHost)", "...report.holds"],
+  setting_is_not_shown: ["host", "      } else {\n        show(draft,", "      } else {\n        if (input.state !== \"held\") show(draft,"],
+  lifting_is_not_shown: ["host", 'if (input.state === "freed") {', 'if (input.state === "freed") {\n        return undefined;'],
+  any_clear_lifts_the_hold: ["host", "clear.hold === key.hold : clear.attempt === key.attempt", "true : clear.attempt === key.attempt"],
+  hold_hides_the_attempt: ["host", '|| (other.state === "held") !== (hold.state === "held")', ""],
+  ended_session_keeps_its_hold: ["roles", "draft.next.uncleared = draft.next.uncleared.filter(({ key }) => key.session !== id);", ""],
+  // blocks.spock
+  blocks_are_replaced_by_worker: ["mailbox", "if (record === undefined || source.record === record)", "if (true)"],
+  second_block_waits_beside_the_first: ["events", 'case "blocked":\n      replaceBlocks(draft, worker, event.record);', 'case "blocked":'],
+  unblocked_mail_stays: ["events", 'case "unblocked":\n      replaceBlocks(draft, worker, event.record);', 'case "unblocked":'],
+  turn_end_leaves_the_main_block: ["events", "replaceBlocks(draft, worker, null);", ""],
+  turn_end_clears_every_block: ["events", "blocks: without(session.blocks, null),", "blocks: new Map(),"],
+  ended_session_leaves_blocks: ["events", "replaceBlocks(draft, worker, undefined);", ""],
+  released_block_is_not_checked: ["mailbox", "if (isReplaced(draft.next, queued) || ", "if ("],
+  // placement.spock
+  refiling_moves_the_tab: ["projects", "const watchers =", "draft.session(id, { placement: project?.placement ?? { group: project?.name } });\n    const watchers ="],
+  project_default_is_ignored: ["agents", "asked ?? project?.placement ??", "asked ??"],
+  project_default_overrides_request: ["agents", "asked ?? project?.placement ??", "project?.placement ?? asked ??"],
+};
+
+/** Patch the shipped source as it loads. Nothing on disk changes, and a stale mutation is an error. */
+export function breakRule(name) {
+  const mutation = mutations[name];
+  if (!mutation) throw new Error(`unknown mutation ${name}`);
+  const [file, before, after] = mutation;
+  registerHooks({
+    load(url, context, nextLoad) {
+      const loaded = nextLoad(url, context);
+      if (!url.endsWith(`/ono-otp/src/${file}.ts`)) return loaded;
+      const source = String(loaded.source);
+      if (source.split(before).length !== 2) throw new Error(`stale mutation ${name}`);
+      return { ...loaded, source: source.replace(before, () => after) };
+    },
+  });
+}

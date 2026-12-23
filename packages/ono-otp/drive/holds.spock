@@ -1,0 +1,210 @@
+// ono-worker's half of specs/holds.spock: what it shows, for sessions on two hosts, with the
+// attempts that also keep a tab closed. onod's half is what it reports, and when.
+
+type Session;
+
+type Host;
+
+const HOST_OF: Map<Session, Host>;
+
+type Id = 1..=2;
+
+// `Several` is never right either.
+type Attempt =
+    | Clear
+    | Several
+    | Submitted(Id)
+    | Dirty(Id)
+
+type Answer =
+    | Accepted
+    | Stale
+
+struct Holds {
+    // 0 means none, and 3 more than one, which is never right.
+    held: Map<Session, 0..=3>,
+    attempt: Map<Session, Attempt>,
+    ended: Set<Session>,
+    answer: Answer,
+}
+
+impl Holds {
+    action init() -> Holds {
+        Holds {
+            held: {s -> 0 for s: Session},
+            attempt: {s -> Clear for s: Session},
+            ended: {},
+            answer: Accepted,
+        }
+    }
+
+    action hold_is_set(self, s: Session, id: Id) -> Holds {
+        Self {
+            ..self,
+            held: if s in self.ended { self.held } else { self.held.update(s, id) },
+            answer: Accepted,
+        }
+    }
+
+    // An old release names an old hold, and lifts nothing.
+    action hold_is_lifted(self, s: Session, id: Id) -> Holds {
+        Self {
+            ..self,
+            held: if self.held[s] == id { self.held.update(s, 0) } else { self.held },
+            answer: Accepted,
+        }
+    }
+
+    // Beside the hold: neither hides the other.
+    action attempt_is_in_the_way(self, s: Session, a: Attempt) -> Holds {
+        require a != Clear;
+        Self {
+            ..self,
+            attempt: if s in self.ended { self.attempt } else { self.attempt.update(s, a) },
+            answer: Accepted,
+        }
+    }
+
+    action attempt_is_freed(self, s: Session, id: Id) -> Holds {
+        let named = self.attempt[s] == Submitted(id) || self.attempt[s] == Dirty(id);
+        Self {
+            ..self,
+            attempt: if named { self.attempt.update(s, Clear) } else { self.attempt },
+            answer: Accepted,
+        }
+    }
+
+    // The person can only clear what is shown. The hold stays until onod says that it is lifted.
+    action person_clears(self, s: Session, id: Id) -> Holds {
+        Self {
+            ..self,
+            answer: if self.held[s] == id { Accepted } else { Stale },
+        }
+    }
+
+    // The list replaces what this host's sessions had, also when it is empty. `id` is the hold of all of
+    // them. `foreign` adds one for a session on another host, which this host cannot speak for.
+    action reconnect(self, h: Host, id: 0..=2, foreign: Bool) -> Holds {
+        Self {
+            ..self,
+            held:
+                {
+                    s -> if HOST_OF[s] == h {
+                        if s in self.ended { 0 } else { id }
+                    } else {
+                        self.held[s]
+                    } for s: Session
+                },
+            attempt: {s -> if HOST_OF[s] == h { Clear } else { self.attempt[s] } for s: Session},
+            answer: Accepted,
+        }
+    }
+
+    action end_tab(self, s: Session) -> Holds {
+        require !(s in self.ended);
+        Self {
+            held: self.held.update(s, 0),
+            attempt: self.attempt.update(s, Clear),
+            ended: self.ended | {s},
+            answer: Accepted,
+        }
+    }
+
+    action next(self) -> Holds {
+        any {
+            any s: Session {
+                any id: Id {
+                    self.hold_is_set(s, id),
+                    self.hold_is_lifted(s, id),
+                    self.attempt_is_in_the_way(s, Submitted(id)),
+                    self.attempt_is_in_the_way(s, Dirty(id)),
+                    self.attempt_is_freed(s, id),
+                    self.person_clears(s, id),
+                },
+                self.end_tab(s),
+            },
+            any h: Host {
+                any id in 0..=2 { self.reconnect(h, id, true), self.reconnect(h, id, false) }
+            },
+        }
+    }
+
+    fn an_ended_session_shows_nothing(self) -> Bool {
+        all s in self.ended {
+            self.held[s] == 0 && self.attempt[s] == Clear
+        }
+    }
+}
+
+model holds {
+    type Session = {s1, s2, s3};
+    type Host = {h1, h2};
+    const HOST_OF = {s1 -> h1, s2 -> h1, s3 -> h2};
+    init = Holds::init;
+    next = Holds::next;
+    invariants = [Holds::an_ended_session_shows_nothing];
+    deadlock = false;
+}
+
+test holds_drive {
+    model = holds;
+    mode = drive;
+    runtime = node;
+    entry = "drive/driver.mjs";
+    args = ["holds"];
+    seeds = 64;
+    steps = 40;
+    coverage = strict;
+    disabled_every = 4;
+    expect = ok;
+}
+
+// Each control breaks one rule in the shipped code as it loads (mutations.mjs).
+
+test reconnect_keeps_old_holds {
+    ..holds_drive;
+    args = ["holds", "reconnect_keeps_old_holds"];
+    expect = diverges;
+}
+
+test snapshot_replaces_every_host {
+    ..holds_drive;
+    args = ["holds", "snapshot_replaces_every_host"];
+    expect = diverges;
+}
+
+test snapshot_claims_another_host {
+    ..holds_drive;
+    args = ["holds", "snapshot_claims_another_host"];
+    expect = diverges;
+}
+
+test setting_is_not_shown {
+    ..holds_drive;
+    args = ["holds", "setting_is_not_shown"];
+    expect = diverges;
+}
+
+test lifting_is_not_shown {
+    ..holds_drive;
+    args = ["holds", "lifting_is_not_shown"];
+    expect = diverges;
+}
+
+test any_clear_lifts_the_hold {
+    ..holds_drive;
+    args = ["holds", "any_clear_lifts_the_hold"];
+    expect = diverges;
+}
+
+test hold_hides_the_attempt {
+    ..holds_drive;
+    args = ["holds", "hold_hides_the_attempt"];
+    expect = diverges;
+}
+
+test ended_session_keeps_its_hold {
+    ..holds_drive;
+    args = ["holds", "ended_session_keeps_its_hold"];
+    expect = diverges;
+}

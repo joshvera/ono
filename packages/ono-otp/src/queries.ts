@@ -1,0 +1,87 @@
+import type { CancelResult, Project, Queries, Result, Session, State, Submission, Supervision } from "./contract";
+import { invalid, notFound, recipient } from "#otp/draft";
+
+type Lookup<T> = Result<T>;
+
+export function project(state: State, by: { projectId: string } | { name: string }): Lookup<Project> {
+  const key = (name: string) => name.normalize("NFC").toLowerCase();
+  const found = "projectId" in by ? state.projects.get(by.projectId)
+    : [...state.projects.values()].find(({ name }) => key(name) === key(by.name));
+  return found ? { ok: true, value: found }
+    : { ok: false, error: notFound("project", "projectId" in by ? by.projectId : by.name) };
+}
+
+export type SessionStatus = "starting" | "idle" | "working" | "input_required" | "unavailable" | "archived";
+
+/** The status that agents_list filters by. Keep it equal to what ono-mcp shows (wire.ts). */
+export function sessionStatus(session: Session): SessionStatus {
+  if (session.archived) return "archived";
+  if (session.ended) return "unavailable";
+  if (session.blocks.size > 0) return "input_required";
+  // activeTurn may be stale after a host restart, so an open gate wins.
+  if (session.ready) return "idle";
+  if (session.activeTurn !== null) return "working";
+  // Nothing is running. The gate may still be shut, for example by a composer hold.
+  return session.sequence === 0 ? "starting" : "idle";
+}
+
+/** Oldest first. Filtered before paging, so only the last page is short. Archived sessions only on request. */
+export function agents(state: State, by: Queries["agents_list"]["args"]): Lookup<Queries["agents_list"]["value"]> {
+  const { projectId, status, cursor, limit = 50 } = by;
+  const all = [...state.sessions.values()];
+  // The cursor is the last session seen. It keeps its place even if it no longer matches.
+  const from = cursor === undefined ? 0 : all.findIndex(({ id }) => id === cursor) + 1;
+  if (cursor !== undefined && from === 0) {
+    return { ok: false, error: invalid("cursor", "That session is gone. Start again without a cursor.") };
+  }
+  const matching = all.slice(from).filter(session => {
+    const now = sessionStatus(session);
+    return (projectId === undefined || session.assignment.projectId === projectId)
+      && (status ? status.includes(now) : now !== "archived");
+  });
+  const items = matching.slice(0, limit);
+  return { ok: true, value: { items, cursor: matching.length > limit ? items.at(-1)?.id ?? null : null } };
+}
+
+export function submission(state: State, id: string): Lookup<Submission> {
+  const value = state.submissions.get(id);
+  return value ? { ok: true, value } : { ok: false, error: notFound("submission", id) };
+}
+
+/** A supervisor also matches the role it holds now. */
+export function supervisions(state: State, by: { supervisor?: string; worker?: string }): readonly Supervision[] {
+  return [...state.supervisions.values()].filter(({ worker, target }) => (by.worker ?? worker) === worker
+    && (by.supervisor === undefined || recipient(state, target) === by.supervisor));
+}
+
+/**
+ * What an agents_cancel that was just applied to this state answers.
+ * null means that a stop is on its way and its stop_result is the answer.
+ */
+export function cancelled(state: State, agentId: string, submissionId?: string): Lookup<CancelResult> | null {
+  if (submissionId === undefined) {
+    const turn = state.sessions.get(agentId)?.activeTurn ?? null;
+    return turn === null ? { ok: true, value: { status: "not_linked" } } : stopped(state, agentId, turn);
+  }
+  const found = submission(state, submissionId);
+  if (!found.ok) return found;
+  switch (found.value.status) {
+    // A refused turn was never typed.
+    case "busy":
+    case "cancelled": return { ok: true, value: { status: "cancelled" } };
+    // Still queued after the cancel: an attempt is out and may have been typed.
+    case "queued":
+    case "unconfirmed": return { ok: true, value: { status: "unconfirmed" } };
+    case "delivered": {
+      const { key, turn } = found.value;
+      return turn === null ? { ok: true, value: { status: "not_linked" } } : stopped(state, key.session, turn);
+    }
+  }
+}
+
+function stopped(state: State, session: string, turn: string): Lookup<CancelResult> | null {
+  const stop = { session, turn };
+  if (recipient(state, stop) === null) return { ok: true, value: { status: "stop", stop, result: "already_over" } };
+  const result = state.stops.find(entry => entry.stop.session === session && entry.stop.turn === turn)?.result ?? null;
+  return result === null ? null : { ok: true, value: { status: "stop", stop, result } };
+}

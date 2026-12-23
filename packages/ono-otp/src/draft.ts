@@ -1,0 +1,115 @@
+import type { ContractError, Effect, Project, Session, State, Submission, Unresolved } from "./contract";
+
+export type Pending = State["inFlight"][number];
+/** An attempt whose link came during a handover. The contract does not declare the field, but it is stored. */
+export type Linked = Pending & { turn: string };
+export type Mail = Pending["mail"];
+export type Queued = State["mailbox"][number];
+export type Target = Mail["target"];
+export type Signal = Extract<Mail["source"], { type: "signal" }>["kind"];
+// A refused input changes nothing. transition discards the draft.
+export type Refusal = ContractError | undefined;
+
+type Mutable<T> = { -readonly [K in keyof T]: T[K] };
+
+export const DAY = 86_400_000;
+
+export const notFound = (
+  resource: Extract<ContractError, { code: "not_found" }>["resource"], id: string,
+): ContractError => ({ code: "not_found", resource, id });
+
+export const invalid = (field: string, reason: string): ContractError =>
+  ({ code: "invalid_argument", field, reason });
+
+export const linkOf = (pending: Pending): string | null =>
+  "turn" in pending && typeof pending.turn === "string" ? pending.turn : null;
+
+export const sameKey = (a: Unresolved, b: Unresolved) =>
+  a.message === b.message && a.session === b.session && a.attempt === b.attempt;
+
+export const sameTarget = (a: Target, b: Target) =>
+  "session" in a ? "session" in b && a.session === b.session
+    : "coordinatorOf" in b && a.coordinatorOf === b.coordinatorOf;
+
+export const without = <K, V>(map: ReadonlyMap<K, V>, key: K): ReadonlyMap<K, V> => {
+  const next = new Map(map);
+  next.delete(key);
+  return next;
+};
+
+/** The live session a target means now, or null while nobody can take its mail. */
+export function recipient(state: Pick<State, "projects" | "sessions">, target: Target): string | null {
+  let id: string;
+  if ("session" in target) id = target.session;
+  else {
+    const coordinator = state.projects.get(target.coordinatorOf)?.coordinator ?? "vacant";
+    if (coordinator === "vacant") return null;
+    id = coordinator.session;
+  }
+  const session = state.sessions.get(id);
+  return session && !session.ended ? id : null;
+}
+
+/** One transition's copy of the state. Collections are replaced, never changed in place. */
+export class Draft {
+  readonly next: Mutable<State>;
+  readonly effects: Effect[] = [];
+  /** Sessions whose attempts without a final answer are asked about again. */
+  readonly retries = new Set<string>();
+  /** A wake-up that the state alone does not imply. */
+  wakeAt: number | null = null;
+  readonly before: State;
+  readonly now: number;
+  readonly mailboxLimit: number;
+  private readonly inputId: string;
+  private ids = 0;
+
+  constructor(before: State, context: { now: number; inputId: string; mailboxLimit: number }) {
+    this.before = before;
+    this.next = { ...before };
+    this.now = context.now;
+    this.inputId = context.inputId;
+    this.mailboxLimit = context.mailboxLimit;
+  }
+
+  /** Same input ID, same IDs, so replaying an input after a crash allocates nothing new. */
+  id(kind: "session" | "project" | "supervision" | "attempt" | "request"): string {
+    return `${this.inputId}.${kind}.${this.ids++}`;
+  }
+
+  session(id: string, patch: Partial<Session>): void {
+    const old = this.next.sessions.get(id);
+    if (old) this.next.sessions = new Map(this.next.sessions).set(id, { ...old, ...patch });
+  }
+
+  project(id: string, patch: Partial<Project>): void {
+    const old = this.next.projects.get(id);
+    if (old) this.next.projects = new Map(this.next.projects).set(id, { ...old, ...patch });
+  }
+
+  submission(mail: Mail, status: (id: string) => Submission): void {
+    if (mail.source.type !== "prompt") return;
+    const id = mail.source.requestId;
+    this.next.submissions = new Map(this.next.submissions).set(id, status(id));
+  }
+
+  online(session: string): boolean {
+    const host = this.next.sessions.get(session)?.host;
+    return host !== undefined && this.next.hosts.get(host)?.online === true;
+  }
+
+  /** Dropped while the host is offline. Reconnecting sends everything still pending. */
+  send(session: string, effect: Effect): void {
+    if (this.online(session)) this.effects.push(effect);
+  }
+
+  /** The revision rises on every change, and the new assignment goes out before any prompt. */
+  assign(id: string, patch: Partial<Omit<Session["assignment"], "revision">>): void {
+    const session = this.next.sessions.get(id);
+    if (!session) return;
+    const assignment = { ...session.assignment, ...patch, revision: session.assignment.revision + 1 };
+    this.session(id, { assignment });
+    if (!session.ended) this.send(id, { type: "assign", session: id, assignment });
+  }
+}
+

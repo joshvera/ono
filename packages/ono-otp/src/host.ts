@@ -1,0 +1,271 @@
+import type { ActiveHold, Clear, DeliveryResult, Host, HostReport, Settle, State, Stop, Unresolved } from "./contract";
+import { notFound, sameKey, without, type Draft, type Refusal } from "#otp/draft";
+import { replaceHostHolds } from "#otp/holds";
+import { abandoned, busy, forget, resolve, taken } from "#otp/mailbox";
+import { end } from "#otp/roles";
+
+// ─── Answers to deliveries ───────────────────────────────────────────────────
+
+export function reply(draft: Draft, key: Unresolved, result: DeliveryResult): Refusal {
+  switch (result.type) {
+    case "delivered":
+      taken(draft, key, null);
+      return undefined;
+    case "session_ended": {
+      // Never typed. Queued mail waits for the ended event to say where it goes.
+      draft.session(key.session, { ready: false });
+      const pending = draft.next.inFlight.find(other => sameKey(other.key, key));
+      draft.next.inFlight = draft.next.inFlight.filter(other => other !== pending);
+      if (pending?.mail.delivery === "turn") {
+        draft.submission(pending.mail, id => ({ id, status: "cancelled" }));
+      }
+      return undefined;
+    }
+    case "busy": {
+      draft.session(key.session, { ready: false });
+      const { state } = result;
+      if (state === "unconfirmed") {
+        abandoned(draft, key);
+        return undefined;
+      }
+      // Busy(typing) does not say whose attempt it is, so it never refuses a turn.
+      const pending = busy(draft, key, state === "typing");
+      if (pending?.mail.delivery === "turn" && state !== "typing") {
+        forget(draft, key.message);
+        draft.submission(pending.mail, id => ({ id, status: "busy", state }));
+      }
+      return undefined;
+    }
+  }
+}
+
+export function unresolved(draft: Draft, key: Unresolved): Refusal {
+  // The tab holds this attempt until it is settled and cleared, whatever we last heard of its gate.
+  draft.session(key.session, { ready: false });
+  abandoned(draft, key);
+  draft.effects.push({ type: "ack_unresolved", key });
+  return undefined;
+}
+
+// ─── A person's decisions ────────────────────────────────────────────────────
+
+export function settle(draft: Draft, { action, ...key }: Settle): Refusal {
+  const pending = draft.next.unresolved.find(other => sameKey(other.key, key));
+  if (!pending) return { code: "stale_attempt", key: { session: key.session, attempt: key.attempt } };
+  resolve(draft, pending, action);
+  return undefined;
+}
+
+type Named = { session: string; attempt?: string; hold?: string };
+
+/** The parts of a clear are matched apart: one can be stale while the other still holds. */
+const names = (clear: Named, { key }: ActiveHold) => clear.session === key.session
+  && ("hold" in key ? clear.hold === key.hold : clear.attempt === key.attempt);
+
+const sameClear = (a: Named, b: Named) =>
+  a.session === b.session && a.attempt === b.attempt && a.hold === b.hold;
+
+/**
+ * Only the parts on show are sent. onod repeats the whole key in its answer, even if it did not free
+ * an attempt that has no settle yet, and the answer has to be good for every part it names.
+ */
+export function clear(draft: Draft, asked: Clear): Refusal {
+  const { session } = asked;
+  if (!draft.next.sessions.has(session)) return notFound("session", session);
+  const [first, second] = draft.next.uncleared.filter(hold => names(asked, hold)).map(hold => hold.key);
+  if (!first) return { code: "stale_clear", key: asked };
+  const key: Clear = second ? { ...first, ...second } : first;
+  if (!draft.next.pendingClears.some(other => sameClear(other, key))) {
+    draft.next.pendingClears = [...draft.next.pendingClears, key];
+  }
+  draft.send(session, { type: "clear", clear: key });
+  return undefined;
+}
+
+// ─── Reports ─────────────────────────────────────────────────────────────────
+
+function gate(draft: Draft, session: string, open: boolean): void {
+  if (!draft.next.sessions.get(session)?.ended) draft.session(session, { ready: open });
+}
+
+const dirty = ({ session, attempt }: Unresolved): ActiveHold => ({ state: "dirty", key: { session, attempt } });
+
+function lift(draft: Draft, key: Clear): void {
+  draft.next.uncleared = draft.next.uncleared.filter(hold => !names(key, hold));
+}
+
+/** This attempt was settled before it was freed, so a late answer must not show it as dirty again. */
+function retireSettle(draft: Draft, key: Clear): void {
+  draft.next.pendingSettles = draft.next.pendingSettles.filter(settled => !names(key, dirty(settled)));
+}
+
+/** A tab has at most one attempt in the way and one hold. A newer one replaces it. */
+function show(draft: Draft, hold: ActiveHold): void {
+  const session = draft.next.sessions.get(hold.key.session);
+  if (!session || session.ended) return;
+  draft.next.uncleared = [...draft.next.uncleared.filter(other =>
+    other.key.session !== hold.key.session || (other.state === "held") !== (hold.state === "held")), hold];
+}
+
+function stopResult(draft: Draft, { stop, result }: Extract<HostReport, { type: "stop_result" }>): void {
+  draft.next.stops = draft.next.stops.map(entry =>
+    entry.stop.session === stop.session && entry.stop.turn === stop.turn && mayStop(entry.result)
+      ? { ...entry, result } : entry);
+}
+
+/** Esc is pressed at most once per turn ID. Only an answer that rules it out allows another request. */
+const mayStop = (result: State["stops"][number]["result"]) =>
+  result === null || result === "blocked" || result === "unavailable";
+
+export function requestStop(draft: Draft, stop: Stop): void {
+  const old = draft.next.stops.find(entry => entry.stop.session === stop.session && entry.stop.turn === stop.turn);
+  if (old && (old.result === null || !mayStop(old.result))) return;
+  draft.next.stops = [
+    ...draft.next.stops.filter(entry => entry !== old), { stop, requestedAt: draft.now, result: null },
+  ];
+  draft.send(stop.session, { type: "stop", stop });
+}
+
+export function report(draft: Draft, input: HostReport): Refusal {
+  switch (input.type) {
+    case "settled": {
+      const { key, gateOpen } = input;
+      const pending = draft.next.pendingSettles.some(other => sameKey(other, key));
+      draft.next.pendingSettles = draft.next.pendingSettles.filter(other => !sameKey(other, key));
+      // onod already said whose attempt is in the way: this one, or a newer one.
+      const shown = draft.next.uncleared.some(hold => hold.state !== "held" && hold.key.session === key.session);
+      // A clear without an answer may already have freed the tab.
+      const clearing = draft.next.pendingClears.some(other => names(other, dirty(key)));
+      if (pending && !gateOpen && !shown && !clearing) show(draft, dirty(key));
+      gate(draft, key.session, gateOpen);
+      return undefined;
+    }
+    case "cleared":
+      draft.next.pendingClears = draft.next.pendingClears.filter(other => !sameClear(other, input.key));
+      // A snapshot may have taken the row away already. The answer counts all the same.
+      retireSettle(draft, input.key);
+      lift(draft, input.key);
+      gate(draft, input.key.session, input.gateOpen);
+      return undefined;
+    case "confirmed":
+      draft.next.pendingConfirmations = draft.next.pendingConfirmations.filter(other => !sameKey(other, input.key));
+      gate(draft, input.key.session, input.gateOpen);
+      return undefined;
+    case "turn_linked": {
+      const { key, turn } = input;
+      // Only a confirming hook links a turn, so for an attempt in flight this is also its answer.
+      if (draft.next.inFlight.some(other => sameKey(other.key, key))) taken(draft, key, turn);
+      for (const [id, submission] of draft.next.submissions) {
+        if (submission.status !== "delivered" || !sameKey(submission.key, key) || submission.turn !== null) continue;
+        draft.next.submissions = new Map(draft.next.submissions).set(id, { ...submission, turn });
+      }
+      return undefined;
+    }
+    case "stop_result":
+      stopResult(draft, input);
+      return undefined;
+    case "tab_holds":
+      draft.next.uncleared = replaceHostHolds(draft.next, input)
+        .filter(({ key }) => !draft.next.sessions.get(key.session)?.ended);
+      return undefined;
+    case "tab_hold":
+      if (input.state === "freed") {
+        // A submitted attempt can be freed by its turn, which says nothing about a settle.
+        const wasDirty = draft.next.uncleared.some(hold => hold.state === "dirty" && names(input.key, hold));
+        if (wasDirty) retireSettle(draft, input.key);
+        lift(draft, input.key);
+      } else {
+        show(draft, input.state === "held"
+          ? { state: input.state, key: input.key } : { state: input.state, key: input.key });
+        // The agent took a prompt. Ask, so that its message is settled before the turn ends.
+        if (input.state === "submitted") draft.retries.add(input.key.session);
+      }
+      return undefined;
+    case "host_result":
+      return hostResult(draft, input);
+  }
+}
+
+function hostResult(draft: Draft, input: Extract<HostReport, { type: "host_result" }>): Refusal {
+  const { request, session, result } = input;
+  const pending = draft.next.pendingHostCommands.get(request);
+  if (!pending) return undefined;
+  draft.next.pendingHostCommands = without(draft.next.pendingHostCommands, request);
+  const { command } = pending;
+  switch (command.name) {
+    case "agents_create":
+    case "agents_wake":
+      if (result.type === "ok") return undefined;
+      // The tab never opened. Forget the session, so that the same request can try again.
+      end(draft, session, { type: "ended", reason: "crashed", stranded: false, evidence: null });
+      erase(draft, session);
+      if (command.name === "agents_create") {
+        draft.next.creations = without(draft.next.creations, command.args.idempotencyKey);
+      }
+      return undefined;
+    case "agents_delete":
+      if (result.type === "failed") draft.session(session, { archived: false });
+      else if (command.args.mode === "erase") {
+        // The ended event is still on its way, and its signals need the session. Keep the request:
+        // eraseEnded asks again then, and onod repeats its stored answer.
+        if (draft.next.sessions.get(session)?.ended) erase(draft, session);
+        else draft.next.pendingHostCommands = new Map(draft.next.pendingHostCommands).set(request, pending);
+      }
+      return undefined;
+    case "agents_configure":
+      return undefined;
+  }
+}
+
+export function erase(draft: Draft, session: string): void {
+  draft.next.sessions = without(draft.next.sessions, session);
+  draft.next.pendingSettles = draft.next.pendingSettles.filter(key => key.session !== session);
+  draft.next.pendingConfirmations = draft.next.pendingConfirmations.filter(key => key.session !== session);
+}
+
+/**
+ * An ended session is erased only once onod reports success. A pending request does not say whether a
+ * success came before the end, so ask again. onod deduplicates by request and repeats its answer.
+ */
+export function eraseEnded(draft: Draft, session: string): void {
+  for (const pending of draft.next.pendingHostCommands.values()) {
+    if (pending.session !== session || pending.command.name !== "agents_delete") continue;
+    if (pending.command.args.mode === "erase") draft.send(session, pending);
+  }
+}
+
+// ─── Connections and time ────────────────────────────────────────────────────
+
+/** On every connection, say again whatever has no answer. Assignments go ahead of any prompt. */
+export function connect(draft: Draft, host: Host): Refusal {
+  draft.next.hosts = new Map(draft.next.hosts).set(host.id, host);
+  if (!host.online) return undefined;
+  const here = (session: string) => draft.next.sessions.get(session)?.host === host.id;
+  for (const { id, assignment, ended } of draft.next.sessions.values()) {
+    if (!here(id) || ended) continue;
+    draft.effects.push({ type: "assign", session: id, assignment });
+    draft.retries.add(id);
+  }
+  for (const command of draft.next.pendingHostCommands.values()) {
+    if (command.host === host.id) draft.effects.push(command);
+  }
+  for (const settle of draft.next.pendingSettles) {
+    if (here(settle.session)) draft.effects.push({ type: "settle", settle });
+  }
+  for (const clear of draft.next.pendingClears) {
+    if (here(clear.session)) draft.effects.push({ type: "clear", clear });
+  }
+  for (const key of draft.next.pendingConfirmations) {
+    if (here(key.session)) draft.effects.push({ type: "confirm", key });
+  }
+  for (const { stop, result } of draft.next.stops) {
+    if (result === null && here(stop.session)) draft.effects.push({ type: "stop", stop });
+  }
+  return undefined;
+}
+
+export function wake(draft: Draft): Refusal {
+  draft.next.retained = draft.next.retained.filter(({ expiresAt }) => expiresAt > draft.now);
+  for (const { key } of draft.next.inFlight) draft.retries.add(key.session);
+  return undefined;
+}
