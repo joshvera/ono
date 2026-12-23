@@ -1,7 +1,7 @@
 use super::*;
 use ono_harnesses::{
-    self as harness, Agy, Claude, Codex, GateInputs, HarnessAdapter, Moment, Observation, Pi,
-    StatusState, TabState, TurnInputs, sets_hold,
+    self as harness, Agy, Claude, Codex, GateInputs, HarnessAdapter, Observation, Pi, StatusState,
+    TabState, TurnInputs, sets_hold,
 };
 use ono_rex::ExitReason;
 
@@ -99,6 +99,8 @@ impl Session {
     }
     pub(crate) fn disconnect(&mut self) -> io::Result<()> {
         self.read_since_connect = false;
+        // No hook waits for an answer from a daemon that has gone.
+        self.approval = false;
         self.hide()
     }
     fn hide(&mut self) -> io::Result<()> {
@@ -464,6 +466,12 @@ impl Log {
         })
     }
     pub fn detail(&mut self, id: &str, moment: Moment) -> io::Result<()> {
+        if !matches!(
+            moment,
+            Moment::QuestionAsked | Moment::SubagentStarted { .. } | Moment::SubagentStopped { .. }
+        ) {
+            return Ok(());
+        }
         self.update(id, |s| {
             match moment {
                 Moment::QuestionAsked => {

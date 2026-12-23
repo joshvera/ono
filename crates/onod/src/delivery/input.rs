@@ -1,5 +1,5 @@
 use super::*;
-use ono_harnesses::{Moment, assignment_text};
+use ono_harnesses::assignment_text;
 
 const READ_MS: u64 = 500;
 
@@ -203,6 +203,7 @@ impl Log {
                 if let Some(r) = s.receipts.iter_mut().find(|r| r.key == *key) {
                     r.result = Receipt::Taken
                 }
+                s.injected = s.pasted.as_ref().map(|a| a.revision);
                 s.slot = Slot::Submitted {
                     key: key.clone(),
                     after: None,
