@@ -23,6 +23,7 @@ const QUIET_NOTES_SIGNAL: Bool;
 const UNASKED_TURNS_SIGNAL: Bool;
 const ONCE_OUTLASTS_A_BLOCK: Bool;
 const ONCE_NEEDS_A_KNOWN_ORIGIN: Bool;
+const DOUBT_OUTLASTS_THE_ATTEMPT: Bool;
 const MERGE_KEEPS_BOTH: Bool;
 const MERGE_ONLY_COMPLETED: Bool;
 const MERGE_ONLY_INTO_THE_LAST: Bool;
@@ -88,8 +89,9 @@ struct State {
     origin: Origin,
     // `ono-otp` knows which prompt the turn took.
     linked: Bool,
-    // A quiet prompt was typed, and `ono-otp` does not know yet which turn took it.
-    quiet_unplaced: Bool,
+    // Attempts at quiet prompts that may have been typed, named by the turn that took them, which `ono-otp` does not know yet.
+    // Only `once` needs them.
+    quiet_unplaced: Set<Turn>,
     has_blocked: Bool,
     rest_told: Bool,
     holder: Reader,
@@ -115,7 +117,7 @@ impl State {
             turn: 0,
             origin: Asked,
             linked: false,
-            quiet_unplaced: false,
+            quiet_unplaced: {},
             has_blocked: false,
             rest_told: false,
             holder: R1,
@@ -230,7 +232,7 @@ impl State {
         )
         || self.origin == Unasked && kind == Plain && !UNASKED_TURNS_SIGNAL;
         // Could this be the turn of a quiet prompt whose link is late? Then `once` stays.
-        let origin_known = self.linked || !self.quiet_unplaced;
+        let origin_known = self.linked || self.quiet_unplaced == {};
         let completes = kind == Plain && !silent && (origin_known || !ONCE_NEEDS_A_KNOWN_ORIGIN);
         let used = HAS_ONCE && (completes || kind == Block && !ONCE_OUTLASTS_A_BLOCK);
         let is_real = HAS_ONCE && kind == Plain && self.origin != Quiet;
@@ -269,7 +271,12 @@ impl State {
             origin,
             has_blocked: false,
             rest_told: false,
-            quiet_unplaced: self.quiet_unplaced || origin == Quiet,
+            quiet_unplaced:
+                if HAS_ONCE && origin == Quiet {
+                    self.quiet_unplaced | {self.turn + 1}
+                } else {
+                    self.quiet_unplaced
+                },
         }
     }
 
@@ -279,16 +286,26 @@ impl State {
         Self {
             ..self,
             linked: true,
-            quiet_unplaced: self.quiet_unplaced && self.origin != Quiet,
+            quiet_unplaced: self.quiet_unplaced - {self.turn},
         }
     }
 
-    // The link of a quiet turn that is over.
-    action late_link_arrives(self) -> State {
-        require self.quiet_unplaced && !(self.phase != Idle && self.origin == Quiet);
+    // The link of a quiet turn that is over. A link names its attempt, so it clears no other.
+    action late_link_arrives(self, turn: Turn) -> State {
+        require turn in self.quiet_unplaced && !(self.phase != Idle && turn == self.turn);
         Self {
             ..self,
-            quiet_unplaced: false,
+            quiet_unplaced: self.quiet_unplaced - {turn},
+        }
+    }
+
+    // The attempt is unconfirmed, and a person lets the prompt be sent again or releases it. That does not say that nothing was typed: its turn
+    // may be running. So the doubt stays, and this changes nothing.
+    action attempt_is_given_up(self, turn: Turn) -> State {
+        require turn in self.quiet_unplaced && !DOUBT_OUTLASTS_THE_ATTEMPT;
+        Self {
+            ..self,
+            quiet_unplaced: self.quiet_unplaced - {turn},
         }
     }
 
@@ -497,7 +514,12 @@ impl State {
                 self.turn_ends(k)
             },
             self.link_arrives(),
-            self.late_link_arrives(),
+            any t in self.quiet_unplaced {
+                self.late_link_arrives(t)
+            },
+            any t in self.quiet_unplaced {
+                self.attempt_is_given_up(t)
+            },
             self.blocks(),
             self.person_answers(),
             self.rests(),
@@ -613,6 +635,7 @@ model supervision_v2 {
     const UNASKED_TURNS_SIGNAL = true;
     const ONCE_OUTLASTS_A_BLOCK = true;
     const ONCE_NEEDS_A_KNOWN_ORIGIN = true;
+    const DOUBT_OUTLASTS_THE_ATTEMPT = true;
     const MERGE_KEEPS_BOTH = true;
     const MERGE_ONLY_COMPLETED = true;
     const MERGE_ONLY_INTO_THE_LAST = true;
@@ -775,6 +798,13 @@ model a_bare_token_counts_as_read {
 model once_is_used_up_by_a_quiet_turn {
     ..supervised_once;
     const ONCE_NEEDS_A_KNOWN_ORIGIN = false;
+    invariants = [State::nothing_is_lost];
+    expect = invariant(State::nothing_is_lost);
+}
+
+model a_resend_forgets_the_quiet_turn {
+    ..supervised_once;
+    const DOUBT_OUTLASTS_THE_ATTEMPT = false;
     invariants = [State::nothing_is_lost];
     expect = invariant(State::nothing_is_lost);
 }

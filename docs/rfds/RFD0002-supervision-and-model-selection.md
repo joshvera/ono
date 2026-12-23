@@ -57,11 +57,25 @@ Today the first signal of any kind uses up a `once` supervision, so a worker tha
 | The turn that completed | `once` |
 |---|---|
 | is linked to a submission that is not quiet | used up |
-| has no link, and every quiet prompt typed to this worker has its turn: a person's turn, the agent's own, or the first prompt of `agents_create` | used up |
-| has no link, and some quiet prompt has none either, so this may be its turn | signals, and **stays** |
+| has no link, and no attempt at a quiet prompt is in doubt: a person's turn, the agent's own, or the first prompt of `agents_create` | used up |
+| has no link, and an attempt at a quiet prompt is in doubt, so this may be its turn | signals, and **stays** |
 | is linked to a quiet submission | no signal, stays |
 
-A block, a failure, a rest, or a turn whose subagents still run leaves it too. If the link of a quiet prompt never comes, `once` lasts until a turn that is linked to another submission completes. That is
+A block, a failure, a rest, or a turn whose subagents still run leaves it too.
+
+**An attempt is in doubt** from the moment `ono-otp` sends it until it is known what became of it. The doubt is stored for the worker's session, by attempt, and apart from the submission and from
+`inFlight` and `unresolved`, since those forget an attempt whose text may still start a turn:
+
+| What happens to the attempt | The doubt |
+|---|---|
+| `turn_linked` names its turn | ends. That turn is quiet, even if the prompt has been sent again since |
+| `Busy` with nothing typed, which closes the attempt for good (section 2) | ends. If that rule is not adopted, it stays |
+| `Busy` while something is being typed, `Delivered` without a link, or no answer | stays |
+| It becomes unconfirmed, and a person chooses `read`, `resend` or `release` | stays. None of these says that no turn took it |
+| Its message goes to another session | stays with the first one |
+| The worker's session ends | ends, with the supervision |
+
+A new attempt at the same prompt is in doubt for itself, and its link clears only itself. If a link never comes, `once` lasts until a turn that is linked to another submission completes. That is
 more signals than asked for, not fewer.
 
 With `superviseOnce`, a supervision covers one assignment: the worker is watched through blocks and failures up to the first completion that is known to count.
@@ -181,12 +195,12 @@ Four models are searched in full and hold:
 
 | Model | States | Shows |
 |---|--:|---|
-| `supervision_v2` | 1,523,854 | Every line a supervisor is owed waits or is settled; whoever holds the role when a line is settled has it in its own conversation; a quiet turn whose link came in time leaves nothing waiting; failures and blocks are never put together with anything; messages keep the order of turns |
-| `supervised_once` | 3,028,200 | The same with `superviseOnce`, except that a quiet turn with a late link may cost more signals: the supervision outlasts such a turn, and does end with the first completion that is known to count |
-| `three_turns_in_order` | 2,716,598 | The same with three turns, which is what it takes to get messages out of order. Nobody reads in this one |
-| `long_rests_are_noticed` | 1,523,854 | An agent that rests while its jobs run is reported in the end, or goes on |
+| `supervision_v2` | 860,160 | Every line a supervisor is owed waits or is settled; whoever holds the role when a line is settled has it in its own conversation; a quiet turn whose link came in time leaves nothing waiting; failures and blocks are never put together with anything; messages keep the order of turns |
+| `supervised_once` | 3,963,386 | The same with `superviseOnce`, except that a quiet turn with a late link may cost more signals: the supervision outlasts such a turn, and does end with the first completion that is known to count |
+| `three_turns_in_order` | 1,745,882 | The same with three turns, which is what it takes to get messages out of order. Nobody reads in this one |
+| `long_rests_are_noticed` | 860,160 | An agent that rests while its jobs run is reported in the end, or goes on |
 
-Eighteen more each drop one rule and must fail:
+Nineteen more each drop one rule and must fail:
 
 | Rule dropped | What breaks |
 |---|---|
@@ -206,11 +220,12 @@ Eighteen more each drop one rule and must fail:
 | A read strikes turns, not messages | another turn in the same message is lost |
 | `once` outlasts a block | the completion after it is lost |
 | `once` outlasts a turn that may be a quiet one | the requested completion after it is lost |
+| The doubt about a quiet attempt outlasts a resend or a release | the same |
 | Long rests are reported | the coordinator never hears of the agent |
 
 Three show that the interesting cases happen: three turns in one message, a read that saves a message, and a failure that keeps its place between two completions.
 
-**Not modeled:** reading together with a third turn; two attempts at one message at the same time, as after a handover (merging and striking leave such a message alone); how `Busy` closes an attempt; the limit of twenty; `subagents_ended`; more than one worker;
+**Not modeled:** reading together with a third turn; two attempts at one message at the same time, as after a handover (merging and striking leave such a message alone); how `Busy` closes an attempt; a quiet prompt that was typed and never started a turn, which only makes `once` last longer; the limit of twenty; `subagents_ended`; more than one worker;
 explicit supervisors; crashes; how a record is compared, and that the hook and the model see the same last line, which is what the tests per harness are for; and time, so ten minutes is only "in the end".
 
 ## 5. Alternatives

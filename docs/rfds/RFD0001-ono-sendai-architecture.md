@@ -991,7 +991,7 @@ RFD0102 and are not listed. `AxoDaemonManager` (1,802 lines, a separate package)
 
 ## 7. What the models check
 
-`node tools/spock/check.mjs` runs 161 models with Spock v0.18.0. Twenty-five of them belong to
+`node tools/spock/check.mjs` runs 162 models with Spock v0.18.0. Twenty-six of them belong to
 [RFD 0002](RFD0002-supervision-and-model-selection.md) and are described there. Of the other 136, fourteen are searched in full and hold:
 
 | Model | States | Shows |

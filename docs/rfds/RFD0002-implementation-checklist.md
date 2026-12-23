@@ -30,9 +30,13 @@ effort is the smallest. In each, `ono-worker` is deployed before `onod`, so that
 
 - [ ] `quiet` on `agents_prompt`, stored with the submission and part of the digest.
 - [ ] `ono-otp`: no signal for a plain completion linked to a quiet submission. Signals name the `requestId`.
-- [ ] `once` is used up only by the session's end, or by a plain completion that is linked to a submission that is not quiet, or that has no link while no quiet prompt lacks its turn.
+- [ ] `once` is used up only by the session's end, or by a plain completion that is linked to a submission that is not quiet, or that has no link while no quiet attempt is in doubt.
+- [ ] `ono-otp` stores the doubt by session and attempt when it sends a quiet prompt, apart from `inFlight`, `unresolved` and the submission. Only its own link, a `Busy` that closes the attempt, or the session's end
+  removes it. A link for an attempt that was given up still makes its turn quiet.
 - [ ] `onod`: `Stop` hooks for Claude Code and `agy`, the ten-minute timer, `resting { turn }`. The time is injected in tests. After a restart the timer starts again only with a new hook.
 - [ ] Tests: a quiet turn that fails, asks, blocks, or whose link comes late still signals. A `once` supervision survives a block, a failure and a quiet turn.
+- [ ] Test: with `once`, a quiet prompt starts a turn without a link, its attempt becomes unconfirmed, and a person chooses `resend`. The first turn completes: it signals and `once` stays. A requested turn completes:
+  it signals too. The same with `release`, with `read`, and with the link of the first attempt arriving after the resend.
 - [ ] Test: with `once`, a quiet turn ends before its link arrives, then a requested turn completes. Both signal. The first prompt of `agents_create` uses `once` up.
 - [ ] With the real Claude Code and `agy`: one signal for a turn with a short job, and one `resting` for a job that does not end.
 
