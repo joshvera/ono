@@ -1,4 +1,4 @@
-//! The `ono` command. Everything but `hooks` and `daemon` asks a running onod.
+//! The `ono` command. Everything but `hooks`, `link` and `daemon` asks a running onod.
 mod args;
 mod client;
 mod config;
@@ -6,6 +6,7 @@ mod daemon;
 mod doctor;
 mod hook;
 mod hooks;
+mod link;
 mod sessions;
 mod settle;
 
@@ -20,6 +21,7 @@ usage: ono <command>
   watch    follow what the sessions report
   settle   say that an open which Rex never answered has no tab
   hooks    install, check or remove ono's hooks for a harness
+  link     connect this machine to an ono-worker
   daemon   install, restart, check or remove onod, or run it here
   doctor   check that everything ono needs is in place
   hook     what the harnesses run; not for people
@@ -41,6 +43,7 @@ fn main() -> ExitCode {
         Some("watch") => sessions::watch(args),
         Some("settle") => settle::run(args),
         Some("hooks") => hooks::run(args),
+        Some("link") => link::run(args),
         Some("daemon") => daemon::run(args),
         Some("doctor") => doctor::run(args),
         Some("--version" | "-V") => {

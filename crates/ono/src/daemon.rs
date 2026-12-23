@@ -9,6 +9,7 @@ use onod::{
     daemon,
     engine::{Settings, own_placeholder},
     ipc::{Request, Response},
+    worker::{WorkerStatus, link::Approvals},
 };
 use std::{
     fs,
@@ -42,6 +43,7 @@ pub fn run(mut args: Args) -> Outcome {
                 state: state.0,
                 rex,
                 placeholder: own_placeholder().map_err(|e| e.to_string())?,
+                approvals: Approvals::of_this_machine(),
             };
             daemon::run(settings, &config::home()?).map_err(|e| format!("onod: {e}"))?;
         }
@@ -70,6 +72,7 @@ pub fn run(mut args: Args) -> Outcome {
                         None => println!("connected to Rex at {}", status.rex.display()),
                         Some(e) => println!("no Rex at {}: {e}", status.rex.display()),
                     }
+                    println!("{}", describe(&status.worker));
                 }
                 other => return Err(format!("unexpected answer from onod: {other:?}")),
             }
@@ -77,6 +80,20 @@ pub fn run(mut args: Args) -> Outcome {
         _ => return Err(USAGE.into()),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// How onod gets on with its worker.
+pub fn describe(worker: &WorkerStatus) -> String {
+    match worker {
+        WorkerStatus::NotLinked => "linked to no worker".into(),
+        WorkerStatus::Unusable { reason } => format!("the link is not used: {reason}"),
+        WorkerStatus::Offline { worker, reason } => {
+            format!("no connection to the worker at {worker}: {reason}")
+        }
+        WorkerStatus::Connected { worker, host } => {
+            format!("connected to the worker at {worker} as {host}")
+        }
+    }
 }
 
 /// `--rex`, which is then remembered, or the remembered one.

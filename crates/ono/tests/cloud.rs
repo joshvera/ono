@@ -1,0 +1,304 @@
+//! From an MCP client to an agent's tab and back: the real ono-worker in `workerd`, the real
+//! onod linked to it, and a Rex server of its own around a scripted agent.
+//! Needs `rex`, Node and `pnpm install`. Nothing leaves this machine.
+#![cfg(unix)]
+mod support;
+
+use ono_harnesses::event::Lifecycle;
+use serde_json::{Value, json};
+use std::{
+    fs, thread,
+    time::{Duration, Instant},
+};
+use support::{Rig, cloud::Cloud, until};
+
+const PATIENCE: Duration = Duration::from_secs(40);
+
+struct Team {
+    // The daemon ends first, then the worker.
+    rig: Rig,
+    cloud: Cloud,
+    project: String,
+}
+
+/// An agent's name in Rex and onod is the second half of the one in MCP.
+fn session(agent: &str) -> &str {
+    agent.strip_prefix("mac:").unwrap()
+}
+
+impl Team {
+    fn new() -> Self {
+        let rig = Rig::scripted();
+        let cloud = Cloud::linked_to(&rig);
+        let project = json!({"name": "Ono", "instructions": "Keep builds green."});
+        let made = cloud.tool("projects_create", &project);
+        let project = made["project"]["id"].as_str().unwrap().to_owned();
+        Self {
+            rig,
+            cloud,
+            project,
+        }
+    }
+
+    fn plan(&self, name: &str) -> Value {
+        let work = self.rig.file("");
+        json!({
+            "idempotencyKey": format!("create-{name}"), "harness": "claude-code", "name": name,
+            "workspace": format!("file://mac{}", work.display()), "projectId": self.project,
+        })
+    }
+    /// The agent's ID, once it can take a prompt.
+    fn open(&self, name: &str) -> String {
+        let made = self.cloud.tool("agents_create", &self.plan(name));
+        let agent = made["agent"]["id"].as_str().unwrap().to_owned();
+        self.until_status(&agent, "idle");
+        agent
+    }
+    fn coordinator(&self) -> String {
+        let agent = self.open("boss");
+        let role = json!({"projectId": self.project, "session": agent});
+        self.cloud.tool("projects_coordinate", &role);
+        agent
+    }
+
+    fn until_status(&self, agent: &str, status: &str) {
+        until(&format!("{agent} to be {status}"), PATIENCE, || {
+            let found = self.cloud.tool("agents_get", &json!({"agentId": agent}));
+            (found["agent"]["status"] == status).then_some(())
+        });
+    }
+    fn prompt(&self, agent: &str, request: &str, text: &str) {
+        let args =
+            json!({"agentId": agent, "requestId": format!("prompt-{request}"), "text": text});
+        self.cloud.tool("agents_prompt", &args);
+    }
+    fn submission(&self, agent: &str, request: &str) -> Value {
+        let args = json!({"agentId": agent, "submissionId": format!("prompt-{request}")});
+        self.cloud.tool("agents_submission", &args)["submission"].clone()
+    }
+    fn until_state(&self, agent: &str, request: &str, state: &str) {
+        until(&format!("{request} to be {state}"), PATIENCE, || {
+            (self.submission(agent, request)["state"] == state).then_some(())
+        });
+    }
+
+    /// The prompts that agents were given with this in them.
+    fn given(&self, text: &str) -> usize {
+        let log = fs::read_to_string(self.rig.file("agent.jsonl")).unwrap_or_default();
+        log.lines().filter(|line| line.contains(text)).count()
+    }
+    fn until_given(&self, text: &str) {
+        until(text, PATIENCE, || (self.given(text) > 0).then_some(()));
+    }
+    /// The worker has acknowledged everything, so onod's log has nothing left.
+    fn until_acknowledged(&self) {
+        until("every event to be acknowledged", PATIENCE, || {
+            let left = |e: &mut onod::engine::Engine| {
+                Ok(e.log().sessions().map(|s| s.events().len()).sum::<usize>())
+            };
+            (self.rig.with(left) == 0).then_some(())
+        });
+    }
+    fn finish(&self) {
+        fs::write(self.rig.file("finish"), "").unwrap();
+    }
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn agents_are_opened_prompted_supervised_stopped_and_deleted_over_mcp() {
+    let team = Team::new();
+    let boss = team.coordinator();
+    let worker = team.open("builder");
+    // Both have been opened, and their `ready` is stored.
+    team.until_acknowledged();
+
+    team.prompt(&worker, "first", "build it");
+    team.until_state(&worker, "first", "completed");
+    team.until_given("[Supervision: completed] builder");
+    team.until_acknowledged();
+    assert_eq!(team.given("build it"), 1);
+    // The project was assigned before the tab existed.
+    assert_eq!(team.given("Keep builds green."), 2);
+
+    // The coordinator is at rest again before the next signal, or it would only queue.
+    team.until_status(&boss, "idle");
+    team.prompt(&worker, "second", "HOLD on");
+    team.until_status(&worker, "working");
+    let args = json!({"agentId": worker, "submissionId": "prompt-second"});
+    let stopped = team.cloud.tool("agents_cancel", &args);
+    assert_eq!(stopped["stopped"], true, "{stopped}");
+    team.finish();
+    team.until_status(&worker, "idle");
+
+    let args = json!({"agentId": boss, "mode": "archive"});
+    let protected = team.cloud.refused("agents_delete", &args);
+    assert_eq!(protected["code"], "forbidden", "{protected}");
+    let other = team.open("other");
+    for (agent, mode) in [(&worker, "archive"), (&other, "erase")] {
+        let args = json!({"agentId": agent, "mode": mode});
+        team.cloud.tool("agents_delete", &args);
+    }
+    until("both tabs to be gone", PATIENCE, || {
+        let archived = team.rig.session(session(&worker), |s| s.ended());
+        let known = |e: &mut onod::engine::Engine| Ok(e.log().session(session(&other)).is_ok());
+        (archived && !team.rig.with(known)).then_some(())
+    });
+    team.until_status(&worker, "archived");
+    until("the worker to forget the erased one", PATIENCE, || {
+        let sessions = team.cloud.view()["sessions"].to_string();
+        (!sessions.contains(session(&other))).then_some(())
+    });
+
+    // The conversation of the archived one goes on in another tab.
+    let woken = team.cloud.tool("agents_wake", &json!({"agentId": worker}));
+    let again = woken["agent"]["id"].as_str().unwrap();
+    assert_ne!(again, worker);
+    team.until_status(again, "idle");
+
+    let mut nowhere = team.plan("nowhere");
+    nowhere["workspace"] = json!("file://mac/no/such/directory");
+    let error = team.cloud.refused("agents_create", &nowhere);
+    assert!(error.to_string().contains("is not a directory"), "{error}");
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_prompt_whose_answer_is_lost_is_typed_once_and_its_events_come_again() {
+    let mut team = Team::new();
+    let boss = team.coordinator();
+    let worker = team.open("builder");
+    team.until_acknowledged();
+
+    // The prompt arrives and its whole turn is over, but the worker hears nothing of it.
+    team.cloud.lose_answers();
+    team.prompt(&worker, "lost", "build it");
+    let id = session(&worker).to_owned();
+    until("the turn to end", PATIENCE, || {
+        let events = team.rig.events(&id);
+        let ended =
+            |e: &&ono_harnesses::event::Event| matches!(e.event, Lifecycle::TurnEnded { .. });
+        events.iter().find(ended).map(drop)
+    });
+    assert_eq!(team.submission(&worker, "lost")["state"], "queued");
+    assert_eq!(team.given("[Supervision"), 0);
+    team.cloud.cut();
+    team.cloud.mend();
+    team.until_state(&worker, "lost", "completed");
+    team.until_given("[Supervision: completed] builder");
+    team.until_acknowledged();
+
+    // With the host away a prompt waits, and a connection that breaks in mid-turn loses nothing.
+    team.until_status(&boss, "idle");
+    team.cloud.cut();
+    team.prompt(&worker, "waiting", "HOLD on");
+    assert_eq!(team.submission(&worker, "waiting")["state"], "queued");
+    team.cloud.mend();
+    team.until_given("HOLD on");
+    team.cloud.cut();
+    team.finish();
+    until("the second turn to end", PATIENCE, || {
+        team.rig.session(&id, |s| s.gate_open()).then_some(())
+    });
+    // onod starts again meanwhile, so all that it still has to say comes from its disk.
+    team.rig.stop_daemon();
+    team.rig.start_daemon();
+    team.cloud.mend();
+    team.until_state(&worker, "waiting", "completed");
+    team.until_acknowledged();
+
+    // The worker's own process can go as well.
+    team.cloud.restart();
+    team.cloud.until_online(true);
+    team.prompt(&worker, "last", "and again");
+    team.until_state(&worker, "last", "completed");
+    until("all three signals", PATIENCE, || {
+        (team.given("[Supervision: completed] builder") >= 3).then_some(())
+    });
+    team.until_acknowledged();
+    for text in ["build it", "HOLD on", "and again"] {
+        assert_eq!(team.given(text), 1, "{text}");
+    }
+    assert_eq!(team.given("[Supervision"), 3);
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn an_unconfirmed_prompt_stays_in_the_way_until_a_person_settles_and_clears_it() {
+    let mut team = Team::new();
+    let agent = team.open("builder");
+    let id = session(&agent).to_owned();
+    team.rig.pane(&id);
+    // The Enter goes nowhere, and onod is gone before it could press another.
+    fs::write(team.rig.file("swallow"), "").unwrap();
+    team.prompt(&agent, "stuck", "build it");
+    until("the swallowed Enter", PATIENCE, || {
+        team.rig.file("swallowed").exists().then_some(())
+    });
+    team.rig.stop_daemon();
+    team.rig.start_daemon();
+    let mut settle = until("the question to a person", PATIENCE, || {
+        let view = team.cloud.view();
+        Some(view["unresolved"].as_array().unwrap().first()?["key"].clone())
+    });
+    assert_eq!(settle["session"], id, "{settle}");
+    settle["action"] = json!("read");
+    team.cloud.decide("/api/settle", &settle);
+
+    // The text is still in the composer. That survives every reconnect.
+    let uncleared = || team.cloud.view()["uncleared"].as_array().unwrap().clone();
+    until("the dirty tab", PATIENCE, || {
+        (uncleared().len() == 1).then_some(())
+    });
+    team.cloud.cut();
+    team.cloud.mend();
+    team.prompt(&agent, "next", "something else");
+    team.until_acknowledged();
+    let [tab] = &uncleared()[..] else {
+        panic!("{:?}", uncleared());
+    };
+    assert_eq!(team.submission(&agent, "next")["state"], "queued");
+    assert_eq!(team.given("something else"), 0);
+
+    team.rig.press(&id, "ctrl+u");
+    team.cloud.decide("/api/clear", &tab["clear"]);
+    team.until_state(&agent, "next", "completed");
+    assert!(uncleared().is_empty());
+    assert_eq!(
+        (team.given("build it"), team.given("something else")),
+        (0, 1)
+    );
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn an_open_that_onod_did_not_see_the_end_of_is_answered_once_it_knows() {
+    let mut team = Team::new();
+    let plan = team.plan("late");
+    let Team { rig, cloud, .. } = &mut team;
+    let asked = Instant::now();
+    let agent = thread::scope(|scope| {
+        let created = scope.spawn(|| cloud.tool("agents_create", &plan));
+        until("the open to be written down", PATIENCE, || {
+            rig.requests().contains(r#""opening""#).then_some(())
+        });
+        // Rex has been asked, and onod is gone before it can store the answer.
+        rig.stop_daemon();
+        assert!(
+            rig.requests().contains(r#""opening""#),
+            "{}",
+            rig.requests()
+        );
+        let view = cloud.view();
+        assert_eq!(view["sessions"][0]["status"], "starting", "{view}");
+        rig.start_daemon();
+        let agent = created.join().unwrap()["agent"]["id"].clone();
+        // The call gives up waiting for onod after 30 seconds, and then it works too.
+        assert!(asked.elapsed() < Duration::from_secs(25), "no answer");
+        agent
+    });
+    team.until_status(agent.as_str().unwrap(), "idle");
+    let sessions = team.rig.with(|e| Ok(e.sessions()));
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    assert_eq!(team.cloud.view()["sessions"].as_array().unwrap().len(), 1);
+}

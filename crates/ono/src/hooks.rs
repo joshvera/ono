@@ -2,9 +2,10 @@
 use crate::{
     Outcome,
     args::Args,
-    config::{self, Config, HarnessConfig, State},
+    config::{self, State},
 };
 use ono_harnesses::{event::Harness, install::Installer};
+use onod::config::{self as names, Config, HarnessConfig};
 use std::{fs, path::Path, process::ExitCode};
 
 const USAGE: &str = "\
@@ -37,13 +38,13 @@ pub fn run(mut args: Args) -> Outcome {
             let entry = HarnessConfig { config_dir, hooks };
             config
                 .harnesses
-                .insert(config::name(harness).to_owned(), entry);
+                .insert(names::name(harness).to_owned(), entry);
             state.save(&config)?;
         }
         Some("remove") => {
             let harness = required(&mut args)?;
             args.done()?;
-            let name = config::name(harness);
+            let name = names::name(harness);
             let entry = config
                 .harnesses
                 .get(name)
@@ -74,7 +75,7 @@ pub fn run(mut args: Args) -> Outcome {
 }
 
 fn required(args: &mut Args) -> Result<Harness, String> {
-    config::harness(&args.option("--harness")?.ok_or("--harness is missing")?)
+    names::harness(&args.option("--harness")?.ok_or("--harness is missing")?)
 }
 
 /// The hooks run this very program, wherever it is now.

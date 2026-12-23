@@ -1,0 +1,488 @@
+//! One connection, from the handshake to its end.
+use crate::{
+    config::Config,
+    daemon::{Shared, carry_out, change},
+    engine::{self, Engine},
+    worker::{
+        WorkerStatus, drain,
+        link::Link,
+        outgoing::Outgoing,
+        wire::{HostMessage, Own, WorkerMessage},
+    },
+};
+use ono_harnesses::event::{Clear, DeliveryResult, HostReport, Unresolved};
+use std::{
+    io,
+    net::{TcpStream, ToSocketAddrs},
+    os::{
+        fd::{AsRawFd, RawFd},
+        unix::net::UnixStream,
+    },
+    path::Path,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use tungstenite::{
+    Error, HandshakeError, Message, WebSocket,
+    client::IntoClientRequest,
+    http::{HeaderValue, StatusCode, header::AUTHORIZATION},
+    stream::MaybeTlsStream,
+};
+
+/// For each step of getting connected.
+const PATIENCE: Duration = Duration::from_secs(10);
+/// The worker takes a host for gone after three times this without a ping.
+const PING: Duration = Duration::from_secs(30);
+/// How long the answer to a ping may take.
+const PONG: Duration = Duration::from_secs(15);
+/// How often an open connection looks whether it is still wanted.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
+/// How soon a command is repeated that nobody knows the outcome of yet.
+const ASK_AGAIN: Duration = Duration::from_millis(500);
+/// The worker's close code for a host that connected twice.
+const REPLACED: u16 = 4409;
+
+type Tls = MaybeTlsStream<TcpStream>;
+pub(super) struct Socket {
+    web: WebSocket<Tls>,
+    /// The same connection, to wait on.
+    tcp: TcpStream,
+}
+
+/// Why a connection ended, or never began.
+#[derive(Debug)]
+pub(super) enum End {
+    Stopping,
+    /// `ono link` was run, or its approval taken back.
+    Relinked,
+    /// The same host connected again, and has everything from here on.
+    Replaced,
+    Lost(String),
+}
+
+/// Nothing that this returns has the token in it.
+pub(super) fn open(link: &Link) -> Result<Socket, String> {
+    let tcp = dial(link).map_err(|e| format!("cannot reach it: {e}"))?;
+    let mut request = link
+        .worker
+        .socket(&link.host)
+        .into_client_request()
+        .map_err(|e| e.to_string())?;
+    let mut token = HeaderValue::from_str(&link.token.authorization())
+        .map_err(|_| "the token does not fit in a header")?;
+    token.set_sensitive(true);
+    request.headers_mut().insert(AUTHORIZATION, token);
+    let waiting = tcp.try_clone().map_err(|e| e.to_string())?;
+    let (web, _) = tungstenite::client_tls(request, waiting).map_err(|error| match error {
+        HandshakeError::Failure(Error::Http(response)) => match response.status() {
+            StatusCode::UNAUTHORIZED => "it does not know the token: link again".into(),
+            StatusCode::FORBIDDEN => format!("the token is not for a host named {}", link.host),
+            status => format!("it answered with {status}"),
+        },
+        HandshakeError::Failure(error) => format!("the handshake failed: {error}"),
+        HandshakeError::Interrupted(_) => "the handshake took too long".into(),
+    })?;
+    tcp.set_nonblocking(true).map_err(|e| e.to_string())?;
+    Ok(Socket { web, tcp })
+}
+
+fn dial(link: &Link) -> io::Result<TcpStream> {
+    let mut last = io::Error::new(io::ErrorKind::NotFound, "its name has no address");
+    for address in link.worker.address().to_socket_addrs()? {
+        match TcpStream::connect_timeout(&address, PATIENCE) {
+            Ok(tcp) => {
+                tcp.set_read_timeout(Some(PATIENCE))?;
+                tcp.set_write_timeout(Some(PATIENCE))?;
+                tcp.set_nodelay(true)?;
+                return Ok(tcp);
+            }
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
+}
+
+/// What the threads of one connection share.
+struct Connection {
+    shared: Arc<Shared>,
+    open: AtomicBool,
+    outgoing: Mutex<Outgoing>,
+}
+
+impl Connection {
+    fn is_open(&self) -> bool {
+        self.open.load(Ordering::Acquire) && !self.shared.is_stopping()
+    }
+
+    /// Only with the engine's lock held, or to take something out.
+    fn outgoing(&self) -> MutexGuard<'_, Outgoing> {
+        self.outgoing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Carries out one request. Whatever it caused is said before its answer.
+    fn answer<M: Into<HostMessage>>(
+        &self,
+        f: impl FnOnce(&mut Engine) -> io::Result<Option<M>>,
+    ) -> io::Result<()> {
+        change(&self.shared, |engine| {
+            let answer = f(engine)?;
+            let mut outgoing = self.outgoing();
+            outgoing.add_news(engine);
+            if let Some(answer) = answer {
+                outgoing.add(answer);
+            }
+            Ok(())
+        })
+    }
+
+    /// An error stops the daemon, see `change`.
+    fn obey(self: &Arc<Self>, state: &Path, message: WorkerMessage) -> io::Result<()> {
+        match message {
+            WorkerMessage::Assign {
+                session,
+                assignment,
+            } => change(&self.shared, |e| e.assign(&session, assignment)),
+            WorkerMessage::Deliver { delivery } => self.answer(|engine| {
+                let result: DeliveryResult = engine.deliver(&delivery)?;
+                let key = Unresolved {
+                    message: delivery.message.clone(),
+                    session: delivery.session.clone(),
+                    attempt: delivery.attempt.clone(),
+                };
+                Ok(Some(Own::Reply { key, result }))
+            }),
+            WorkerMessage::Stop { stop } => self.answer(|engine| {
+                let result = engine.stop(&stop)?;
+                Ok(Some(HostReport::StopResult { stop, result }))
+            }),
+            // Without the session the gate is not open either, and the worker would
+            // ask again on every connection.
+            WorkerMessage::Confirm { key } => self.answer(|engine| {
+                let gone = HostReport::Confirmed {
+                    key: key.clone(),
+                    gate_open: false,
+                };
+                Ok(Some(engine.confirm(key)?.unwrap_or(gone)))
+            }),
+            WorkerMessage::Settle { settle } => self.answer(|engine| {
+                let gone = HostReport::Settled {
+                    key: Unresolved {
+                        message: settle.message.clone(),
+                        session: settle.session.clone(),
+                        attempt: settle.attempt.clone(),
+                    },
+                    gate_open: false,
+                };
+                Ok(Some(engine.settle(settle)?.unwrap_or(gone)))
+            }),
+            WorkerMessage::Clear { clear } => self.answer(|engine| {
+                let gone = HostReport::Cleared {
+                    key: Clear::clone(&clear),
+                    gate_open: false,
+                };
+                Ok(Some(engine.clear(clear)?.unwrap_or(gone)))
+            }),
+            WorkerMessage::AckEvent { session, id } => {
+                change(&self.shared, |e| e.acknowledge(&session, &id)).map(drop)
+            }
+            WorkerMessage::AckUnresolved { key } => {
+                change(&self.shared, |e| e.acknowledge_unresolved(&key)).map(drop)
+            }
+            WorkerMessage::Refused { session, error } => change(&self.shared, |engine| {
+                let found = engine.log().session(&session).ok();
+                let note = self.outgoing().refused(&session, &error, found);
+                if let Some(note) = note {
+                    engine.note(&note);
+                }
+                Ok(())
+            }),
+            WorkerMessage::HostCommand(command) => {
+                let command = command.into_engine(|| Config::load(state));
+                let connection = Arc::clone(self);
+                thread::spawn(move || connection.carry_out(&command));
+                Ok(())
+            }
+            WorkerMessage::Elicit | WorkerMessage::ElicitClosed => Ok(()),
+            WorkerMessage::Unknown => change(&self.shared, |engine| {
+                engine.note("the worker said something that this onod does not know");
+                Ok(())
+            }),
+        }
+    }
+
+    /// Says nothing until the outcome is known. If the connection ends before that, the
+    /// worker repeats the command on the next one.
+    fn carry_out(&self, command: &engine::HostCommand) {
+        while self.is_open() {
+            // An error has stopped the daemon.
+            match carry_out(&self.shared, command) {
+                Ok(Some(report)) => {
+                    let _ = self.answer(|_| Ok(Some(report)));
+                    return;
+                }
+                Ok(None) => thread::sleep(ASK_AGAIN),
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+/// When to ping, and when to give up on a connection that says nothing.
+struct Pulse {
+    /// When the last ping went out, or the connection began.
+    pinged: Instant,
+    awaiting: bool,
+}
+#[derive(Debug, PartialEq, Eq)]
+enum Beat {
+    Wait(Duration),
+    Ping,
+    Dead,
+}
+impl Pulse {
+    fn new(now: Instant) -> Self {
+        Self {
+            pinged: now,
+            awaiting: false,
+        }
+    }
+    fn heard(&mut self) {
+        self.awaiting = false;
+    }
+    fn beat(&mut self, now: Instant) -> Beat {
+        let since = now.saturating_duration_since(self.pinged);
+        if self.awaiting && since >= PONG {
+            return Beat::Dead;
+        }
+        if since >= PING {
+            *self = Self {
+                pinged: now,
+                awaiting: true,
+            };
+            return Beat::Ping;
+        }
+        Beat::Wait(if self.awaiting { PONG } else { PING } - since)
+    }
+}
+
+pub(super) fn serve(
+    shared: &Arc<Shared>,
+    state: &Path,
+    link: &Link,
+    mut socket: Socket,
+    woken: &UnixStream,
+    still_linked: impl Fn() -> bool,
+) -> End {
+    let begun = change(shared, |engine| {
+        engine.set_worker(WorkerStatus::Connected {
+            worker: link.worker.to_string(),
+            host: link.host.to_string(),
+        });
+        Ok(Outgoing::begin(engine, &link.host))
+    });
+    let Ok(outgoing) = begun else {
+        return End::Stopping;
+    };
+    let connection = Arc::new(Connection {
+        shared: Arc::clone(shared),
+        open: AtomicBool::new(true),
+        outgoing: Mutex::new(outgoing),
+    });
+    let (orders, inbox) = mpsc::channel();
+    let hands = {
+        let (connection, state) = (Arc::clone(&connection), state.to_owned());
+        thread::spawn(move || {
+            // What was not carried out in time comes again on the next connection.
+            while let Ok(message) = inbox.recv()
+                && connection.is_open()
+            {
+                if connection.obey(&state, message).is_err() {
+                    return;
+                }
+            }
+        })
+    };
+    let end = talk(&connection, &mut socket, woken, &orders, still_linked);
+    connection.open.store(false, Ordering::Release);
+    if !matches!(end, End::Lost(_) | End::Replaced) {
+        let _ = socket.web.close(None);
+        let _ = socket.web.flush();
+    }
+    drop((socket, orders));
+    // Its messages come before those of the next connection. Nobody has to wait for a
+    // daemon that stops, since nothing can be changed any more.
+    if !matches!(end, End::Stopping) {
+        let _ = hands.join();
+    }
+    end
+}
+
+fn talk(
+    connection: &Connection,
+    socket: &mut Socket,
+    woken: &UnixStream,
+    orders: &mpsc::Sender<WorkerMessage>,
+    still_linked: impl Fn() -> bool,
+) -> End {
+    let mut pulse = Pulse::new(Instant::now());
+    let mut looked = Instant::now();
+    loop {
+        drain(woken);
+        let Ok(mut engine) = connection.shared.engine() else {
+            return End::Stopping;
+        };
+        connection.outgoing().add_news(&mut engine);
+        drop(engine);
+        if looked.elapsed() >= LOOK_AGAIN {
+            looked = Instant::now();
+            if !still_linked() {
+                return End::Relinked;
+            }
+        }
+        let wait = match pulse.beat(Instant::now()) {
+            Beat::Dead => return End::Lost("it stopped answering".into()),
+            Beat::Wait(wait) => wait.min(LOOK_AGAIN),
+            Beat::Ping => {
+                if let Err(error) = written(socket.web.write(Message::text("ping"))) {
+                    return End::Lost(error);
+                }
+                Duration::ZERO
+            }
+        };
+        let blocked = match say(connection, &mut socket.web) {
+            Ok(blocked) => blocked,
+            Err(reason) => return End::Lost(reason),
+        };
+        match hear(connection, &mut socket.web, orders) {
+            Ok(true) => pulse.heard(),
+            Ok(false) => {}
+            Err(end) => return end,
+        }
+        let mut tcp = readable(&socket.tcp);
+        if blocked {
+            tcp.events |= libc::POLLOUT;
+        }
+        if let Err(error) = poll(&mut [tcp, readable(woken)], wait) {
+            return End::Lost(error.to_string());
+        }
+    }
+}
+
+/// Whether something could not be sent yet. It is sent once there is room.
+fn say(connection: &Connection, web: &mut WebSocket<Tls>) -> Result<bool, String> {
+    loop {
+        // Not in the condition: that would keep the lock while the socket is written to.
+        let next = connection.outgoing().next();
+        let Some(message) = next else { break };
+        let text = serde_json::to_string(&message).map_err(|e| e.to_string())?;
+        written(web.write(Message::text(text)))?;
+    }
+    written(web.flush())
+}
+
+/// Whether the socket is full. The WebSocket keeps what did not fit.
+fn written(result: tungstenite::Result<()>) -> Result<bool, String> {
+    match result {
+        Ok(()) => Ok(false),
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => Ok(true),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Takes in all that has arrived. Whether that was anything.
+fn hear(
+    connection: &Connection,
+    web: &mut WebSocket<Tls>,
+    orders: &mpsc::Sender<WorkerMessage>,
+) -> Result<bool, End> {
+    let mut heard = false;
+    loop {
+        let message = match web.read() {
+            Ok(message) => message,
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => return Ok(heard),
+            Err(error) => return Err(End::Lost(error.to_string())),
+        };
+        heard = true;
+        match message {
+            Message::Text(text) if text.as_str() == "pong" => {}
+            Message::Text(text) => match serde_json::from_str(text.as_str()) {
+                Ok(message) => {
+                    if orders.send(message).is_err() {
+                        return Err(End::Stopping);
+                    }
+                }
+                Err(error) => {
+                    // Without its text, which can be somebody's prompt.
+                    let (line, column) = (error.line(), error.column());
+                    let note = format!(
+                        "cannot read a message of the worker (line {line}, column {column})"
+                    );
+                    if let Ok(mut engine) = connection.shared.engine() {
+                        engine.note(&note);
+                    }
+                }
+            },
+            Message::Close(frame) => {
+                // Sends the answer to it, as far as that is still possible.
+                let _ = web.flush();
+                return Err(match frame {
+                    Some(frame) if u16::from(frame.code) == REPLACED => End::Replaced,
+                    Some(frame) => End::Lost(format!(
+                        "it closed the connection: {} {}",
+                        u16::from(frame.code),
+                        frame.reason
+                    )),
+                    None => End::Lost("it closed the connection".into()),
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn readable(file: &impl AsRawFd) -> libc::pollfd {
+    let fd: RawFd = file.as_raw_fd();
+    libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    }
+}
+
+/// Waits until one of them is ready, or for `limit`.
+pub(super) fn poll(files: &mut [libc::pollfd], limit: Duration) -> io::Result<()> {
+    // Rounded up, or the last millisecond would be spent asking.
+    let limit = libc::c_int::try_from(limit.as_micros().div_ceil(1000)).unwrap_or(libc::c_int::MAX);
+    let count = libc::nfds_t::try_from(files.len()).map_err(io::Error::other)?;
+    // SAFETY: the pointer and the count are those of one slice, borrowed for the call.
+    if unsafe { libc::poll(files.as_mut_ptr(), count, limit) } < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_silent_connection_is_pinged_and_given_up_only_without_an_answer() {
+        let start = Instant::now();
+        let mut pulse = Pulse::new(start);
+        assert_eq!(pulse.beat(start), Beat::Wait(PING));
+        assert_eq!(pulse.beat(start + PING), Beat::Ping);
+        assert_eq!(pulse.beat(start + PING), Beat::Wait(PONG));
+        pulse.heard();
+        assert_eq!(pulse.beat(start + PING + PONG), Beat::Wait(PING - PONG));
+        assert_eq!(pulse.beat(start + PING * 2), Beat::Ping);
+        assert_eq!(pulse.beat(start + PING * 2 + PONG), Beat::Dead);
+    }
+}

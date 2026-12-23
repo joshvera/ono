@@ -4,7 +4,10 @@
 //! as if it had no hook.
 use crate::{args::Args, config};
 use ono_harnesses::event::Harness;
-use onod::ipc::{self, Receiver, Request, Response};
+use onod::{
+    config as names,
+    ipc::{self, Receiver, Request, Response},
+};
 use std::{
     io::{self, Read, Write},
     os::unix::net::UnixStream,
@@ -38,7 +41,7 @@ fn answer(mut args: Args) -> (Option<Harness>, Result<Option<String>, String>) {
         .option("--harness")
         .ok()
         .flatten()
-        .and_then(|name| config::harness(&name).ok());
+        .and_then(|name| names::harness(&name).ok());
     (harness, ask(harness, args))
 }
 

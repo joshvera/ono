@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 //! Agents on a Rex server of their own, with private homes and a model
 //! that runs here. Nothing reaches the default Rex server or anyone's settings.
+pub mod cloud;
+
 use ono_harnesses::event::{
     Assignment, BusyState, Delivery, DeliveryResult, Event, Harness, HostReport, Lifecycle,
     Outcome, Role,
@@ -9,6 +11,7 @@ use onod::{
     daemon::Daemon,
     delivery::Session,
     engine::{Engine, HostCommand, Settings},
+    worker::link::Approvals,
 };
 use serde_json::{Value, json};
 use std::{
@@ -17,7 +20,7 @@ use std::{
     fs::{self, DirBuilder, File},
     io::{self, BufRead, BufReader},
     os::unix::{
-        fs::{DirBuilderExt, PermissionsExt},
+        fs::{DirBuilderExt, MetadataExt, PermissionsExt},
         net::UnixStream,
     },
     path::{Path, PathBuf},
@@ -432,6 +435,10 @@ impl Rig {
             state: self.root.0.join("state"),
             rex: self.rex.clone(),
             placeholder: vec![ONO.into(), "placeholder".into()],
+            approvals: Approvals::at(
+                self.root.0.join("approval.json"),
+                fs::metadata(&self.root.0).unwrap().uid(),
+            ),
         }
     }
 
@@ -474,6 +481,11 @@ impl Rig {
 
     pub fn journal(&self) -> String {
         fs::read_to_string(self.root.0.join("state/onod.log")).unwrap_or_default()
+    }
+
+    /// What onod has written down about the opens and deletes it was asked for.
+    pub fn requests(&self) -> String {
+        fs::read_to_string(self.root.0.join("state/requests.json")).unwrap_or_default()
     }
 
     /// The real command, with the person's real `HOME`, whose directories it refuses.
@@ -768,7 +780,7 @@ impl Rig {
     }
 }
 
-fn until<T>(what: &str, limit: Duration, mut f: impl FnMut() -> Option<T>) -> T {
+pub fn until<T>(what: &str, limit: Duration, mut f: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + limit;
     loop {
         if let Some(value) = f() {

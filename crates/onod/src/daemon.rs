@@ -4,13 +4,14 @@ use crate::{
     caller,
     engine::{Action, Engine, HostCommand, Next, Settings, new_id},
     ipc::{self, Receiver, Request, Response},
+    worker::{self, WorkerStatus},
 };
 use ono_harnesses::event::{Event, HostReport};
 use ono_rex::MuxDriver;
 use std::{
     collections::BTreeMap,
     fs::{self, Permissions},
-    io,
+    io::{self, Write},
     os::unix::{
         fs::PermissionsExt,
         net::{UnixListener, UnixStream},
@@ -25,10 +26,12 @@ use std::{
 /// answered within a second.
 const UNKNOWN_TAB: Duration = Duration::from_millis(300);
 
-struct Shared {
+pub(crate) struct Shared {
     engine: Mutex<Engine>,
     /// Told after every step, for those who watch the log.
     changed: Condvar,
+    /// The same for the connection to the worker, which waits on its socket too.
+    waker: UnixStream,
     /// Why the daemon stops, once it does.
     stopped: Mutex<Option<io::Result<()>>>,
     stopping: Condvar,
@@ -38,7 +41,7 @@ struct Shared {
 impl Shared {
     /// A step that panicked may have left half a decision in memory, never on
     /// disk. Whoever comes next stops the daemon instead of building on it.
-    fn engine(&self) -> io::Result<MutexGuard<'_, Engine>> {
+    pub(crate) fn engine(&self) -> io::Result<MutexGuard<'_, Engine>> {
         let engine = self
             .engine
             .lock()
@@ -58,13 +61,22 @@ impl Shared {
             .map_err(|_| io::Error::other("onod failed in the middle of a step"))?;
         Ok(())
     }
+    fn announce(&self) {
+        self.changed.notify_all();
+        // If it is full, there is enough to wake up for already.
+        let _ = (&self.waker).write(&[0]);
+    }
+    pub(crate) fn set_worker(&self, status: WorkerStatus) -> io::Result<()> {
+        self.engine()?.set_worker(status);
+        Ok(())
+    }
     fn stop(&self, why: io::Result<()>) {
         let mut stopped = self.stopped.lock().unwrap_or_else(PoisonError::into_inner);
         stopped.get_or_insert(why);
         self.stopping.notify_all();
-        self.changed.notify_all();
+        self.announce();
     }
-    fn is_stopping(&self) -> bool {
+    pub(crate) fn is_stopping(&self) -> bool {
         self.stopped
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -91,9 +103,13 @@ impl Daemon {
         }
         let listener = UnixListener::bind(&socket)?;
         fs::set_permissions(&socket, Permissions::from_mode(0o600))?;
+        let (waker, woken) = UnixStream::pair()?;
+        waker.set_nonblocking(true)?;
+        woken.set_nonblocking(true)?;
         let shared = Arc::new(Shared {
             engine: Mutex::new(engine),
             changed: Condvar::new(),
+            waker,
             stopped: Mutex::new(None),
             stopping: Condvar::new(),
             socket,
@@ -106,10 +122,18 @@ impl Daemon {
             let shared = Arc::clone(&shared);
             thread::spawn(move || accept(&shared, &listener))
         }];
+        // Nobody waits for this one. It can be in the middle of a handshake, and once
+        // onod stops it can change nothing.
+        {
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || {
+                worker::run(&shared, &settings.state, &settings.approvals, &woken);
+            });
+        }
         Ok(Self { shared, threads })
     }
 
-    /// What the connection to the worker will use. Nothing on the socket gets here.
+    /// What the worker's messages do. Nothing on the local socket gets here.
     pub fn with<T>(&self, f: impl FnOnce(&mut Engine) -> io::Result<T>) -> io::Result<T> {
         change(&self.shared, f)
     }
@@ -158,7 +182,7 @@ impl Drop for Daemon {
 fn follow(shared: &Arc<Shared>) {
     while !shared.is_stopping() {
         let step = shared.engine().and_then(|mut engine| engine.step());
-        shared.changed.notify_all();
+        shared.announce();
         match step {
             Ok((Some(queue), wait)) => queue.wait(wait),
             Ok((None, wait)) => thread::sleep(wait),
@@ -289,7 +313,9 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
 }
 
 /// Rex may take seconds to answer, so the engine's lock is not held meanwhile.
-fn carry_out(shared: &Shared, command: &HostCommand) -> io::Result<Option<HostReport>> {
+///
+/// None if the outcome is not known yet, see `Daemon::command`.
+pub(crate) fn carry_out(shared: &Shared, command: &HostCommand) -> io::Result<Option<HostReport>> {
     loop {
         match change(shared, |engine| engine.begin(command))? {
             Next::Done(report) => return Ok(Some(report)),
@@ -304,9 +330,12 @@ fn carry_out(shared: &Shared, command: &HostCommand) -> io::Result<Option<HostRe
 }
 
 /// An error here is about the disk, so the daemon cannot go on with it.
-fn change<T>(shared: &Shared, f: impl FnOnce(&mut Engine) -> io::Result<T>) -> io::Result<T> {
+pub(crate) fn change<T>(
+    shared: &Shared,
+    f: impl FnOnce(&mut Engine) -> io::Result<T>,
+) -> io::Result<T> {
     let result = f(&mut *shared.engine()?);
-    shared.changed.notify_all();
+    shared.announce();
     if let Err(error) = &result {
         shared.stop(Err(io::Error::new(error.kind(), error.to_string())));
     }

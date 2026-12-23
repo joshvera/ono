@@ -7,6 +7,7 @@ use crate::{
 };
 use ono_harnesses::event::{BusyState, Event, HostResult, Lifecycle};
 use onod::{
+    config::{self as names, DEFAULT_GROUP},
     engine::new_id,
     ipc::{OpenTab, Placement, Request, Response, SessionView},
 };
@@ -46,7 +47,7 @@ pub fn open(mut args: Args) -> Outcome {
         None => None,
     };
     let harness = match (harness, &old) {
-        (Some(name), _) => config::harness(&name)?,
+        (Some(name), _) => names::harness(&name)?,
         (None, Some(old)) => old.harness,
         (None, None) => {
             let [session] = &words[..] else {
@@ -57,7 +58,7 @@ pub fn open(mut args: Args) -> Outcome {
             return Ok(ExitCode::SUCCESS);
         }
     };
-    let name = config::name(harness);
+    let name = names::name(harness);
     let config = state.load()?;
     let entry = config.harnesses.get(name).ok_or_else(|| {
         format!("run `ono hooks install --harness {name} --config-dir DIR` first")
@@ -65,7 +66,7 @@ pub fn open(mut args: Args) -> Outcome {
     let placement = match (group, beside) {
         (Some(_), Some(_)) => return Err("--group and --beside exclude each other".into()),
         (_, Some(session)) => Placement::SplitWith(session),
-        (group, None) => Placement::Group(group.unwrap_or_else(|| "ono".into())),
+        (group, None) => Placement::Group(group.unwrap_or_else(|| DEFAULT_GROUP.into())),
     };
     let cwd = match (cwd, old.and_then(|old| old.cwd)) {
         (Some(cwd), _) | (None, Some(cwd)) => cwd,
@@ -145,7 +146,7 @@ pub fn list(mut args: Args) -> Outcome {
             format!(
                 "{}  {:<6}  {:<15}  {}{by_hand}",
                 session.id,
-                config::name(session.harness),
+                names::name(session.harness),
                 state_of(session),
                 cwd.display()
             )

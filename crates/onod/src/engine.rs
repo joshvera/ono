@@ -10,6 +10,7 @@ use crate::{
     placeholder,
     process::ProcessIdentity,
     requests::Plan,
+    worker::{WorkerStatus, link::Approvals},
 };
 use ono_harnesses::{
     Agy, Claude, Codex, HarnessAdapter, HarnessError, Hook, LaunchRequest, Moment, Pi, event::*,
@@ -46,6 +47,8 @@ pub struct Settings {
     pub rex: PathBuf,
     /// The command that runs `placeholder::run`.
     pub placeholder: Vec<OsString>,
+    /// Which link to a worker a person has approved.
+    pub approvals: Approvals,
 }
 
 /// This program itself as a placeholder. Its `main` has to know the argument.
@@ -89,7 +92,13 @@ pub struct HostCommand {
 #[derive(Debug, Clone)]
 pub enum Action {
     Open(Box<OpenTab>),
-    Delete { erase: bool },
+    Delete {
+        erase: bool,
+    },
+    /// This machine cannot do it, unless this very request was carried out before.
+    Refuse {
+        reason: String,
+    },
 }
 
 struct Adapters {
@@ -279,6 +288,10 @@ pub struct Engine {
     /// Those whose tab goes on without them, once these events have been handled.
     left: BTreeMap<String, u64>,
     retry_at: BTreeMap<String, u64>,
+    /// Assignments of sessions that have no tab yet. The worker sends them ahead of the
+    /// command that opens it, and all of them again on every connection.
+    early: BTreeMap<String, Assignment>,
+    worker: WorkerStatus,
 }
 
 impl Engine {
@@ -344,6 +357,8 @@ impl Engine {
             gone: BTreeMap::new(),
             left: BTreeMap::new(),
             retry_at: BTreeMap::new(),
+            early: BTreeMap::new(),
+            worker: WorkerStatus::default(),
         };
         engine.note("started");
         Ok(engine)
@@ -851,7 +866,40 @@ impl Engine {
     }
 
     pub fn assign(&mut self, id: &str, assignment: Assignment) -> io::Result<()> {
-        self.log.assign(id, assignment)
+        if self.known(id) {
+            return self.log.assign(id, assignment);
+        }
+        self.early.insert(id.to_owned(), assignment);
+        Ok(())
+    }
+
+    /// Starts a connection to the worker: every hold, then the known links. The
+    /// assignments that were kept for later come again too.
+    pub(crate) fn replay(&mut self, host: String) -> Vec<HostReport> {
+        self.early.clear();
+        self.log.replay(host)
+    }
+
+    /// What has changed about holds and links since the last time.
+    pub(crate) fn drain_reports(&mut self) -> Vec<HostReport> {
+        self.log.drain_reports()
+    }
+
+    pub(crate) fn set_worker(&mut self, status: WorkerStatus) {
+        if self.worker == status {
+            return;
+        }
+        match &status {
+            WorkerStatus::NotLinked => self.note("linked to no worker"),
+            WorkerStatus::Unusable { reason } => self.note(reason),
+            WorkerStatus::Offline { worker, reason } => {
+                self.note(&format!("no connection to {worker}: {reason}"));
+            }
+            WorkerStatus::Connected { worker, host } => {
+                self.note(&format!("connected to {worker} as {host}"));
+            }
+        }
+        self.worker = status;
     }
 
     pub fn deliver(&mut self, delivery: &Delivery) -> io::Result<DeliveryResult> {
@@ -918,6 +966,10 @@ impl Engine {
         Ok(self.known(session) && self.log.acknowledge(session, event)?)
     }
 
+    pub fn acknowledge_unresolved(&mut self, key: &Unresolved) -> io::Result<bool> {
+        Ok(self.known(&key.session) && self.log.acknowledge_unresolved(key)?)
+    }
+
     /// Carries out a command once. A repeated request gets the stored answer.
     /// A failure is stored only if repeating the command could do harm or no good.
     pub fn begin(&mut self, command: &HostCommand) -> io::Result<Next> {
@@ -939,6 +991,7 @@ impl Engine {
         }
         let failed = |reason: String| done(request, session, HostResult::Failed { reason });
         let (call, opens) = match &command.action {
+            Action::Refuse { reason } => return Ok(failed(reason.clone())),
             Action::Open(open) => {
                 let Some(link) = &self.link else {
                     return Ok(failed(NOT_CONNECTED.into()));
@@ -1072,6 +1125,9 @@ impl Engine {
             by_hand: None,
         };
         self.log.place(session, harness, &self.boot, place)?;
+        if let Some(assignment) = self.early.remove(session) {
+            self.log.assign(session, assignment)?;
+        }
         self.tabs
             .insert(opened.tab.block().into(), session.to_owned());
         self.roots
@@ -1415,6 +1471,7 @@ impl Engine {
             rex: self.settings.rex.clone(),
             rex_error: self.rex_error.clone(),
             sessions: self.tabs.len(),
+            worker: self.worker.clone(),
         }
     }
 }
@@ -1564,6 +1621,7 @@ mod tests {
             state: state.to_owned(),
             rex: rex.to_owned(),
             placeholder: std::iter::once(test.into()).chain(args).collect(),
+            approvals: Approvals::at(state.join("approval.json"), u32::MAX),
         }
     }
 
@@ -2046,6 +2104,7 @@ mod tests {
     #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
     fn an_agent_that_ends_right_after_it_was_found_has_ended_with_its_reason() {
         let (mut engine, _server, state) = connected();
+        // Rex keeps the tab of a program that fails within a moment of its start.
         let script = format!(
             "#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.05; done\nsleep 1\nexit 7\n",
             state.join("stop").display()
@@ -2104,7 +2163,6 @@ mod tests {
                 reason,
                 stranded,
                 evidence,
-        // Rex keeps the tab of a program that fails within a moment of its start.
             } => Some((*reason, *stranded, evidence.clone())),
             _ => None,
         })
