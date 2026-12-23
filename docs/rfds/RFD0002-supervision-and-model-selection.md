@@ -52,9 +52,19 @@ out can tell which one is done.
 ### `superviseOnce` lasts until a turn completes
 
 Today the first signal of any kind uses up a `once` supervision, so a worker that asks for permission is no longer watched when it finishes. From now on, only a
-`completed` signal with nothing more to say uses it up, or the end of the session. A block, a failure, a quiet turn, or a turn whose subagents still run leaves it.
+`completed` signal with nothing more to say uses it up, or the end of the session, and only if `ono-otp` can tell that the turn was not a quiet one:
 
-With `superviseOnce`, a supervision covers one assignment: the worker is watched through blocks and failures up to its first real completion.
+| The turn that completed | `once` |
+|---|---|
+| is linked to a submission that is not quiet | used up |
+| has no link, and every quiet prompt typed to this worker has its turn: a person's turn, the agent's own, or the first prompt of `agents_create` | used up |
+| has no link, and some quiet prompt has none either, so this may be its turn | signals, and **stays** |
+| is linked to a quiet submission | no signal, stays |
+
+A block, a failure, a rest, or a turn whose subagents still run leaves it too. If the link of a quiet prompt never comes, `once` lasts until a turn that is linked to another submission completes. That is
+more signals than asked for, not fewer.
+
+With `superviseOnce`, a supervision covers one assignment: the worker is watched through blocks and failures up to the first completion that is known to count.
 
 ### A job that never ends
 
@@ -88,32 +98,40 @@ merge. So `Busy`, unless it means "still typing", closes the attempt, and the ne
 A read counts only if the coordinator's own conversation has it. `ono-worker` cannot know that: MCP callers share the account's token, so it does not see who asks, and
 an answer can be lost on the way. The hook in the reader's tab can tell both.
 
-1. An answer that shows how a turn ended closes with a line that says so, and a random receipt:
-   `Turn … of … completed. ono-receipt:4f1c…`. `ono-worker` remembers for a day which turns the receipt names.
-2. A hook after the tool call finds the receipt in what the agent was given. `onod` knows the session from the calling process, as for every hook, and sends `received { session, receipt }`.
-3. If that session is the recipient of a waiting message, `ono-otp` strikes the named turns from it. When none is left, the message is settled.
+1. An answer that shows how a turn ended closes with a **record**, on a line of its own and at most 512 bytes long. It names the worker, the turn, the outcome, the request if there is
+   one, and a random token: `[ono record] worker=… turn=… outcome=completed request=… token=4f1c…`. `ono-worker` keeps what it issued for a day.
+2. A hook after the tool call looks at the result of the outermost tool, and only for `ono`'s own tools or the script tool that wraps them. If the last line is a record, `onod` sends the whole line in
+   `received { session, record }`. It knows the session from the calling process, as for every hook.
+3. `ono-otp` compares the line with what was issued, byte for byte. If it matches and that session is now the recipient of a waiting message, the named turn is struck from it. When none
+   is left, the message is settled.
 
 The details matter:
 
-- **The line states the fact itself.** Codex cuts the middle of a long answer, but its hook sees all of it. So a receipt cannot prove that the whole answer was read. It proves
-  that its last line arrived, and that line says all that the signal would have.
-- **It strikes exactly the turns named**, not all earlier ones. Reading turn 5 says nothing about turn 3.
+- **The record says all that the signal would have.** So the token alone is worth nothing: a script that returns only the token, or a record cut short, does not match.
+- **Only the last line of the tool's own result counts.** A record that turns up inside a transcript, a file or another command's output is text like any other.
+- **What the hook sees is not always what the model gets.** Codex's hook sees the middle of a long answer that the model never gets. The end did arrive in the measurement, but that is one version and one
+  length. Receipts therefore stay off for a harness until the tests below pass for it.
+- **It strikes exactly the turn named**, not all earlier ones. Reading turn 5 says nothing about turn 3.
 - **It strikes only plain completions.** Not a failure, a block, a rest, or a turn with a question or running subagents.
-- **It counts for one session.** After a handover, the new coordinator still gets what the old one read.
+- **It counts for whoever holds the role when it is handled.** If the role changes hands before that, the new coordinator still gets the signal. If the turn was struck before, it is settled, like a
+  signal that was delivered before a handover, and is not sent again.
 - **A subagent's read does not count**, since its parent may never hear of it.
-- **It is random**, so text that a worker wrote into its own transcript cannot strike its signals.
 - **Messages with an open attempt stay as they are.**
-- Losing any of this leaves the signal in place.
+- Anything missing, different or uncertain leaves the signal in place.
+
+**What a harness has to pass**, with the installed version, before its receipts count. `onod` names the tested versions, and another version gets none:
+
+- The last line reaches the model unchanged for answers of every size `ono` sends, with the harness's own wrapping and cutting, and with a lower limit set in its configuration. Where it does not, the hook does not report it.
+- If the turn is stopped after the hook ran and before the next model call, the next request to the model still has the answer.
+- The hook tells a subagent's call from the session's own.
 
 `agents_submission` carries receipts first, since `agents_history` is not served before Phase 4. It follows then.
 
 | Reader | Receipts |
 |---|---|
-| Claude Code, Codex | the hook after a tool call |
-| Pi | the extension's `tool_result`, only for the outermost tool: a `codemode` script can drop an answer |
+| Claude Code, Codex | the hook after a tool call, once tested |
+| Pi | the extension's `tool_result`, only for the outermost tool: a `codemode` script can drop an answer. Once tested |
 | `agy` | none: its hook does not show the answer. An `agy` coordinator gets merging only. |
-
-A harness gets receipts only once a probe has shown that its hook tells a subagent's call from the session's own.
 
 ## 3. Model and effort
 
@@ -146,7 +164,8 @@ decides: a failed turn, a failed open, or a default with a warning.
 not what runs: the agent can fall back, and a person can switch in the tab. `null` means that the agent's own configuration decides. This replaces the deferral of `Session.model` in RFD 0001.
 
 **A wake passes both again.** Claude Code and `agy` forget the effort on resume, and Codex forgets the *model* if it gets only an effort. So `ono-otp` copies `requested` to the new session, and
-`Opening::AgentsWake { model, effort }` carries it. If only an effort was requested, a Codex wake passes neither, and `requested.effort` becomes `null`, so that the session does not claim more than was asked of the agent.
+`Opening::AgentsWake { model, effort }` carries it. If only an effort was requested, a Codex wake passes neither, and `requested.effort`
+becomes `null`, so that the session does not claim more than was asked of the agent. The descriptions of `effort` and of `agents_wake` name this exception: give Codex a model as well to keep the effort.
 
 **Not included.** `agents_configure` stays refused, since `onod` cannot change an open agent. Its `thinkingLevel` keeps its name. Defaults per project can follow if coordinators keep repeating themselves.
 
@@ -162,12 +181,12 @@ Four models are searched in full and hold:
 
 | Model | States | Shows |
 |---|--:|---|
-| `supervision_v2` | 860,160 | Every line a supervisor is owed waits or is settled; whoever holds the role when a line is settled has it in its own conversation; a quiet turn leaves nothing waiting; messages keep the order of turns |
-| `supervised_once` | 450,052 | The same with `superviseOnce` |
-| `three_turns_in_order` | 1,745,882 | The same with three turns, which is what it takes to get messages out of order. Nobody reads in this one |
-| `long_rests_are_noticed` | 860,160 | An agent that rests while its jobs run is reported in the end, or goes on |
+| `supervision_v2` | 1,523,854 | Every line a supervisor is owed waits or is settled; whoever holds the role when a line is settled has it in its own conversation; a quiet turn whose link came in time leaves nothing waiting; failures and blocks are never put together with anything; messages keep the order of turns |
+| `supervised_once` | 3,028,200 | The same with `superviseOnce`, except that a quiet turn with a late link may cost more signals: the supervision outlasts such a turn, and does end with the first completion that is known to count |
+| `three_turns_in_order` | 2,716,598 | The same with three turns, which is what it takes to get messages out of order. Nobody reads in this one |
+| `long_rests_are_noticed` | 1,523,854 | An agent that rests while its jobs run is reported in the end, or goes on |
 
-Sixteen more each drop one rule and must fail:
+Eighteen more each drop one rule and must fail:
 
 | Rule dropped | What breaks |
 |---|---|
@@ -175,26 +194,28 @@ Sixteen more each drop one rule and must fail:
 | Quiet covers only plain completions (two models) | a failure, or a question, is lost |
 | Turns that nobody asked for signal | a turn that a person started is lost |
 | A merged message keeps the older turns | the older turn is lost |
-| Only completions merge | a completion replaces a failure |
+| Only completions merge | a failure ends up in a message about completions |
 | Merge only into the last message | a turn is told before an earlier failure |
 | Do not merge into an open attempt | a turn is settled that was never typed |
 | An answer sent is not yet read | a turn is settled whose answer was lost |
+| A receipt states the fact | a bare token settles a turn that the reader knows nothing of |
 | The reader has to hold the role | another session reads it away |
 | A subagent is not its parent | the parent never hears of the turn |
 | A read covers only the turns it names | an older, unread turn is settled |
 | A read covers only plain completions | the report of a rest is settled unread |
 | A read strikes turns, not messages | another turn in the same message is lost |
 | `once` outlasts a block | the completion after it is lost |
+| `once` outlasts a turn that may be a quiet one | the requested completion after it is lost |
 | Long rests are reported | the coordinator never hears of the agent |
 
 Three show that the interesting cases happen: three turns in one message, a read that saves a message, and a failure that keeps its place between two completions.
 
 **Not modeled:** reading together with a third turn; two attempts at one message at the same time, as after a handover (merging and striking leave such a message alone); how `Busy` closes an attempt; the limit of twenty; `subagents_ended`; more than one worker;
-explicit supervisors; crashes; that a receipt is random; and time, so ten minutes is only "in the end".
+explicit supervisors; crashes; how a record is compared, and that the hook and the model see the same last line, which is what the tests per harness are for; and time, so ten minutes is only "in the end".
 
 ## 5. Alternatives
 
-- **Signal only turns that answer a request.** Drops turns that a person or the agent started, and any whose link is late. The control for it fails after two steps.
+- **Signal only turns that answer a request.** Drops turns that a person or the agent started, and any whose link is late. The control for it fails after one turn.
 - **Signal only when the worker says it is finished**, with a tool like `agents_report`. A worker that forgets leaves its coordinator waiting forever, and one that reports too early silences the real end. It can be added on top later, as more detail in a signal.
 - **A cursor: everything up to the last read turn is read.** Simpler to store, and loses the unread turn before it.
 - **Count a read when the answer is sent.** Needs no hooks, and loses the turn if the answer is lost or somebody else asked.

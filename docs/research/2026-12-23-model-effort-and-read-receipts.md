@@ -80,10 +80,11 @@ The answer was about 490 KB, with a marker at each end.
 | Codex | **everything** | about 12 KB: the start and the end, both markers |
 | Pi, outer event | about 40 KB, both markers | the same |
 
-So a marker at the end proves that the end arrived, and nothing about the middle.
+So in Codex, the hook seeing a text does not show that the model got it. Here the end did reach the model, with this one length and the default limits.
 
 ## Not measured
 
 - Real models, and whether a service accepts each level for each model.
+- Other lengths and limits, and a turn that is stopped between the hook and the next request to the model.
 - Whether the hook tells a subagent's tool call from the session's own, in any of the four.
 - Agents other than the versions above.

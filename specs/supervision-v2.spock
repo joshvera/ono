@@ -22,11 +22,13 @@ const QUIET_FAILURES_SIGNAL: Bool;
 const QUIET_NOTES_SIGNAL: Bool;
 const UNASKED_TURNS_SIGNAL: Bool;
 const ONCE_OUTLASTS_A_BLOCK: Bool;
+const ONCE_NEEDS_A_KNOWN_ORIGIN: Bool;
 const MERGE_KEEPS_BOTH: Bool;
 const MERGE_ONLY_COMPLETED: Bool;
 const MERGE_ONLY_INTO_THE_LAST: Bool;
 const MERGE_SKIPS_AN_ATTEMPT: Bool;
 const ANSWER_IS_NOT_A_RECEIPT: Bool;
+const RECEIPT_STATES_THE_FACT: Bool;
 const READER_IS_CHECKED: Bool;
 const SUBAGENT_IS_NOT_THE_READER: Bool;
 const READ_COVERS_ONLY_ITS_TURN: Bool;
@@ -68,6 +70,8 @@ struct Known {
 
 struct Attempt {
     lines: Set<Line>,
+    // What the message held when it was typed.
+    typed: Set<Line>,
     to: Reader,
 }
 
@@ -84,12 +88,16 @@ struct State {
     origin: Origin,
     // `ono-otp` knows which prompt the turn took.
     linked: Bool,
+    // A quiet prompt was typed, and `ono-otp` does not know yet which turn took it.
+    quiet_unplaced: Bool,
     has_blocked: Bool,
     rest_told: Bool,
     holder: Reader,
     // The supervision is still there. One made with `once` goes with the first turn that completes.
     link: Bool,
+    // History: a turn that was not quiet completed, and `once` had to be used up by it.
     finished: Bool,
+    over: Bool,
     mailbox: Set<Set<Line>>,
     attempt: Option<Attempt>,
     answer: Option<Answer>,
@@ -107,11 +115,13 @@ impl State {
             turn: 0,
             origin: Asked,
             linked: false,
+            quiet_unplaced: false,
             has_blocked: false,
             rest_told: false,
             holder: R1,
             link: true,
             finished: false,
+            over: false,
             mailbox: {},
             attempt: None,
             answer: None,
@@ -180,11 +190,7 @@ impl State {
                 }
             )
         };
-        let kept = if MERGE_KEEPS_BOTH && MERGE_ONLY_COMPLETED {
-            {x for m in joins, x in m}
-        } else {
-            ({})
-        };
+        let kept = if MERGE_KEEPS_BOTH { {x for m in joins, x in m} } else { ({}) };
         let typing = match self.attempt {
             Some(a) => a.lines,
             None => ({}),
@@ -223,13 +229,17 @@ impl State {
             || kind == Note && !QUIET_NOTES_SIGNAL
         )
         || self.origin == Unasked && kind == Plain && !UNASKED_TURNS_SIGNAL;
-        let used = HAS_ONCE
-        && (kind == Plain && !silent || kind == Block && !ONCE_OUTLASTS_A_BLOCK);
+        // Could this be the turn of a quiet prompt whose link is late? Then `once` stays.
+        let origin_known = self.linked || !self.quiet_unplaced;
+        let completes = kind == Plain && !silent && (origin_known || !ONCE_NEEDS_A_KNOWN_ORIGIN);
+        let used = HAS_ONCE && (completes || kind == Block && !ONCE_OUTLASTS_A_BLOCK);
+        let is_real = HAS_ONCE && kind == Plain && self.origin != Quiet;
         let told = if silent || !self.link { self } else { self.store(l) };
         State {
             ..told,
             link: self.link && !used,
-            finished: self.finished || HAS_ONCE && kind == Plain && is_due,
+            finished: self.finished || is_real,
+            over: self.over || is_real && origin_known,
             owed: if is_due { self.owed | {l} } else { self.owed },
         }
     }
@@ -259,6 +269,7 @@ impl State {
             origin,
             has_blocked: false,
             rest_told: false,
+            quiet_unplaced: self.quiet_unplaced || origin == Quiet,
         }
     }
 
@@ -268,6 +279,16 @@ impl State {
         Self {
             ..self,
             linked: true,
+            quiet_unplaced: self.quiet_unplaced && self.origin != Quiet,
+        }
+    }
+
+    // The link of a quiet turn that is over.
+    action late_link_arrives(self) -> State {
+        require self.quiet_unplaced && !(self.phase != Idle && self.origin == Quiet);
+        Self {
+            ..self,
+            quiet_unplaced: false,
         }
     }
 
@@ -350,7 +371,7 @@ impl State {
         Self {
             ..self,
             mailbox: self.mailbox - {m},
-            attempt: Some(Attempt { lines: m, to: self.holder }),
+            attempt: Some(Attempt { lines: m, typed: m, to: self.holder }),
         }
     }
 
@@ -369,20 +390,10 @@ impl State {
     // The agent took the text. After a handover the message is still the next holder's.
     action delivery_lands(self) -> State {
         require let Some(a) = self.attempt;
-        // What was typed is what the message held when the attempt began.
-        let typed = if MERGE_SKIPS_AN_ATTEMPT {
-            a.lines
-        } else {
-            {
-                l for l in a.lines if all x in a.lines {
-                    State::position(l) <= State::position(x)
-                }
-            }
-        };
         let now = Self {
             ..self,
             attempt: None,
-            known: self.known | {Known { reader: a.to, line: l } for l in typed},
+            known: self.known | {Known { reader: a.to, line: l } for l in a.typed},
         };
         if a.to == self.holder { now.settle(a.lines) } else { now.put_back(a.lines) }
     }
@@ -428,14 +439,15 @@ impl State {
         }
     }
 
-    action answer_arrives(self) -> State {
+    // `cut`: the receipt got through without the line that says how the turn ended.
+    action answer_arrives(self, cut: Bool) -> State {
         require let Some(a) = self.answer;
         let l = Line { turn: a.turn, kind: Plain };
-        let has = !a.subagent && self.waits(l);
+        let has = !a.subagent && !cut && self.waits(l);
         Self {
             ..self,
             answer: None,
-            receipt: Some(a),
+            receipt: if cut && RECEIPT_STATES_THE_FACT { None } else { Some(a) },
             known: if has { self.known | {Known { reader: a.to, line: l }} } else { self.known },
         }
     }
@@ -485,6 +497,7 @@ impl State {
                 self.turn_ends(k)
             },
             self.link_arrives(),
+            self.late_link_arrives(),
             self.blocks(),
             self.person_answers(),
             self.rests(),
@@ -504,7 +517,9 @@ impl State {
                 self.reads(t, r, s)
             },
             self.answer_is_lost(),
-            self.answer_arrives(),
+            any c: Bool {
+                self.answer_arrives(c)
+            },
             self.receipt_is_handled(),
         }
     }
@@ -522,6 +537,18 @@ impl State {
         all m in self.mailbox {
             m <= self.owed
         }
+    }
+
+    // A failure or a block is never put together with anything else.
+    fn failures_stand_alone(self) -> Bool {
+        all m in self.mailbox {
+            State::only_completed(m) || m.len() == 1
+        }
+    }
+
+    // A supervision made with `once` does end.
+    fn once_ends(self) -> Bool {
+        self.over ==> !self.link
     }
 
     fn settled_is_known(self) -> Bool {
@@ -550,9 +577,13 @@ impl State {
     // ─── Witnesses ───────────────────────────────────────────────────────────
 
     fn no_message_tells_of_all_turns(self) -> Bool {
-        all m in self.mailbox {
-            m.len() < TURNS
-        }
+        !(
+            {
+                Line { turn: 1, kind: Plain },
+                Line { turn: 2, kind: Plain },
+                Line { turn: 3, kind: Plain },
+            } in self.mailbox
+        )
     }
 
     // Nothing was typed, and the mailbox is empty again.
@@ -564,7 +595,11 @@ impl State {
     }
 
     fn a_failure_never_keeps_its_place(self) -> Bool {
-        self.mailbox.len() < 3
+        self.mailbox != {
+            {Line { turn: 1, kind: Plain }},
+            {Line { turn: 2, kind: Fail }},
+            {Line { turn: 3, kind: Plain }},
+        }
     }
 }
 
@@ -577,11 +612,13 @@ model supervision_v2 {
     const QUIET_NOTES_SIGNAL = true;
     const UNASKED_TURNS_SIGNAL = true;
     const ONCE_OUTLASTS_A_BLOCK = true;
+    const ONCE_NEEDS_A_KNOWN_ORIGIN = true;
     const MERGE_KEEPS_BOTH = true;
     const MERGE_ONLY_COMPLETED = true;
     const MERGE_ONLY_INTO_THE_LAST = true;
     const MERGE_SKIPS_AN_ATTEMPT = true;
     const ANSWER_IS_NOT_A_RECEIPT = true;
+    const RECEIPT_STATES_THE_FACT = true;
     const READER_IS_CHECKED = true;
     const SUBAGENT_IS_NOT_THE_READER = true;
     const READ_COVERS_ONLY_ITS_TURN = true;
@@ -594,6 +631,7 @@ model supervision_v2 {
         State::nothing_is_lost,
         State::nothing_extra_waits,
         State::settled_is_known,
+        State::failures_stand_alone,
         State::messages_keep_their_order,
     ];
     deadlock = false;
@@ -603,6 +641,13 @@ model supervision_v2 {
 model supervised_once {
     ..supervision_v2;
     const HAS_ONCE = true;
+    invariants = [
+        State::nothing_is_lost,
+        State::settled_is_known,
+        State::failures_stand_alone,
+        State::messages_keep_their_order,
+        State::once_ends,
+    ];
 }
 
 // Messages can only get out of order with a third turn. Nobody reads here, to keep it small.
@@ -657,11 +702,11 @@ model merging_forgets_the_older_turn {
     expect = invariant(State::nothing_is_lost);
 }
 
-model merging_replaces_a_failure {
+model merging_takes_in_a_failure {
     ..supervision_v2;
     const MERGE_ONLY_COMPLETED = false;
-    invariants = [State::nothing_is_lost];
-    expect = invariant(State::nothing_is_lost);
+    invariants = [State::failures_stand_alone];
+    expect = invariant(State::failures_stand_alone);
 }
 
 model merging_skips_past_a_failure {
@@ -718,6 +763,20 @@ model reading_one_turn_drops_the_message {
     const READ_TAKES_ONLY_ITS_LINES = false;
     invariants = [State::settled_is_known];
     expect = invariant(State::settled_is_known);
+}
+
+model a_bare_token_counts_as_read {
+    ..supervision_v2;
+    const RECEIPT_STATES_THE_FACT = false;
+    invariants = [State::settled_is_known];
+    expect = invariant(State::settled_is_known);
+}
+
+model once_is_used_up_by_a_quiet_turn {
+    ..supervised_once;
+    const ONCE_NEEDS_A_KNOWN_ORIGIN = false;
+    invariants = [State::nothing_is_lost];
+    expect = invariant(State::nothing_is_lost);
 }
 
 model once_is_used_up_by_a_block {
