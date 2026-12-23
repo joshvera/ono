@@ -274,10 +274,10 @@ it runs long, ship Claude Code and Codex and let the other two follow.
   - [ ] Project context, for each harness: added once at the start; nothing added on a second prompt;
     added again after a new revision, after compaction and after clearing; caught up after `onod` was
     down for a prompt; added after `onod` was down during a clear or compaction, with the revision
-    unchanged; on resume, and after demotion, the new role; carried in every delivered prompt, also
-    when a clear or compaction hook was missed with `onod` up. For `agy`, a compaction inside a turn may cost
+    unchanged; on resume, and after demotion, the new role; in a delivered prompt only if the conversation may lack it; back
+    after at most nine prompts when a compaction hook was missed with `onod` up. For `agy`, a compaction inside a turn may cost
     one model call, and the next one has the assignment again. Esc during the prompt hook: the next prompt has it.
-    *Tested so far:* for each harness, everything up to the demotion and in delivered prompts. Not a clear or compaction hook that was missed with `onod` up, a compaction inside a turn, or Esc during the hook.
+    *Tested so far:* for each harness, everything up to the missed compaction hook. Not a compaction inside a turn, a rewind, or Esc during the hook.
   - [x] Close, crash and `kill -9` a tab. Each reports its reason.
   - [x] Close a tab in the app during a turn, with a delivery waiting. It answers `Busy { closing }`, and `ended`, stranded, comes when
     Rex lets go. Repeat with Undo after the turn has finished unseen: its outcome arrives, the session goes on and the delivery is typed.

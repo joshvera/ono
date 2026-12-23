@@ -16,6 +16,7 @@ use onod::{
 };
 use serde::Deserialize;
 use std::{
+    cell::Cell,
     fs,
     io::{BufRead, BufReader, Write},
     os::unix::{fs::PermissionsExt, net::UnixStream},
@@ -98,6 +99,8 @@ fn assignment(revision: u32, instructions: &str) -> Assignment {
 fn the_assignment_is_added_once_per_revision_and_only_by_the_tabs_own_agent() {
     let rig = Rig::scripted();
     let id = rig.open();
+    // Its start hook is over, so only a prompt can bring the assignment.
+    rig.until_ready(&id);
     rig.with(|e| e.assign(&id, assignment(1, "first instructions")));
     deliver(&rig, &mail(&id, "a", "delivered prompt"));
     turns(&rig, &id, 1);
@@ -113,7 +116,7 @@ fn the_assignment_is_added_once_per_revision_and_only_by_the_tabs_own_agent() {
     let [delivered, typed, revised, nested, last] = &seen[..] else {
         panic!("{seen:#?}");
     };
-    // The delivered text carries it, so its hook adds nothing.
+    // The conversation lacks it, so the delivered text has it, and its hook adds nothing.
     assert!(delivered.prompt.contains("first instructions"));
     assert!(delivered.prompt.ends_with("delivered prompt"));
     assert_eq!(delivered.context, "");
@@ -133,6 +136,60 @@ fn the_assignment_is_added_once_per_revision_and_only_by_the_tabs_own_agent() {
         journal.contains("another agent in the tab sent it"),
         "{journal}"
     );
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_delivery_has_the_assignment_only_if_the_conversation_may_lack_it() {
+    let rig = Rig::scripted();
+    let id = rig.open();
+    rig.until_ready(&id);
+    rig.with(|e| e.assign(&id, assignment(1, "the instructions")));
+    let count = Cell::new(0);
+    // Whether the text of a delivery has it, and whether its hook adds it.
+    let delivered = || {
+        count.set(count.get() + 1);
+        let n = count.get();
+        deliver(&rig, &mail(&id, &format!("a{n}"), &format!("prompt {n}")));
+        turns(&rig, &id, n);
+        let last = seen(&rig).pop().unwrap();
+        assert!(last.prompt.ends_with(&format!("prompt {n}")), "{last:?}");
+        assert_eq!(
+            last.prompt.contains("ono-assignment"),
+            last.prompt.contains("the instructions")
+        );
+        (
+            last.prompt.contains("the instructions"),
+            last.context.contains("the instructions"),
+        )
+    };
+    // What the start hook adds.
+    let says = |command: &str| {
+        let before = seen(&rig).len();
+        rig.say(&id, command);
+        rig.wait(&id, command, || (seen(&rig).len() > before).then_some(()));
+        let last = seen(&rig).pop().unwrap();
+        assert_eq!(last.prompt, command);
+        last.context.contains("the instructions")
+    };
+    let (full, bare, added) = ((true, false), (false, false), (false, true));
+
+    assert_eq!(delivered(), full);
+    assert_eq!(delivered(), bare);
+    for command in ["/compact", "/clear"] {
+        assert!(says(command));
+        rig.until_told(&id);
+        assert_eq!(delivered(), bare, "after {command}");
+    }
+    // The next hook shows another conversation, but not that this one was compacted.
+    assert!(!rig.out_of_reach(|| says("/clear")));
+    assert_eq!(delivered(), added);
+    assert!(!rig.out_of_reach(|| says("/compact")));
+    for _ in count.get()..10 {
+        assert_eq!(delivered(), bare);
+    }
+    assert_eq!(delivered(), full, "after nine without it");
+    assert_eq!(delivered(), bare);
 }
 
 #[test]

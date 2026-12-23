@@ -500,18 +500,26 @@ fn context_goes_to_each_conversation_once_per_revision() {
         revision,
     };
     let due = |h: &Host, moment| h.s().context(&moment, false).map(|a| a.revision);
+    let answered = |h: &mut Host| {
+        let injection = h.s().injection(&assigned(1));
+        h.log.injected(&injection).unwrap();
+    };
     let mut h = Host::new(Harness::Claude);
     h.report(Status::Idle);
     assert_eq!(due(&h, Moment::Start), None, "nothing is assigned");
     h.log.assign("s", assigned(1)).unwrap();
-    h.log.converse("s", conversation("one"), false).unwrap();
+    h.log
+        .converse("s", conversation("one"), &Moment::Prompt, false)
+        .unwrap();
     assert_eq!(due(&h, Moment::Start), Some(1));
-    h.log.injected("s", 1).unwrap();
+    answered(&mut h);
     assert_eq!(due(&h, Moment::Prompt), None);
     assert_eq!(due(&h, Moment::Clear), Some(1));
-    h.log.converse("s", conversation("two"), false).unwrap();
+    h.log
+        .converse("s", conversation("two"), &Moment::Prompt, false)
+        .unwrap();
     assert_eq!(due(&h, Moment::Prompt), Some(1), "another conversation");
-    h.log.injected("s", 1).unwrap();
+    answered(&mut h);
     // onod may have missed a clear or a compaction.
     let mut h = h.reopen();
     h.read();

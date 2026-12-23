@@ -148,11 +148,6 @@ impl Log {
             return Ok(busy(reason));
         }
         let mut text = marker(&key)?;
-        if let Some(a) = &s.assignment {
-            text.push_str(&assignment_text(a));
-            text.push('\n');
-        }
-        text.push_str(&d.text);
         self.update(id, |s| {
             s.receipts
                 .retain(|r| !matches!(r.result,Receipt::Confirmed{until} if until<=now));
@@ -193,8 +188,15 @@ impl Log {
                 Ok(busy(s.busy().unwrap_or(BusyState::RexUnavailable)))
             });
         }
+        let full = s.types_in_full();
+        if full && let Some(a) = &s.pasted {
+            text.push_str(&assignment_text(a));
+            text.push('\n');
+        }
+        text.push_str(&d.text);
         tab.paste(&text);
         self.update(id, |s| {
+            s.full = full;
             if let Slot::Typing { due, .. } = &mut s.slot {
                 *due = clock.awake_ms().saturating_add(200)
             }
@@ -267,7 +269,12 @@ impl Log {
                     r.enters = Some(*enters);
                 }
                 s.marked = true;
-                s.injected = s.pasted.as_ref().map(|a| a.revision);
+                if s.full {
+                    s.injected = s.pasted.as_ref().map(|a| a.revision);
+                    s.bare = 0;
+                } else if s.pasted.is_some() {
+                    s.bare = s.bare.saturating_add(1);
+                }
                 s.slot = Slot::Submitted {
                     key: key.clone(),
                     after: None,

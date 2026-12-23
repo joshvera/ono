@@ -123,6 +123,25 @@ pub struct Conversation {
     pub transcript: Option<PathBuf>,
 }
 
+/// An answer to a hook that adds a revision of the assignment to the conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Injection {
+    session: String,
+    revision: u32,
+    /// The `losses` at the time of the answer.
+    losses: u64,
+}
+impl Injection {
+    pub fn session(&self) -> &str {
+        &self.session
+    }
+}
+
+/// How many prompts without the assignment can be confirmed before one has it again.
+/// Claude Code and Codex keep the conversation's ID when they compact it, so if that
+/// hook is lost, nothing else tells that the assignment is gone.
+const MOST_BARE: u8 = 9;
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Session {
     id: String,
@@ -165,6 +184,16 @@ pub struct Session {
     /// The assignment revision that the conversation is known to hold.
     #[serde(skip)]
     injected: Option<u32>,
+    /// How often the conversation may have lost it. An answer from before the last time
+    /// proves nothing.
+    #[serde(skip)]
+    losses: u64,
+    /// Whether the text that onod typed last has the assignment in it.
+    #[serde(skip)]
+    full: bool,
+    /// Prompts confirmed without it since the last one that had it.
+    #[serde(skip)]
+    bare: u8,
     stops: BTreeMap<String, StopResult>,
     lost: BTreeSet<String>,
     #[serde(skip)]
@@ -218,6 +247,9 @@ impl Session {
             assignment: None,
             pasted: None,
             injected: None,
+            losses: 0,
+            full: false,
+            bare: 0,
             stops: BTreeMap::new(),
             lost: BTreeSet::new(),
             absence: None,
@@ -279,16 +311,35 @@ impl Session {
     pub fn wants_read(&self) -> bool {
         self.unavailable || matches!(self.slot, Slot::Submitted { after: None, .. })
     }
+    /// Whether the next prompt that onod types has to bring the assignment.
+    fn types_in_full(&self) -> bool {
+        self.assignment
+            .as_ref()
+            .is_some_and(|a| self.injected != Some(a.revision) || self.bare >= MOST_BARE)
+    }
+    /// The conversation may not hold the assignment any more.
+    fn forget_injected(&mut self) {
+        self.injected = None;
+        self.losses += 1;
+    }
+    /// What to pass to `Log::injected` once a hook has had this assignment as its answer.
+    pub fn injection(&self, assignment: &Assignment) -> Injection {
+        Injection {
+            session: self.id.clone(),
+            revision: assignment.revision,
+            losses: self.losses,
+        }
+    }
     /// What an accepted hook has to tell the model. A prompt that onod typed
-    /// carries its assignment, and until its turn is over the hooks repeat that
-    /// one, whatever has changed since.
+    /// (`typed`) can have its assignment in the text. Until its turn is over the
+    /// hooks go by that one, whatever has changed since.
     pub fn context(&self, moment: &Moment, typed: bool) -> Option<&Assignment> {
         if !self.tied() {
             return None;
         }
         let assignment = self.pasted.as_ref().or(self.assignment.as_ref())?;
         let adds = match moment {
-            Moment::Start | Moment::Prompt if typed => false,
+            Moment::Start | Moment::Prompt if typed && self.full => false,
             Moment::Start | Moment::Clear => true,
             Moment::Prompt => self.injected != Some(assignment.revision),
             _ => false,
@@ -471,20 +522,24 @@ impl Log {
             Ok(())
         })
     }
-    /// Every hook carries the conversation's ID. Another one holds none of our
-    /// text, except what this very hook confirmed (`typed`).
+    /// Every hook carries the conversation's ID. Another one holds none of our text,
+    /// and one that starts again may have lost it, except for what this very hook
+    /// confirmed (`typed`). Call this before answering: the answer may never arrive.
     pub fn converse(
         &mut self,
         id: &str,
         conversation: Conversation,
+        moment: &Moment,
         typed: bool,
     ) -> io::Result<()> {
-        if self.session(id)?.conversation.as_ref() == Some(&conversation) {
+        let starts = matches!(moment, Moment::Start | Moment::Clear);
+        if !starts && self.session(id)?.conversation.as_ref() == Some(&conversation) {
             return Ok(());
         }
         self.update(id, |s| {
-            if !typed && s.conversation.as_ref().map(|c| &c.id) != Some(&conversation.id) {
-                s.injected = None;
+            let is_another = s.conversation.as_ref().map(|c| &c.id) != Some(&conversation.id);
+            if (starts || is_another) && !(typed && s.full) {
+                s.forget_injected();
             }
             s.conversation = Some(conversation);
             Ok(())
@@ -494,6 +549,7 @@ impl Log {
     pub fn untie(&mut self, id: &str) -> io::Result<()> {
         self.update(id, |s| {
             s.marked = false;
+            s.forget_injected();
             Ok(())
         })
     }
@@ -511,10 +567,14 @@ impl Log {
             .map(Session::id)
             .collect()
     }
-    /// Call once the hook that carried this revision has had its answer.
-    pub fn injected(&mut self, id: &str, revision: u32) -> io::Result<()> {
-        self.update(id, |s| {
-            s.injected = Some(revision);
+    /// Call once the hook has had this answer. Meanwhile another hook or the end of a
+    /// turn can have told that the conversation lost it.
+    pub fn injected(&mut self, injection: &Injection) -> io::Result<()> {
+        if self.session(&injection.session)?.losses != injection.losses {
+            return Ok(());
+        }
+        self.update(&injection.session, |s| {
+            s.injected = Some(injection.revision);
             Ok(())
         })
     }
