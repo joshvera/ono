@@ -13,15 +13,23 @@ const REPLY = "ok reply";
 const hold = join(dirname(log), "hold");
 const call = join(dirname(log), "call");
 
+// How many requests of subagents are being held.
+let subagents = 0;
+
 function held(request) {
   try {
-    // The agent that started a subagent has its words too, and the call's result.
     const text = readFileSync(hold, "utf8");
-    return request.includes(text) && !(text && request.includes("function_call_output"));
+    if (!request.includes(text)) return false;
+    // The agent that started a subagent has its words too, and the call's result. It
+    // is answered once the subagent is at work. Before that its turn could end first,
+    // and a subagent that starts later is not counted.
+    return !(text && startedOne(request)) || subagents === 0;
   } catch {
     return false;
   }
 }
+
+const startedOne = (request) => request.includes("function_call_output");
 
 function toolCall(id, body) {
   if (!existsSync(call)) return undefined;
@@ -125,9 +133,12 @@ const server = createServer(async (req, res) => {
   const request = JSON.stringify(body);
   appendFileSync(log, `${request}\n`);
   count += 1;
-  while (held(request)) {
+  if (held(request)) {
+    const subagent = startedOne(request) ? 0 : 1;
+    subagents += subagent;
+    while (held(request) && !res.destroyed) await sleep(20);
+    subagents -= subagent;
     if (res.destroyed) return;
-    await sleep(20);
   }
   if (path.endsWith("/messages")) return anthropic(res, body, count);
   if (path.endsWith("/responses")) return openai(res, body, count);

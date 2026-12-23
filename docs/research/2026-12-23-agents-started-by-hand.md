@@ -68,3 +68,5 @@ After `SIGHUP`, Codex ends with the turn still open. Claude Code takes its statu
 
 Codex 0.179.0 offers `request_user_input_async` only to its models of 6.2 and later, which also start subagents with another tool, `collaboration.spawn_agent`.
 The hooks are the same with the old and the new tools.
+Codex does not wait for a subagent's `SubagentStart` hook before it ends its own turn. With that hook slowed by a second and a model that answers at once, `done` came first in 6 of 6
+tries, and `onod` counted no subagent. The RFD allows for that: only a subagent that starts before the turn ends is counted.

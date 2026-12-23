@@ -447,6 +447,13 @@ fn a_codex_turn_that_asked_says_so() {
 }
 
 fn codex_subagent(mut rig: Rig, namespace: &str, arguments: &serde_json::Value) {
+    // The subagent waits for this hook, but the agent that started it does not. The
+    // model answers that one only when the subagent is at work.
+    let file = rig.config().join("hooks.json");
+    let mut all: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let command = &mut all["hooks"]["SubagentStart"][0]["hooks"][0]["command"];
+    *command = format!("sleep 1; {}", command.as_str().unwrap()).into();
+    fs::write(&file, serde_json::to_vec(&all).unwrap()).unwrap();
     for restart in [false, true] {
         let id = rig.open();
         rig.until_ready(&id);
