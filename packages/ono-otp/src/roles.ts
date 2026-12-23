@@ -1,6 +1,6 @@
 import type { EndReason, Lifecycle, Session, Supervision } from "./contract";
 import { recipient, sameTarget, without, type Draft, type Mail, type Signal, type Target } from "#otp/draft";
-import { dropOwnMail, forget, place, releaseMisdirected } from "#otp/mailbox";
+import { dropLinks, dropOwnMail, forget, place, releaseMisdirected } from "#otp/mailbox";
 import { format } from "#otp/signals";
 
 // ─── The coordinator is a role ───────────────────────────────────────────────
@@ -63,8 +63,6 @@ export function signal(
     .sort((a, b) => Number("session" in a.target) - Number("session" in b.target));
   for (const { id, target, delivery, once } of interested) {
     const reader = recipient(draft.next, target);
-    if (reader !== null && readers.has(reader)) continue;
-    if (reader !== null) readers.add(reader);
     const base = { type: "signal" as const, worker: worker.id, eventId };
     const mail: Mail = {
       delivery: delivery ?? "followUp",
@@ -74,8 +72,10 @@ export function signal(
       createdAt: draft.now,
       source: kind === "blocked" ? { ...base, kind, record } : { ...base, kind },
     };
-    // A signal nobody got does not use up a one-time supervision.
-    if (place(draft, mail) && once) draft.next.supervisions = without(draft.next.supervisions, id);
+    // One stored signal answers all of its reader's supervisions. One nobody got uses up none.
+    if (!(reader !== null && readers.has(reader)) && !place(draft, mail)) continue;
+    if (reader !== null) readers.add(reader);
+    if (once) draft.next.supervisions = without(draft.next.supervisions, id);
   }
 }
 
@@ -124,4 +124,5 @@ export function end(draft: Draft, id: string, ended: Extract<Lifecycle, { type: 
   }
   // onod answers nothing more for these attempts. The role's mail waits for its next holder.
   draft.next.inFlight = draft.next.inFlight.filter(({ key }) => key.session !== id);
+  dropLinks(draft, key => key.session === id);
 }

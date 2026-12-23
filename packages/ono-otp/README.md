@@ -22,6 +22,11 @@ context)` is pure: it returns the next state and the effects, or an error and no
   record the last answer, and a `Busy` can belong to an earlier copy of the same attempt.
 - **`turn_linked` settles an attempt in flight**, as only a confirming hook links a turn. The link often comes before `Delivered`.
 - **A cancel with no open turn answers `not_linked`.**
+- **A link that comes during a handover waits in `submissions`, under its attempt ID.** The state has no other place for it.
+  It counts only if that attempt delivers the message, and goes when the message or its session does.
+- **An erase needs onod's success and the `ended` event.** The state cannot record that the success came first, so ono-otp
+  repeats the request at the end. onod has to answer a repeated request from its stored result, as the contract says.
+- **A clear is sent with only the parts on show.** onod's answer repeats the whole key, also for an attempt it did not free.
 - `seenEvents` only grows. Resent events of an erased session need it.
 
 ## Drive models
@@ -45,4 +50,22 @@ fails if it no longer occurs exactly once.
 | `blocks` | none | Several records in one tab. `mailbox` replaces blocks by worker, like the design. |
 | `placement` | `specs/placement.spock` | A person dragging a tab: ono-otp never hears of it |
 
-`disabled_every` samples steps the host could not have sent. `test/refusals.test.mjs` tries each refusal by ono-otp itself.
+Each model is a bounded projection, and none covers what crosses two of them:
+
+- `delivery` follows one tab. The successor's tab never opens, so no second attempt wins there.
+- `cancel` has one session, so no handover comes between a link and its answer.
+- `holds` starts each reconnect without attempts, so no settle or clear is open across it.
+- No model erases a session or gives one reader two supervisions.
+
+`test/races.test.mjs` covers those orders. `disabled_every` samples steps the host could not have sent, and
+`test/refusals.test.mjs` tries each refusal by ono-otp itself.
+
+Controls keep the name of the design's control where it breaks the same rule. These differ, because the effect does:
+
+| Here | In `specs/` | Why |
+|---|---|---|
+| `resent_event_is_not_recognized` | `resent_event_enqueued_twice` | The sequence check refuses the repeat, so it is never acknowledged instead of stored twice |
+| `lifting_is_not_shown` | `lifting_is_not_told` | onod tells, ono-otp shows |
+| `retry_is_a_new_attempt` | `retry_pastes_again` | ono-otp's half: a new attempt ID is what would make onod paste again |
+
+Every other name that is not in `specs/` has no control there.

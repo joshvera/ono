@@ -1,4 +1,4 @@
-import type { SettleAction, State, Unresolved } from "./contract";
+import type { SettleAction, State, Submission, Unresolved } from "./contract";
 import {
   DAY, recipient, sameKey, sameTarget,
   type Draft, type Mail, type Pending, type Queued,
@@ -12,8 +12,37 @@ const TYPING = 11_000;
 export const isCurrent = (state: State, pending: Pending) =>
   recipient(state, pending.mail.target) === pending.key.session;
 
+/**
+ * A link that comes while another session has the role. It waits among the submissions under its own
+ * attempt ID, and counts only if that attempt turns out to be the one that delivered the message.
+ */
+const parkedKey = ([id, submission]: [string, Submission]): Unresolved | null =>
+  submission.status === "delivered" && submission.key.attempt === id ? submission.key : null;
+
+function parkLink(draft: Draft, key: Unresolved, turn: string): void {
+  draft.next.submissions = new Map(draft.next.submissions)
+    .set(key.attempt, { id: key.attempt, status: "delivered", key, turn });
+}
+
+export function dropLinks(draft: Draft, matches: (key: Unresolved) => boolean): void {
+  const kept = [...draft.next.submissions].filter(entry => {
+    const key = parkedKey(entry);
+    return key === null || !matches(key);
+  });
+  if (kept.length < draft.next.submissions.size) draft.next.submissions = new Map(kept);
+}
+
+/** Settle a message for good, with the turn of this attempt if any link named it. */
+function delivered(draft: Draft, { mail, key }: Pending, turn: string | null): void {
+  const parked = draft.next.submissions.get(key.attempt);
+  const linked = parked?.status === "delivered" && sameKey(parked.key, key) ? parked.turn : null;
+  forget(draft, key.message);
+  draft.submission(mail, id => ({ id, status: "delivered", key, turn: turn ?? linked }));
+}
+
 /** Forget a message and every attempt at it. Late answers then match nothing. */
 export function forget(draft: Draft, message: string): void {
+  dropLinks(draft, key => key.message === message);
   draft.next.mailbox = draft.next.mailbox.filter(mail => mail.message !== message);
   draft.next.inFlight = draft.next.inFlight.filter(({ key }) => key.message !== message);
 }
@@ -98,9 +127,11 @@ export function taken(draft: Draft, key: Unresolved, turn: string | null): void 
   confirm(draft, key);
   // After a handover the new coordinator has not seen it. The attempt stays, so that if the role
   // returns before anyone else takes the message, onod answers from its receipt.
-  if (!isCurrent(draft.next, pending)) return;
-  forget(draft, key.message);
-  draft.submission(pending.mail, id => ({ id, status: "delivered", key, turn }));
+  if (!isCurrent(draft.next, pending)) {
+    if (turn !== null && pending.mail.source.type === "prompt") parkLink(draft, key, turn);
+    return;
+  }
+  delivered(draft, pending, turn);
 }
 
 function sendSettle(draft: Draft, key: Unresolved, action: SettleAction): void {
@@ -129,8 +160,7 @@ export function resolve(draft: Draft, pending: Pending, action: SettleAction): v
   draft.next.unresolved = draft.next.unresolved.filter(other => other !== pending);
   sendSettle(draft, key, action);
   if (action === "read") {
-    forget(draft, key.message);
-    draft.submission(mail, id => ({ id, status: "delivered", key, turn: null }));
+    delivered(draft, pending, null);
     return;
   }
   if (!place(draft, mail)) forget(draft, key.message);

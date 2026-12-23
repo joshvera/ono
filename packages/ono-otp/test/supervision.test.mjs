@@ -226,7 +226,9 @@ for (const order of ["ended first", "answer first"]) {
     const event = account.event(worker, "end", { type: "ended", reason: "normal", stranded: true, evidence: null });
     if (order === "answer first") answer();
     account.must({ type: "event", event });
-    if (order === "ended first") answer();
+    // onod repeats its stored answer when asked again.
+    assert.deepEqual(account.sent("host_command").map(command => command.request), [request]);
+    answer();
     assert.equal(account.state.sessions.has(worker), false);
     assert.equal(account.state.pendingHostCommands.size, 0);
     assert.equal(account.state.mailbox.length, 1);

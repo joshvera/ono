@@ -65,13 +65,20 @@ const names = (clear: Named, { key }: ActiveHold) => clear.session === key.sessi
 const sameClear = (a: Named, b: Named) =>
   a.session === b.session && a.attempt === b.attempt && a.hold === b.hold;
 
-export function clear(draft: Draft, key: Clear): Refusal {
-  if (!draft.next.sessions.has(key.session)) return notFound("session", key.session);
-  if (!draft.next.uncleared.some(hold => names(key, hold))) return { code: "stale_clear", key };
+/**
+ * Only the parts on show are sent. onod repeats the whole key in its answer, even if it did not free
+ * an attempt that has no settle yet, and the answer has to be good for every part it names.
+ */
+export function clear(draft: Draft, asked: Clear): Refusal {
+  const { session } = asked;
+  if (!draft.next.sessions.has(session)) return notFound("session", session);
+  const [first, second] = draft.next.uncleared.filter(hold => names(asked, hold)).map(hold => hold.key);
+  if (!first) return { code: "stale_clear", key: asked };
+  const key: Clear = second ? { ...first, ...second } : first;
   if (!draft.next.pendingClears.some(other => sameClear(other, key))) {
     draft.next.pendingClears = [...draft.next.pendingClears, key];
   }
-  draft.send(key.session, { type: "clear", clear: key });
+  draft.send(session, { type: "clear", clear: key });
   return undefined;
 }
 
@@ -81,15 +88,15 @@ function gate(draft: Draft, session: string, open: boolean): void {
   if (!draft.next.sessions.get(session)?.ended) draft.session(session, { ready: open });
 }
 
+const dirty = ({ session, attempt }: Unresolved): ActiveHold => ({ state: "dirty", key: { session, attempt } });
+
 function lift(draft: Draft, key: Clear): void {
-  const lifted = draft.next.uncleared.filter(hold => names(key, hold));
   draft.next.uncleared = draft.next.uncleared.filter(hold => !names(key, hold));
-  // A freed attempt was settled first, so a late answer must not show it as dirty again.
-  if (lifted.some(({ state }) => state === "dirty")) {
-    draft.next.pendingSettles = draft.next.pendingSettles.filter(settled => !names(key, {
-      state: "dirty", key: { session: settled.session, attempt: settled.attempt },
-    }));
-  }
+}
+
+/** This attempt was settled before it was freed, so a late answer must not show it as dirty again. */
+function retireSettle(draft: Draft, key: Clear): void {
+  draft.next.pendingSettles = draft.next.pendingSettles.filter(settled => !names(key, dirty(settled)));
 }
 
 /** A tab has at most one attempt in the way and one hold. A newer one replaces it. */
@@ -125,16 +132,18 @@ export function report(draft: Draft, input: HostReport): Refusal {
       const { key, gateOpen } = input;
       const pending = draft.next.pendingSettles.some(other => sameKey(other, key));
       draft.next.pendingSettles = draft.next.pendingSettles.filter(other => !sameKey(other, key));
-      const attempt = { session: key.session, attempt: key.attempt };
-      const shown = draft.next.uncleared.some(hold => names(attempt, hold));
+      // onod already said whose attempt is in the way: this one, or a newer one.
+      const shown = draft.next.uncleared.some(hold => hold.state !== "held" && hold.key.session === key.session);
       // A clear without an answer may already have freed the tab.
-      const clearing = draft.next.pendingClears.some(other => names(other, { state: "dirty", key: attempt }));
-      if (pending && !gateOpen && !shown && !clearing) show(draft, { state: "dirty", key: attempt });
+      const clearing = draft.next.pendingClears.some(other => names(other, dirty(key)));
+      if (pending && !gateOpen && !shown && !clearing) show(draft, dirty(key));
       gate(draft, key.session, gateOpen);
       return undefined;
     }
     case "cleared":
       draft.next.pendingClears = draft.next.pendingClears.filter(other => !sameClear(other, input.key));
+      // A snapshot may have taken the row away already. The answer counts all the same.
+      retireSettle(draft, input.key);
       lift(draft, input.key);
       gate(draft, input.key.session, input.gateOpen);
       return undefined;
@@ -160,8 +169,12 @@ export function report(draft: Draft, input: HostReport): Refusal {
         .filter(({ key }) => !draft.next.sessions.get(key.session)?.ended);
       return undefined;
     case "tab_hold":
-      if (input.state === "freed") lift(draft, input.key);
-      else {
+      if (input.state === "freed") {
+        // A submitted attempt can be freed by its turn, which says nothing about a settle.
+        const wasDirty = draft.next.uncleared.some(hold => hold.state === "dirty" && names(input.key, hold));
+        if (wasDirty) retireSettle(draft, input.key);
+        lift(draft, input.key);
+      } else {
         show(draft, input.state === "held"
           ? { state: input.state, key: input.key } : { state: input.state, key: input.key });
         // The agent took a prompt. Ask, so that its message is settled before the turn ends.
@@ -193,7 +206,8 @@ function hostResult(draft: Draft, input: Extract<HostReport, { type: "host_resul
     case "agents_delete":
       if (result.type === "failed") draft.session(session, { archived: false });
       else if (command.args.mode === "erase") {
-        // The ended event is still on its way, and its signals need the session. Keep the request.
+        // The ended event is still on its way, and its signals need the session. Keep the request:
+        // eraseEnded asks again then, and onod repeats its stored answer.
         if (draft.next.sessions.get(session)?.ended) erase(draft, session);
         else draft.next.pendingHostCommands = new Map(draft.next.pendingHostCommands).set(request, pending);
       }
@@ -209,13 +223,14 @@ export function erase(draft: Draft, session: string): void {
   draft.next.pendingConfirmations = draft.next.pendingConfirmations.filter(key => key.session !== session);
 }
 
-/** An erased session goes once both its end and onod's answer are in, in either order. */
+/**
+ * An ended session is erased only once onod reports success. A pending request does not say whether a
+ * success came before the end, so ask again. onod deduplicates by request and repeats its answer.
+ */
 export function eraseEnded(draft: Draft, session: string): void {
-  if (!draft.next.sessions.get(session)?.ended) return;
-  for (const [request, pending] of draft.next.pendingHostCommands) {
+  for (const pending of draft.next.pendingHostCommands.values()) {
     if (pending.session !== session || pending.command.name !== "agents_delete") continue;
-    draft.next.pendingHostCommands = without(draft.next.pendingHostCommands, request);
-    if (pending.command.args.mode === "erase") erase(draft, session);
+    if (pending.command.args.mode === "erase") draft.send(session, pending);
   }
 }
 
