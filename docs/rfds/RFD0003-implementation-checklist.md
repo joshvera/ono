@@ -25,8 +25,13 @@ For [RFD 0003](RFD0003-tab-adoption-and-rename-sync.md). Nothing starts before t
 - [ ] `onod`: `lost_labels` is cleared after two minutes on the clock that stops during sleep, or when Rex has another `instance_id`.
 - [ ] `onod`: a moved pane, a detached one, and two agents in one window.
 - [ ] A drive model that runs `onod`'s part against `specs/adoption-and-rename.spock`, as for the other specs.
-- [ ] The host commands `agents_create` and `agents_wake` carry a `label`. `onod` opens the tab with it and stores it as `agreed`. Test with a real Rex: the tab has the name from the start, and nothing is reported. The same with `splitWith` and
-  without a name.
+- [ ] The host commands `agents_create` and `agents_wake` carry a `label`, and `onod` opens the tab with it as `window_label`. It is stored with the key before the open, as `agreed`. **This and `agents_update` end `Window …` for agents of `ono`.**
+- [ ] Tests with a real Rex, each on the window's label in `session.view` and not the block's: `agents_create` with name and emoji, with one of them, and with neither; `agents_wake` after a rename; `agents_update` of a running agent. The label is there in
+  `window_created`, and nothing is reported.
+- [ ] Test: with `splitWith` the window keeps its label, and the new agent its name.
+- [ ] Test: an open is repeated after its answer was lost, and the agent was renamed in between. There is one tab, it ends up with the new name, and nothing is reported.
+- [ ] Test: a label that Rex refuses. The agent starts, in a tab with the default label.
+- [ ] Test: agents opened by an older `onod` get their names on their tabs after the update. A tab that a person named, with an agent that has no name, keeps it.
 - [ ] Tests with a real Rex: each control of `Tab` in the spec, except the one about an early name, has a test that fails without its rule. The race of the measurements, with `onod` as one of the five clients: no rename is reported that no other client made.
 - [ ] Test: `onod` is killed between storing a write and its answer, before and after Rex has carried it out. In both cases tab and agent agree, and nothing is reported.
 - [ ] Test: a person moves the window to a Rex session with a lower revision and renames it there. The agent gets the name.

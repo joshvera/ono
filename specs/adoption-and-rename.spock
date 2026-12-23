@@ -536,6 +536,10 @@ model adoption {
     const A_REFUSED_WRITE_WAITS = true;
     const EARLY_NAMES_ARE_KEPT = true;
     const A_LOST_COUNT_IS_LEARNED = true;
+    const NEW_TABS_GET_THE_NAME = true;
+    const THE_LABEL_OF_AN_OPEN_IS_KNOWN = true;
+    const A_REPEATED_OPEN_KEEPS_ITS_LABEL = true;
+    const A_NAMED_TAB_KEEPS_ITS_NAME = true;
     init = World::init;
     next = World::next;
     invariants = [
@@ -678,6 +682,10 @@ const REVISIONS_BELONG_TO_A_SESSION: Bool;
 const A_REFUSED_WRITE_WAITS: Bool;
 const EARLY_NAMES_ARE_KEPT: Bool;
 const A_LOST_COUNT_IS_LEARNED: Bool;
+const NEW_TABS_GET_THE_NAME: Bool;
+const THE_LABEL_OF_AN_OPEN_IS_KNOWN: Bool;
+const A_REPEATED_OPEN_KEEPS_ITS_LABEL: Bool;
+const A_NAMED_TAB_KEEPS_ITS_NAME: Bool;
 
 type Side =
     InRex
@@ -818,6 +826,44 @@ impl Tab {
         Tab::named(X, X, X)
     }
 
+    // `onod` has opened a tab and reads it for the first time. `sent` is the label it asked for at first. If that got no answer, the agent may have
+    // another name by the time it asks again, and Rex then answers with the tab and the label of the first time. In a split the window is another
+    // agent's.
+    action init_opened() -> Tab {
+        any sent in {Default, X},
+        renamed_in_ono: Bool,
+        renamed_in_rex: Bool,
+        split: Bool,
+        early: Bool {
+            require !(split && renamed_in_rex);
+            let name = if renamed_in_ono { Y } else { sent };
+            let got = if NEW_TABS_GET_THE_NAME { sent } else { Default };
+            let known = if !NEW_TABS_GET_THE_NAME || !THE_LABEL_OF_AN_OPEN_IS_KNOWN {
+                Default
+            } else {
+                if early && !A_REPEATED_OPEN_KEEPS_ITS_LABEL { name } else { sent }
+            };
+            let label = if renamed_in_rex { Z } else { got };
+            let in_ono = if renamed_in_ono { 1 } else { 0 };
+            let in_rex = if renamed_in_rex { 1 } else { 0 };
+            Tab {
+                ..Tab::named(if split { Other } else { label }, known, name),
+                rex: false,
+                window: if split { 2 } else { 1 },
+                wanted:
+                    if !NEW_TABS_GET_THE_NAME { Default } else { if early { name } else { sent } },
+                down: if early || !NEW_TABS_GET_THE_NAME { [] } else { [Told { name, taken: 0 }] },
+                acts: in_ono + in_rex,
+                alone:
+                    if renamed_in_rex {
+                        if renamed_in_ono { None } else { Some(Z) }
+                    } else {
+                        Some(name)
+                    },
+            }
+        }
+    }
+
     // At the line of an adoption. X was on the list; the person may have renamed the tab since, and the adoption may have given a name.
     action init_adopted() -> Tab {
         any label in {X, Z},
@@ -841,16 +887,19 @@ impl Tab {
         }
     }
 
-    // An `onod` from before this RFD ran in between, so only `ono-worker` knows of an earlier rename.
+    // An `onod` from before this RFD opened the tab, without a name, or ran in between. Only `ono-worker` knows of an earlier rename.
     action init_upgraded() -> Tab {
-        any label in {X, Z} {
+        any label in {Default, X, Z},
+        name in {Default, X} {
+            let is_named_in_rex_only = name == Default && label != Default;
             Tab {
-                ..Tab::named(label, label, X),
+                ..Tab::named(label, label, name),
                 rex: false,
                 worker: false,
-                acts: 1,
+                acts: if is_named_in_rex_only { 2 } else { 1 },
                 taken: 1,
                 counted: !A_LOST_COUNT_IS_LEARNED,
+                alone: Some(if is_named_in_rex_only { label } else { name }),
             }
         }
     }
@@ -1158,11 +1207,17 @@ impl Tab {
             down: self.down.tail(),
         };
         if !self.counted {
-            Tab {
+            let learned = Tab {
                 ..now,
                 renames: t.taken,
                 counted: true,
                 wanted: t.name,
+            };
+            // The agent has no name and its tab has one.
+            if t.name == Default && self.agreed != Default && A_NAMED_TAB_KEEPS_ITS_NAME {
+                learned.report(self.agreed)
+            } else {
+                learned
             }
         } else {
             if t.taken < self.renames && OLD_NAMES_ARE_SKIPPED {
@@ -1440,6 +1495,11 @@ model rename_sync {
     ];
 }
 
+model named_at_opening {
+    ..rename_sync;
+    init = Tab::init_opened;
+}
+
 model named_at_adoption {
     ..rename_sync;
     init = Tab::init_adopted;
@@ -1561,6 +1621,35 @@ model an_early_name_is_dropped {
 model a_lost_count_starts_over {
     ..named_after_an_upgrade;
     const A_LOST_COUNT_IS_LEARNED = false;
+    invariants = [Tab::an_act_alone_stands];
+    expect = invariant(Tab::an_act_alone_stands);
+}
+
+// Before this RFD: the agent has a name, and its tab is called `Window 1a2b3c4d`.
+model a_new_tab_has_no_name {
+    ..named_at_opening;
+    const NEW_TABS_GET_THE_NAME = false;
+    invariants = [Tab::at_rest_they_agree];
+    expect = invariant(Tab::at_rest_they_agree);
+}
+
+model the_label_of_an_open_looks_like_a_rename {
+    ..named_at_opening;
+    const THE_LABEL_OF_AN_OPEN_IS_KNOWN = false;
+    invariants = [Tab::an_act_alone_stands];
+    expect = invariant(Tab::an_act_alone_stands);
+}
+
+model a_repeated_open_brings_a_new_label {
+    ..named_at_opening;
+    const A_REPEATED_OPEN_KEEPS_ITS_LABEL = false;
+    invariants = [Tab::an_act_alone_stands];
+    expect = invariant(Tab::an_act_alone_stands);
+}
+
+model an_agent_without_a_name_clears_its_tab {
+    ..named_after_an_upgrade;
+    const A_NAMED_TAB_KEEPS_ITS_NAME = false;
     invariants = [Tab::an_act_alone_stands];
     expect = invariant(Tab::an_act_alone_stands);
 }

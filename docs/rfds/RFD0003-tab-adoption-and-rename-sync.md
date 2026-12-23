@@ -10,10 +10,10 @@
 ## Summary
 
 `onod` already finds an agent that a person started in a tab, and follows its turns. `ono ls` shows it as `(by hand)`. `ono-worker` does not know it, so nobody can prompt it, file it in a project or make it
-the coordinator. And a name given in `ono` never shows on a tab, nor the other way round.
+the coordinator. And a name given in `ono` never shows on a tab, nor the other way round: an agent that `ono` itself has opened as `vrai-orchestrator` stands in Rex as `Window 7347bf50`.
 
 1. **`agents_adopt` registers such an agent** with `ono-worker`, with a name, a project and a vacant coordinator role if asked, in one step. The tab stays as it is, and the adoption itself types nothing.
-2. **An agent and its tab have one name.** A person who renames the tab renames the agent, and `agents_update` renames the tab.
+2. **An agent and its tab have one name**, from the moment the tab opens. A person who renames the tab renames the agent, and `agents_update` renames the tab.
 
 The rule behind 1: **an adoption names an agent, not a tab, and counts from one line on.** What the agent did before the line is not reported.
 
@@ -124,6 +124,27 @@ The list tells `ono-worker` the folder and label of each agent a person starts, 
 
 ## 2. One name
 
+### Which label
+
+Rex has three names for what a person sees as one tab:
+
+| | |
+|---|---|
+| **The window's label** | The name on the tab, and the only one that this RFD sets and reads. Rex calls it `Window` and eight digits until somebody gives it another |
+| The block's label | Belongs to one pane, `shell` by default. It never shows as the name of the tab. `onod` sets it only for its placeholders, as before |
+| The terminal's title | What the program prints with OSC 0 or 2. It changes neither label |
+
+`onod` opens tabs without a window label today, which is why they are all called `Window …`. The name never gets that far: the host commands do not carry it.
+
+| When | The window's label |
+|---|---|
+| `agents_create`, `agents_wake` | is the agent's emoji and name from the start, see "Opening" |
+| `agents_adopt` with a name or emoji | becomes that |
+| `agents_adopt` without | stays, and the agent is called what it says, see "At an adoption" |
+| `agents_update` | becomes the new one |
+| A person renames the tab | is theirs, and the agent gets it |
+| `onod` is updated while agents run | A tab without a name gets its agent's, see section 3 |
+
 ### What a label says
 
 `ono-otp` makes the label from the agent's `emoji` and `name`, and reads one back. `onod` only compares labels.
@@ -199,9 +220,16 @@ Before the adoption renames only change the list.
 
 ### Opening
 
-The host commands `agents_create` and `agents_wake` get a `label`, which can be `null`. `onod` gives it to `session.new_window` as `window_label`, so the tab has it from the start, and stores it as `agreed` and `wanted` with `renames` at 0. Otherwise
-the first read would take `onod`'s own label for a person's. With `splitWith` the window has an agent already and keeps its name: `holds` is false. An older `onod` ignores the field, and its tab keeps the default label.
-A session that has ended keeps its name in `ono`, and its tab the label. Neither follows the other any more.
+The host commands `agents_create` and `agents_wake` get a `label`, which can be `null`. `onod` gives it to `session.new_window` as `window_label`, so the tab never shows another name.
+
+- **`onod` stores the label with the key of the open, before it asks**, as `agreed` and `wanted`, with `renames` at 0. Otherwise the first read would take `onod`'s own label for a person's.
+- **An open that is repeated keeps its first label.** For a key that it knows Rex answers with the tab of the first time and ignores the new label. If the agent was renamed meanwhile, that is a `name` like any other, and the
+  tab gets it once it has been read.
+- **A label must not keep an agent from starting.** Rex refuses the whole open for a label that is too long or has a control character, and for `null`. So `onod` leaves `window_label` out for `null`, and also for a label that Rex would
+  refuse, which it logs.
+- **With `splitWith`** there is no new window, and Rex ignores a label there. The window shows the name of the agent that was there first and keeps it: `holds` is false.
+
+An older `onod` ignores `label`, and its tabs keep the default. A session that has ended keeps its name in `ono`, and its tab the label. Neither follows the other any more.
 
 ## 3. Old versions
 
@@ -211,7 +239,7 @@ A session that has ended keeps its name in `ono`, and its tab the label. Neither
 - **An `onod` without `adopt` connects while an adoption has no answer:** the adoption fails. That `onod` would never answer, and would send the whole log, old turns too.
 - **It connects after an adoption:** it sends the events of that session as of any other. It drops the fields of this RFD when it writes the session file. The next `onod` learns from `adopted` which agents it has.
 - **A session file without `renames`:** `onod` takes the label it finds as `agreed`, reports nothing until the first `name`, and takes `renames` from its `taken`. Counting from 0 would make the next rename look like a repeat. That
-  `name` then names the tab. If it is `null` and the tab has a name, that is reported instead, so that a tab a person named keeps it.
+  `name` then names the tab. So **agents that run already get their names on their tabs** when `onod` is updated, without being opened again. If it is `null` and the tab has a name, that is reported instead, so that a tab a person named keeps it.
 
 ## 4. What the model checks
 
@@ -220,19 +248,20 @@ A session that has ended keeps its name in `ono`, and its tab the label. Neither
 **Adoption:** two agents one after the other in one tab, three turns, people who adopt from an old list, a tab that is hidden for a while, two lost connections, and an older `onod` that runs in between.
 **One name:** three renames by either side, two lost connections to Rex or to `ono-worker`, one move, and requests that Rex carries out after their connection is gone. A restart of `onod` is the loss of both.
 
-Seven models are searched in full and hold:
+Eight models are searched in full and hold:
 
 | Model | States | Shows |
 |---|--:|---|
 | `adoption` | 1,111,301 | An agent that is managed is not adopted again, and only the one that was meant is; no turn from before the line signals, and none after it is lost; an agent in a hidden tab is not given up; an open turn is known; nobody gone is shown alive or holds the role; the role comes with the adoption |
 | `adoptions_are_answered` | 66,904 | Each adoption is confirmed or fails, if a hidden tab comes back or is closed. With one turn |
 | `rename_sync` | 81,674 | `onod` never takes its own label for a person's; the last rename to reach `ono-worker` decides; at rest the tab and the agent have one name; if only one side renames, its last one stands; after a gap a person's rename wins |
+| `named_at_opening` | 279,211 | The same from `agents_create` or `agents_wake` on, with and without a name, in a tab of its own or a split, if either side renames before `onod` has read the tab, and if the open had to be repeated |
 | `named_at_adoption` | 271,372 | The same from an adoption on, with and without a name that comes before or after the line, and with a rename since the list |
-| `named_after_an_upgrade` | 63,915 | The same when `onod` has lost its count |
+| `named_after_an_upgrade` | 80,069 | The same for an agent that an older `onod` has opened, in a tab with or without a name, and when `onod` has lost its count |
 | `the_tab_moves_once` | 1,190,076 | The same if the pane moves to a new window or to one with a name, or the window to another Rex session |
 | `both_sides_settle` | 39,037 | When the renames, moves and losses are over, the messages end too: there is no loop. With two renames and one loss |
 
-Twenty-three more each drop one rule and must fail:
+Twenty-seven more each drop one rule and must fail:
 
 | Rule dropped | What breaks |
 |---|---|
@@ -245,6 +274,10 @@ Twenty-three more each drop one rule and must fail:
 | `ono-worker` says which agents it has | after an older `onod`, an adopted agent's turns are lost |
 | A second adoption changes nothing | one agent is adopted twice |
 | The role comes in the same step | the agent is a plain worker first |
+| A new tab gets the agent's name | the agent has a name and its tab is called `Window …`, as today |
+| `onod` knows what label it opened a tab with | that label undoes an `agents_update` |
+| A repeated open keeps its first label | the same |
+| A tab with a name keeps it if the agent has none | updating `onod` clears what a person has typed |
 | The answer's revision tells whose event it is | an own label comes back as a rename |
 | Events wait for the answer | the same |
 | Labels without an answer are remembered | the same, after a lost connection |
@@ -264,7 +297,7 @@ Six show that the interesting cases happen, such as a turn that is open across t
 The model found that a rename has to be repeated as it was first sent, and not with the label of now. A review of the first draft found the early names, the revisions of another Rex session, the lost count and the hidden tab, which
 that draft had left out of the model.
 
-**Not modeled:** holds, blocks, resting turns and subagents at the line, which are left to tests; how labels are made and read, which the model takes to be exact; two agents in one window; `promote`; `ono adopt`; linking to another account, so no control
+**Not modeled:** holds, blocks, resting turns and subagents at the line, which are left to tests; how labels are made and read, which the model takes to be exact; labels that would make Rex refuse an open; two agents in one window; `promote`; `ono adopt`; linking to another account, so no control
 shows that a mark has to be removed; labels that Rex calls bad; restarts of Rex; the two minutes, which are an assumption about Rex. That titles are not read is true by construction, and its model only shows what would happen.
 
 ## 5. Open questions
