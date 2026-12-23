@@ -98,6 +98,20 @@ but for 3 in Codex that needed two.
 - Enter on an empty composer at rest does nothing in any of the four (one try each).
 - **Paste and Enter in one `input` call:** whole in 96 of 96, 24 for each agent, with 1 to 1500 lines. The 200 ms pause exists because Codex ignored an Enter just after a paste. Here it did not.
 
+### What an unsent delivery looks like
+
+If the Enter is swallowed, `onod` has to know its own text on the screen before it presses the second one. Each agent got 15 unsent deliveries of 1, 3, 12, 40 and 450 lines, between two markers with ids of real length, in a terminal of 80 columns.
+Left of the cursor there was always one of these, one and five seconds later (60 of 60):
+
+| | The end of the closing marker | A sign for the paste |
+|---|---|---|
+| Claude Code | 1 line | 3 or more: `[Pasted text #1 +4 lines]` |
+| Codex | 1 to 12 lines | 40 or more: `[Pasted Content 1092 chars]` |
+| `agy` | 1 and 3 lines | 12 or more: `[Pasted text #1 +14 lines]` |
+| Pi | 1 and 3 lines | 12 or more: `[paste #1 +14 lines]` |
+
+After four more typed characters it was neither, in 60 of 60. The signs count differently: for 12 lines and two markers, Claude Code says 13 and the other two 14.
+
 ### Reads
 
 `program_status` through `RexDriver`, 600 times each, in ms. `onod` gives a read 500 ms.
@@ -187,9 +201,10 @@ its model, Codex went on to the next menu, and Pi searched for our text. The loo
 | Needs nothing from Rex | A draft that a person leaves behind blocks the tab until it is sent or deleted |
 | Sees a draft of any age. The time of the last input would miss one from ten minutes ago, and menus. | Does not see a first letter between the look and the write, nor a person who is about to type |
 
-**Recommendation:** look before each paste, and send the paste and the first Enter in one write. Refuse when the row is not clearly empty, answer `Busy` with a state of its own, and show it in `ono-web` after a minute, so that a wrong look is noticed
-and not silent. Keep RC4's rule for what still slips through. Rex's condition on `input` would close the last gap, but does not replace the look. This is not in the model or the RFD's contract yet: it lets the screen hold back every delivery,
-and that is a decision to make first.
+**Decided on 2026-12-23**, as recommended here: look before each paste, and send the paste and the first Enter in one write. Refuse when the row is not clearly empty, answer `Busy` with a state of its own, and show it in `ono-web` after a minute, so that a wrong look is noticed
+and not silent. Keep RC4's rule for what still slips through. Rex's condition on `input` would close the last gap, but does not replace the look.
+
+The gap between the look and the write was not measured as `onod` will have it. From the command line, one call took about 0.1 seconds, most likely most of it to start `rex`. Over an open connection it should be far shorter, but not zero.
 
 ## Not covered
 
