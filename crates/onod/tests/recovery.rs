@@ -357,12 +357,12 @@ fn context_goes_to_each_conversation_once_per_revision() {
     h.report(Status::Idle);
     assert_eq!(due(&h, Moment::Start), None, "nothing is assigned");
     h.log.assign("s", assigned(1)).unwrap();
-    h.log.converse("s", conversation("one")).unwrap();
+    h.log.converse("s", conversation("one"), false).unwrap();
     assert_eq!(due(&h, Moment::Start), Some(1));
     h.log.injected("s", 1).unwrap();
     assert_eq!(due(&h, Moment::Prompt), None);
     assert_eq!(due(&h, Moment::Clear), Some(1));
-    h.log.converse("s", conversation("two")).unwrap();
+    h.log.converse("s", conversation("two"), false).unwrap();
     assert_eq!(due(&h, Moment::Prompt), Some(1), "another conversation");
     h.log.injected("s", 1).unwrap();
     // onod may have missed a clear or a compaction.

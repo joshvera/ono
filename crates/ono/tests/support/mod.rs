@@ -1,11 +1,11 @@
 #![allow(dead_code)]
 //! Agents on a Rex server of their own, with private homes and a model
 //! that runs here. Nothing reaches the default Rex server or anyone's settings.
-use ono_harnesses::event::{Event, Harness};
+use ono_harnesses::event::{Event, Harness, HostReport};
 use onod::{
     daemon::Daemon,
     delivery::Session,
-    engine::{Engine, Settings},
+    engine::{Engine, HostCommand, Settings},
 };
 use serde_json::{Value, json};
 use std::{
@@ -291,6 +291,10 @@ impl Rig {
     /// What the worker's connection will do.
     pub fn with<T>(&self, f: impl FnOnce(&mut Engine) -> io::Result<T>) -> T {
         self.daemon.as_ref().unwrap().with(f).unwrap()
+    }
+
+    pub fn command_from_worker(&self, command: &HostCommand) -> HostReport {
+        self.daemon.as_ref().unwrap().command(command).unwrap()
     }
 
     /// A file in the folder that the agent works in.

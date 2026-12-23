@@ -4,7 +4,8 @@
 //! includes. Keys go over a second one, so that a slow reply to a key does not
 //! hold up the read with which a hook confirms the prompt.
 use crate::delivery::{Clock, Tab};
-use ono_rex::{Change, Launch, MuxDriver, MuxEvent, RexDriver, Snapshot, TabId, TabRead};
+use crate::process::ProcessIdentity;
+use ono_rex::{Change, Launch, MuxDriver, MuxEvent, Records, RexDriver, TabId, TabRead};
 use std::{
     collections::{BTreeMap, VecDeque},
     io,
@@ -53,7 +54,8 @@ impl Queue {
     }
 }
 
-type Job = Box<dyn FnOnce(&RexDriver) + Send>;
+/// Calls Rex. What it returns hands over the answer.
+type Job = Box<dyn FnOnce(&RexDriver) -> Box<dyn FnOnce()> + Send>;
 
 /// Runs one call at a time on its own thread, since the driver's calls can take
 /// five seconds and nothing here may wait that long.
@@ -68,9 +70,11 @@ impl Lane {
         let done = Arc::clone(&busy);
         thread::spawn(move || {
             for job in queue {
-                job(&driver);
+                let answer = job(&driver);
+                // First, or whoever gets the answer could find the lane still busy.
                 *lock(&done.0) = false;
                 done.1.notify_all();
+                answer();
             }
         });
         Self { jobs, busy }
@@ -99,8 +103,11 @@ impl Lane {
         let (reply, answer) = mpsc::channel();
         self.jobs
             .send(Box::new(move |driver| {
-                // Nobody listens any more after a timeout.
-                let _ = reply.send(f(driver));
+                let answer = f(driver);
+                Box::new(move || {
+                    // Nobody listens any more after a timeout.
+                    let _ = reply.send(answer);
+                })
             }))
             .ok()?;
         answer
@@ -183,9 +190,19 @@ impl Link {
         self.broken.take()
     }
 
-    /// Everything up to here has been handled for every tab.
-    fn processed(&self) -> u64 {
-        self.items.front().map_or(self.taken, |item| item.seq - 1)
+    pub fn driver(&self) -> &Arc<RexDriver> {
+        &self.driver
+    }
+
+    #[cfg(test)]
+    pub fn taken(&self) -> u64 {
+        self.taken
+    }
+
+    /// Everything up to here has been handled for this tab.
+    fn processed(&self, tab: &TabId) -> u64 {
+        let waiting = self.items.iter().find(|item| item.tab == *tab);
+        waiting.map_or(self.taken, |item| item.seq - 1)
     }
 
     /// Moves one event from the queue to the items.
@@ -197,7 +214,7 @@ impl Link {
             Some(Ok(event)) => {
                 self.taken = event.seq;
                 for (tab, change) in event.changes {
-                    let own = matches!(change, Change::Returned)
+                    let own = only_opening(&change)
                         && self.opened.get(&tab).is_some_and(|at| event.seq <= *at);
                     if !own {
                         self.items.push_back(Item {
@@ -217,14 +234,17 @@ impl Link {
         }
     }
 
-    /// The next change, and whether a read after a gap already included it.
-    pub fn next(&mut self) -> Option<(TabId, Change, bool)> {
-        while self.items.is_empty() {
-            if !self.take(Duration::ZERO) {
-                return None;
+    /// The next change, and whether a read after a gap already included it. The
+    /// changes of tabs that `leave` picks stay where they are.
+    pub fn next(&mut self, leave: impl Fn(&TabId) -> bool) -> Option<(TabId, Change, bool)> {
+        let at = loop {
+            match self.items.iter().position(|item| !leave(&item.tab)) {
+                Some(at) => break at,
+                None if self.take(Duration::ZERO) => {}
+                None => return None,
             }
-        }
-        let item = self.items.pop_front()?;
+        };
+        let item = self.items.remove(at)?;
         let held = self
             .included
             .get(&item.tab)
@@ -232,52 +252,90 @@ impl Link {
         Some((item.tab, item.change, held))
     }
 
+    /// Follows a tab that this connection has opened. Rex sends nothing of a new
+    /// session before the driver has looked at it, so the agent's first report
+    /// may only be in the read. That takes its place among the events.
+    pub fn adopt(&mut self, opened: Opened) {
+        let Opened { tab, seq, records } = opened;
+        self.items
+            .retain(|item| item.tab != tab || item.seq > seq || !only_opening(&item.change));
+        let later = self.items.iter().position(|item| item.seq > seq);
+        let at = later.unwrap_or(self.items.len());
+        for (record, report) in records {
+            let change = Change::Reported { record, report };
+            let tab = tab.clone();
+            self.items.insert(at, Item { seq, tab, change });
+        }
+        self.opened.insert(tab, seq);
+    }
+
     /// Whether every event that the last read after a gap included has been handled.
     pub fn caught_up(&self, tab: &TabId) -> bool {
         self.included
             .get(tab)
-            .is_none_or(|at| self.processed() >= *at)
-    }
-
-    pub fn snapshot(&self) -> io::Result<Snapshot> {
-        // It fails if a tab closes while it runs.
-        let mut result = self.driver.reconcile();
-        for _ in 0..2 {
-            if result.is_ok() {
-                break;
-            }
-            result = self.driver.reconcile();
-        }
-        result
-    }
-
-    /// Opens a tab and reads it, so that the events of its opening are known.
-    pub fn open(&mut self, place: Target<'_>, launch: &Launch) -> io::Result<TabId> {
-        let tab = match place {
-            Target::Group(group) => self.driver.open(group, launch)?,
-            Target::Beside(tab) => self.driver.split(tab, launch)?,
-        };
-        // Without this read the opening looks like an Undo.
-        if let Ok(TabRead::Found { seq, .. } | TabRead::NotFound { seq }) =
-            self.driver.program_status_records(&tab)
-        {
-            self.opened.insert(tab.clone(), seq);
-        }
-        Ok(tab)
-    }
-
-    pub fn focus(&self, tab: &TabId) -> io::Result<()> {
-        self.driver.focus(tab)
-    }
-
-    pub fn close(&self, tab: &TabId) -> io::Result<()> {
-        self.driver.close(tab)
+            .is_none_or(|at| self.processed(tab) >= *at)
     }
 }
 
-pub enum Target<'a> {
-    Group(&'a str),
-    Beside(&'a TabId),
+/// Where a new tab goes.
+pub enum Target {
+    Group(String),
+    Beside(TabId),
+}
+
+pub struct Opened {
+    pub tab: TabId,
+    /// What the first read of the tab found, and when.
+    seq: u64,
+    records: Records,
+}
+
+/// Whether a change from before a new tab's first read adds nothing to it. A
+/// removal without a time would even undo what the read found.
+fn only_opening(change: &Change) -> bool {
+    matches!(
+        change,
+        Change::Returned
+            | Change::Removed {
+                child_exited: false,
+                ..
+            }
+    )
+}
+
+// These wait for Rex, up to five seconds each. Never call them under the engine's lock.
+
+/// The root process of every tab, as far as Rex knows it.
+pub fn roots(driver: &RexDriver) -> io::Result<BTreeMap<TabId, ProcessIdentity>> {
+    // It fails if a tab closes while it runs.
+    let mut result = driver.reconcile();
+    for _ in 0..2 {
+        if result.is_ok() {
+            break;
+        }
+        result = driver.reconcile();
+    }
+    let roots = result?.tabs.into_iter().filter_map(|(tab, found)| {
+        let root = ProcessIdentity::of(found.root_pid?)?;
+        Some((tab, root))
+    });
+    Ok(roots.collect())
+}
+
+/// Opens a tab and reads it, so that the events of its opening are known.
+/// Without that they look like an Undo.
+pub fn open(driver: &RexDriver, target: &Target, launch: &Launch) -> io::Result<Opened> {
+    let tab = match target {
+        Target::Group(group) => driver.open(group, launch)?,
+        Target::Beside(tab) => driver.split(tab, launch)?,
+    };
+    let (seq, records) = match driver.program_status_records(&tab) {
+        Ok(TabRead::Found { seq, records }) => (seq, records),
+        Ok(TabRead::NotFound { seq }) => (seq, Records::new()),
+        // The tab is there, so it has to be followed all the same.
+        Err(_) => (0, Records::new()),
+    };
+    Ok(Opened { tab, seq, records })
 }
 
 /// What a read is for.
@@ -323,6 +381,11 @@ impl<C: Clock> View<'_, C> {
 impl<C: Clock> Tab for View<'_, C> {
     fn read(&mut self, deadline_ms: u64) -> Option<TabRead> {
         let wait = self.left(deadline_ms);
+        // Writing the log can take all the time there was. A read that nobody waits
+        // for would only stand in the way of the next one.
+        if wait.is_zero() {
+            return None;
+        }
         let link = self.link.as_deref_mut()?;
         if self.purpose == Purpose::Type && !link.keys.idle() {
             return None;
@@ -357,7 +420,9 @@ impl<C: Clock> Tab for View<'_, C> {
         }
     }
     fn processed_seq(&self) -> u64 {
-        self.link.as_ref().map_or(0, |link| link.processed())
+        self.link
+            .as_ref()
+            .map_or(0, |link| link.processed(&self.tab))
     }
     /// Waits for the reply so that Enter keeps its distance from the text. What
     /// the reply says does not matter.
@@ -379,7 +444,7 @@ impl<C: Clock> Tab for View<'_, C> {
 
 #[cfg(test)]
 #[path = "../../ono-rex/src/isolated/support.rs"]
-mod support;
+pub(crate) mod support;
 
 #[cfg(test)]
 mod tests {
@@ -392,24 +457,99 @@ mod tests {
     fn opening_a_tab_does_not_look_like_an_undo() {
         let server = support::Server::start();
         let mut link = Link::connect(&server.socket, &[]).unwrap();
+        let driver = Arc::clone(link.driver());
         let launch = Launch {
             program: "/bin/sleep".into(),
             args: vec!["60".into()],
             cwd: "/tmp".into(),
             env: BTreeMap::new(),
         };
-        let first = link.open(Target::Group("tests"), &launch).unwrap();
-        let second = link.open(Target::Beside(&first), &launch).unwrap();
-        let read = link.snapshot().unwrap().seq;
+        let first = open(&driver, &Target::Group("tests".into()), &launch).unwrap();
+        let second = open(&driver, &Target::Beside(first.tab.clone()), &launch).unwrap();
+        let ours = [&first.tab, &second.tab];
+        // The events can be there before the tab is known to be ours.
         let deadline = Instant::now() + Duration::from_secs(5);
-        while link.processed() < read {
+        while link.taken < second.seq {
             assert!(Instant::now() < deadline, "the events never arrived");
-            if let Some((tab, change, _)) = link.next() {
-                let ours = tab == first || tab == second;
-                assert!(!ours || !matches!(change, Change::Returned), "{tab:?}");
-            } else {
-                link.queue().wait(Duration::from_millis(20));
-            }
+            assert!(link.next(|tab| ours.contains(&tab)).is_none());
+            link.queue().wait(Duration::from_millis(20));
+        }
+        let returned = |link: &Link| {
+            let mut changes = link.items.iter().map(|item| &item.change);
+            changes.any(|change| matches!(change, Change::Returned))
+        };
+        assert!(returned(&link), "Rex tells of an opening as of an Undo");
+        link.adopt(first);
+        link.adopt(second);
+        assert!(!returned(&link));
+    }
+
+    #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+    fn a_report_that_only_the_first_read_shows_comes_between_older_and_newer_events() {
+        use ono_rex::{RecordId, Report, Status};
+        let server = support::Server::start();
+        let mut link = Link::connect(&server.socket, &[]).unwrap();
+        let tab = TabId("session:s/block:b".into());
+        let other = TabId("session:s/block:c".into());
+        let report = |status: Status, updated_at| Report { status, updated_at };
+        let reported = |status, at| Change::Reported {
+            record: RecordId::Main,
+            report: report(status, at),
+        };
+        let removed = Change::Removed {
+            record: RecordId::Main,
+            child_exited: false,
+        };
+        for (seq, tab, change) in [
+            (1, &tab, Change::Returned),
+            (2, &tab, removed),
+            (3, &other, Change::Returned),
+            (5, &tab, reported(Status::Working, 50)),
+        ] {
+            let tab = tab.clone();
+            link.items.push_back(Item { seq, tab, change });
+        }
+        link.adopt(Opened {
+            tab: tab.clone(),
+            seq: 4,
+            records: Records::from([(RecordId::Main, report(Status::Idle, 40))]),
+        });
+        let left: Vec<_> = link.items.drain(..).map(|i| (i.tab, i.change)).collect();
+        let expected = [
+            (other, Change::Returned),
+            (tab.clone(), reported(Status::Idle, 40)),
+            (tab, reported(Status::Working, 50)),
+        ];
+        assert_eq!(format!("{left:?}"), format!("{expected:?}"));
+    }
+
+    #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+    fn a_read_with_no_time_left_does_not_hold_up_the_next() {
+        let server = support::Server::start();
+        let mut link = Link::connect(&server.socket, &[]).unwrap();
+        let launch = Launch {
+            program: "/bin/sleep".into(),
+            args: vec!["60".into()],
+            cwd: "/tmp".into(),
+            env: BTreeMap::new(),
+        };
+        let opened = open(link.driver(), &Target::Group("tests".into()), &launch).unwrap();
+        let clock = crate::clock::SystemClock;
+        let mut read = |purpose, deadline| {
+            let mut view = View {
+                link: Some(&mut link),
+                tab: opened.tab.clone(),
+                purpose,
+                clock: &clock,
+            };
+            view.read(deadline)
+        };
+        for _ in 0..20 {
+            assert!(read(Purpose::Look, clock.awake_ms()).is_none());
+            let answer = read(Purpose::Retry, clock.awake_ms() + 5000);
+            assert!(matches!(answer, Some(TabRead::Found { .. })));
         }
     }
 }

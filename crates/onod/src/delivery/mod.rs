@@ -372,13 +372,19 @@ impl Log {
             Ok(())
         })
     }
-    /// Every hook carries the conversation's ID. Another one holds none of our text.
-    pub fn converse(&mut self, id: &str, conversation: Conversation) -> io::Result<()> {
+    /// Every hook carries the conversation's ID. Another one holds none of our
+    /// text, except what this very hook confirmed (`typed`).
+    pub fn converse(
+        &mut self,
+        id: &str,
+        conversation: Conversation,
+        typed: bool,
+    ) -> io::Result<()> {
         if self.session(id)?.conversation.as_ref() == Some(&conversation) {
             return Ok(());
         }
         self.update(id, |s| {
-            if s.conversation.as_ref().map(|c| &c.id) != Some(&conversation.id) {
+            if !typed && s.conversation.as_ref().map(|c| &c.id) != Some(&conversation.id) {
                 s.injected = None;
             }
             s.conversation = Some(conversation);

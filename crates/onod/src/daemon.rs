@@ -2,10 +2,11 @@
 //! the socket. The engine's lock puts everything in one order.
 use crate::{
     caller,
-    engine::{Action, Engine, HostCommand, Settings, new_id},
+    engine::{Action, Engine, HostCommand, Next, Settings, new_id},
     ipc::{self, Receiver, Request, Response},
 };
 use ono_harnesses::event::{Event, HostReport};
+use ono_rex::MuxDriver;
 use std::{
     collections::BTreeMap,
     fs::{self, Permissions},
@@ -17,8 +18,12 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+/// How long a hook waits for its tab to become known. It still has to be
+/// answered within a second.
+const UNKNOWN_TAB: Duration = Duration::from_millis(300);
 
 struct Shared {
     engine: Mutex<Engine>,
@@ -34,9 +39,24 @@ impl Shared {
     /// A step that panicked may have left half a decision in memory, never on
     /// disk. Whoever comes next stops the daemon instead of building on it.
     fn engine(&self) -> io::Result<MutexGuard<'_, Engine>> {
-        self.engine
+        let engine = self
+            .engine
             .lock()
-            .map_err(|_| io::Error::other("onod failed in the middle of a step"))
+            .map_err(|_| io::Error::other("onod failed in the middle of a step"))?;
+        // Another onod may have the state directory already.
+        if self.is_stopping() {
+            return Err(io::Error::other("onod stops"));
+        }
+        Ok(engine)
+    }
+    /// Lets others at the engine until something has changed, or for `limit`.
+    fn wait_for_change(&self, limit: Duration) -> io::Result<()> {
+        let engine = self.engine()?;
+        let _ = self
+            .changed
+            .wait_timeout(engine, limit)
+            .map_err(|_| io::Error::other("onod failed in the middle of a step"))?;
+        Ok(())
     }
     fn stop(&self, why: io::Result<()>) {
         let mut stopped = self.stopped.lock().unwrap_or_else(PoisonError::into_inner);
@@ -94,6 +114,10 @@ impl Daemon {
         change(&self.shared, f)
     }
 
+    pub fn command(&self, command: &HostCommand) -> io::Result<HostReport> {
+        carry_out(&self.shared, command)
+    }
+
     /// Returns when the disk fails or a step panics. launchd then starts onod again.
     pub fn wait(&self) -> io::Result<()> {
         let mut stopped = self
@@ -123,13 +147,9 @@ impl Drop for Daemon {
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
-        // Connections still being served keep the log locked. They end by themselves.
-        for _ in 0..200 {
-            if Arc::strong_count(&self.shared) == 1 {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+        // Whoever is still being served can change nothing from here on.
+        let engine = self.shared.engine.lock();
+        let _ = engine.unwrap_or_else(PoisonError::into_inner).close();
     }
 }
 
@@ -179,6 +199,14 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
             event,
             payload,
         } => {
+            let deadline = Instant::now() + UNKNOWN_TAB;
+            while shared.engine()?.may_know_soon(caller) {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                shared.wait_for_change(left)?;
+            }
             let answer = change(shared, |engine| {
                 engine.hook(caller, harness, &event, payload.as_bytes())
             })?;
@@ -188,13 +216,12 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
         }
         Request::Open { request, open } => {
             let session = new_id()?;
-            let report = change(shared, |engine| {
-                engine.command(&HostCommand {
-                    request,
-                    session,
-                    action: Action::Open(Box::new(open)),
-                })
-            })?;
+            let command = HostCommand {
+                request,
+                session,
+                action: Action::Open(Box::new(open)),
+            };
+            let report = carry_out(shared, &command)?;
             let response = match report {
                 HostReport::HostResult {
                     session, result, ..
@@ -206,7 +233,10 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
             ipc::send(stream, &response)
         }
         Request::Focus { session } => {
-            let response = match shared.engine()?.focus(&session) {
+            let found = shared.engine()?.focusing(&session);
+            let focused =
+                found.and_then(|(driver, tab)| driver.focus(&tab).map_err(|e| e.to_string()));
+            let response = match focused {
                 Ok(()) => Response::Done,
                 Err(message) => Response::Error { message },
             };
@@ -221,6 +251,20 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
             ipc::send(stream, &Response::Status { status })
         }
         Request::Watch { session, all } => watch(shared, stream, session.as_deref(), all),
+    }
+}
+
+/// Rex may take seconds to answer, so the engine's lock is not held meanwhile.
+fn carry_out(shared: &Shared, command: &HostCommand) -> io::Result<HostReport> {
+    loop {
+        match change(shared, |engine| engine.begin(command))? {
+            Next::Done(report) => return Ok(report),
+            Next::Wait => shared.wait_for_change(Duration::from_millis(100))?,
+            Next::Rex(work) => {
+                let finished = work.run();
+                return change(shared, |engine| engine.complete(finished));
+            }
+        }
     }
 }
 

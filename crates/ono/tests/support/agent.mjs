@@ -4,9 +4,10 @@
 // `agent.jsonl`. Words in a prompt steer it:
 //   HOLD    the turn goes on until the file `finish` exists
 //   ASK     until then it keeps running its prompt hook, and notes how long each took
+//   LATE    the first prompt hook waits for the file `go`, once `got` says so
 //   NESTED  the agent runs another copy of itself in a shell
 import { spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 
 const settings = `${process.env.CLAUDE_CONFIG_DIR}/settings.json`;
@@ -29,7 +30,15 @@ function hook(event, fields) {
 const state = (name) => process.stdout.write(`\x1b]7501;state=${name}\x07`);
 
 async function turn(prompt) {
+  if (prompt.includes("LATE")) {
+    writeFileSync("got", "");
+    while (!existsSync("go")) await sleep(5);
+  }
+  const start = performance.now();
   const context = hook("UserPromptSubmit", { prompt });
+  if (prompt.includes("LATE")) {
+    writeFileSync("took", `${Math.round(performance.now() - start)}`);
+  }
   appendFileSync("agent.jsonl", `${JSON.stringify({ prompt, context })}\n`);
   if (print) return;
   state("working");
@@ -43,6 +52,8 @@ async function turn(prompt) {
     await sleep(100);
   }
   while (prompt.includes("HOLD") && !existsSync("finish")) await sleep(20);
+  // No model answers faster. onod must have a chance to see the turn.
+  await sleep(300);
   state("done");
 }
 

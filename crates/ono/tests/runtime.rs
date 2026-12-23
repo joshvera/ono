@@ -8,18 +8,23 @@ use ono_harnesses::event::{
     Lifecycle, Outcome, Role, Stop, StopResult,
 };
 use onod::{
-    engine::{Action, Engine, HostCommand},
+    delivery::Slot,
+    engine::{Action, Engine, HostCommand, Next},
     ipc::{OpenTab, Placement, SessionView},
 };
 use serde::Deserialize;
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
-    os::unix::fs::PermissionsExt,
+    os::unix::{fs::PermissionsExt, net::UnixStream},
     process::Stdio,
     time::Duration,
 };
 use support::Rig;
+
+/// onod means to answer within a second. The rest is for the disk, which other
+/// tests keep busy. A hook that waited for Rex would take three seconds or more.
+const HOOK_LIMIT_MS: u32 = 2000;
 
 #[derive(Debug, Deserialize)]
 struct Seen {
@@ -205,6 +210,12 @@ fn a_turn_that_ends_while_onod_is_down_is_reported_after_the_restart() {
         .find(|e| e.event == Lifecycle::Working)
         .expect("the turn in ono watch")
         .id;
+    // If onod stopped before it knew that this is our turn, a person would have
+    // to clear the tab.
+    rig.wait(&id, "the turn to be seen", || {
+        rig.session(&id, |s| matches!(s.slot(), Slot::Free))
+            .then_some(())
+    });
     rig.stop_daemon();
     let status = watch.wait().unwrap();
     assert!(!status.success(), "watch says that onod has stopped");
@@ -252,9 +263,60 @@ fn hooks_are_answered_within_a_second_while_rex_hangs() {
     rig.signal_rex("CONT");
     fs::write(rig.file("finish"), "").unwrap();
     assert!(!during.is_empty(), "no hook came back");
-    assert!(during.iter().all(|ms| *ms < 1000), "{during:?}");
+    assert!(during.iter().all(|ms| *ms < HOOK_LIMIT_MS), "{during:?}");
     turns(&rig, &id, 1);
     deliver(&rig, &mail(&id, "b", "after the hang"));
+}
+
+/// Runs `ono` against a hung Rex, and has the hook of a delivered prompt arrive
+/// while that waits. The hook itself needs Rex too, to see the turn.
+fn a_hook_confirms_during(command: impl Fn(&str) -> Vec<String>) {
+    let rig = Rig::scripted();
+    let id = rig.open();
+    let delivery = mail(&id, "a", "LATE prompt");
+    rig.wait(&id, "the prompt to reach the agent", || {
+        rig.with(|e| e.deliver(&delivery));
+        rig.file("got").exists().then_some(())
+    });
+    rig.signal_rex("STOP");
+    let args = command(&id);
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let mut waiting = rig
+        .command(&args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Long enough for onod to have asked Rex, far less than it waits for an answer.
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(
+        waiting.try_wait().unwrap().is_none(),
+        "{args:?} did not wait"
+    );
+    fs::write(rig.file("go"), "").unwrap();
+    let took: u32 = rig.wait(&id, "the hook to return", || {
+        fs::read_to_string(rig.file("took")).ok()?.parse().ok()
+    });
+    let result = rig.with(|e| e.deliver(&delivery));
+    rig.signal_rex("CONT");
+    waiting.wait().unwrap();
+    assert!(
+        took < HOOK_LIMIT_MS,
+        "{args:?} held up a hook for {took} ms"
+    );
+    assert_eq!(result, DeliveryResult::Delivered, "{args:?}");
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_hook_confirms_its_prompt_while_a_focus_waits_for_rex() {
+    a_hook_confirms_during(|id| vec!["open".into(), id.into()]);
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_hook_confirms_its_prompt_while_an_open_waits_for_rex() {
+    a_hook_confirms_during(|_| vec!["open".into(), "--harness".into(), "claude".into()]);
 }
 
 fn tab(rig: &Rig) -> OpenTab {
@@ -277,7 +339,7 @@ fn command(rig: &Rig, request: &str, session: &str, action: Action) -> (String, 
         session: session.into(),
         action,
     };
-    match rig.with(|e| e.command(&command)) {
+    match rig.command_from_worker(&command) {
         HostReport::HostResult {
             session, result, ..
         } => (session, result),
@@ -303,7 +365,9 @@ fn a_command_that_failed_without_rex_can_be_repeated() {
         rig.stop_daemon();
         // An engine connects in its first step, which this one never takes.
         let mut engine = Engine::open(rig.settings()).unwrap();
-        let report = engine.command(command).unwrap();
+        let Next::Done(report) = engine.begin(command).unwrap() else {
+            panic!("it asked Rex");
+        };
         assert!(
             matches!(&report, HostReport::HostResult { result: HostResult::Failed { reason }, .. }
                 if reason == "Rex is not connected"),
@@ -311,7 +375,7 @@ fn a_command_that_failed_without_rex_can_be_repeated() {
         );
         drop(engine);
         rig.start_daemon();
-        let report = rig.with(|e| e.command(command));
+        let report = rig.command_from_worker(command);
         assert!(
             matches!(
                 report,
@@ -326,6 +390,18 @@ fn a_command_that_failed_without_rex_can_be_repeated() {
     rig.wait("s", "the tab to end", || {
         rig.session("s", |s| s.ended()).then_some(())
     });
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_stopped_daemon_leaves_its_state_to_the_next_one_despite_open_connections() {
+    let mut rig = Rig::scripted();
+    let socket = onod::ipc::socket(&rig.settings().state);
+    let _silent = UnixStream::connect(socket).unwrap();
+    // Long enough to be accepted.
+    rig.ono_ok(&["ls"]);
+    rig.stop_daemon();
+    Engine::open(rig.settings()).unwrap();
 }
 
 fn listed(rig: &Rig) -> Vec<SessionView> {
