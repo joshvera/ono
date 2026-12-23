@@ -91,9 +91,20 @@ impl Team {
         self.cloud.tool("agents_submission", &args)["submission"].clone()
     }
     fn until_state(&self, agent: &str, request: &str, state: &str) {
-        until(&format!("{request} to be {state}"), PATIENCE, || {
-            (self.submission(agent, request)["state"] == state).then_some(())
-        });
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let found = self.submission(agent, request);
+            if found["state"] == state {
+                return;
+            }
+            let is_over = matches!(found["state"].as_str(), Some("completed" | "failed"));
+            assert!(
+                !is_over && Instant::now() < deadline,
+                "{request} is not {state}: {found}\n{}",
+                self.rig.explain(session(agent))
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// The prompts that agents were given with this in them.
@@ -350,7 +361,8 @@ fn a_supervised_agy_reports_its_turns_and_takes_a_prompt_after_a_cancel() {
         assert_eq!(look(), "working");
         thread::sleep(Duration::from_millis(100));
     }
-    assert_eq!(rig.asked("[Supervision"), 0);
+    // agy can say `blocked` while it starts slowly, and that is a signal too.
+    assert_eq!(rig.asked(SIGNAL), 0);
     rig.hold_model_for(SIGNAL);
     team.until_state(&worker, "first", "completed");
     until_status("idle");
