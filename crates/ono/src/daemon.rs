@@ -239,6 +239,8 @@ fn plist(ono: &Path, state: &Path) -> String {
   <true/>
   <key>KeepAlive</key>
   <true/>
+  <key>ProcessType</key>
+  <string>Interactive</string>
   <key>StandardErrorPath</key>
   <string>{errors}</string>
 </dict>
@@ -299,6 +301,26 @@ mod tests {
         let arguments: Vec<String> = serde_json::from_slice(&output.stdout).unwrap();
         let state = "/Application Support/<x>";
         assert_eq!(arguments, ["/a & b/ono", "daemon", "run", "--state", state]);
+    }
+
+    /// launchd throttles any other type. On a busy machine that is enough for onod to miss
+    /// the time it has to check a tab between the paste and Enter.
+    #[test]
+    #[cfg_attr(not(target_vendor = "apple"), ignore = "requires plutil")]
+    fn launchd_does_not_throttle_onod() {
+        let text = plist(Path::new("/ono"), Path::new("/state"));
+        let file = std::env::temp_dir().join(format!("ono-plist-type-{}", std::process::id()));
+        fs::write(&file, text).unwrap();
+        let output = Command::new("/usr/bin/plutil")
+            .args(["-extract", "ProcessType", "raw", "-o", "-"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        fs::remove_file(file).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "Interactive"
+        );
     }
 
     #[test]
