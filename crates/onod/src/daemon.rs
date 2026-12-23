@@ -114,7 +114,9 @@ impl Daemon {
         change(&self.shared, f)
     }
 
-    pub fn command(&self, command: &HostCommand) -> io::Result<HostReport> {
+    /// None if Rex did not say whether a tab opened. Repeat the command until
+    /// there is an answer. It opens nothing twice.
+    pub fn command(&self, command: &HostCommand) -> io::Result<Option<HostReport>> {
         carry_out(&self.shared, command)
     }
 
@@ -223,11 +225,17 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
             };
             let report = carry_out(shared, &command)?;
             let response = match report {
-                HostReport::HostResult {
+                Some(HostReport::HostResult {
                     session, result, ..
-                } => Response::Opened { session, result },
-                _ => Response::Error {
+                }) => Response::Opened { session, result },
+                Some(_) => Response::Error {
                     message: "unexpected answer".into(),
+                },
+                None => Response::Error {
+                    message: format!(
+                        "Rex did not say whether the tab opened. If it did, `ono ls` soon shows {}",
+                        command.session
+                    ),
                 },
             };
             ipc::send(stream, &response)
@@ -255,10 +263,11 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
 }
 
 /// Rex may take seconds to answer, so the engine's lock is not held meanwhile.
-fn carry_out(shared: &Shared, command: &HostCommand) -> io::Result<HostReport> {
+fn carry_out(shared: &Shared, command: &HostCommand) -> io::Result<Option<HostReport>> {
     loop {
         match change(shared, |engine| engine.begin(command))? {
-            Next::Done(report) => return Ok(report),
+            Next::Done(report) => return Ok(Some(report)),
+            Next::Unknown => return Ok(None),
             Next::Wait => shared.wait_for_change(Duration::from_millis(100))?,
             Next::Rex(work) => {
                 let finished = work.run();

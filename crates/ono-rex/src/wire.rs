@@ -41,7 +41,7 @@ pub(crate) fn layout(launch: &Launch) -> Result<Value> {
         .map(|(k, v)| Ok((text(k)?, text(v)?)))
         .collect::<Result<BTreeMap<_, _>>>()?;
     Ok(
-        json!({"block":{"flavor":"com.superlogical.terminal.shell","options":{
+        json!({"block":{"flavor":"com.superlogical.terminal.shell","label":launch.mark,"options":{
             "command":command,"env":env,"cwd":text(launch.cwd.as_os_str())?,"shell":"none","login":false
         }}}),
     )
@@ -74,9 +74,14 @@ struct Layer {
 struct Block {
     block_id: String,
     creator_name: String,
+    label: String,
 }
 
-pub(crate) type Locations = BTreeMap<TabId, String>;
+pub(crate) struct Location {
+    pub window: String,
+    pub label: String,
+}
+pub(crate) type Locations = BTreeMap<TabId, Location>;
 pub(crate) fn locations(session: &str, view: Value) -> Result<Locations> {
     let view: View = serde_json::from_value(view)?;
     if view.session_id != session {
@@ -86,7 +91,11 @@ pub(crate) fn locations(session: &str, view: Value) -> Result<Locations> {
     for window in view.windows.into_iter().flatten() {
         for block in window.layers.into_iter().flat_map(|layer| layer.blocks) {
             if block.creator_name == "com.superlogical.terminal" {
-                tabs.insert(tab(session, &block.block_id), window.window_id.clone());
+                let location = Location {
+                    window: window.window_id.clone(),
+                    label: block.label,
+                };
+                tabs.insert(tab(session, &block.block_id), location);
             }
         }
     }

@@ -294,7 +294,8 @@ impl Rig {
     }
 
     pub fn command_from_worker(&self, command: &HostCommand) -> HostReport {
-        self.daemon.as_ref().unwrap().command(command).unwrap()
+        let report = self.daemon.as_ref().unwrap().command(command).unwrap();
+        report.expect("Rex answers")
     }
 
     /// A file in the folder that the agent works in.

@@ -1,5 +1,5 @@
 use crate::{
-    Launch, MuxDriver, MuxEvent, Snapshot, TabId, TabRead, TabSnapshot,
+    Launch, MuxDriver, MuxEvent, OpenError, Snapshot, TabId, TabRead, TabSnapshot,
     control::{Control, Result, invalid},
     wire::{self, Locations, Session, field, ids, tab},
 };
@@ -38,6 +38,13 @@ pub(crate) struct Connection {
 fn lock<T>(m: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
     m.lock()
         .map_err(|_| io::Error::other("Rex connection lock poisoned"))
+}
+
+impl From<io::Error> for OpenError<io::Error> {
+    /// For whatever comes before the request that opens the tab.
+    fn from(error: io::Error) -> Self {
+        Self::Refused(error)
+    }
 }
 
 impl RexDriver {
@@ -100,7 +107,7 @@ impl Connection {
         self.known.extend(
             locations
                 .iter()
-                .map(|(id, w)| (id.clone(), Some(w.clone()))),
+                .map(|(id, at)| (id.clone(), Some(at.window.clone()))),
         );
     }
 
@@ -158,19 +165,23 @@ impl Connection {
         for session in sessions {
             let id = session.session_id;
             let (_, locations) = self.view(&id)?;
-            for target in locations.into_keys() {
+            for (target, location) in locations {
                 let (_, block) = ids(&target)?;
                 let process = self.control.call(
                     "com.superlogical.terminal.process",
                     json!({"session_id":id,"block_id":block,"args":{}}),
                 )?;
                 let root_pid = serde_json::from_value(process.payload["child"]["pid"].clone())?;
-                if let TabRead::Found { records, .. } = self.read(&target)? {
+                let exit = serde_json::from_value(process.payload["last_exit"].clone())?;
+                if let TabRead::Found { seq, records } = self.read(&target)? {
                     tabs.insert(
                         target,
                         TabSnapshot {
                             group: session.label.clone(),
                             root_pid,
+                            exit,
+                            mark: location.label,
+                            seq,
                             records,
                         },
                     );
@@ -178,6 +189,46 @@ impl Connection {
             }
         }
         Ok(Snapshot { seq, tabs })
+    }
+
+    /// Finds or creates the session. An empty one is no tab yet.
+    fn group(&mut self, group: &str) -> Result<(String, bool)> {
+        let (_, sessions) = self.sessions()?;
+        let mut matches = sessions
+            .into_iter()
+            .filter(|s| s.session_id == group || s.label == group);
+        if let Some(session) = matches.next() {
+            if matches.next().is_some() {
+                return Err(invalid("ambiguous Rex group"));
+            }
+            return Ok((session.session_id, false));
+        }
+        let reply = self
+            .control
+            .call("session.create", json!({"label":group}))?;
+        Ok((field(&reply.payload, "session_id")?.into(), true))
+    }
+
+    /// Sends the one request that opens a tab.
+    fn launch(
+        &mut self,
+        session: &str,
+        method: &str,
+        args: Value,
+        window: impl FnOnce(&Value) -> Option<String>,
+    ) -> Result<TabId, OpenError<io::Error>> {
+        if self.control.broken {
+            return Err(OpenError::Refused(io::ErrorKind::NotConnected.into()));
+        }
+        let reply = match self.control.call(method, args) {
+            Ok(reply) => reply.payload,
+            // Rex opens all of a layout or nothing, so its refusal is final.
+            Err(e) if !self.control.broken => return Err(OpenError::Refused(e)),
+            Err(e) => return Err(OpenError::Unanswered(e)),
+        };
+        let window = window(&reply);
+        self.launched(session, &reply, window)
+            .map_err(OpenError::Unanswered)
     }
 
     fn launched(&mut self, session: &str, result: &Value, window: Option<String>) -> Result<TabId> {
@@ -223,52 +274,37 @@ impl MuxDriver for RexDriver {
         self.connected(Connection::snapshot)
     }
 
-    fn open(&self, group: &str, launch: &Launch) -> Result<TabId> {
+    fn open(&self, group: &str, launch: &Launch) -> Result<TabId, OpenError<io::Error>> {
         let layout = wire::layout(launch)?;
         self.connected(|c| {
-            let (_, sessions) = c.sessions()?;
-            let mut matches = sessions
-                .iter()
-                .filter(|s| s.session_id == group || s.label == group);
-            let (id, window) = if let Some(session) = matches.next() {
-                if matches.next().is_some() {
-                    return Err(invalid("ambiguous Rex group"));
+            // Under load Rex sends nothing of a tab's first moments if the session
+            // was created together with it.
+            let (id, created) = c.group(group)?;
+            let opened = c.view(&id).map_err(OpenError::from).and_then(|_| {
+                let args = json!({"session_id":id,"layout":layout});
+                c.launch(&id, "session.new_window", args, |reply| {
+                    reply["window_id"].as_str().map(str::to_owned)
+                })
+            });
+            if created && matches!(opened, Err(OpenError::Refused(_))) {
+                // Nobody asked for an empty session. It does no harm if it stays.
+                if c.view(&id).is_ok_and(|(_, tabs)| tabs.is_empty()) {
+                    let _ = c.control.call("session.destroy", json!({"session_id":id}));
                 }
-                let id = &session.session_id;
-                let reply = c.control.call(
-                    "session.new_window",
-                    json!({"session_id":id,"layout":layout}),
-                )?;
-                (id.clone(), reply.payload)
-            } else {
-                let reply = c.control.call(
-                    "session.create",
-                    json!({"label":group,"initial_windows":[{"layout":layout}]}),
-                )?;
-                (
-                    field(&reply.payload, "session_id")?.into(),
-                    reply.payload["initial_windows"][0].clone(),
-                )
-            };
-            c.launched(&id, &window, Some(field(&window, "window_id")?.into()))
-        })
+            }
+            Ok(opened)
+        })?
     }
 
-    fn split(&self, beside: &TabId, launch: &Launch) -> Result<TabId> {
+    fn split(&self, beside: &TabId, launch: &Launch) -> Result<TabId, OpenError<io::Error>> {
         let (session, block) = ids(beside)?;
         let layout = wire::layout(launch)?;
         self.connected(|c| {
-            let reply = c.control.call(
-                "session.new_split",
-                json!({"session_id":session,"anchor_id":block,
-                "direction":"horizontal","side":"after","layout":layout,"focus":true}),
-            )?;
-            c.launched(
-                session,
-                &reply.payload,
-                c.known.get(beside).cloned().flatten(),
-            )
-        })
+            let window = c.known.get(beside).cloned().flatten();
+            let args = json!({"session_id":session,"anchor_id":block,
+                "direction":"horizontal","side":"after","layout":layout,"focus":true});
+            Ok(c.launch(session, "session.new_split", args, |_| window))
+        })?
     }
 
     fn close(&self, t: &TabId) -> Result<()> {

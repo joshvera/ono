@@ -5,7 +5,9 @@
 //! hold up the read with which a hook confirms the prompt.
 use crate::delivery::{Clock, Tab};
 use crate::process::ProcessIdentity;
-use ono_rex::{Change, Launch, MuxDriver, MuxEvent, Records, RexDriver, TabId, TabRead};
+use ono_rex::{
+    Change, Exit, Launch, MuxDriver, MuxEvent, OpenError, Records, RexDriver, TabId, TabRead,
+};
 use std::{
     collections::{BTreeMap, VecDeque},
     io,
@@ -136,6 +138,9 @@ pub struct Link {
     included: BTreeMap<TabId, u64>,
     /// Up to here, `Returned` only tells of onod's own opening of the tab.
     opened: BTreeMap<TabId, u64>,
+    /// Programs that a listing found ended, to be told once the events up to it
+    /// have been handled. Rex sent the event itself before this connection.
+    exited: Vec<(u64, TabId, Exit)>,
     broken: Option<io::Error>,
 }
 
@@ -178,6 +183,7 @@ impl Link {
             taken: 0,
             included: BTreeMap::new(),
             opened: BTreeMap::new(),
+            exited: Vec::new(),
             broken: None,
         })
     }
@@ -241,7 +247,7 @@ impl Link {
             match self.items.iter().position(|item| !leave(&item.tab)) {
                 Some(at) => break at,
                 None if self.take(Duration::ZERO) => {}
-                None => return None,
+                None => return self.next_exit(leave),
             }
         };
         let item = self.items.remove(at)?;
@@ -252,9 +258,21 @@ impl Link {
         Some((item.tab, item.change, held))
     }
 
-    /// Follows a tab that this connection has opened. Rex sends nothing of a new
-    /// session before the driver has looked at it, so the agent's first report
-    /// may only be in the read. That takes its place among the events.
+    fn next_exit(&mut self, leave: impl Fn(&TabId) -> bool) -> Option<(TabId, Change, bool)> {
+        let ready = |(seq, tab, _): &(u64, TabId, Exit)| !leave(tab) && self.processed(tab) >= *seq;
+        let at = self.exited.iter().position(ready)?;
+        let (_, tab, Exit { exit_code, error }) = self.exited.remove(at);
+        Some((tab, Change::ChildExited { exit_code, error }, false))
+    }
+
+    /// The program of a tab had ended when event `seq` was the last one.
+    pub fn exited(&mut self, tab: TabId, seq: u64, exit: Exit) {
+        self.exited.push((seq, tab, exit));
+    }
+
+    /// Follows a tab that onod has opened. If that was over an earlier connection,
+    /// the agent's reports may only be in the read. They take their place among
+    /// the events.
     pub fn adopt(&mut self, opened: Opened) {
         let Opened { tab, seq, records } = opened;
         self.items
@@ -305,8 +323,17 @@ fn only_opening(change: &Change) -> bool {
 
 // These wait for Rex, up to five seconds each. Never call them under the engine's lock.
 
-/// The root process of every tab, as far as Rex knows it.
-pub fn roots(driver: &RexDriver) -> io::Result<BTreeMap<TabId, ProcessIdentity>> {
+/// What Rex knows of a tab, whoever opened it.
+pub struct Listed {
+    pub mark: String,
+    pub root: Option<ProcessIdentity>,
+    /// Set once the program has ended, with the last event before the listing.
+    pub exit: Option<(u64, Exit)>,
+}
+pub type Listing = BTreeMap<TabId, Listed>;
+
+/// Every tab there is.
+pub fn list(driver: &RexDriver) -> io::Result<Listing> {
     // It fails if a tab closes while it runs.
     let mut result = driver.reconcile();
     for _ in 0..2 {
@@ -315,25 +342,41 @@ pub fn roots(driver: &RexDriver) -> io::Result<BTreeMap<TabId, ProcessIdentity>>
         }
         result = driver.reconcile();
     }
-    let roots = result?.tabs.into_iter().filter_map(|(tab, found)| {
-        let root = ProcessIdentity::of(found.root_pid?)?;
-        Some((tab, root))
+    let tabs = result?.tabs.into_iter().map(|(tab, found)| {
+        let listed = Listed {
+            mark: found.mark,
+            root: found.root_pid.and_then(ProcessIdentity::of),
+            exit: found.exit.map(|exit| (found.seq, exit)),
+        };
+        (tab, listed)
     });
-    Ok(roots.collect())
+    Ok(tabs.collect())
 }
 
 /// Opens a tab and reads it, so that the events of its opening are known.
 /// Without that they look like an Undo.
-pub fn open(driver: &RexDriver, target: &Target, launch: &Launch) -> io::Result<Opened> {
+pub fn open(
+    driver: &RexDriver,
+    target: &Target,
+    launch: &Launch,
+) -> Result<Opened, OpenError<io::Error>> {
     let tab = match target {
         Target::Group(group) => driver.open(group, launch)?,
         Target::Beside(tab) => driver.split(tab, launch)?,
     };
-    let (seq, records) = match driver.program_status_records(&tab) {
-        Ok(TabRead::Found { seq, records }) => (seq, records),
-        Ok(TabRead::NotFound { seq }) => (seq, Records::new()),
-        // The tab is there, so it has to be followed all the same.
-        Err(_) => (0, Records::new()),
+    // The tab is there, so it has to be followed even if the read fails.
+    Ok(read(driver, tab.clone()).unwrap_or(Opened {
+        tab,
+        seq: 0,
+        records: Records::new(),
+    }))
+}
+
+/// Reads a tab that was opened before.
+pub fn read(driver: &RexDriver, tab: TabId) -> io::Result<Opened> {
+    let (seq, records) = match driver.program_status_records(&tab)? {
+        TabRead::Found { seq, records } => (seq, records),
+        TabRead::NotFound { seq } => (seq, Records::new()),
     };
     Ok(Opened { tab, seq, records })
 }
@@ -463,6 +506,7 @@ mod tests {
             args: vec!["60".into()],
             cwd: "/tmp".into(),
             env: BTreeMap::new(),
+            mark: "test".into(),
         };
         let first = open(&driver, &Target::Group("tests".into()), &launch).unwrap();
         let second = open(&driver, &Target::Beside(first.tab.clone()), &launch).unwrap();
@@ -534,6 +578,7 @@ mod tests {
             args: vec!["60".into()],
             cwd: "/tmp".into(),
             env: BTreeMap::new(),
+            mark: "test".into(),
         };
         let opened = open(link.driver(), &Target::Group("tests".into()), &launch).unwrap();
         let clock = crate::clock::SystemClock;

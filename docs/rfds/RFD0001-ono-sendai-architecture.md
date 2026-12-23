@@ -521,6 +521,20 @@ is `Busy`.
 Launch arguments are visible to other processes of the same user and Rex saves them with the tab, so
 prompts must not carry secrets. That is already true of transcripts.
 
+### An open without an answer
+
+`onod` writes an open down before it asks Rex. If Rex refuses, or the connection fails before the request that opens the
+tab was sent, there is no tab, and `onod` answers `failed`. If the answer is lost, or `onod` stops meanwhile, there may be
+one. Then `onod` sends no `host_result` yet: to `ono-otp`, `failed` means that no tab exists, and it would open a second one.
+
+- Every tab gets its session's id in its label, in the same request that opens it. After reconnecting, `onod` looks for that label.
+  If the tab is there, `onod` follows it and answers `ok`. If it is not in a list read at least five seconds after the reconnect, the answer is `failed`.
+- Until then, a repeated request opens nothing, and a delete of that session waits as well.
+- One limit: if a person renames or closes the tab before `onod` has found it, `onod` takes it for one that never opened.
+
+Rex keeps the tab of a program that fails within its first moments, and tells how it ended. `onod` reads that too, so an agent
+that failed at launch has `ended` even if `onod` missed the event. A later exit closes the tab.
+
 ### Which tab a hook belongs to
 
 A hook belongs to the tab whose root process it descends from. Two kinds of hook need more care:
@@ -551,7 +565,8 @@ process. `onod` logs every hook it refuses, with the reason. Axo hit each of the
 1. send each program status report as an event, including the kind and the record id;
 2. return the current reports of a tab on request;
 3. tell a program's exit code from a closed tab, in order with its reports;
-4. paste text, and press Enter, Esc and Ctrl+C, each as a call of its own that says whether the key was confirmed.
+4. paste text, and press Enter, Esc and Ctrl+C, each as a call of its own that says whether the key was confirmed;
+5. label a tab in the request that opens it, and list the labels.
 
 It never falls back to reading the screen. `ono open` refuses a multiplexer without a driver.
 

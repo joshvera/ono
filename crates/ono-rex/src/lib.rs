@@ -10,6 +10,38 @@ pub struct Launch {
     pub args: Vec<OsString>,
     pub cwd: PathBuf,
     pub env: BTreeMap<OsString, OsString>,
+    /// Shown as the pane's label, and part of every snapshot. It is set in the
+    /// same step that opens the tab, so it finds a tab whose open got no answer.
+    /// A person can change it.
+    pub mark: String,
+}
+
+/// Why there is no tab to give back.
+#[derive(Debug)]
+pub enum OpenError<E> {
+    /// No tab was opened, and none will be.
+    Refused(E),
+    /// The request may have reached the server. Look for the mark before opening
+    /// another tab in its place.
+    Unanswered(E),
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for OpenError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(e) => write!(f, "{e}"),
+            Self::Unanswered(e) => write!(f, "no answer: {e}"),
+        }
+    }
+}
+
+impl<E: std::error::Error> std::error::Error for OpenError<E> {}
+
+/// How a tab's program ended, as in `Change::ChildExited`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct Exit {
+    pub exit_code: i32,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -80,6 +112,12 @@ pub enum TabRead {
 pub struct TabSnapshot {
     pub group: String,
     pub root_pid: Option<u32>,
+    /// Set if the program has ended and the tab is still there. Rex keeps a tab
+    /// only if its program failed almost at once.
+    pub exit: Option<Exit>,
+    pub mark: String,
+    /// Every event about `exit` and `records` is at or before this one.
+    pub seq: u64,
     pub records: Records,
 }
 
@@ -101,8 +139,9 @@ pub trait MuxDriver {
     type Error: std::error::Error + Send + Sync + 'static;
     type Events: Iterator<Item = Result<MuxEvent, Self::Error>> + Send + 'static;
 
-    fn open(&self, group: &str, launch: &Launch) -> Result<TabId, Self::Error>;
-    fn split(&self, beside: &TabId, launch: &Launch) -> Result<TabId, Self::Error>;
+    /// The stream has every report of the new tab, from its first one on.
+    fn open(&self, group: &str, launch: &Launch) -> Result<TabId, OpenError<Self::Error>>;
+    fn split(&self, beside: &TabId, launch: &Launch) -> Result<TabId, OpenError<Self::Error>>;
     fn close(&self, tab: &TabId) -> Result<(), Self::Error>;
     fn focus(&self, tab: &TabId) -> Result<(), Self::Error>;
     fn paste(&self, tab: &TabId, text: &str) -> Result<(), Self::Error>;

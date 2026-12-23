@@ -11,7 +11,7 @@ use std::{
 };
 use tungstenite::{Message, WebSocket, client::IntoClientRequest};
 
-pub(crate) type Result<T> = io::Result<T>;
+pub(crate) type Result<T, E = io::Error> = std::result::Result<T, E>;
 pub(crate) fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
