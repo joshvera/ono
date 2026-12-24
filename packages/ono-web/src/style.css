@@ -145,6 +145,7 @@ form .hint { font-weight: 400; }
 [aria-invalid=true] { border-color: var(--alert); }
 .connect { max-width: 460px; margin: 0 auto; padding: max(12vh, 24px) 16px 24px; display: grid; gap: 12px; }
 .connect .primary { justify-self: start; padding: 6px 18px; }
+.command { margin: 0; padding: 8px 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 5px; user-select: all; }
 .help {
   position: fixed; right: 12px; bottom: 12px; padding: 12px; background: var(--panel); border: 1px solid var(--line);
   border-radius: 8px; box-shadow: 0 6px 24px rgb(10 20 50 / .25);

@@ -2,7 +2,7 @@
 import type { Clear, SettleAction, Unresolved } from "ono-otp/contract";
 import { fields, isRecord, Malformed, record, text } from "#web/parse";
 import { proofOf } from "#web/settings";
-import type { Credentials } from "#web/settings";
+import type { Access } from "#web/settings";
 
 export type Outcome =
   | { type: "done" }
@@ -24,12 +24,14 @@ const REFUSALS = new Map([
 ]);
 
 export class Api {
-  readonly #credentials: Credentials;
+  readonly #credentials: Access;
   readonly #fetch: typeof fetch;
+  readonly #onUnauthorized: () => void;
 
-  constructor(credentials: Credentials, request: typeof fetch = (...args) => fetch(...args)) {
+  constructor(credentials: Access, request: typeof fetch = (...args) => fetch(...args), onUnauthorized = () => {}) {
     this.#credentials = credentials;
     this.#fetch = request;
+    this.#onUnauthorized = onUnauthorized;
   }
 
   settle(key: Unresolved, action: SettleAction): Promise<Outcome> {
@@ -64,6 +66,7 @@ export class Api {
         cache: "no-store", credentials, redirect: "error", referrerPolicy: "no-referrer",
       });
       if (response.status >= 500) return { type: "unknown" };
+      if (response.status === 401) this.#onUnauthorized();
       const answer: unknown = await response.json();
       return response.ok ? read(answer) : refusal(answer);
     } catch {

@@ -107,8 +107,8 @@ local one.
 
 ## On one machine, without Cloudflare
 
-`src/local.ts` is the same Worker with `ono-web` on the same origin, for plain `workerd` on `127.0.0.1` and `::1`. The design, and what is still to come (`ono local`,
-`ono-web`'s side of signing in), is in [the note on the local stack](../../docs/research/2026-12-23-local-stack.md).
+`src/local.ts` is the same Worker with `ono-web` on the same origin, for plain `workerd` on `127.0.0.1` and `::1`. The design, and what is still to come (`ono local`),
+is in [the note on the local stack](../../docs/research/2026-12-23-local-stack.md).
 
 ```sh
 pnpm --filter ono-worker build:local             # packages/ono-worker/dist/local: workerd, its config, the Worker, ono-web
@@ -130,7 +130,7 @@ env -i ONO_ACCESS='[…]' ONO_PASSKEYS='[]' ./workerd serve config.capnp -d stat
 ```
 
 `id` and `publicKey` are what a browser's `credential.id` and `response.getPublicKey()` give, and `alg` is `ES256` (-7) or `RS256` (-257). `origin` is the
-page that made it, with its port, since a page on any other port of `localhost` can use the same passkey. With any mistake in the list, also a key that is not
+page that made it, with its port (the first part of what `ono-web` shows after `ono local allow <name>`, followed by `alg`, `id` and `publicKey`), since a page on any other port of `localhost` can use the same passkey. With any mistake in the list, also a key that is not
 one for its `alg`, nobody signs in (500 `misconfigured`, and the log says which entry).
 
 | Path | What |

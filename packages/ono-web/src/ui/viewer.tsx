@@ -14,17 +14,19 @@ import { asOf, Connection } from "#web/connection";
 import type { Refusal } from "#web/connection";
 import { pathOf, SECTIONS } from "#web/route";
 import type { Route, Section } from "#web/route";
-import type { Credentials } from "#web/settings";
+import { isLocal } from "#web/settings";
+import type { Access } from "#web/settings";
 
 const TITLES: Record<Section, string> = {
   projects: "Projects", sessions: "Sessions", deliveries: "Deliveries", tabs: "Tabs", inbox: "Inbox",
 };
 
-type Props = { credentials: Credentials; onLeave: (credentials: Credentials, refusal: Refusal | null) => void };
+type Props<A extends Access> = { credentials: A; onLeave: (credentials: A, refusal: Refusal | null) => void };
 
-export function Viewer({ credentials, onLeave }: Props) {
+export function Viewer<A extends Access>({ credentials, onLeave }: Props<A>) {
   const [connection] = useState(() => new Connection(credentials));
-  const [api] = useState(() => new Api(credentials));
+  // A passkey's session ends after hours, and an open stream does not notice. The first decision after that does.
+  const [api] = useState(() => new Api(credentials, undefined, isLocal(credentials) ? () => onLeave(credentials, "unauthorized") : undefined));
   const snapshot = useSyncExternalStore(connection.subscribe, connection.snapshot);
   const now = asOf(snapshot, useNow());
   const route = useRoute();

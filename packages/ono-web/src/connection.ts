@@ -5,8 +5,8 @@ import type { Sightings } from "#web/attention";
 import { moment } from "#web/clock";
 import type { Moment } from "#web/clock";
 import { Malformed } from "#web/parse";
-import { proofOf } from "#web/settings";
-import type { Credentials } from "#web/settings";
+import { isLocal, proofOf } from "#web/settings";
+import type { Access } from "#web/settings";
 import { EventParser } from "#web/sse";
 import { parseView } from "#web/wire";
 
@@ -47,7 +47,7 @@ const PROBE_MS = 10_000;
 type End = { refusal: Refusal } | { problem: Problem };
 
 export class Connection {
-  readonly #credentials: Credentials;
+  readonly #credentials: Access;
   readonly #fetch: typeof fetch;
   readonly #listeners = new Set<() => void>();
   #snapshot: Snapshot = { link: { type: "connecting", problem: null }, view: null, seen: new Map(), heardAt: null };
@@ -55,7 +55,7 @@ export class Connection {
   #attempt: { abort: AbortController; heardAt: Moment } | null = null;
   #skipWait: (() => void) | null = null;
 
-  constructor(credentials: Credentials, request: typeof fetch = (...args) => fetch(...args)) {
+  constructor(credentials: Access, request: typeof fetch = (...args) => fetch(...args)) {
     this.#credentials = credentials;
     this.#fetch = request;
   }
@@ -183,7 +183,7 @@ export class Connection {
    * page is behind Access as well, and may read what is said to itself. With this header that is a 401, not a login page.
    */
   async #hasSessionEnded(stopped: AbortSignal): Promise<boolean> {
-    if (this.#credentials.token !== null) return false;
+    if (isLocal(this.#credentials) || this.#credentials.token !== null) return false;
     try {
       const { status, type } = await this.#fetch("/", {
         headers: { "x-requested-with": "XMLHttpRequest" }, signal: AbortSignal.any([stopped, AbortSignal.timeout(PROBE_MS)]),

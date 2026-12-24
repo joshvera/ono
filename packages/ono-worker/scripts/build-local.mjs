@@ -16,7 +16,7 @@ const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; ch
 async function web() {
   const directory = await mkdtemp(join(tmpdir(), "ono-web-"));
   try {
-    await buildWeb(directory);
+    await buildWeb(directory, { isLocal: true });
     const files = {};
     for (const entry of await readdir(directory, { recursive: true, withFileTypes: true })) {
       // _headers is for Cloudflare. local.ts sets its own.

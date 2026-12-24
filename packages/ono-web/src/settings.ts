@@ -6,6 +6,16 @@ export type Credentials = {
   /** Null to rely on the browser's Cloudflare Access session instead. */
   token: string | null;
 };
+/**
+ * Signed in with a passkey at a local worker, which also serves this page. The key is one half of the session. The other is a cookie
+ * that no page can read. See ono-worker's sessions.ts.
+ */
+export type LocalSession = { endpoint: string; key: string };
+/** Whatever gets a request in. */
+export type Access = Credentials | LocalSession;
+
+export const isLocal = (access: Access): access is LocalSession => "key" in access;
+
 type Checked = { ok: true; value: Credentials } | { ok: false; field: "endpoint" | "token"; reason: string };
 
 const KEY = "ono-web.credentials";
@@ -24,9 +34,12 @@ export function defaultCredentials(origin: string): Credentials | null {
 /** The worker sends the browser back here. On the way, Access asks whoever is not signed in. */
 export const signInUrl = (endpoint: string): string => `${endpoint}/api/signin`;
 
-/** A token travels alone. Without one, the browser adds the cookie of its Access session. */
-export const proofOf = ({ token }: Credentials): { headers: Record<string, string>; credentials: RequestCredentials } =>
-  token === null ? { headers: {}, credentials: "include" } : { headers: { authorization: `Bearer ${token}` }, credentials: "omit" };
+/** A token travels alone. Without one, the browser adds the cookie of its Access session, or of its session with a local worker. */
+export function proofOf(access: Access): { headers: Record<string, string>; credentials: RequestCredentials } {
+  if (isLocal(access)) return { headers: { "ono-session-key": access.key }, credentials: "same-origin" };
+  const { token } = access;
+  return token === null ? { headers: {}, credentials: "include" } : { headers: { authorization: `Bearer ${token}` }, credentials: "omit" };
+}
 
 /**
  * An empty token means the Access session. The messages never repeat what was typed, since it may be the token in
