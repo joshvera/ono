@@ -10,6 +10,8 @@ struct Token {
     least: usize,
     /// The start is short enough to come up inside a word.
     alone: bool,
+    /// Names in code have the same shape. A token also has a digit or a capital.
+    mixed: bool,
 }
 
 const fn token(
@@ -24,6 +26,7 @@ const fn token(
         also,
         least,
         alone: false,
+        mixed: false,
     }
 }
 const fn alone(token: Token) -> Token {
@@ -33,7 +36,16 @@ const fn alone(token: Token) -> Token {
     }
 }
 
+const fn mixed(token: Token) -> Token {
+    Token {
+        mixed: true,
+        ..token
+    }
+}
+
 const TOKENS: &[Token] = &[
+    // Our own, for agents, viewers and hosts.
+    mixed(token("ono-token", &["ono_"], "_-", 32)),
     token(
         "github-token",
         &["ghp_", "gho_", "ghs_", "ghu_", "ghr_"],
@@ -197,7 +209,11 @@ fn tokens(text: &str, spans: &mut Vec<Span>) {
                 let to = run(text, begin, |b| {
                     b.is_ascii_alphanumeric() || also.contains(&b)
                 });
-                if to - begin >= token.least {
+                let is_mixed = || {
+                    let mut bytes = text[begin..to].bytes();
+                    bytes.any(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+                };
+                if to - begin >= token.least && (!token.mixed || is_mixed()) {
                     spans.push(Span {
                         from,
                         to,
@@ -420,6 +436,33 @@ mod tests {
             randomish(3, 43)
         );
         hides("token ", &jwt, " after");
+    }
+
+    #[test]
+    fn a_token_of_ono_is_taken_out_and_a_name_that_begins_like_one_is_not() {
+        // As `onod`'s `Token::random` makes it, and `ono-worker`'s `token` script.
+        let bytes = randomish(9, 32).into_bytes();
+        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        let base64url = format!(
+            "{}-{}_{}",
+            randomish(1, 20),
+            randomish(2, 10),
+            randomish(3, 11)
+        );
+        assert_eq!((hex.len(), base64url.len()), (64, 43));
+        for secret in [format!("ono_{hex}"), format!("ono_{base64url}")] {
+            hides("", &secret, "");
+            // What `ono local token` says.
+            hides(
+                "with this token. It is not shown again:\n\n  ",
+                &secret,
+                "\n",
+            );
+            // A line break in quoted JSON is a letter before it.
+            hides("{\"text\":\"\\n", &secret, "\\n\"}");
+        }
+        let name = "ono_adopt_of_an_adopted_agent_waits_for_the_worker_only";
+        assert_eq!(redact(name), name);
     }
 
     #[test]
