@@ -66,7 +66,7 @@ const rules = {
   reconnect_does_not_wait: ["status", "if !self.read_since_connect {\n            if self.boot", "if false {\n            if self.boot"],
   wait_goes_on_after_a_return: ["status", "s.absence = None;", "();"],
   wait_ends_behind_the_stream: ["status", "if processed < seq {", "if processed < seq && self.closed.is_some() {"],
-  block_closed_ends_the_session: ["status", "self.closed = Some(Closed::default());\n                Ok(())", "self.observe(Observation::Live(Change::BlockClosed))"],
+  block_closed_ends_the_session: ["status", "self.closed = Some(Closed::default());\n                Ok(())", "self.observe(Observation::Live(Change::BlockClosed), clock)"],
   missing_after_block_closed_is_gone: ["status", "asked_ms.saturating_sub(since_ms) >= MOVE_MS", "true"],
   moved_tab_is_looked_for_where_it_was: ["status", "place.tab = tab.0;", "drop((place, tab));"],
   short_wait_goes_on_after_a_move: ["status", "self.closed = None;\n        self.missing = None;\n        self.retry_at", "self.missing = None;\n        self.retry_at"],
