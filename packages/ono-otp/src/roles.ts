@@ -71,7 +71,7 @@ export function signal(
       delivery: delivery ?? "followUp",
       message: `${eventId}.${id}`,
       target,
-      text: format(kind, worker, detail, id),
+      text: format(kind, worker, detail),
       createdAt: draft.now,
       source: kind === "blocked" ? { ...base, kind, record } : { ...base, kind, supervision: id, lines: [{ eventId, detail, plainTurn }] },
     };

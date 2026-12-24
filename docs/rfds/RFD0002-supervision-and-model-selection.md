@@ -46,7 +46,7 @@ quiet submission started it, there is no signal. These still signal:
 `idempotencyConflict`. The first prompt of `agents_create` cannot be quiet: to not hear about a worker, do not supervise it. If a person types into a quiet
 turn, it stays quiet. They have the tab in front of them.
 
-**Signals name their request.** A signal about a turn that took a known submission says so: `Turn … completed, for request …`. So an orchestrator with several requests
+**Signals name their request.** A signal about a turn that took a known submission says so: `turn 21 completed for …`. So an orchestrator with several requests
 out can tell which one is done.
 
 ### `superviseOnce` lasts until a turn completes

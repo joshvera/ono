@@ -196,6 +196,6 @@ test("release, clear, and the role comes back: a new attempt, and nothing late a
   const turn = boss.finish();
   await acknowledged(onod);
   await got(next, "completed");
-  assert.ok(next.texts[0].includes(`Turn ${turn} completed.`), next.texts[0]);
+  assert.ok(next.texts[0].endsWith(`\nturn ${turn} completed`), next.texts[0]);
   assert.deepEqual([boss.pasted.length, next.pasted.length], [2, 1]);
 });

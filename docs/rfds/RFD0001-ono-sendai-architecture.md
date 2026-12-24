@@ -879,7 +879,7 @@ session ends, its mail moves to the role, or if it has no project, is kept reada
 | `subagents_ended { finished }` | `[Supervision: completed]`, naming the turn and saying that its counted subagents have finished |
 | `subagents_ended { unknown }` | `[Supervision: failed]`, naming the turn and saying that `onod` lost track of its subagents |
 | `turn_ended { errored }` or `turn_ended { interrupted }` | `[Supervision: failed]` |
-| `turn_ended { unknown }` | `[Supervision: failed]`, saying the outcome was not seen and to read the session |
+| `turn_ended { unknown }` | `[Supervision: failed]`, saying the outcome was not seen |
 | `blocked` | `[Supervision: blocked]` |
 | `ended`, `crashed` | `[Supervision: failed]` |
 | `ended`, any reason, `stranded` | `[Supervision: failed]`, with the reason |

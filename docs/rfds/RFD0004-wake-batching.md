@@ -30,22 +30,33 @@ A block that ends while a wake is open leaves the mailbox as today. The typed te
 
 ## 2. The limit
 
+A wake about one worker has the worker once, with the agentId that the `agents_*` tools take, and a line for each signal. This format is built already, apart from batching:
+
 ~~~text
-[Supervision: blocked, failed, completed] News of 8 agents.
-- blocked: 🔧 build (mac:3f2a): waiting for a person: permission.
-- failed: 🧪 tests (mac:91bc): completed (request fix-tests-1), then the turn ended with an error.
-- completed: 📝 docs (mac:77e0): 3 turns (requests docs-1, docs-2; 1 without a request).
-  …
-4 more agents have news (4 completed). It follows in the next wake. agents_list(projectId: "…") shows who is idle or blocked now.
-Use agents_get(agentId) or agents_history(agentId) to inspect.
+[Supervision: completed] 🔬 rc-spec (wintermute:a7e868d9-c32c-4a02-92cb-3717923cc05a.session.0)
+turn 21 completed for fix-neon-p1 (subagents: unknown)
+turn 22 completed for fix-neon-p2
 ~~~
 
+One about several has a line for each worker, with the same words:
+
+~~~text
+[Supervision: blocked, failed, completed] 12 agents
+- blocked 🔧 build (wintermute:3f2a….session.0): waiting for a person: permission
+- failed 🧪 tests (wintermute:91bc….session.0): turn 7 completed for fix-tests-1; turn 8 failed with an error
+- completed 📝 docs (wintermute:77e0….session.0): turns 3, 4 completed for docs-1, docs-2; turn 5 completed
+  …
++4 more agents (4 completed) in the next wake. agents_list shows who is idle or blocked now.
+~~~
+
+- **Every turn that is told is told by its number.** Turns are shortened to the number that `onod` gave them in the session, since the agentId is there already.
+- **What is the same in every wake is not in it.** How to look at a worker is in the orchestrator's contract, and the ID of a supervision in `agents_supervisions`.
 - **Workers are ranked, not signals.** A worker with a new block comes first, then one with a new failure, then completions, then workers with only held repeats. Within a rank, the oldest first.
 - **A worker tells its signals in order**, so a failure never overtakes the same worker's earlier completion.
 - **Filling:** first each worker's text up to the signal that gave it its rank, until 8 workers or the budget is reached. Then the rest of the texts, in the same order, a whole signal at a time. The first worker's text goes in even if it is over the budget, so there is always progress.
 - Names and the reason of a block are cut to fit. A signal is never cut in half.
 - **The last line is not a delivery.** `agents_list` shows who is idle or blocked, but not how a turn ended. So what is only counted stays, and 20 finished workers cost three wakes, not 20 and not one.
-- **A wake with one signal keeps today's text**, so nothing changes for a project with one worker.
+- **A wake about one worker has the first form**, whatever the number of its signals.
 
 A steady stream of new failures from more than eight workers can keep completions waiting. Each wake counts them, and section 4 slows such workers down.
 
@@ -84,7 +95,7 @@ A failure that is not the first of its run is **held** while a window is open fo
 - **The window opens when a failure of the run is settled**, not when it is stored or typed, and lasts 15 minutes. A repeat that is told opens it again.
 - **It belongs to one reader.** A new orchestrator was told nothing, so nothing is held from it.
 - **It belongs to one run.** The model found this one: a window left over from an earlier run held back a failure of the next, whose first one had not been told yet.
-- **Held is not dropped.** Repeats fold into one line, `failed 14 more times since 10:02, the same way`. It comes along with any wake that has room, and an alarm tells it when the window ends, even if the worker has gone quiet.
+- **Held is not dropped.** Repeats fold into one line, `turns 22 to 35 failed with an error (14 times)`. It comes along with any wake that has room, and an alarm tells it when the window ends, even if the worker has gone quiet.
 - A repeat folds only into a line that no open or given-up wake names. Otherwise it starts a new one.
 
 So a worker that fails by itself costs an orchestrator one wake at first and then at most one per 15 minutes.

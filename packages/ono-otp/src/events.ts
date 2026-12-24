@@ -78,14 +78,11 @@ function apply(draft: Draft, session: Session, { id, event }: Event): void {
   const origin = draft.next.origins.get(key);
   const plain = event.type === "turn_ended" && event.outcome === "completed"
     && event.subagents === 0 && !event.asked;
-  const heard = plain && origin?.quiet ? null : describe(event);
+  const heard = plain && origin?.quiet ? null : describe(event, worker, origin?.requestId);
   if (heard) {
     const counts = plain && (origin !== undefined || ![...draft.next.unplaced.values()]
       .some(o => o.key.session === worker && o.quiet));
-    const detail = origin
-      ? heard.detail.replace(/\.$/, "") + ", for request " + origin.requestId + "."
-      : heard.detail;
-    signal(draft, session, id, heard.kind, detail, event.type === "blocked" ? event.record : null,
+    signal(draft, session, id, heard.kind, heard.detail, event.type === "blocked" ? event.record : null,
       plain ? turn : null, counts);
   }
   if (origin && (event.type === "subagents_ended" || (event.type === "turn_ended" && event.subagents === 0))) {

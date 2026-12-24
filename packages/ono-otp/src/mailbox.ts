@@ -50,13 +50,12 @@ function frozen(state: State, message: string): boolean {
   return [...state.inFlight, ...state.unresolved].some(p => p.key.message === message);
 }
 
-// Keep the original label and supervision, even if the worker was renamed or erased.
+// Keep the first line, even if the worker was renamed or erased. Text stored in the old format loses its last line here.
 function withLines(mail: Queued, lines: readonly SignalLine[]): Queued {
   const { source } = mail;
   const first = lines[0];
   if (!first || source.type !== "signal" || source.kind !== "completed") return mail;
-  const text = mail.text.slice(0, mail.text.indexOf("\n") + 1)
-    + lines.map(l => l.detail).join("\n") + mail.text.slice(mail.text.lastIndexOf("\n"));
+  const text = [mail.text.split("\n", 1)[0], ...lines.map(l => l.detail)].join("\n");
   return { ...mail, text, source: { ...source, eventId: first.eventId, lines } };
 }
 
