@@ -75,7 +75,7 @@ A steady stream of new failures from more than eight workers can keep completion
 | The role moves, or its holder ends | stays with the old session until answered | those for the role go to the next holder. **Those for the session by name stay**, and its answer settles them |
 | The role comes back | asked about first; `onod` answers from its receipt | those still waiting are settled |
 
-- **Never lost:** a signal leaves the mailbox only by being settled, or as a block that is over.
+- **Never lost:** a signal leaves the mailbox only by being settled, or because it is no longer news: a block that is over, a turn that a receipt covers, or a completion of a deleted worker (section 5).
 - **Never settled twice:** a wake only names signals, it does not own them. Giving up on it puts nothing back, so what the next holder has settled cannot return.
 - **It can be told twice**, after a handover or a wake that was given up on. RFD 0002 has the same rule: one signal too many, never one too few.
 
