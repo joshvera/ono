@@ -17,7 +17,8 @@ The Cloudflare Worker of RFD 0001: one Durable Object per account runs `ono-otp`
 
 Send a token as `Authorization: Bearer <token>`, never in the URL. A person can be a `viewer` without one, through
 [Cloudflare Access](#cloudflare-access). An agent holds the `mcp` token, so settling,
-clearing and answering are closed to it. A viewer may call the MCP tools too, for example `projects_orchestrate` to fill a
+clearing and answering are closed to it. `onod` can settle for its own sessions over its connection (`decide`). It does so only with
+an administrator's approval of that one decision, for [`ono settle`](../../docs/rfds/RFD0001-ono-sendai-architecture.md#6-what-only-a-person-may-do). A viewer may call the MCP tools too, for example `projects_orchestrate` to fill a
 vacant role.
 
 ## Access

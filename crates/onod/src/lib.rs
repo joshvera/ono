@@ -6,6 +6,7 @@ mod caller;
 mod clock;
 pub mod config;
 pub mod daemon;
+pub mod decision;
 pub mod delivery;
 pub mod engine;
 mod history;

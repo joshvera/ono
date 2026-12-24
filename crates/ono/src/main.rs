@@ -25,7 +25,7 @@ usage: ono <command>
   ls       list the sessions on this machine
   adopt    put an agent that you started yourself under ono
   watch    follow what the sessions report
-  settle   say that an open which Rex never answered has no tab
+  settle   decide about a prompt that may not have arrived, or an open without an answer
   hooks    install, check or remove ono's hooks for a harness
   trust    choose the folders that agents may work in without asking
   link     connect this machine to an ono-worker

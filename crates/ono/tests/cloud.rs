@@ -11,12 +11,15 @@ mod support;
 
 use ono_harnesses::{
     Moment,
-    event::{Harness, HostReport, Lifecycle},
+    event::{Harness, HostReport, Lifecycle, SettleAction},
 };
 use ono_rex::{MuxDriver, RexDriver, TabId};
+use onod::decision::{Decision, Undecided};
 use serde_json::{Value, json};
 use std::{
-    fs, thread,
+    fs,
+    os::unix::fs::PermissionsExt,
+    thread,
     time::{Duration, Instant},
 };
 use support::{
@@ -359,6 +362,73 @@ fn an_unconfirmed_prompt_stays_in_the_way_until_a_person_settles_and_clears_it()
         (team.given("build it"), team.given("something else")),
         (0, 1)
     );
+}
+
+/// The real `ono`, onod, worker and Rex. Only the administrator is played, as no test can be one.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_person_settles_an_unconfirmed_prompt_with_ono_and_an_agent_cannot() {
+    let mut team = Team::new();
+    let agent = team.open("builder");
+    let id = session(&agent).to_owned();
+    team.rig.pane(&id);
+    let ono = |rig: &Rig, args: &[&str]| {
+        let output = rig.command(args).output().unwrap();
+        let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+        (output.status.success(), text)
+    };
+    let (is_ok, text) = ono(&team.rig, &["settle", &id, "--read", "--no-sudo"]);
+    assert!(!is_ok && text.contains("there is no prompt to"), "{text}");
+    let (is_ok, text) = ono(&team.rig, &["settle", "nobody", "--read", "--no-sudo"]);
+    assert!(!is_ok && text.contains("no such session"), "{text}");
+
+    fs::write(team.rig.file("swallow"), "").unwrap();
+    team.prompt(&agent, "stuck", "build it");
+    until("the swallowed Enter", PATIENCE, || {
+        team.rig.file("swallowed").exists().then_some(())
+    });
+    team.rig.stop_daemon();
+    team.rig.start_daemon();
+    let unresolved = || team.cloud.view()["unresolved"].as_array().unwrap().clone();
+    let open = until("the question to a person", PATIENCE, || unresolved().pop());
+    let attempt = open["key"]["attempt"].as_str().unwrap();
+
+    let read = ["settle", &id, "--read", "--no-sudo"];
+    let (is_ok, text) = ono(&team.rig, &read);
+    for part in [
+        "Nothing is settled yet",
+        "sudo -k /bin/sh",
+        "| build it",
+        attempt,
+    ] {
+        assert!(is_ok && text.contains(part), "{part}: {text}");
+    }
+    assert_eq!(
+        unresolved().len(),
+        1,
+        "without an administrator nothing changes"
+    );
+
+    // What the printed command writes, but where this rig's onod looks for it.
+    let approve = |action: SettleAction| {
+        let prompt: Undecided = serde_json::from_value(open.clone()).unwrap();
+        let file = team.rig.settings().decisions.file().to_owned();
+        fs::write(&file, json!(Decision::new(&prompt, action)).to_string()).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    };
+    approve(SettleAction::Release);
+    let (_, text) = ono(&team.rig, &read);
+    assert!(text.contains("Nothing is settled yet"), "{text}");
+    assert_eq!(unresolved().len(), 1, "that approval is for another answer");
+    approve(SettleAction::Read);
+    let (is_ok, text) = ono(&team.rig, &read);
+    assert!(
+        is_ok && text.contains("settled: the agent has the prompt"),
+        "{text}"
+    );
+    assert!(unresolved().is_empty());
+    let (is_ok, text) = ono(&team.rig, &read);
+    assert!(!is_ok && text.contains("there is no prompt to"), "{text}");
 }
 
 #[test]

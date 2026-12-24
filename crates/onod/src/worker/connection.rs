@@ -2,7 +2,7 @@
 use crate::{
     config::Config,
     daemon::{Shared, carry_out, change},
-    engine::{self, Engine},
+    engine::{self, Engine, Told},
     worker::{
         WorkerStatus, drain,
         link::Link,
@@ -248,11 +248,22 @@ impl Connection {
                 if features.iter().any(|feature| feature == "adopt") {
                     engine.follow_hello(&adopted)?;
                 }
+                engine.worker_takes_decisions(features.iter().any(|f| f == "settle"));
                 self.outgoing().greeted(engine, &features);
                 Ok(())
             }),
             WorkerMessage::AdoptResult { request, error } => change(&self.shared, |engine| {
                 engine.adopt_result(&request, error);
+                Ok(())
+            }),
+            WorkerMessage::UnresolvedList { request, prompts } => change(&self.shared, |engine| {
+                let gone = "the worker has no such session on this machine: see `ono ls`";
+                let told = prompts.map(Told::Prompts).ok_or_else(|| gone.into());
+                engine.tell(&request, told);
+                Ok(())
+            }),
+            WorkerMessage::DecideResult { request, error } => change(&self.shared, |engine| {
+                engine.tell(&request, error.map_or(Ok(Told::Settled), Err));
                 Ok(())
             }),
             WorkerMessage::Name {
@@ -582,7 +593,7 @@ pub(super) fn poll(files: &mut [libc::pollfd], limit: Duration) -> io::Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{log::Log, worker::link::Approvals};
+    use crate::{decision::Decisions, log::Log, worker::link::Approvals};
     use ono_harnesses::event::{ActiveHold, Clear, ClearState, Harness, HostResult};
     use ono_rex::{Change, RecordId, Report, Status};
 
@@ -625,6 +636,7 @@ mod tests {
             rex: state.join("no-rex.sock"),
             placeholder: vec!["unused".into()],
             approvals: Approvals::at(state.join("approval.json"), u32::MAX),
+            decisions: Decisions::at(state.join("settle.json"), u32::MAX),
         })
         .unwrap();
         let (shared, _woken) = Shared::new(engine, state.join("sock")).unwrap();
@@ -667,6 +679,7 @@ mod tests {
             rex: state.join("no-rex.sock"),
             placeholder: vec!["unused".into()],
             approvals: Approvals::at(state.join("approval.json"), u32::MAX),
+            decisions: Decisions::at(state.join("settle.json"), u32::MAX),
         })
         .unwrap();
         let (shared, _woken) = Shared::new(engine, state.join("sock")).unwrap();

@@ -1,6 +1,7 @@
 //! `onod --rex SOCKET [--state DIR]`. `ono daemon install` starts it at login.
 use onod::{
     daemon,
+    decision::Decisions,
     engine::{Settings, own_placeholder},
     ipc, placeholder,
     worker::link::Approvals,
@@ -29,6 +30,7 @@ fn settings(home: &std::path::Path) -> Result<Settings, String> {
         rex,
         placeholder,
         approvals: Approvals::of_this_machine(),
+        decisions: Decisions::of_this_machine(),
     })
 }
 

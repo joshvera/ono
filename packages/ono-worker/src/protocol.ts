@@ -2,15 +2,19 @@
 // Everything but the elicitation messages, `adopt` with its answer, and `refused` is ono-otp's own Input and Effect.
 import type {
   ActiveHold, AttemptKey, AttemptState, BusyState, Clear, Commands, ContractError, DeliveryResult, Effect, Event, FoundAgent,
-  Harness, HoldKey, HostFeature, HostReport, HostResult, Lifecycle, StopResult, Unresolved,
+  Harness, HoldKey, HostFeature, HostReport, HostResult, Input, Lifecycle, StopResult, Unresolved,
 } from "ono-otp/contract";
 import { count, flag, integer, isRecord, json, list, Malformed, nullable, object, oneOf, optional, record, text } from "#worker/parse";
 import type { Parse } from "#worker/parse";
+import type { UnresolvedView } from "#worker/view";
 
 export type Answer = Commands["elicitation_create"]["value"];
 
 /** `ono adopt`. It names no project and no role, because an agent can run `ono` too. null is not given. */
 export type Adopt = { type: "adopt"; request: string; session: string; name: string | null; emoji: string | null };
+
+/** A person's answer for a message that nobody could confirm. */
+export type Decision = Extract<Input, { type: "settle" }>["settle"];
 
 /** From onod. */
 export type HostMessage =
@@ -19,6 +23,9 @@ export type HostMessage =
   | { type: "reply"; key: Unresolved; result: DeliveryResult }
   | { type: "unresolved"; key: Unresolved }
   | Adopt
+  // `ono settle`. onod passes a decision on only if an administrator has approved exactly this one (RFD 0001, section 6).
+  | { type: "ask_unresolved"; request: string; session: string }
+  | { type: "decide"; request: string; decision: Decision }
   | { type: "elicit_result"; request: string; answer: Answer };
 
 /** To onod. */
@@ -29,6 +36,9 @@ export type WorkerMessage =
   | { type: "elicit_closed"; request: string }
   // null: the agent is registered, and the host command agents_adopt goes out unless it was before.
   | { type: "adopt_result"; request: string; error: string | null }
+  // null: this host has no such session.
+  | { type: "unresolved_list"; request: string; prompts: readonly UnresolvedView[] | null }
+  | { type: "decide_result"; request: string; error: string | null }
   // This event was not stored. After sequence_gap, send again from `expected`. After not_found the
   // session does not exist here, and no repeat will change that.
   | { type: "refused"; session: string; id: string; error: ContractError };
@@ -74,6 +84,13 @@ export const clear: Parse<Clear> = (value, at) => {
     ...attemptKey(value, at), ...(state === undefined ? {} : { state }),
     ...(from.hold === undefined ? {} : { hold: text(from.hold, `${at}.hold`) }),
   };
+};
+
+export const decision: Parse<Decision> = (value, at) => {
+  const { seen, ...decided } = object({
+    message: text, session: text, attempt: text, action: oneOf("read", "resend", "release"), seen: optional(count),
+  })(value, at);
+  return seen === undefined ? decided : { ...decided, seen };
 };
 
 const activeHold: Parse<ActiveHold> = (value, at) => {
@@ -173,6 +190,8 @@ export function parseHostMessage(source: string): HostMessage {
     case "adopt": return { type: from.type, ...object({
       request: text, session: text, name: nullable(text), emoji: nullable(text),
     })(value, at) };
+    case "ask_unresolved": return { type: from.type, ...object({ request: text, session: text })(value, at) };
+    case "decide": return { type: from.type, ...object({ request: text, decision })(value, at) };
     case "elicit_result": return { type: from.type, ...object({ request: text, answer })(value, at) };
     default: throw new Malformed(`unknown message type ${JSON.stringify(from.type)}`);
   }
@@ -180,7 +199,7 @@ export function parseHostMessage(source: string): HostMessage {
 
 /**
  * The sessions a message speaks for. A host may only name its own. ono-otp filters the lists of a whole host,
- * and adopt answers with an error.
+ * and adopt, ask_unresolved and decide answer with an error, since a person can mistype a session.
  */
 export function sessionsOf(message: HostMessage): readonly string[] {
   switch (message.type) {
@@ -194,6 +213,8 @@ export function sessionsOf(message: HostMessage): readonly string[] {
     case "tab_holds":
     case "found":
     case "adopt":
+    case "ask_unresolved":
+    case "decide":
     case "elicit_result": return [];
     default: return [message.key.session];
   }

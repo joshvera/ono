@@ -3,7 +3,7 @@
 //! otherwise take an old `Busy` for the tab's present state.
 use crate::{
     delivery::Session,
-    engine::Engine,
+    engine::{Engine, Question},
     log::Log,
     worker::{
         link::Link,
@@ -126,6 +126,13 @@ impl Outgoing {
                         .push_back(HostReport::Taken { key: key.clone() }.into());
                 }
             }
+        }
+        for (request, question) in engine.drain_questions() {
+            let asked = match question {
+                Question::Prompts { session } => Own::AskUnresolved { request, session },
+                Question::Decide(decision) => Own::Decide { request, decision },
+            };
+            self.queue.push_back(asked.into());
         }
         if !self.tells_found {
             return;

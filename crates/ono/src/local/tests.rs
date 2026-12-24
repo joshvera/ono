@@ -5,7 +5,7 @@ use super::{
     grants::tests::{lines, name},
     *,
 };
-use onod::{daemon::Daemon, engine::Settings, worker::WorkerStatus};
+use onod::{daemon::Daemon, decision::Decisions, engine::Settings, worker::WorkerStatus};
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
@@ -105,6 +105,7 @@ impl Computer {
             rex: self.root.join("no-rex.sock"),
             placeholder: vec!["/usr/bin/true".into()],
             approvals: self.place.approvals.clone(),
+            decisions: Decisions::at(self.root.join("etc/1.settle.json"), u32::MAX),
         })
         .unwrap()
     }

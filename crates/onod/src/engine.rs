@@ -3,6 +3,7 @@ use crate::{
     caller::{self, Refusal, Roots},
     clock::SystemClock,
     config::Config,
+    decision::Decisions,
     delivery::{Adoption, Clock, Conversation, Injection, Place, Session, Sighting, Slot},
     ipc::{self, DaemonStatus, OpenTab, Placement, SessionView, StrayTab},
     link::{self, Ask, Link, Listing, Opened, Purpose, Queue, Said, Target, View},
@@ -39,6 +40,8 @@ use std::{
 
 mod adoption;
 pub(crate) use adoption::Adopted;
+mod deciding;
+pub(crate) use deciding::{Question, Told};
 
 const NOT_CONNECTED: &str = "Rex is not connected";
 const RECONNECT_MS: u64 = 1000;
@@ -61,6 +64,8 @@ pub struct Settings {
     pub placeholder: Vec<OsString>,
     /// Which link to a worker a person has approved.
     pub approvals: Approvals,
+    /// Which decision about a prompt a person has approved.
+    pub decisions: Decisions,
 }
 
 /// This program itself as a placeholder. Its `main` has to know the argument.
@@ -315,6 +320,7 @@ pub struct Engine {
     /// When to forget those that have ended.
     forget_at: BTreeMap<String, u64>,
     asks: adoption::Asks,
+    questions: deciding::Questions,
     /// When to read a window's label again that Rex did not tell.
     label_at: BTreeMap<String, u64>,
     /// The link that they came over. It has the token's hash only.
@@ -390,6 +396,7 @@ impl Engine {
             seen: BTreeMap::new(),
             forget_at: BTreeMap::new(),
             asks: adoption::Asks::default(),
+            questions: deciding::Questions::default(),
             label_at: BTreeMap::new(),
             early_from: None,
             worker: WorkerStatus::default(),
@@ -1998,6 +2005,7 @@ mod tests {
             rex: rex.to_owned(),
             placeholder: std::iter::once(test.into()).chain(args).collect(),
             approvals: Approvals::at(state.join("approval.json"), u32::MAX),
+            decisions: Decisions::at(state.join("settle.json"), u32::MAX),
         }
     }
 

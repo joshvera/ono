@@ -140,11 +140,17 @@ export type MailView = {
     | { type: "wake"; workers: readonly string[] };
 };
 
+const addressIn = (state: State) => (id: string): string => {
+  const host = state.sessions.get(id)?.host;
+  return host === undefined ? id : `${host}:${id}`;
+};
+
+/** What a person has to decide about one session, as the whole view shows it. */
+export const unresolvedOf = (state: State, session: string): readonly UnresolvedView[] =>
+  state.unresolved.filter(({ key }) => key.session === session).map(pending => unresolvedView(state, pending, addressIn(state)));
+
 export function view(state: State, questions: readonly Question[]): View {
-  const address = (id: string) => {
-    const host = state.sessions.get(id)?.host;
-    return host === undefined ? id : `${host}:${id}`;
-  };
+  const address = addressIn(state);
   const sessions = [...state.sessions.values()].filter(({ archived }) => !archived);
   return {
     revision: state.revision,

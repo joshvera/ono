@@ -186,6 +186,7 @@ When the worker has news, `onod` types a wake into the orchestrator's tab, the f
 | `ono trust add\|remove\|list` | Repositories in which new agents do not ask whether to trust the folder, linked worktrees included |
 | `ono hooks install\|status\|remove` | The hooks of each harness |
 | `ono link`, `ono local` | Which worker this machine belongs to, and running one here |
+| `ono settle SESSION --read\|--retry\|--drop` | Decide about a prompt that may not have arrived. Shows it, and asks for an administrator's password |
 | `ono settle SESSION --no-tab` | For the rare open that Rex never answered: say that it has no tab |
 
 `ono <command> --help` has the options.
@@ -264,7 +265,7 @@ Typing into a terminal gives no receipt, so `onod` builds one ([RFD 0001](docs/r
 2. **Is the composer empty?** `onod` reads the styled screen right before the paste. Your draft, an open menu or anything that it does not recognize means `Busy { composer }`, and nothing is typed.
 3. **Paste and Enter are one write**, so nothing can come between them. A second Enter follows only if our own text is still seen waiting there.
 4. **The agent's own prompt hook confirms it.** Only a prompt with this attempt's markers counts as delivered.
-5. **No confirmation means `unresolved`.** A prompt is then neither dropped nor blindly sent again: you choose `read`, `resend` or `release` in `ono-web`. A late confirmation still settles it. A supervision wake is told once more by itself, since reading a line twice does no harm.
+5. **No confirmation means `unresolved`.** A prompt is then neither dropped nor blindly sent again: you choose `read`, `resend` or `release` in `ono-web`, or with `ono settle` in a terminal. An agent cannot choose for you: `ono settle` needs an administrator's password. A late confirmation still settles it. A supervision wake is told once more by itself, since reading a line twice does no harm.
 6. **The tab recovers by itself.** Once a turn has ended cleanly in it and the composer is seen empty twice, it takes mail again. The unresolved message still waits for your answer.
 
 In tests with a simulated person typing, pasting without the look spoiled their prompt in 80 of 80 deliveries. With it, both texts arrived whole in 80 of 80 ([measurements](docs/research/2026-12-23-delivery-recovery-and-composer-wipe.md#a-person-who-is-typing)).

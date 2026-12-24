@@ -14,7 +14,8 @@ export type Placement =
 // names: it keeps the name of an agent and the label of its tab the same.
 // adopt: it tells which agents a person has started, and can hand one over.
 // recovery: `seen` in a delivery and `state` in a clear, which one from before that refuses.
-export type HostFeature = "effort" | "names" | "recovery" | "adopt";
+// settle: only an ono-worker says it. It takes a person's decisions about unresolved prompts from onod too.
+export type HostFeature = "effort" | "names" | "recovery" | "adopt" | "settle";
 export type Host = { id: string; online: boolean; features?: readonly HostFeature[] };
 export type Project = {
   id: string;

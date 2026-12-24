@@ -3,6 +3,7 @@
 use crate::common::*;
 use onod::{
     daemon::Daemon,
+    decision::Decisions,
     engine::Settings,
     worker::{
         WorkerStatus,
@@ -87,6 +88,10 @@ impl Machine {
             placeholder: vec!["unused".into()],
             approvals: Approvals::at(
                 self.dir.0.join("approval.json"),
+                fs::metadata(&self.dir.0).unwrap().uid(),
+            ),
+            decisions: Decisions::at(
+                self.dir.0.join("settle.json"),
                 fs::metadata(&self.dir.0).unwrap().uid(),
             ),
         };

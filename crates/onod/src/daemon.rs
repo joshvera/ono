@@ -2,7 +2,7 @@
 //! the socket. The engine's lock puts everything in one order.
 use crate::{
     caller,
-    engine::{Action, Engine, HostCommand, Next, Settings, new_id},
+    engine::{Action, Engine, HostCommand, Next, Question, Settings, Told, new_id},
     ipc::{self, Receiver, Request, Response},
     worker::{self, WorkerStatus},
 };
@@ -25,6 +25,8 @@ use std::{
 /// How long a hook waits for its tab to become known. It still has to be
 /// answered within a second.
 const UNKNOWN_TAB: Duration = Duration::from_millis(300);
+/// How long the worker may take to answer `ono settle`. Less than `ono` waits.
+const WORKER_ANSWERS: Duration = Duration::from_secs(20);
 
 pub(crate) struct Shared {
     engine: Mutex<Engine>,
@@ -313,6 +315,26 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
             };
             ipc::send(stream, &response)
         }
+        Request::Undecided { session } => {
+            let told = ask_worker(shared, stream, Question::Prompts { session })?;
+            let response = match told {
+                Ok(Told::Prompts(prompts)) => Response::Undecided { prompts },
+                Ok(Told::Settled) => Response::Done,
+                Err(message) => Response::Error { message },
+            };
+            ipc::send(stream, &response)
+        }
+        Request::Settle { settle } => {
+            let approved = shared.engine()?.approved(&settle);
+            let response = match approved {
+                None => Response::NotApproved,
+                Some(decide) => match ask_worker(shared, stream, decide)? {
+                    Ok(_) => Response::Done,
+                    Err(message) => Response::Error { message },
+                },
+            };
+            ipc::send(stream, &response)
+        }
         Request::Adopt {
             session,
             name,
@@ -353,27 +375,68 @@ fn adopt(
     name: Option<String>,
     emoji: Option<String>,
 ) -> io::Result<Result<(), String>> {
-    while shared.engine()?.awaits_hello() {
-        shared.wait_for_change(Duration::from_millis(100))?;
-    }
+    wait_for_hello(shared)?;
     let asked = change(shared, |engine| engine.ask_to_adopt(session, name, emoji))?;
     let request = match asked {
         Ok(request) => request,
         Err(message) => return Ok(Err(message)),
     };
+    if let Some(result) = wait_for(shared, stream, None, |engine| engine.asked(&request))? {
+        return Ok(result);
+    }
+    shared.engine()?.forget_ask(&request);
+    Ok(Err("nobody waits for it".into()))
+}
+
+/// For `ono settle`.
+fn ask_worker(
+    shared: &Shared,
+    stream: &UnixStream,
+    question: Question,
+) -> io::Result<Result<Told, String>> {
+    wait_for_hello(shared)?;
+    let request = match change(shared, |engine| engine.pose(question))? {
+        Ok(request) => request,
+        Err(message) => return Ok(Err(message)),
+    };
+    let limit = Some(WORKER_ANSWERS);
+    if let Some(told) = wait_for(shared, stream, limit, |engine| engine.told(&request))? {
+        return Ok(told);
+    }
+    shared.engine()?.forget_question(&request);
+    Ok(Err(
+        "the worker did not answer in time: run this again".into()
+    ))
+}
+
+/// A worker may still say what it knows.
+fn wait_for_hello(shared: &Shared) -> io::Result<()> {
+    while shared.engine()?.awaits_hello() {
+        shared.wait_for_change(Duration::from_millis(100))?;
+    }
+    Ok(())
+}
+
+/// None once the caller has gone, or after `limit`.
+fn wait_for<T>(
+    shared: &Shared,
+    stream: &UnixStream,
+    limit: Option<Duration>,
+    mut answer: impl FnMut(&mut Engine) -> Option<T>,
+) -> io::Result<Option<T>> {
+    let began = Instant::now();
     stream.set_nonblocking(true)?;
-    let result = loop {
-        if let Some(result) = shared.engine()?.asked(&request) {
-            break result;
+    let answer = loop {
+        if let Some(answer) = answer(&mut *shared.engine()?) {
+            break Some(answer);
         }
-        if gone(stream) {
-            shared.engine()?.forget_ask(&request);
-            break Err("nobody waits for it".into());
+        if gone(stream) || limit.is_some_and(|limit| began.elapsed() >= limit) {
+            break None;
         }
         shared.wait_for_change(Duration::from_millis(200))?;
     };
     stream.set_nonblocking(false)?;
-    Ok(result)
+    Ok(answer)
 }
 
 /// Rex may take seconds to answer, so the engine's lock is not held meanwhile.
