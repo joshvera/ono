@@ -28,6 +28,7 @@ takes it back.
 - [RFD 0003: adopting a tab, and one name for an agent and its tab](docs/rfds/RFD0003-tab-adoption-and-rename-sync.md), with its [checklist](docs/rfds/RFD0003-implementation-checklist.md)
 - [RFD 0004: one wake for many workers](docs/rfds/RFD0004-wake-batching.md)
 - [RFD 0005: silent workers, and a timer for the orchestrator role](docs/rfds/RFD0005-role-timer-and-silence.md), with its [checklist](docs/rfds/RFD0005-implementation-checklist.md)
+- [RFD 0006: notices for the orchestrator role, from outside](docs/rfds/RFD0006-role-notices.md), a draft of which nothing is built
 - [`specs/ono-otp.spock`](specs/ono-otp.spock), [`specs/delivery.spock`](specs/delivery.spock),
   [`specs/stop.spock`](specs/stop.spock), [`specs/composer.spock`](specs/composer.spock),
   [`specs/subagents.spock`](specs/subagents.spock), [`specs/closing.spock`](specs/closing.spock),
