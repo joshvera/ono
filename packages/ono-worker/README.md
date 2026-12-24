@@ -105,6 +105,45 @@ no use to any other origin, because the worker refuses those before it looks at 
 A viewer token does not get past Access: `ono-web` sends it without cookies. It is for a worker without Access in front, such as a
 local one.
 
+## On one machine, without Cloudflare
+
+`src/local.ts` is the same Worker with `ono-web` on the same origin, for plain `workerd` on `127.0.0.1` and `::1`. The design, and what is still to come (`ono local`,
+`ono-web`'s side of signing in), is in [the note on the local stack](../../docs/research/2026-12-23-local-stack.md).
+
+```sh
+pnpm --filter ono-worker build:local             # packages/ono-worker/dist/local: workerd, its config, the Worker, ono-web
+cd packages/ono-worker/dist/local && mkdir -p "$HOME/ono-data"
+env -i ONO_ACCESS='[…]' ONO_PASSKEYS='[]' ./workerd serve config.capnp -d state="$HOME/ono-data"
+```
+
+- `env -i`, because `workerd` would take other settings from the environment, such as where to send traces.
+- It needs port 47800 on both addresses, and does not start if anything else has one of them. `localhost` means both, and some browsers try `::1` first,
+  so whoever had the other one could imitate the page.
+- Another port: `-s ipv4=127.0.0.1:<port> -s 'ipv6=[::1]:<port>'`. Always both, since one that is not named stays on 47800. `workerd` takes any address here, so name these two.
+- Stop it with SIGINT. After SIGTERM it waits for open connections, and `onod`'s never ends. `kill -9` loses nothing that is stored.
+- `version.json` names the version of `workerd`. Copy the data before a newer one opens it: an older one may then refuse it.
+
+`ONO_ACCESS` is as above. A person signs in with a passkey instead of Cloudflare Access. `ONO_PASSKEYS` lists them, and holds no secret:
+
+```json
+[{ "account": "vera", "name": "laptop", "origin": "http://localhost:47800", "id": "<base64url>", "alg": "ES256", "publicKey": "<base64url>" }]
+```
+
+`id` and `publicKey` are what a browser's `credential.id` and `response.getPublicKey()` give, and `alg` is `ES256` (-7) or `RS256` (-257). `origin` is the
+page that made it, with its port, since a page on any other port of `localhost` can use the same passkey. With any mistake in the list, also a key that is not
+one for its `alg`, nobody signs in (500 `misconfigured`, and the log says which entry).
+
+| Path | What |
+|---|---|
+| `POST /api/signin/options` | For `PublicKeyCredential.parseRequestOptionsFromJSON()`. The challenge lasts five minutes. If `allowCredentials` is empty, no passkey of this page is listed yet |
+| `POST /api/signin` | The credential as JSON. Answers `{ key, expires }` and sets a cookie |
+| `POST /api/signout` | Ends the session |
+
+- **A session needs both halves**: the `HttpOnly` cookie, and `key` in the header `ono-session-key`. Browsers send a cookie for `localhost` to every port, so to
+  anything that an agent serves there. The key stays in the storage of the page's own origin.
+- It is good for the origin where it began. It lasts 12 hours, or until the server stops. A stream that is already open stays open until it next reconnects, as with a token.
+- Only `localhost` and `127.0.0.1` are answered (421 otherwise), and a page on `127.0.0.1` is sent to `localhost`, where passkeys work.
+
 ## For ono-web
 
 Types: `import type { View } from "ono-worker/view"`. Each field says there what it means and how to answer it.
@@ -156,3 +195,4 @@ All three answer `unsupported`.
 
 `pnpm --filter ono-worker test` runs the bundled Worker in `workerd` on this machine, with real storage, alarms, hibernation and restarts, against
 a simulated `onod` (`test/support/onod.ts`) and a simulated Cloudflare Access team with keys of its own (`test/support/cloudflare-access.mjs`). It needs no Cloudflare account and no network.
+`test/local.test.mjs` runs what `build:local` makes, and `test/support/browser-assertions.json` has sign-ins recorded from Chrome and Firefox.
