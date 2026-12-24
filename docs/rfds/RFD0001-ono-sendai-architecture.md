@@ -5,14 +5,10 @@
 - Checklist: [RFD0001-implementation-checklist.md](RFD0001-implementation-checklist.md)
 - Models: [`specs/ono-otp.spock`](../../specs/ono-otp.spock), [`specs/placement.spock`](../../specs/placement.spock),
   [`specs/assignment.spock`](../../specs/assignment.spock)
-- Replaces, once cut over: Axo RFD0101 (managed agents over MCP) and RFD0102 (Rex-owned sessions)
-
-References of the form `axo:path:line` are to the Axo repository at `8644886f` plus the uncommitted
-changes in its working tree on this date.
 
 ## Summary
 
-Split the part of Axo that runs and supervises coding agents into three pieces that deploy apart:
+Run and supervise coding agents with three pieces that deploy apart:
 
 1. **`ono` / `onod`**, a CLI and LaunchAgent daemon. It opens agents in terminal tabs, reports their
    lifecycle and types prompts into them. It builds with `cargo` alone.
@@ -28,22 +24,22 @@ Four rules carry the design:
 
 ## Why
 
-Axo works, and these are the places it loses or misdirects work today.
+An agent in a terminal tab was made for the person in front of it. A program that starts, prompts and supervises several of them
+can lose work or misdirect it in ways that nobody notices. This design has to rule these out:
 
-| Problem | Where |
+| Problem | How it happens |
 |---|---|
-| **A signal is consumed before it is delivered.** The dedup key is claimed and a `once` link deleted, then delivery is attempted and its result ignored. If the supervisor is archived or the call fails, the signal is gone. | `axo:packages/axo-api-worker/src/host-do.ts:1630`, `:1632`, `:1647`, `:1685` |
-| **A project can lose its coordinator silently.** MCP delete and archive check for the role. Closing the tab in Rex does not, and unfiling the session deletes the role by foreign key cascade. | `axo:packages/axo-api-worker/src/mcp/projects-fleet.ts:771`, `axo:crates/axo-server/src/rex.rs:495`, `axo:packages/axo-api-worker/src/project-store.ts:38`, `:205` |
-| **Prompts are pasted into a starting harness.** A session is recorded as `Ready` when it is created or adopted, and the write path refuses only `Working`. | `axo:crates/axo-server/src/core.rs:274`, `axo:crates/axo-server/src/sessions.rs:1041` |
-| **Prompts can be pasted into an open permission dialog.** The same check lets `NeedsAttention` through, and the paste is followed by Enter. `turn` prompts are refused earlier, but `followUp` and `steer`, which supervision uses, are not. Found by reading; not reproduced. | `axo:crates/axo-server/src/sessions.rs:1041`, `:1072`, `axo:crates/axo-server/src/agents/service.rs:814` |
-| **Hook events vanish while the daemon is down.** The hook client cannot connect, exits 0 and keeps nothing. A turn that finishes during a restart is never reported. | `axo:crates/axod/src/hook.rs:41` |
-| **A crash looks like a closed tab.** Rex reports the exit code just before the tab closes; the parser discards it, and both cases archive the session. | `axo:crates/axo-rex/src/lib.rs:194`, `axo:crates/axo-server/src/rex.rs:495` |
-| **`completed` is inferred.** Supervision derives outcomes from relayed status changes plus the last assistant message in a mirrored transcript. | `axo:packages/axo-api-worker/src/host-do.ts:1472`, `axo:crates/axo-server/src/rex.rs:1239` |
-| **Prompts wait in four different queues**: two in `axod`, one in the host Durable Object and one in KeystoneDB, each with its own limit and recovery rules. | `axo:crates/axo-server/src/session/prompts.rs:23`, `axo:crates/axo-store/src/schema.rs:242`, `axo:packages/axo-api-worker/src/session-queue.ts:26`, `axo:packages/axo-api-worker/src/mcp/inbox.ts:117` |
+| **A signal is consumed before it is delivered.** | It is marked as sent, then the delivery fails or its reader has gone, and the result is ignored |
+| **A project loses its orchestrator silently.** | Deleting the session checks for the role, but closing its tab does not |
+| **A prompt is pasted into a starting agent.** | A session counts as ready from the moment it is created |
+| **A prompt is pasted into an open permission dialog.** | Only "working" counts as busy, and the Enter after the paste answers the dialog |
+| **Events vanish while the daemon is down.** | A hook cannot connect, exits and keeps nothing, so a turn that ends during a restart is never reported |
+| **A crash looks like a closed tab.** | The exit code is thrown away, and both end the session in the same way |
+| **"Completed" is inferred.** | The outcome is guessed from status changes and the last message in a copy of the transcript |
+| **Prompts wait in several queues.** | The daemon and the worker each keep one, with limits and recovery rules of their own |
 
 Most of these are the same mistake: state about an agent is guessed, or a message is held by
-something that can go away. Fixing them one at a time inside Axo means changing the daemon, the
-worker and the Mac app together, because they ship together.
+something that can go away.
 
 ## Scope
 
@@ -51,7 +47,7 @@ In: Claude Code, Codex, `agy` and Pi in Rex on macOS; projects, supervision and 
 need; reading transcripts and answering approvals from web and phone.
 
 Out: computer use, timers other than the role's ([RFD 0005](RFD0005-role-timer-and-silence.md)), apps and connectors, file uploads, session forking and sharing, raw
-terminals over MCP, OpenCode, Windows. They stay in Axo. Other multiplexers get a seam in `ono-rex`
+terminals over MCP, OpenCode, Windows. Other multiplexers get a seam in `ono-rex`
 and no implementation yet (section 2, "Multiplexers").
 
 ## 1. Shape
@@ -740,7 +736,7 @@ A hook belongs to the tab whose root process it descends from. Two kinds of hook
 A hook also counts only if it comes from the tab's own agent. One from a subagent, or from another
 agent that the tab's agent started, such as `claude -p`, is ignored. A tab's root process can be
 `login`, which belongs to root, so its parent and start time are read in a way that works for another user's
-process. `onod` logs every hook it refuses, with the reason. Axo hit each of these on 2026-12-22.
+process. `onod` logs every hook it refuses, with the reason.
 
 ### Multiplexers
 
@@ -765,10 +761,9 @@ It never learns an agent's state from the screen. The composer can only hold `on
 
 ### Project context
 
-An agent has to know its role, its project and the project's instructions. Axo tells it to read a file
-at the start of every turn (`axo:crates/axo-server/src/session_context.rs:157`), which costs a tool call
-each time and depends on the agent remembering. Here `onod` adds the text through a hook, and only when
-it has changed.
+An agent has to know its role, its project and the project's instructions. Telling it to read a file
+at the start of every turn would cost a tool call each time and depend on the agent remembering. So `onod` adds
+the text through a hook, and only when it has changed.
 
 `ono-otp` gives each session an **assignment**: `{ role, projectId, projectName, instructions, revision }`.
 The revision rises whenever any of it changes: `projects_update`, `projects_move`, `projects_orchestrate`,
@@ -819,7 +814,7 @@ restart, `ono-worker` sends the assignments of the host's sessions before any de
   a resume, runs with whatever the conversation still holds. The next prompt with `onod` up catches up.
 - A session that leaves its project is told so. One that never had a project gets nothing.
 - A change made during a turn is seen at the next prompt.
-- The project's name and instructions are marked as text from the user, not system rules, as in Axo.
+- The project's name and instructions are marked as text from the user, not system rules.
 - Only the session's own conversation gets it, not a subagent running in the same tab.
 - `onod` passes the role on as text and decides one thing from it: the orchestrator of a project also gets `ono`'s
   contract. These few lines say how to run any project with `ono`, and stand between the project's name and its
@@ -926,8 +921,8 @@ and `agents_prompt` messages when the target is `Busy`, its host is offline or t
 - **Retry** on the target's next `ready`, not on a timer. `onod` also sends one when a composer that held a prompt back is empty. When a settle reports the gate open, retry at once. An unconfirmed prompt waits for `read`, `resend` or `release` (section 2), and so does a wake whose signals were told twice.
 - **When full**, refuse new `agents_prompt` messages with an error. Signals are always stored. Only
   messages still in the mailbox count. A delivered or settled one frees its place in the same
-  transaction, so there is no second list that can disagree. Axo kept one, and on 2026-12-22 it refused
-  every message to an idle orchestrator whose real queue was empty.
+  transaction, so there is no second list that can disagree. With one, an idle orchestrator whose queue is empty
+  could be refused every message.
 
 ## 4. Ownership and placement
 
@@ -940,26 +935,21 @@ or `splitWith`, beside another session's pane. A spawn picks the first that is s
 
 After that they never affect each other. Moving a session to another project leaves its tab alone,
 and dragging a tab elsewhere leaves its project alone. The worker stores placement as given; only
-`onod` knows what a Rex session is. This replaces `rexSession` and inheriting the supervisor's Rex
-session (`axo:packages/axo-api-worker/src/http/managed-agents-mcp.ts:1233`, `:2343`).
+`onod` knows what a Rex session is.
 
 ## 5. `ono-mcp` and the viewers
 
-`ono-mcp` keeps Axo's names and result shapes for the tools it serves: `hosts_list`, `agents_*`, `projects_*` and
-`elicitation_create`. New: `placement` on `agents_create`, `prompt` on `agents_create`, and `orchestrator: vacant` in
-project results. `agents_adoptable` and `agents_adopt` are new too, and `agents_update` also renames the tab
-([RFD 0003](RFD0003-tab-adoption-and-rename-sync.md)).
-
-The role is the exception. Axo calls it the coordinator. Here it is the orchestrator: Axo's `projects_coordinate` with mode
-`coordinate` or `promote` is `projects_orchestrate` with mode `assign` or `promote`, and project results say `orchestrator`. The
-old names are not aliases, so an orchestrator that comes from Axo needs the new ones.
+`ono-mcp` serves `hosts_list`, `agents_*`, `projects_*` and `elicitation_create`. `agents_create` takes a `prompt` and a
+`placement`. `agents_adoptable` and `agents_adopt` are for agents that a person started, and `agents_update` also renames the tab
+([RFD 0003](RFD0003-tab-adoption-and-rename-sync.md)). `projects_orchestrate` fills the role with mode `assign` and hands it over with
+`promote`. Project results show the role as `orchestrator`, which can be `vacant`.
 
 The viewers read transcripts and answer approvals. An approval is a blocking hook: `ono hook` waits,
 the person answers, and the hook returns the decision. If anything fails, the hook prints nothing and
 the agent asks in its own tab. Nothing is ever approved by default, and no screen is scraped. Claude Code's
 questions also arrive as `PermissionRequest`; they are not approvals, and stay in the tab.
 
-### Axo fields omitted or deferred
+### Fields omitted or deferred
 
 - `Host.name`, `Host.label` and `Host.kind` have no separate stored values. `host.id` is the stable
   address prefix. The compatibility field `hosts_list.name` echoes it.
@@ -975,7 +965,7 @@ orchestrator come from that same snapshot. Pass the revision on a write to rejec
 
 ### Ways to deliver a prompt
 
-`agents_prompt` keeps Axo's four values for `delivery`. `onod` sees no difference between them: it gets a
+`agents_prompt` has four values for `delivery`. `onod` sees no difference between them: it gets a
 delivery, and for `interrupt` a stop before it.
 
 | `delivery` | What happens |
@@ -1001,23 +991,20 @@ Without a submission it stops the turn that is open when `ono-worker` handles th
 1. **Coordination needs it:** it acts on sessions, projects, the role or the mailbox.
 2. **The agent cannot do it well itself**, with its own tools, the shell or Rex.
 
-| Axo tool | Verdict | Why |
+| Tool | Verdict | Why |
 |---|---|---|
 | Timers | Built, in a narrower form | An agent's own timer belongs to its session; this one must outlive a change of orchestrator. So: a message to the role with a due time, in the same mailbox: `projects_timer_set` and `projects_timer_cancel` ([RFD 0005](RFD0005-role-timer-and-silence.md)). |
 | Files | Not yet | Git moves code. The possible gap is screenshots and logs between machines. |
 | Terminals | No | `rex -S HOST` reaches other machines. A remote shell over MCP adds much more risk than use. |
 | Computer use | No | It acts on an application, not on agents. Claude Code and Codex bring their own. |
 
-Before a "no" becomes permanent, check how often the Vrai and Spock projects call the tool in Axo.
+## 6. What only a person may do
 
-## 6. Dropping `Axo.app`
+### Without an app to ask
 
-### The app holds an authority that must go somewhere
-
-In Axo the only local program that counts as *the person* is `Axo.app`, by code signature
-(`axo:crates/axo-ipc/src/peer.rs:8`, `axo:crates/axo-server/src/callers.rs:58`). It answers approvals
-and links the machine to an account (`axo:crates/axo-server/src/unix.rs:586`). A CLI cannot take that
-over, because an agent can run a CLI.
+Some decisions are the person's own: answering an approval, linking the machine to an account, and saying who may sign in. A signed
+desktop app could prove that a person made them. There is none, and a CLI cannot take its place by itself, because an agent can run
+a CLI.
 
 - **Approvals:** answered in the agent's own tab, or by the signed-in account through `ono-web`.
   `ono` has no approve command.
@@ -1035,16 +1022,16 @@ over, because an agent can run a CLI.
 agent. An agent that sets out to replace the binary, edit the plist or fake its status can. So
 could any program the user runs. These rules stop an agent from approving its own request or
 re-linking the machine through the tools it is given. They are not a sandbox, and on a machine where
-`sudo` asks for no password, the link step protects nothing. Axo's signed app is stronger here,
-which is the real price of dropping it.
+`sudo` asks for no password, the link step protects nothing. A signed app would be stronger here,
+which is the real price of not having one.
 
-Caller checks for everything else stay as they are: `onod` trusts process ancestry from the tab's
+For everything else, `onod` trusts process ancestry from the tab's
 root process, never `REX_BLOCK` or another environment variable.
 
 ### A Mac app later, as a client
 
-Axo's trouble was not having an app. It was that the app contained the daemon, installed it and
-updated it. A small app can return after cutover under three rules:
+An app that contains the daemon, installs it and updates it would tie the two together. A small app can come later under
+three rules:
 
 - `onod` works fully without it, and it never contains, installs or updates `onod`.
 - `onod` has one check for "a person asked for this". `sudo` is the first way to pass it. The app's
@@ -1058,58 +1045,8 @@ click it, so the app must refuse synthetic input or ask for Touch ID.
 
 ### The LaunchAgent
 
-Axo's plist finds its binary relative to the app bundle (`BundleProgram`,
-`axo:apple/AxoMac/Resources/dev.leostera.axo.axod.plist`) and is registered by the app. `ono daemon
-install` writes `~/Library/LaunchAgents/dev.ono-sendai.onod.plist` with an absolute path and loads it
-with `launchctl bootstrap`. `ProcessType` no longer matters, since agents are Rex's children.
-
-### Feature triage
-
-Every Swift file in `axo:apple/AxoMac/Sources`, 72 files and 10,927 lines, appears once. About 60% of
-the lines are dropped outright. `RexLayoutSync` and `TerminalFocus` were already deleted under
-RFD0102 and are not listed. `AxoDaemonManager` (1,802 lines, a separate package) is replaced by
-`ono daemon` and the package manager.
-
-#### Keep, in `ono` or launchd
-
-20 files, 2,771 lines.
-
-| Feature | Files | Lines | What replaces it |
-|---|---|--:|---|
-| Harness hooks | `HarnessHooksSettingsSection` | 271 | `ono hooks install`, `status`, `remove`. The Rust installer already exists in `crates/axo-agent/src/hooks_install.rs`; this Swift copy goes away. |
-| Start, stop and restart the daemon | `GeneralSettingsView` | 220 | `ono daemon install`, `restart`, `status` over `launchctl`. The rest of this view is a container for rows below. |
-| Install the command | `CLICommandInstallation`, `CLICommandSettingsSection`, `CLICommandSetup` | 230 | The package manager puts `ono` on `PATH`. There is no app bundle to link into. |
-| Open and focus a tab | `TerminalLauncher` | 479 | `ono open`, through `ono-rex`. |
-| Live session list | `AxodCapabilities`, `AxodClient`, `SessionCatalog`, `SessionsModel`, `TerminalCatalogSync` | 493 | `ono ls` and `ono watch` read `onod` directly. |
-| Link this machine to an account | `RemoteAccessModel`, `RemoteAccessSettingsView`, `PairingLinkRouter` | 348 | `ono link`, `ono status`. Needs a new proof that a person asked: see section 6. |
-| Setup checks | `AppSetupLive`, `AppSetupModel`, `AppSetupState` | 500 | `ono doctor`: daemon, Rex, hooks, link. The macOS permission steps served computer use and are not needed. |
-| System prompt | `SystemPromptSection` | 58 | A Markdown file, as it already is. `ono config path` prints where. |
-| Default agent | `DaemonCommandSettingSection` | 121 | A key in `ono`'s config file. |
-| Keep the Mac awake | `SleepPreventionController` | 51 | Opt-in config key: `onod` holds a power assertion while any session is working. |
-
-#### Optional later
-
-7 files, 1,636 lines.
-
-| Feature | Files | Lines | What replaces it |
-|---|---|--:|---|
-| Quick Open (`⌥Space`) | `QuickOpen`, `QuickOpenShortcut` | 624 | Useful daily, and nothing in the protocol depends on it. First candidate for a small menu bar app that is only a client of `onod`. Until then: `ono open` with a picker. |
-| Spotlight entries | `SpotlightSessions` | 229 | Needs an app bundle. Same later app. |
-| Approvals on this Mac | `ElicitationsModel`, `QuestionsPanel` | 645 | The harness's own prompt in its tab, or `ono-web`. A native panel can return once it has a signed identity (section 6). |
-| Native notifications | `AppNotifications`, `ElicitationNotifications` | 138 | `ono-web` push. `onod` posts none itself. |
-
-#### Drop
-
-45 files, 6,520 lines.
-
-| Feature | Files | Lines | What replaces it |
-|---|---|--:|---|
-| Self-update | `AppAutomaticUpdates`, `AppUpdatePresentation`, `AppUpdateReleaseNotes`, `AppUpdateReminder`, `AppUpgradeDownloadProgress`, `AppUpgradeModel`, `AppUpgradeNotifications`, `AppUpdateSettingsSection` | 883 | The package manager upgrades; `ono daemon restart` picks it up and no tab notices. |
-| Ask Axo and dictation | `AskAxoController`, `AskAxoView`, `AssistantDictation`, `AssistantDictationStatus`, `AssistantPCMBuffer`, `AssistantRecording`, `AssistantSpeechEngine`, `AssistantVoiceBridge`, `AssistantShortcut` | 2,596 | No replacement. A web view of the account assistant plus a speech pipeline; talk to the orchestrator in its tab. |
-| Mascot | `AxoMascot`, `SquishyAxoView`, `SquishyBody`, `SquishyMesh`, `SquishyRenderer`, `MascotFramePlayer`, `RiveMascotAnimation`, `RiveMascotPuppet`, `AboutMascotView`, `AboutSquishyView` | 1,294 | No replacement. |
-| Setup windows and permission guides | `AppSetupLayout`, `AppSetupView`, `AppPermissionGuide`, `DeveloperToolsPrompt` | 549 | `ono doctor` covers setup. The guides grant `axod` rights because it was the parent of every agent; Rex is now. |
-| Idle Pi limits | `IdlePiLimitsSection` | 110 | No replacement. A tab is open or the session has ended, so nothing sleeps. |
-| App shell | `AppLaunchHandover`, `AppWindowPlacement`, `AxoApp`, `AxoAppEnvironment`, `AxoCompanion`, `AxoPreferenceKey`, `AxoURLSchemeDelegate`, `LaunchBoot`, `ObservationLoop`, `AboutSettingsView`, `SettingsView`, `AxoTrace`, `AxoMain` | 1,088 | No app, no shell. `ono --version` and `onod`'s log cover About and tracing. |
+`ono daemon install` writes `~/Library/LaunchAgents/dev.ono-sendai.onod.plist` with an absolute path and loads it
+with `launchctl bootstrap`. The agents are Rex's children and not `onod`'s, so a restart of `onod` leaves them alone.
 
 ## 7. What the models check
 
@@ -1377,24 +1314,20 @@ Herdr [agents](https://herdr.dev/docs/agents/) and
 
 ## Drawbacks
 
-- **Two systems for a while.** Axo and `ono` will both be installed, and `axod` adopts every agent it
-  finds in any Rex tab. The checklist keeps them on separate Rex servers until cutover.
 - **Rex is required** until a second driver exists, and few multiplexers can have one today.
 - **An agent that does not report program status cannot be supported.** All four in scope do.
 - **The screen can hold back every delivery.** `onod` types only into a composer that it recognizes as empty, so an agent update that draws it differently stops deliveries to that agent until `onod` is updated. A draft that a person leaves behind stops them for that tab. `ono-web` shows both after a minute.
   Without the look, a delivery during a person's typing spoiled their prompt in 80 of 80 tries, and one into an open `/model` menu changed a default model ([measurements](../research/2026-12-23-delivery-recovery-and-composer-wipe.md#a-person-who-is-typing)).
 - **Typing into a tab can still mix with a person's.** Rex 1.1.0-preview.2 does not say when a person last typed, and cannot check and write in one step. A letter typed between the look and the write is sent with our text, and the delivery counts.
-- **No native approval panel or global shortcut** at cutover.
+- **No native approval panel or global shortcut.**
 
 ## Alternatives
 
-- **Fix Axo in place.** Cheapest per bug, and the first four rows of the table above are worth fixing
-  there anyway. It leaves the queues and the app coupling.
-- **Keep `Detached`.** It preserves a session id across a closed tab, but every reader then has to
+- **A `Detached` state.** It preserves a session id across a closed tab, but every reader then has to
   handle sessions that are neither running nor over, and an orchestrator can hold its role with nobody
   there.
 - **A queue in `onod` as well.** Lower latency when the worker is unreachable, at the price of two
-  owners for one message. That is the current problem.
+  owners for one message, which is one of the problems above.
 - **Supervise sessions, not the role.** Simpler links, but each succession has to rewrite all of them
   and anything in flight goes to the old id.
 
@@ -1410,13 +1343,13 @@ Decided on 2026-12-22:
 2. **`ono link` uses `sudo` at first**, on macOS and Linux. An optional signed Mac app may become a
    second way to prove a person asked (section 6).
 3. **Computer use, files and terminals stay out of `ono-mcp` for now, and so do timers other than the role's.** Section 5 has the
-   rule for adding one. Agents that need them keep Axo's MCP server connected.
+   rule for adding one.
 4. **Agent state comes from Rex's program status events, not from hooks.** This replaces the original
    brief's "hooks and exit codes". The intent stays: the agent declares its state, and nothing is
    guessed from a transcript or the screen. The composer's row is read only as a reason not to type or not to free a tab (decision 7, and section 2, "Writing a prompt").
 5. **Only multiplexers that pass on program status are supported.** Rex now; section 2 has the others.
-6. **Project context is added by a hook when its revision changes.** This replaces Axo's instruction to
-   read `$AXO_SESSION_CONTEXT` every turn (section 2, "Project context").
+6. **Project context is added by a hook when its revision changes.** The agent is not told to read a
+   file every turn (section 2, "Project context").
 
 Decided on 2026-12-23 (section 2, "Writing a prompt"):
 

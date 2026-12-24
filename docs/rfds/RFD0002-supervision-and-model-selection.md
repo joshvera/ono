@@ -168,7 +168,7 @@ These are the levels that all four agents know. The others (`off`, `none`, `mini
 **The path.** `agents_create` args, then `Opening::AgentsCreate { prompt, model, effort }`, `OpenTab.effort`, `LaunchRequest.effort: Option<Effort>`. `Effort` is an enum in
 `ono-harnesses`, and each adapter maps it, for a start and a resume.
 
-**What is refused.** Another value is refused before anything opens. The codes in this section are those of `ono-otp`. The `agents_*` tools that Axo has too show `invalid_argument` as `unsupported`, as Axo does. `agents_wake` shows `unsupported` as it is. That check has to be ours: in an interactive tab none of the four refuses a bad effort. They
+**What is refused.** Another value is refused before anything opens. The codes in this section are those of `ono-otp`. `agents_create` shows `invalid_argument` as `unsupported`, as most `agents_*` tools do. `agents_wake` shows `unsupported` as it is. That check has to be ours: in an interactive tab none of the four refuses a bad effort. They
 warn and use their default, or pass it on.
 
 **What is not refused.** Whether this model has this level. `ono` has no catalog yet, and copying one would age badly. `gemini-4-neon` has no `max`, for example, and `agy` then

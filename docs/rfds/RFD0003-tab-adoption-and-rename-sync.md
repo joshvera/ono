@@ -10,7 +10,7 @@
 ## Summary
 
 `onod` already finds an agent that a person started in a tab, and follows its turns. `ono ls` shows it as `(by hand)`. `ono-worker` does not know it, so nobody can prompt it, file it in a project or make it
-the orchestrator. And a name given in `ono` never shows on a tab, nor the other way round: an agent that `ono` itself has opened as `vrai-orchestrator` stands in Rex as `Window 7347bf50`.
+the orchestrator. And a name given in `ono` never shows on a tab, nor the other way round: an agent that `ono` itself has opened as `docs-orchestrator` stands in Rex as `Window 7347bf50`.
 
 1. **`agents_adopt` registers such an agent** with `ono-worker`, with a name, a project and a vacant orchestrator role if asked, in one step. The tab stays as it is, and the adoption itself types nothing.
 2. **An agent and its tab have one name**, from the moment the tab opens. A person who renames the tab renames the agent, and `agents_update` renames the tab.

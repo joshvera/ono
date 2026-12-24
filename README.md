@@ -11,9 +11,7 @@ want to be able to walk up to any of them and take over the keyboard.
 
 **It is not** a hosted service, a sandbox, an issue tracker or a new agent.
 
-> **Status: early.** Version 0.1.0, run from a checkout. macOS is where it is developed and measured. It takes over the agent-running part of
-> [Axo](https://github.com/leostera/axo), and that [move is not finished](docs/rfds/RFD0001-implementation-checklist.md#phase-5-cutover-one-project-at-a-time).
-
+> **Status: early.** Version 0.1.0, run from a checkout. macOS is where it is developed and measured.
 **Contents:** [Mental model](#mental-model) · [Quick start](#quick-start) · [Day to day](#day-to-day) · [Reliability](#what-makes-it-reliable) ·
 [Harnesses and trade-offs](#how-the-harness-integration-works) · [Prior art](#where-the-ideas-came-from) · [Future](#future-mcp-events-and-notices) · [RFDs](#rfds-and-research) · [Development](#development)
 
@@ -65,7 +63,7 @@ pnpm install
 
 ### 2. Start the daemon and install the hooks
 
-**If Axo does not run on this machine**, use your normal Rex server and agent configuration:
+Use your normal Rex server and agent configuration. The two `--default` flags say that you mean it: without them, `ono` leaves your everyday setup alone.
 
 ```sh
 ono daemon install --default-rex               # now and at every login (macOS)
@@ -73,7 +71,7 @@ ono hooks install --harness claude --default   # and codex, agy or pi
 ono doctor
 ```
 
-**If it does**, keep the two apart. `ono` refuses the defaults unless you pass these flags, because both would answer the same hooks. Give it a Rex server and a configuration directory of its own:
+**To try it apart from your everyday setup**, give it a Rex server and a configuration directory of its own instead:
 
 ```sh
 mkdir -m 700 ~/ono-rex
@@ -359,7 +357,7 @@ The status is that of the code on `main`. The headers of RFDs 0001 to 0003 still
 
 | RFD | Title | Status |
 |---|---|---|
-| [0001](docs/rfds/RFD0001-ono-sendai-architecture.md) | ono-sendai architecture | **Mostly built.** Live end-to-end checks and the move from Axo are open ([checklist](docs/rfds/RFD0001-implementation-checklist.md)) |
+| [0001](docs/rfds/RFD0001-ono-sendai-architecture.md) | ono-sendai architecture | **Mostly built.** Live end-to-end checks are open ([checklist](docs/rfds/RFD0001-implementation-checklist.md)) |
 | [0002](docs/rfds/RFD0002-supervision-and-model-selection.md) | Quieter supervision, and choosing a model | **Partly built.** `effort`, `quiet` and merged completions are in. Read receipts are not: no harness reports them yet ([checklist](docs/rfds/RFD0002-implementation-checklist.md), not up to date) |
 | [0003](docs/rfds/RFD0003-tab-adoption-and-rename-sync.md) | Adopting a tab, and one name for an agent and its tab | **Built.** A few checks with the Rex app are open ([checklist](docs/rfds/RFD0003-implementation-checklist.md)) |
 | [0004](docs/rfds/RFD0004-wake-batching.md) | One wake for many workers | **Built** |
