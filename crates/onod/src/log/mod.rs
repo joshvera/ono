@@ -2,7 +2,7 @@
 //! Only the directory lock owner writes. A failed publish poisons that owner:
 //! after a rename followed by a failed sync only reopening can resolve the commit.
 use crate::{
-    delivery::{Abandoned, Note, Place, Session},
+    delivery::{Note, Place, Session},
     names::Names,
 };
 use ono_harnesses::event::*;
@@ -49,7 +49,7 @@ impl Log {
         }
         for id in log.sessions.keys().cloned().collect::<Vec<_>>() {
             if !log.session(&id)?.ended() {
-                log.update(&id, |s| s.disconnect(Abandoned::Restarted))?;
+                log.update(&id, Session::restarted)?;
             }
         }
         log.reports.clear();

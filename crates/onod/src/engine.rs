@@ -186,6 +186,8 @@ impl<A: HarnessAdapter<Error = HarnessError, Hook = Hook>> HarnessAdapterObject 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct HookAnswer {
     pub output: Option<String>,
+    /// It was refused, but its tab may be one that onod does not know yet.
+    pub is_early: bool,
     injected: Option<Injection>,
 }
 
@@ -1583,9 +1585,27 @@ impl Engine {
     /// Whether this caller may be in a tab that onod is still getting to know. Its
     /// hook is worth a short wait, or a new agent could miss its assignment.
     pub fn may_know_soon(&self, caller: Option<ProcessIdentity>) -> bool {
-        let expected = self.running.values().any(|r| r.opens) || self.lacks_root();
+        // Without Rex every session is closing, and after a restart its tab is not listed yet.
+        let unlisted = self.link.is_none() && self.has_unlisted();
+        let expected = self.running.values().any(|r| r.opens) || self.lacks_root() || unlisted;
         let refusal = caller::session_of(caller, &self.roots).err();
         expected && matches!(refusal, Some(Refusal::NoTab | Refusal::OtherCodex))
+    }
+
+    fn has_unlisted(&self) -> bool {
+        self.tabs.values().any(|id| !self.roots.contains_key(id))
+    }
+
+    /// Whether a refused caller may still turn out to be in one of the tabs, however long
+    /// that takes.
+    fn is_early(&self, refusal: Refusal) -> bool {
+        match refusal {
+            Refusal::Unidentified => true,
+            Refusal::NoTab | Refusal::OtherCodex => {
+                self.has_unlisted() || self.opens.opening().next().is_some()
+            }
+            Refusal::Nested => false,
+        }
     }
 
     /// A hook that `ono hook` passed on. A refused one changes nothing.
@@ -1617,7 +1637,10 @@ impl Engine {
                 };
                 let pid = caller.map_or(0, |c| c.pid);
                 self.refuse(harness, event, &format!("{reason} (pid {pid})"));
-                return nothing;
+                return Ok(HookAnswer {
+                    is_early: self.is_early(refusal),
+                    ..HookAnswer::default()
+                });
             }
         };
         if self.log.session(&id)?.harness() != harness {
@@ -1685,6 +1708,7 @@ impl Engine {
             Ok(output) => Ok(HookAnswer {
                 output: Some(output),
                 injected: Some(injection),
+                ..HookAnswer::default()
             }),
             Err(error) => {
                 self.note(&format!("no assignment for session {id}: {error}"));
@@ -2165,6 +2189,57 @@ mod tests {
         );
         until(&mut engine, "the root", |e| !e.roots.is_empty());
         assert_eq!(caller::session_of(agent, &engine.roots), Ok("s"));
+    }
+
+    /// Its tab is only unknown until Rex has listed it. The revision is on file, so if the
+    /// hook were refused meanwhile, nothing would tell that the assignment is gone.
+    #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+    fn a_compaction_right_after_a_restart_waits_for_rex_and_is_heard() {
+        let (mut engine, server, state) = connected();
+        let mut finished = work(&mut engine, &command("s", "r", sleeper(&state))).run();
+        let Answer::Open(Ok((_, root))) = &mut finished.answer else {
+            panic!("the tab did not open");
+        };
+        let agent = *root;
+        engine.complete(finished).unwrap();
+        until(&mut engine, "the root", |e| e.roots.contains_key("s"));
+        let assignment = Assignment {
+            role: Role::Worker,
+            project_id: None,
+            project_name: None,
+            instructions: "rules".into(),
+            revision: 1,
+        };
+        engine.assign("s", assignment).unwrap();
+        let hook = |engine: &mut Engine, event: &str, detail: (&str, &str)| {
+            let payload = serde_json::json!({
+                "hook_event_name": event,
+                "session_id": "conversation",
+                detail.0: detail.1,
+            });
+            let payload = serde_json::to_vec(&payload).unwrap();
+            // As the daemon does it.
+            until(engine, "the tab", |e| !e.may_know_soon(agent));
+            let answer = engine.hook(agent, Harness::Claude, event, &payload);
+            let answer = answer.unwrap();
+            engine.answered(&answer).unwrap();
+            answer.output.is_some()
+        };
+        let prompt = ("prompt", "typed by a person");
+        assert!(hook(&mut engine, "UserPromptSubmit", prompt));
+        assert!(!hook(&mut engine, "UserPromptSubmit", prompt), "it has it");
+
+        engine.close().unwrap();
+        let mut engine = Engine::open(settings(&state, &server.socket)).unwrap();
+        assert!(hook(&mut engine, "SessionStart", ("source", "compact")));
+
+        // Nobody waits for a tab that is hidden, or for a stranger's.
+        let stranger = ProcessIdentity::of(std::process::id());
+        assert!(!engine.may_know_soon(stranger));
+        engine.roots.clear();
+        engine.log.gap("s").unwrap();
+        assert!(!engine.may_know_soon(stranger));
     }
 
     #[test]

@@ -428,8 +428,13 @@ impl Rig {
         }
     }
 
-    pub fn start_daemon(&mut self) {
+    /// Does not wait for Rex, which may be stopped.
+    pub fn launch_daemon(&mut self) {
         self.daemon = Some(Daemon::start(self.settings()).unwrap());
+    }
+
+    pub fn start_daemon(&mut self) {
+        self.launch_daemon();
         // Until then every command is told that Rex is not connected.
         until("onod to connect", Duration::from_secs(10), || {
             let status = self.with(|e| Ok(e.status()));
