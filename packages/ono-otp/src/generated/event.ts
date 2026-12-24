@@ -44,3 +44,24 @@ label: string | null, };
 export type ActiveHold = { "state": "dirty", key: AttemptKey, } | { "state": "submitted", key: AttemptKey, } | { "state": "held", key: HoldKey, };
 export type ClearState = { "state": "freed", key: Clear, } | ActiveHold;
 export type HostResult = { "type": "ok" } | { "type": "failed", reason: string, };
+export type HistoryRequest = { "type": "read" } & HistoryRead;
+export type HistoryRead = { id: string, reader: HistoryReader, session: string, turn: string | null, from: HistoryEnd, cursor: string | null, limit: number, };
+export type HistoryReply = { "type": "hello", viewer: boolean, mcp: boolean, } | { "type": "page", id: string, items: Array<HistoryItem>, cursor: string | null, partial: boolean, } | { "type": "refuse", id: string, reason: HistoryRefusal, };
+export type HistoryReader = "viewer" | "mcp";
+export type HistoryEnd = "start" | "end";
+export type HistoryRefusal = "busy" | "pending" | "turn_unmapped" | "stale_cursor" | "denied" | "unsupported" | "too_large";
+export type HistoryItem = { 
+/**
+ * Stays the same from read to read.
+ */
+id: string, 
+/**
+ * Only if it is proven that the item is of this turn.
+ */
+turn: string | null, 
+/**
+ * The message that onod delivered, on its prompt.
+ */
+message: string | null, } & ({ "kind": "user", text: string, truncated: boolean, } | { "kind": "assistant", text: string, truncated: boolean, } | { "kind": "tool", name: string, status: ToolStatus, });
+export type HistoryContent = { "kind": "user", text: string, truncated: boolean, } | { "kind": "assistant", text: string, truncated: boolean, } | { "kind": "tool", name: string, status: ToolStatus, };
+export type ToolStatus = "ok" | "error" | "unknown";

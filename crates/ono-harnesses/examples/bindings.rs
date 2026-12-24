@@ -1,4 +1,4 @@
-use ono_harnesses::event::*;
+use ono_harnesses::{event::*, history::*};
 use ts_rs::{Config, TS};
 
 fn main() {
@@ -33,6 +33,15 @@ fn main() {
         ActiveHold::decl(&cfg),
         ClearState::decl(&cfg),
         HostResult::decl(&cfg),
+        HistoryRequest::decl(&cfg),
+        HistoryRead::decl(&cfg),
+        HistoryReply::decl(&cfg),
+        HistoryReader::decl(&cfg),
+        HistoryEnd::decl(&cfg),
+        HistoryRefusal::decl(&cfg),
+        HistoryItem::decl(&cfg),
+        HistoryContent::decl(&cfg),
+        ToolStatus::decl(&cfg),
     ] {
         println!("export {declaration}");
     }
