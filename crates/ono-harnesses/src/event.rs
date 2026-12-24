@@ -231,6 +231,15 @@ pub enum Clear {
     Hold(HoldKey),
     Both(#[ts(inline)] AttemptAndHold),
 }
+impl Clear {
+    pub fn session(&self) -> &str {
+        match self {
+            Self::Attempt(key) => &key.session,
+            Self::Hold(key) => &key.session,
+            Self::Both(key) => &key.session,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

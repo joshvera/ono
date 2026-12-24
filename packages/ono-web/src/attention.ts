@@ -42,9 +42,12 @@ export function settlingMs(tab: UnclearedView, seen: Sightings, now: Moment): nu
 export const isStuck = (tab: UnclearedView, seen: Sightings, now: Moment) =>
   tab.states.includes("submitted") && settlingMs(tab, seen, now) === 0;
 
-/** Mail often waits a moment for a composer or an agent. After a minute someone should look. */
+/**
+ * Mail often waits a moment for a composer or an agent. After a minute someone should look, also if it was
+ * over before this page was opened. The page's own minute counts too, for a clock that is behind the worker's.
+ */
 export const isOverdue = (wait: WaitView, seen: Sightings, now: Moment) =>
-  left(seen, waitKey(wait), STUCK_AFTER_MS, now) === 0;
+  now.wall - wait.since >= STUCK_AFTER_MS || left(seen, waitKey(wait), STUCK_AFTER_MS, now) === 0;
 
 /** A stop that pressed nothing has failed at once. Any other gets ten seconds. */
 export function hasStopFailed(stop: StopView, seen: Sightings, now: Moment): boolean {
