@@ -1,4 +1,4 @@
-import type { ActiveHold, Clear, DeliveryResult, Host, HostCommand, HostFeature, HostReport, Settle, State, Stop, Unresolved } from "./contract";
+import type { ActiveHold, Clear, DeliveryResult, FoundAgent, Host, HostCommand, HostFeature, HostReport, Settle, State, Stop, Unresolved } from "./contract";
 import { notFound, sameKey, without, type Draft, type Refusal } from "#otp/draft";
 import { replaceHostHolds } from "#otp/holds";
 import { readLabel } from "#otp/label";
@@ -201,7 +201,17 @@ export function report(draft: Draft, input: HostReport): Refusal {
     case "renamed":
       renamed(draft, input);
       return undefined;
+    case "found":
+      found(draft, input);
+      return undefined;
   }
+}
+
+/** The whole list of a host. The agents that ono has are not on it, so an adoption that fails offers nobody again. */
+function found(draft: Draft, { host, agents }: Extract<HostReport, { type: "found" }>): void {
+  if (draft.next.hosts.get(host)?.online !== true) return;
+  const isNew = ({ session }: FoundAgent) => !draft.next.sessions.has(session);
+  draft.next.found = new Map(draft.next.found).set(host, agents.filter(isNew));
 }
 
 /** A person has renamed the tab. A repeat changes nothing, but its answer may have been lost. */
@@ -223,11 +233,14 @@ function hostResult(draft: Draft, input: Extract<HostReport, { type: "host_resul
     case "agents_wake":
       if (result.type === "ok") return undefined;
       // The tab never opened. Forget the session, so that the same request can try again.
-      end(draft, session, { type: "ended", reason: "crashed", stranded: false, evidence: null });
-      erase(draft, session);
+      neverThere(draft, session);
       if (command.name === "agents_create") {
         draft.next.creations = without(draft.next.creations, command.args.idempotencyKey);
       }
+      return undefined;
+    case "agents_adopt":
+      if (result.type === "ok") draft.session(session, { adoption: "done" });
+      else neverThere(draft, session);
       return undefined;
     case "agents_delete":
       if (result.type === "failed") draft.session(session, { archived: false });
@@ -241,6 +254,12 @@ function hostResult(draft: Draft, input: Extract<HostReport, { type: "host_resul
     case "agents_configure":
       return undefined;
   }
+}
+
+/** Whatever was given to it is free again, a role as well. */
+function neverThere(draft: Draft, session: string): void {
+  end(draft, session, { type: "ended", reason: "crashed", stranded: false, evidence: null });
+  erase(draft, session);
 }
 
 export function erase(draft: Draft, session: string): void {
@@ -265,6 +284,7 @@ export function eraseEnded(draft: Draft, session: string): void {
 
 /** An onod from before there was an effort would drop it without a word, and on a wake the model as well. */
 export function understands(host: Host, command: HostCommand["command"]): boolean {
+  if (command.name === "agents_adopt") return host.features?.includes("adopt") === true;
   if (command.name !== "agents_create" && command.name !== "agents_wake") return true;
   const { model, effort } = command.args;
   const isNew = (effort ?? null) !== null || (command.name === "agents_wake" && (model ?? null) !== null);
@@ -272,14 +292,31 @@ export function understands(host: Host, command: HostCommand["command"]): boolea
 }
 
 /** What an onod is told that this knows. It keeps back what an older ono-worker would not understand. */
-const KNOWN: readonly HostFeature[] = ["names"];
+const KNOWN: readonly HostFeature[] = ["names", "adopt"];
+
+/** An onod without `adopt` would never answer, and would send all that the agent did before. */
+function failUnanswerable(draft: Draft, host: Host): void {
+  for (const { request, session, command, host: at } of draft.next.pendingHostCommands.values()) {
+    if (at !== host.id || command.name !== "agents_adopt" || understands(host, command)) continue;
+    draft.next.pendingHostCommands = without(draft.next.pendingHostCommands, request);
+    neverThere(draft, session);
+  }
+}
 
 /** On every connection, say again whatever has no answer. Assignments go ahead of any prompt. */
 export function connect(draft: Draft, host: Host): Refusal {
   draft.next.hosts = new Map(draft.next.hosts).set(host.id, host);
+  // The next list comes with the connection, if at all.
+  if (draft.next.found.has(host.id)) draft.next.found = without(draft.next.found, host.id);
   if (!host.online) return undefined;
-  if (host.features?.includes("names")) draft.effects.push({ type: "hello", host: host.id, features: KNOWN, adopted: [] });
+  failUnanswerable(draft, host);
   const here = (session: string) => draft.next.sessions.get(session)?.host === host.id;
+  if (host.features?.some(feature => KNOWN.includes(feature))) {
+    const adopted = [...draft.next.sessions.values()]
+      .filter(({ id, adoption, ended }) => here(id) && adoption !== null && !ended)
+      .map(({ id, adoption }) => ({ session: id, pending: adoption === "pending" }));
+    draft.effects.push({ type: "hello", host: host.id, features: KNOWN, adopted });
+  }
   for (const { id, assignment, ended } of draft.next.sessions.values()) {
     if (!here(id) || ended) continue;
     draft.effects.push({ type: "assign", session: id, assignment });

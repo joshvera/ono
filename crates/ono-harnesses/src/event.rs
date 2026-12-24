@@ -308,6 +308,24 @@ pub enum HostReport {
         count: u32,
         label: Option<String>,
     },
+    // The agents that a person started and nobody has adopted. Replaces this host's
+    // entire list, also when it is empty.
+    Found {
+        host: String,
+        agents: Vec<FoundAgent>,
+    },
+}
+
+/// An agent that can be adopted. Its session stands for the agent's process, so the
+/// next one in the same tab has another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct FoundAgent {
+    pub session: String,
+    pub harness: Harness,
+    /// `file://<host>/<path>`, or none if Rex does not tell the folder.
+    pub workspace: Option<String>,
+    /// What its tab is called.
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

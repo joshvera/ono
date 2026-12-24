@@ -40,9 +40,16 @@ export class Tab {
   #isTaken = true;
   readonly records = new Set<string | null>();
   #sequence = 0;
+  #ids = 0;
   #isIdle = false;
+  /** A person started the agent. */
+  readonly isByHand: boolean;
+  /** Nobody has adopted it, so its events are not kept. */
+  isFound: boolean;
 
-  constructor(onod: Onod, session: string, label: string | null) {
+  constructor(onod: Onod, session: string, label: string | null, isByHand = false) {
+    this.isByHand = isByHand;
+    this.isFound = isByHand;
     this.label = label;
     this.#onod = onod;
     this.session = session;
@@ -58,9 +65,20 @@ export class Tab {
   }
 
   log(event: Lifecycle): string {
-    const id = `${this.session}-e${++this.#sequence}`;
-    this.#onod.log({ id, session: this.session, sequence: this.#sequence, event });
+    const id = `${this.session}-e${++this.#ids}`;
+    if (!this.isFound) this.#onod.log({ id, session: this.session, sequence: ++this.#sequence, event });
     return id;
+  }
+
+  /** The line: the log starts over with what is true now. */
+  adopt(): void {
+    if (!this.isFound) return;
+    this.isFound = false;
+    this.#sequence = 0;
+    if (this.turn !== null) this.turn = this.log({ type: "working" });
+    for (const record of this.records) this.log({ type: "blocked", on: "permission", record });
+    if (this.isOpen) this.log({ type: "ready" });
+    for (const hold of this.holds()) this.#onod.say({ type: "tab_hold", ...hold });
   }
 
   // ─── The agent ─────────────────────────────────────────────────────────────
@@ -104,6 +122,7 @@ export class Tab {
     this.gate = { state: "free" };
     this.hold = null;
     this.log({ type: "ended", reason, stranded, evidence: reason === "crashed" ? { exit_code: 7 } : null });
+    if (this.isFound) this.#onod.find();
   }
 
   /** The prompt hook confirms the attempt in the composer, and its turn starts. */
@@ -196,9 +215,11 @@ export class Tab {
 export class Onod {
   readonly host: string;
   /** What it says in the handshake that it knows. null is an onod from before there was anything to say. */
-  features: string | null = "effort,names";
+  features: string | null = "effort,names,adopt";
   /** Whether the worker of this connection has said hello. */
   isGreeted = false;
+  /** Whether that worker knows adoptions. */
+  #isAsked = false;
   readonly tabs = new Map<string, Tab>();
   readonly receipts = new Map<string, "typed" | "taken" | "unconfirmed">();
   readonly links: { key: Unresolved; turn: string }[] = [];
@@ -229,6 +250,21 @@ export class Onod {
     return this.#events;
   }
 
+  /** A person starts an agent in a tab. */
+  start(session: string, label: string | null = null): Tab {
+    const tab = new Tab(this, session, label, true);
+    this.tabs.set(session, tab);
+    this.find();
+    return tab;
+  }
+
+  /** Tells the whole list. */
+  find(): void {
+    if (!this.#isAsked) return;
+    this.say({ type: "found", host: this.host, agents: [...this.tabs.values()].filter(({ isFound, ended }) => isFound && !ended)
+      .map(({ session, label }) => ({ session, harness: "claude", workspace: `file://${this.host}/w`, label })) });
+  }
+
   log(event: Event): void {
     this.#events.push(event);
     this.say({ type: "event", event });
@@ -248,6 +284,7 @@ export class Onod {
   connected(socket: Socket): void {
     this.#socket = socket;
     this.isGreeted = false;
+    this.#isAsked = false;
     socket.addEventListener("message", ({ data }) => {
       if (this.#socket !== socket || typeof data !== "string" || data === "pong") return;
       const message: WorkerMessage = JSON.parse(data);
@@ -287,8 +324,15 @@ export class Onod {
     switch (message.type) {
       case "hello":
         this.isGreeted = message.features.includes("names");
-        for (const tab of this.tabs.values()) tab.report();
-        return;
+        for (const tab of this.tabs.values()) {
+          if (tab.isByHand && !tab.ended) {
+            const known = message.adopted.find(({ session }) => session === tab.session);
+            if (!known?.pending) tab.isFound = !known;
+          }
+          tab.report();
+        }
+        this.#isAsked = message.features.includes("adopt") && (this.features ?? "").includes("adopt");
+        return this.find();
       case "name": return this.tabs.get(message.session)?.name(message.label, message.taken);
       case "assign": {
         const tab = this.tabs.get(message.session);
@@ -324,6 +368,7 @@ export class Onod {
         this.#events = this.#events.filter(({ id }) => id !== message.id);
         return;
       case "ack_unresolved":
+      case "adopt_result":
       case "elicit":
       case "elicit_closed":
       case "refused": return;
@@ -346,7 +391,16 @@ export class Onod {
           this.tabs.set(session, tab);
         } else answer = { ...answer, result: { type: "failed", reason: this.refusal } };
       }
+      if (command.name === "agents_adopt") {
+        const tab = this.tabs.get(session);
+        if (tab && !tab.ended) tab.adopt();
+        else answer = { ...answer, result: { type: "failed", reason: "The agent has quit." } };
+      }
       this.#results.set(request, answer);
+      if (this.breakBeforeAnswering?.(message)) {
+        this.breakBeforeAnswering = null;
+        return this.disconnect();
+      }
       this.say(answer);
       if (command.name === "agents_delete") this.tab(session).end();
       return;

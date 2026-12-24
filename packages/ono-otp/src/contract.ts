@@ -1,6 +1,6 @@
 // Account-local domain interface. MCP owns external schemas and result formatting.
 import type {
-  ActiveHold, Assignment, AttemptKey, BusyState, Clear, Delivery, DeliveryResult, Effort, EndReason, Event,
+  ActiveHold, Assignment, AttemptKey, BusyState, Clear, Delivery, DeliveryResult, Effort, EndReason, Event, FoundAgent,
   Harness, HostReport, Lifecycle, Outcome, Settle, Stop, StopResult, Unresolved,
 } from "./generated/event";
 
@@ -12,7 +12,8 @@ export type Placement =
 
 // What an onod says that it knows when it connects. An older one ignores the fields silently.
 // names: it keeps the name of an agent and the label of its tab the same.
-export type HostFeature = "effort" | "names";
+// adopt: it tells which agents a person has started, and can hand one over.
+export type HostFeature = "effort" | "names" | "adopt";
 export type Host = { id: string; online: boolean; features?: readonly HostFeature[] };
 export type Project = {
   id: string;
@@ -43,6 +44,9 @@ export type Session = {
   // How many renames of its tab have been taken over. onod numbers them and repeats the last one
   // until it is told that it was taken.
   renamesTaken: number;
+  // null for an agent that ono opened itself. A person started any other one. While its adoption is
+  // pending, onod has not said yet whether the agent is still there.
+  adoption: "pending" | "done" | null;
   harness: Harness;
   workspace: string;
   resumedFrom: string | null;
@@ -109,6 +113,9 @@ export type CancelResult =
 export type State = {
   readonly revision: number;
   readonly hosts: ReadonlyMap<string, Host>;
+  // What each host that is online has last said that can be adopted. Read it with adoptable, which
+  // leaves out what ono has.
+  readonly found: ReadonlyMap<string, readonly FoundAgent[]>;
   readonly projects: ReadonlyMap<string, Project>;
   readonly sessions: ReadonlyMap<string, Session>;
   readonly supervisions: ReadonlyMap<string, Supervision>;
@@ -149,6 +156,8 @@ export type ContractError =
   | { code: "already_exists" | "archived" | "not_a_member" | "session_in_other_project" | "forbidden" | "idempotencyConflict" }
   | { code: "not_found"; resource: "host" | "project" | "session" | "submission" | "supervision"; id: string }
   | { code: "orchestrator_protected" | "session_ended" | "host_offline"; session: string }
+  // The agent as it is, since one of the arguments says otherwise.
+  | { code: "already_managed"; session: Session }
   | { code: "mailbox_full"; target: Target }
   | { code: "revision_conflict"; current: number }
   | { code: "sequence_gap"; session: string; expected: number }
@@ -168,7 +177,15 @@ type MonitorFilter = { supervisor?: string; worker?: string };
 type Revision = { revision?: number };
 type ProjectFields = Partial<Pick<Project, "name" | "instructions" | "placement" | "harness" | "icon" | "pinned">>;
 type AgentFields = Partial<Pick<Session, "name" | "emoji">>;
+type Supervised = {
+  supervisor?: string | null;
+  superviseOn?: readonly Signal[];
+  superviseOnce?: boolean;
+  superviseDelivery?: "followUp" | "steer";
+};
 type Operation<Args, Value> = { args: Args; value: Value };
+
+export type Adoptable = { host: string; agents: readonly FoundAgent[] };
 
 export type Queries = {
   hosts_list: Operation<void, readonly Host[]>;
@@ -181,6 +198,7 @@ export type Queries = {
   agents_models: Operation<{ agentId?: string; harness?: Harness; host?: string }, readonly { id: string; provider: string }[]>;
   agents_submission: Operation<Agent & { submissionId: string; waitMs?: number }, Submission & { record?: string }>;
   agents_supervisions: Operation<MonitorFilter, readonly Supervision[]>;
+  agents_adoptable: Operation<void, readonly Adoptable[]>;
 };
 
 export type Commands = {
@@ -188,7 +206,7 @@ export type Commands = {
   projects_update: Operation<Revision & ProjectId & ProjectFields & { archived?: boolean }, Project>;
   projects_move: Operation<Revision & { sessions: readonly string[]; projectId: string | null }, readonly Session[]>;
   projects_orchestrate: Operation<Revision & ProjectId & { session: string; mode?: "assign" | "promote" }, Project>;
-  agents_create: Operation<AgentFields & {
+  agents_create: Operation<AgentFields & Supervised & {
     digest: string;
     idempotencyKey: string;
     harness?: Harness;
@@ -200,11 +218,12 @@ export type Commands = {
     instructions?: string;
     placement?: Placement;
     prompt?: string;
-    supervisor?: string | null;
-    superviseOn?: readonly Signal[];
-    superviseOnce?: boolean;
-    superviseDelivery?: "followUp" | "steer";
   }, { session: Session; created: boolean }>;
+  // Registers an agent that a person started. The session is its own key: a repeat that agrees with
+  // what is true now answers with adopted false, and any other one changes nothing.
+  agents_adopt: Operation<Agent & AgentFields & Supervised & {
+    host: string; projectId?: string; orchestrator?: boolean;
+  }, { session: Session; adopted: boolean }>;
   agents_update: Operation<Agent & AgentFields, Session>;
   agents_configure: Operation<Agent & { modelId?: string; provider?: string; thinkingLevel?: string }, Session>;
   agents_prompt: Operation<Agent & {
@@ -256,6 +275,8 @@ export type HostCommand = {
       label?: string | null;
     }
   | { command: Extract<Command, { name: "agents_delete" | "agents_configure" }> }
+  // What the tab was called when onod found the agent. A label that differs by now is a rename.
+  | { command: { name: "agents_adopt"; args: Agent }; label: string | null }
 );
 
 // A failed open completes the matching request with an error. Never wait for ready.
@@ -272,7 +293,8 @@ export type Input =
 
 // Persist the next state before dispatching these in order. Assign before delivering.
 export type Effect =
-  // First on a connection, and only to an onod that names `names`. It says nothing of its own before.
+  // First on a connection, and only to an onod that names `names` or `adopt`. adopted are all the live
+  // agents on it that a person started. onod follows it, and says nothing of its own before.
   | { type: "hello"; host: string; features: readonly HostFeature[]; adopted: readonly { session: string; pending: boolean }[] }
   | { type: "assign"; session: string; assignment: Assignment }
   // What the agent is called now, as the label of its tab. onod ignores one that is older than its last rename.
@@ -290,7 +312,7 @@ export type Effect =
   | { type: "alarm"; at: number };
 
 // Time in Unix milliseconds. Allocate IDs deterministically from the supplied input ID.
-export type CommandResponse = Commands["agents_create" | "agents_prompt" | "agents_supervise" | "agents_unsupervise"]["value"];
+export type CommandResponse = Commands["agents_create" | "agents_adopt" | "agents_prompt" | "agents_supervise" | "agents_unsupervise"]["value"];
 export type Transition = (
   state: State, input: Input, context: { now: number; inputId: string; mailboxLimit: number },
 ) => Result<{ state: State; effects: readonly Effect[]; response?: CommandResponse }>;

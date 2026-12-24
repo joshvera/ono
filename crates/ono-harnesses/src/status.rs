@@ -274,6 +274,15 @@ fn blocks(records: &Records) -> impl Iterator<Item = (&RecordId, &str)> {
         .filter_map(|record| Some((record, block(records, record)?)))
 }
 
+/// What stands open now, as if it had just begun.
+pub fn open_blocks(records: &Records) -> Vec<Lifecycle> {
+    let blocked = |(record, kind): (&RecordId, &str)| Lifecycle::Blocked {
+        on: kind.to_owned(),
+        record: record_name(record),
+    };
+    blocks(records).map(blocked).collect()
+}
+
 fn record_name(record: &RecordId) -> Option<String> {
     match record {
         RecordId::Main => None,

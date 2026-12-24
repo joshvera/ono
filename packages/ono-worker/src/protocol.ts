@@ -1,13 +1,16 @@
 // What onod and ono-worker say to each other on the host connection, one JSON object per text message.
-// Everything but the three elicitation messages and `refused` is ono-otp's own Input and Effect.
+// Everything but the elicitation messages, `adopt` with its answer, and `refused` is ono-otp's own Input and Effect.
 import type {
-  ActiveHold, AttemptKey, BusyState, Clear, Commands, ContractError, DeliveryResult, Effect, Event, HoldKey, HostFeature,
-  HostReport, HostResult, Lifecycle, StopResult, Unresolved,
+  ActiveHold, AttemptKey, BusyState, Clear, Commands, ContractError, DeliveryResult, Effect, Event, FoundAgent, Harness,
+  HoldKey, HostFeature, HostReport, HostResult, Lifecycle, StopResult, Unresolved,
 } from "ono-otp/contract";
 import { count, flag, integer, isRecord, json, list, Malformed, nullable, object, oneOf, record, text } from "#worker/parse";
 import type { Parse } from "#worker/parse";
 
 export type Answer = Commands["elicitation_create"]["value"];
+
+/** `ono adopt`. It names no project and no role, because an agent can run `ono` too. null is not given. */
+export type Adopt = { type: "adopt"; request: string; session: string; name: string | null; emoji: string | null };
 
 /** From onod. */
 export type HostMessage =
@@ -15,6 +18,7 @@ export type HostMessage =
   | { type: "event"; event: Event }
   | { type: "reply"; key: Unresolved; result: DeliveryResult }
   | { type: "unresolved"; key: Unresolved }
+  | Adopt
   | { type: "elicit_result"; request: string; answer: Answer };
 
 /** To onod. */
@@ -23,6 +27,8 @@ export type WorkerMessage =
   | Extract<Effect, { type: "elicit" }> & { request: string }
   // Answered elsewhere or timed out. The question can be taken down.
   | { type: "elicit_closed"; request: string }
+  // null: the agent is registered, and the host command agents_adopt goes out unless it was before.
+  | { type: "adopt_result"; request: string; error: string | null }
   // This event was not stored. After sequence_gap, send again from `expected`. After not_found the
   // session does not exist here, and no repeat will change that.
   | { type: "refused"; session: string; id: string; error: ContractError };
@@ -45,7 +51,7 @@ export const SILENCE_MS = 90_000;
 
 /** The header of the handshake in which onod lists what it knows, by comma. Without it, nothing. */
 export const FEATURES_HEADER = "ono-features";
-const FEATURES: readonly HostFeature[] = ["effort", "names"];
+const FEATURES: readonly HostFeature[] = ["effort", "names", "adopt"];
 
 /** Names from a newer onod are ignored. */
 export function featuresOf(header: string | null): readonly HostFeature[] {
@@ -117,6 +123,10 @@ const lifecycle: Parse<Lifecycle> = (value, at) => {
 const evidence: Parse<{ exit_code: number } | { signal: string }> = (value, at) =>
   isRecord(value) && "signal" in value ? object({ signal: text })(value, at) : object({ exit_code: integer })(value, at);
 
+const foundAgent = object<FoundAgent>({
+  session: text, harness: oneOf<Harness>("claude", "codex", "agy", "pi"), workspace: nullable(text), label: nullable(text),
+});
+
 const event = object<Event>({ id: text, session: text, sequence: count, event: lifecycle });
 
 export const answer: Parse<Answer> = (value, at) => {
@@ -148,12 +158,19 @@ export function parseHostMessage(source: string): HostMessage {
       ? { type: from.type, state: from.state, key: clear(from.key, "key") } : { type: from.type, ...activeHold(value, at) };
     case "host_result": return { type: from.type, ...object({ request: text, session: text, result: hostResult })(value, at) };
     case "renamed": return { type: from.type, ...object({ session: text, count, label: nullable(text) })(value, at) };
+    case "found": return { type: from.type, ...object({ host: text, agents: list(foundAgent) })(value, at) };
+    case "adopt": return { type: from.type, ...object({
+      request: text, session: text, name: nullable(text), emoji: nullable(text),
+    })(value, at) };
     case "elicit_result": return { type: from.type, ...object({ request: text, answer })(value, at) };
     default: throw new Malformed(`unknown message type ${JSON.stringify(from.type)}`);
   }
 }
 
-/** The sessions a message speaks for. A host may only name its own. tab_holds is filtered by ono-otp. */
+/**
+ * The sessions a message speaks for. A host may only name its own. tab_holds and found are filtered by ono-otp,
+ * and adopt answers with an error.
+ */
 export function sessionsOf(message: HostMessage): readonly string[] {
   switch (message.type) {
     case "event": return [message.event.session];
@@ -162,6 +179,8 @@ export function sessionsOf(message: HostMessage): readonly string[] {
     case "renamed":
     case "host_result": return [message.session];
     case "tab_holds":
+    case "found":
+    case "adopt":
     case "elicit_result": return [];
     default: return [message.key.session];
   }

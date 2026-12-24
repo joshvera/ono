@@ -64,6 +64,7 @@ export class AccountOtp implements Otp {
       return record ? ok({ ...s, record }) : result;
     },
     agents_supervisions: args => ok(queries.supervisions(this.#state, args)),
+    agents_adoptable: () => ok(queries.adoptable(this.#state)),
     // These come from transcripts, which sync on their own connection (RFD 0001, phase 4).
     agents_history: () => unsupported("transcripts"),
     projects_usage: () => unsupported("token usage"),
@@ -89,10 +90,20 @@ export class AccountOtp implements Otp {
       const applied = this.#run({ name: "agents_create", args });
       if (!applied.ok) return applied;
       const { response } = applied.value;
-      if (!response || !("session" in response)) return no({ code: "unavailable", reason: "No session was created." });
+      if (!response || !("session" in response) || !("created" in response)) return no({ code: "unavailable", reason: "No session was created." });
       const failed = await this.#hostAnswer(response.session.id, "agents_create");
       if (failed) return failed;
       return ok({ ...response, session: this.#state.sessions.get(response.session.id) ?? response.session });
+    },
+    agents_adopt: async args => {
+      const applied = this.#run({ name: "agents_adopt", args });
+      if (!applied.ok) return applied;
+      const { response } = applied.value;
+      if (!response || !("adopted" in response)) return no({ code: "unavailable", reason: "Nothing was adopted." });
+      const failed = await this.#hostAnswer(args.agentId, "agents_adopt");
+      if (failed) return failed;
+      const session = this.#session(args.agentId);
+      return session.ok ? ok({ ...response, session: session.value }) : session;
     },
     agents_wake: async args => {
       const applied = this.#run({ name: "agents_wake", args });
@@ -179,8 +190,12 @@ export class AccountOtp implements Otp {
     if (!pending) return null;
     const result = await this.#machine.until<HostResult>(
       // ono-otp ignores an answer that names another session, so it must not count here either.
-      input => input.type === "host_result" && input.request === pending.request && input.session === session
-        ? input.result : undefined, HOST_WAIT_MS);
+      input => {
+        if (input.type === "host_result" && input.request === pending.request && input.session === session) return input.result;
+        // Only an adoption is given up without an answer.
+        return this.#state.pendingHostCommands.has(pending.request) ? undefined
+          : { type: "failed", reason: "The machine is connected with an ono that is too old to adopt an agent. Update it there." };
+      }, HOST_WAIT_MS);
     return result?.type === "failed" ? no({ code: "unavailable", reason: result.reason }) : null;
   }
 
