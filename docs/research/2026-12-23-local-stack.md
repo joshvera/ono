@@ -8,7 +8,7 @@ elsewhere, Josh reaches it through the Rex server that his Tailscale already lea
 
 **The design**, as [decided](#decisions) on the same day:
 
-- The existing `ono-worker` runs in plain `workerd serve`, with a config of our own and without Miniflare around it.
+- The existing `ono-worker` runs in plain `workerd serve`, on `127.0.0.1` and `::1` only, with a config of our own and without Miniflare around it.
 - A small local entry Worker serves `ono-web` from the same origin, so that one forwarded port carries everything.
 - A person signs in with a passkey (Touch ID) on `http://localhost:<port>`. A new passkey is allowed once with `sudo` on the work computer.
 - `ono local install` sets it up as a second LaunchAgent beside `onod`.
@@ -106,7 +106,7 @@ memory levelled off between 113 and 133 MB. **Not checked:** days of running, sl
 - **Local entry** (`packages/ono-worker/src/local.ts`): refuses unknown host names, signs people in, passes `/api/*` and `/mcp` to the existing
   handler, and serves `ono-web`'s built files, which are embedded in the config. No file system is reachable over HTTP.
 - **One origin for people: `localhost`.** A page load on `127.0.0.1` is sent on to `localhost` with the same port, because passkeys do not work on
-  an IP address. The server still listens on `127.0.0.1` only. `onod` and MCP clients go on using that address.
+  an IP address. `onod` and MCP clients go on using `127.0.0.1`.
 - **Host names, with any port.** Only `localhost` and `127.0.0.1` are accepted. Through a forward the browser sends the forward's port, not the
   server's, so a check of name and port refused it (421 in the probe). The name alone is what stops DNS rebinding.
 - **`ono-web` already offers its own origin** as the worker's address, whatever the port. What it says about Cloudflare Access is wrong here, so
@@ -187,10 +187,12 @@ Agents run development servers on `localhost` all the time, and the person opens
 The secret that signs challenges and sessions is random and exists only in the memory of `workerd`. Not in its environment, which another program of the same
 user can read. So a restart ends every session, and the next tap starts a new one. A challenge lasts five minutes and works once.
 
-**`::1` stays open to others.** The server listens on `127.0.0.1` only, and Chrome tries `::1` first. A program of the same user can listen there on the same port, serve a
-copy of the page with the right origin, and pass a sign-in on. It is the same kind of tampering as ending the server and taking its port, see below, but nobody
-would notice an interruption. Listening on `::1` as well, which is just as local, would close it. Until that is [decided](#decisions), `ono local run` and
-`status` should refuse, or warn, if something else answers there.
+**The server holds both addresses of `localhost`.** With `127.0.0.1` alone, any program of the same user could listen on `::1` with the same port. Chrome on the work
+computer would go there first, and that program could serve the page with the right origin and pass a sign-in on, while the server runs on undisturbed. `workerd` does not
+start unless it gets both (probed), so such a program now shows as a server that is down. Each socket has its own `-s` flag, and one that is not named stays on 47800,
+so `ono local run` has to give both. A computer without IPv6 on its loopback interface cannot run this config.
+
+`rex forward` listens on `127.0.0.1` only. On the personal machine the other address stays open to programs there, which are not the agents that this is about.
 
 **Every change needs an administrator.** RFD 0001 says that a CLI cannot stand for the person, "because an agent can run a CLI". So the lists of
 tokens and passkeys are files that only root can write, beside the approval of `ono link` and checked in the same way, and each change goes through `sudo -k`.
@@ -248,11 +250,11 @@ in case it comes up again:
 
 ## Invariants
 
-1. The server listens on `127.0.0.1` only. There is no option for another address.
+1. The server listens on `127.0.0.1` and `::1` with the same port, and on nothing else. Without both it does not start.
 2. A request for any host name but `localhost` or `127.0.0.1` is refused before anything else.
 3. Only a listed token, or a session with both its halves, says who is calling. No other header does.
 4. Only root can change the lists of tokens and passkeys. `ono local run` refuses a list that anyone else could have written.
-5. A passkey is good for the one origin in its entry, port included, and an assertion for one sign-in.
+5. A passkey is good for the one origin in its entry, port included, and so is its session. An assertion is good for one sign-in.
 6. The secret behind sessions never leaves the memory of `workerd`.
 7. `ono` shows an `mcp` token once and stores it nowhere. It never makes a `viewer` token.
 8. `ono link` keeps its administrator step, also for `127.0.0.1`.
@@ -285,9 +287,5 @@ Decided by Josh on 2026-12-23:
 1. **Plain `workerd`**, although its storage is labelled experimental: pinned, with a copy before each upgrade.
 2. **He is an administrator on the work computer, and `sudo` asks for a password there.** So `sudo` can stand for the person.
 3. **Passkeys for the person**, instead of a token or its hash to copy. `host` and `mcp` keep their tokens.
-4. **`localhost` in the browser, `127.0.0.1` for the listener.**
-
-Open:
-
-- **May the server listen on `::1` as well?** Recommended: yes. It is one more line in `config.capnp`, and closes the gap described under
-  [Signing in with a passkey](#signing-in-with-a-passkey) on the work computer. It does not change who can reach the server.
+4. **`localhost` in the browser.** The server was to listen on `127.0.0.1` only. After the review of the server on 2026-12-24 it listens on `::1` as well, see
+   [Signing in with a passkey](#signing-in-with-a-passkey).

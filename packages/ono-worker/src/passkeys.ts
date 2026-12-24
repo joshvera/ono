@@ -19,10 +19,11 @@ export type Passkey = {
    */
   origin: string;
   id: string;
-  alg: "ES256" | "RS256";
-  /** As SubjectPublicKeyInfo, which is what a browser's getPublicKey() returns. */
-  publicKey: Bytes;
+  alg: Algorithm;
+  publicKey: CryptoKey;
 };
+
+type Algorithm = "ES256" | "RS256";
 
 export const encode = (bytes: Uint8Array): string =>
   btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
@@ -39,20 +40,32 @@ export const base64url: Parse<Bytes> = (value, at) => {
 
 const localOrigin: Parse<string> = (value, at) => {
   const given = text(value, at);
-  if (!/^http:\/\/localhost:[1-9]\d{0,4}$/.test(given)) throw new Malformed(`${at} must be like http://localhost:47800`);
+  // As a browser writes it: no port above 65535, and none at all for 80, which is therefore refused.
+  const isCanonical = /^http:\/\/localhost:\d+$/.test(given) && URL.canParse(given) && new URL(given).origin === given;
+  if (!isCanonical) throw new Malformed(`${at} must be like http://localhost:47800`);
   return given;
 };
 
-const passkey: Parse<Passkey> = (value, at) => {
-  const { id, ...rest } = object({
-    account: accountName, name: accountName, origin: localOrigin, id: base64url, alg: oneOf("ES256", "RS256"), publicKey: base64url,
-  })(value, at);
-  return { ...rest, id: encode(id) };
-};
+const IMPORT = {
+  ES256: { name: "ECDSA", namedCurve: "P-256" },
+  RS256: { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+} satisfies Record<Algorithm, EcKeyImportParams | RsaHashedImportParams>;
 
-/** Throws Malformed if any entry is wrong, so that a typo never leaves half a list in force. */
-export function parsePasskeys(source: string): readonly Passkey[] {
-  const passkeys = list(passkey)(json(source), "ONO_PASSKEYS");
+// publicKey is SubjectPublicKeyInfo, which is what a browser's getPublicKey() returns.
+const entry = object({
+  account: accountName, name: accountName, origin: localOrigin, id: base64url, alg: oneOf("ES256", "RS256"), publicKey: base64url,
+});
+
+/** Throws Malformed if any entry is wrong, its key included, so that a mistake never leaves half a list in force. */
+export async function loadPasskeys(source: string): Promise<readonly Passkey[]> {
+  const entries = list(entry)(json(source), "ONO_PASSKEYS");
+  const passkeys = await Promise.all(entries.map(async ({ id, publicKey, ...rest }, index): Promise<Passkey> => {
+    try {
+      return { ...rest, id: encode(id), publicKey: await crypto.subtle.importKey("spki", publicKey, IMPORT[rest.alg], false, ["verify"]) };
+    } catch {
+      throw new Malformed(`ONO_PASSKEYS[${index}].publicKey must be a public key for ${rest.alg}`);
+    }
+  }));
   if (new Set(passkeys.map(({ id }) => id)).size !== passkeys.length) throw new Malformed("ONO_PASSKEYS must not repeat an id");
   return passkeys;
 }
@@ -118,16 +131,10 @@ export const sha256 = async (bytes: Bytes): Promise<Bytes> => new Uint8Array(awa
 
 async function isSignedBy({ alg, publicKey }: Passkey, signature: Bytes, signed: Bytes): Promise<boolean> {
   switch (alg) {
-    case "RS256": {
-      const algorithm = { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" };
-      const key = await crypto.subtle.importKey("spki", publicKey, algorithm, false, ["verify"]);
-      return crypto.subtle.verify(algorithm, key, signature, signed);
-    }
+    case "RS256": return crypto.subtle.verify("RSASSA-PKCS1-v1_5", publicKey, signature, signed);
     case "ES256": {
       const raw = rawEcdsa(signature);
-      if (raw === null) return false;
-      const key = await crypto.subtle.importKey("spki", publicKey, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
-      return crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, raw, signed);
+      return raw !== null && crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, publicKey, raw, signed);
     }
   }
 }

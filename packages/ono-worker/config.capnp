@@ -1,6 +1,6 @@
 # The local worker for `workerd serve`. build:local puts it beside the files that it embeds. See README.md.
 #
-#   workerd serve config.capnp -d state=<directory> [-s http=127.0.0.1:<port>]
+#   workerd serve config.capnp -d state=<directory> [-s ipv4=127.0.0.1:<port> -s ipv6=[::1]:<port>]
 using Workerd = import "/workerd/workerd.capnp";
 
 const config :Workerd.Config = (
@@ -11,8 +11,13 @@ const config :Workerd.Config = (
     # What a Worker reaches with fetch(). Nothing: this one needs no network.
     (name = "internet", network = (allow = [])),
   ],
-  # Never another address than 127.0.0.1. Other machines come through a forward.
-  sockets = [ (name = "http", address = "127.0.0.1:47800", http = (), service = "ono") ],
+  # Never another address than these two. Other machines come through a forward.
+  # Both, because "localhost" is both, and some browsers try ::1 first. Any program could take the one that is left, and be this page.
+  # workerd does not start unless it gets both.
+  sockets = [
+    (name = "ipv4", address = "127.0.0.1:47800", http = (), service = "ono"),
+    (name = "ipv6", address = "[::1]:47800", http = (), service = "ono"),
+  ],
 );
 
 const ono :Workerd.Worker = (

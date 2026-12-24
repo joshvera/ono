@@ -93,7 +93,7 @@ export type SignInOptions = {
 export type SignedIn = { type: "signed_in"; cookie: string; key: string; expires: number };
 export type Refused = { type: "refused"; why: Flaw | "unknown_passkey" | "challenge" };
 
-const session = object({ account: accountName, key: text });
+const session = object({ account: accountName, origin: text, key: text });
 
 /** By port, since a cookie is shared between them. Two workers forwarded to one machine would otherwise end each other's sessions. */
 const cookieName = (origin: string) => `ono-session-${new URL(origin).port}`;
@@ -130,7 +130,7 @@ export class Sessions {
     if (challenge === null || !this.#seals.spend(challenge)) return { type: "refused", why: "challenge" };
     const key = encode(random(32));
     const { value, expires } = await this.#seals.make("session", SESSION_MS, {
-      account: passkey.account, key: encode(await sha256(utf8(key))),
+      account: passkey.account, origin, key: encode(await sha256(utf8(key))),
     });
     return { type: "signed_in", cookie: cookie(origin, value, SESSION_MS / 1_000), key, expires };
   }
@@ -157,8 +157,9 @@ export class Sessions {
       const [name, value = ""] = pair.trim().split("=");
       const opened = name === cookieName(origin) ? await this.#seals.open("session", value) : null;
       if (opened === null) continue;
-      const { account, key: expected } = session(opened.content, "session");
-      if (digest === expected && !this.#seals.isSpent(opened)) return { account, sealed: opened };
+      const { account, origin: own, key: expected } = session(opened.content, "session");
+      // The cookie's name only has the port, and 127.0.0.1 has the same ports as localhost.
+      if (own === origin && digest === expected && !this.#seals.isSpent(opened)) return { account, sealed: opened };
     }
     return null;
   }

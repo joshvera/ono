@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { request } from "node:http";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildLocal } from "../../scripts/build-local.mjs";
@@ -15,6 +16,23 @@ const sha256 = text => createHash("sha256").update(text).digest("hex");
 const ACCESS = JSON.stringify([
   { account: "vera", role: "host", host: "mac", sha256: sha256(TOKENS.host) }, { account: "vera", role: "mcp", sha256: sha256(TOKENS.mcp) },
 ]);
+
+/** Free on both addresses of localhost. */
+async function freePort() {
+  while (true) {
+    const [ipv4, ipv6] = [createServer(), createServer()];
+    try {
+      await once(ipv4.listen(0, "127.0.0.1"), "listening");
+      const { port } = ipv4.address();
+      await once(ipv6.listen(port, "::1"), "listening");
+      return port;
+    } catch (error) {
+      if (error.code !== "EADDRINUSE") throw error;
+    } finally {
+      for (const server of [ipv4, ipv6]) if (server.listening) await new Promise(resolve => server.close(resolve));
+    }
+  }
+}
 
 export class Local {
   /** Builds once for all tests of a file. */
@@ -47,24 +65,24 @@ export class Local {
     return local;
   }
 
-  /** On a free port at first, and on the same one after that. */
+  /** On a free port at first, and on the same one after that. Throws if it does not get both of its addresses. */
   async boot() {
+    this.port ||= await freePort();
     const child = spawn(join(Local.directory, "workerd"), [
-      "serve", join(Local.directory, "config.capnp"), "-d", `state=${this.state}`, "-s", `http=127.0.0.1:${this.port}`, "--control-fd=3",
+      "serve", join(Local.directory, "config.capnp"), "-d", `state=${this.state}`, "-s", `ipv4=127.0.0.1:${this.port}`, "-s", `ipv6=[::1]:${this.port}`,
+      "--control-fd=3",
     ], { env: { ONO_ACCESS: ACCESS, ONO_PASSKEYS: this.passkeys }, stdio: ["ignore", "pipe", "pipe", "pipe"] });
     this.#process = child;
     for (const stream of [child.stdout, child.stderr]) stream.setEncoding("utf8").on("data", text => { this.log += text; });
     let events = "";
     child.stdio[3].setEncoding("utf8");
-    this.port = await new Promise((resolve, reject) => {
+    await new Promise((resolve, reject) => {
       child.once("error", reject);
       child.once("exit", code => reject(new Error(`workerd ended with ${code}: ${this.log}`)));
       child.stdio[3].on("data", text => {
         events += text;
-        for (const line of events.split("\n").slice(0, -1)) {
-          const event = JSON.parse(line);
-          if (event.event === "listen" && event.socket === "http") resolve(event.port);
-        }
+        const listening = events.split("\n").slice(0, -1).map(line => JSON.parse(line)).filter(({ event }) => event === "listen");
+        if (listening.length === 2) resolve();
       });
     });
   }
@@ -86,10 +104,10 @@ export class Local {
     return `http://localhost:${this.port}`;
   }
 
-  /** Always to 127.0.0.1, with any Host header. fetch() lets nobody choose that one. */
-  ask(path, { method = "GET", host = `localhost:${this.port}`, headers = {}, body } = {}) {
+  /** With any Host header, which fetch() lets nobody choose. `chunks` is a body without an announced length. */
+  ask(path, { method = "GET", address = "127.0.0.1", host = `localhost:${this.port}`, headers = {}, body, chunks } = {}) {
     return new Promise((resolve, reject) => {
-      const outgoing = request({ host: "127.0.0.1", port: this.port, path, method, headers: {
+      const outgoing = request({ host: address, port: this.port, path, method, headers: {
         host, ...(body === undefined ? {} : { "content-length": Buffer.byteLength(body) }), ...headers,
       } }, response => {
         let text = "";
@@ -99,6 +117,7 @@ export class Local {
         }));
       });
       outgoing.on("error", reject);
+      for (const chunk of chunks ?? []) outgoing.write(chunk);
       outgoing.end(body);
     });
   }

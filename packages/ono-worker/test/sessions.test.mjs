@@ -1,7 +1,7 @@
 // Challenges and sessions over time. What the browser and the network add is in local.test.mjs.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { parsePasskeys } from "../src/passkeys.ts";
+import { loadPasskeys } from "../src/passkeys.ts";
 import { KEY_HEADER, Sessions } from "../src/sessions.ts";
 import { Authenticator } from "./support/authenticator.mjs";
 
@@ -9,10 +9,10 @@ const ORIGIN = "http://localhost:47800";
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 
-function setUp(...more) {
+async function setUp(...more) {
   const passkey = new Authenticator(ORIGIN);
   const clock = { now: 1_800_000_000_000 };
-  const sessions = new Sessions(parsePasskeys(JSON.stringify([passkey.entry, ...more.map(({ entry }) => entry)])), () => clock.now);
+  const sessions = new Sessions(await loadPasskeys(JSON.stringify([passkey.entry, ...more.map(({ entry }) => entry)])), () => clock.now);
   const answer = async () => JSON.stringify(passkey.assert((await sessions.options(ORIGIN)).challenge));
   const signIn = async () => {
     const result = await sessions.signIn(ORIGIN, await answer());
@@ -27,7 +27,7 @@ const sent = (cookie, key) => new Headers({ ...(cookie === null ? {} : { cookie 
 const refused = why => ({ type: "refused", why });
 
 test("a challenge is good for one sign-in", async () => {
-  const { sessions, answer } = setUp();
+  const { sessions, answer } = await setUp();
   const once = await answer();
   assert.equal((await sessions.signIn(ORIGIN, once)).type, "signed_in");
   assert.deepEqual(await sessions.signIn(ORIGIN, once), refused("challenge"));
@@ -38,7 +38,7 @@ test("a challenge is good for one sign-in", async () => {
 });
 
 test("a challenge is good for five minutes", async () => {
-  const { sessions, answer, clock } = setUp();
+  const { sessions, answer, clock } = await setUp();
   const [early, late] = [await answer(), await answer()];
   clock.now += 5 * MINUTE - 1;
   assert.equal((await sessions.signIn(ORIGIN, early)).type, "signed_in");
@@ -50,8 +50,8 @@ test("a challenge is good for five minutes", async () => {
 });
 
 test("a challenge has to be from this process", async () => {
-  const { passkey, sessions, signIn } = setUp();
-  const elsewhere = new Sessions(parsePasskeys(JSON.stringify([passkey.entry])));
+  const { passkey, sessions, signIn } = await setUp();
+  const elsewhere = new Sessions(await loadPasskeys(JSON.stringify([passkey.entry])));
   const session = cookieOf(await signIn()).split("=")[1];
   for (const challenge of [
     (await elsewhere.options(ORIGIN)).challenge, Buffer.from("made up").toString("base64url"),
@@ -61,7 +61,7 @@ test("a challenge has to be from this process", async () => {
 });
 
 test("a refused assertion does not use up its challenge", async () => {
-  const { passkey, sessions } = setUp();
+  const { passkey, sessions } = await setUp();
   const { challenge } = await sessions.options(ORIGIN);
   const sign = options => sessions.signIn(ORIGIN, JSON.stringify(passkey.assert(challenge, options)));
   assert.deepEqual(await sign({ flags: 0x01 }), refused("user_not_verified"));
@@ -70,7 +70,7 @@ test("a refused assertion does not use up its challenge", async () => {
 
 test("a passkey signs in only where it was made", async () => {
   const elsewhere = new Authenticator("http://localhost:47801");
-  const { passkey, sessions } = setUp(elsewhere);
+  const { passkey, sessions } = await setUp(elsewhere);
   const offered = async origin => (await sessions.options(origin)).allowCredentials.map(({ id }) => id);
   assert.deepEqual(await offered(ORIGIN), [passkey.entry.id]);
   assert.deepEqual(await offered("http://localhost:47801"), [elsewhere.entry.id]);
@@ -84,7 +84,7 @@ test("a passkey signs in only where it was made", async () => {
 });
 
 test("a session needs both halves, and they have to be of the same sign-in", async () => {
-  const { sessions, signIn } = setUp();
+  const { sessions, signIn } = await setUp();
   const [one, two] = [await signIn(), await signIn()];
   const who = (cookie, key, origin = ORIGIN) => sessions.principalOf(origin, sent(cookie, key));
   assert.deepEqual(await who(cookieOf(one), one.key), { account: "vera", role: "viewer" });
@@ -93,12 +93,13 @@ test("a session needs both halves, and they have to be of the same sign-in", asy
   assert.equal(await who(cookieOf(one), two.key), null);
   assert.equal(await who(cookieOf(one), ""), null);
   assert.equal(await who(cookieOf(one), one.key, "http://localhost:47801"), null, "another worker's session");
+  assert.equal(await who(cookieOf(one), one.key, "http://127.0.0.1:47800"), null, "another origin with the same port");
   // Another port put one of the same name in front, on a longer path.
   assert.deepEqual(await who(`ono-session-47800=junk; theme=dark; ${cookieOf(one)}`, one.key), { account: "vera", role: "viewer" });
 });
 
 test("a changed session is no session", async () => {
-  const { sessions, signIn } = setUp();
+  const { sessions, signIn } = await setUp();
   const signedIn = await signIn();
   const [name, value] = cookieOf(signedIn).split("=");
   const [body, mac] = value.split(".");
@@ -110,7 +111,7 @@ test("a changed session is no session", async () => {
 });
 
 test("a session ends after twelve hours, or when the person signs out", async () => {
-  const { sessions, signIn, clock } = setUp();
+  const { sessions, signIn, clock } = await setUp();
   const [one, two] = [await signIn(), await signIn()];
   const isIn = async given => await sessions.principalOf(ORIGIN, sent(cookieOf(given), given.key)) !== null;
   assert.equal(one.expires, clock.now + 12 * HOUR);
@@ -124,7 +125,7 @@ test("a session ends after twelve hours, or when the person signs out", async ()
 });
 
 test("the cookie is out of reach for scripts and other sites", async () => {
-  const { signIn } = setUp();
+  const { signIn } = await setUp();
   const { cookie } = await signIn();
   assert.match(cookie, /^ono-session-47800=[\w-]+\.[\w-]+; Path=\/; Max-Age=43200; HttpOnly; SameSite=Lax$/);
 });

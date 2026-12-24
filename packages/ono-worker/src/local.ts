@@ -1,9 +1,9 @@
 // The worker on one machine, without Cloudflare: the same Worker as index.ts, with ono-web on the same origin and passkeys for the person.
-// It runs in plain workerd with config.capnp, on 127.0.0.1 only. See docs/research/2026-12-23-local-stack.md.
+// It runs in plain workerd with config.capnp, on 127.0.0.1 and ::1 only. See docs/research/2026-12-23-local-stack.md.
 import { introduce } from "#worker/access";
 import worker from "#worker/index";
 import { Malformed } from "#worker/parse";
-import { parsePasskeys } from "#worker/passkeys";
+import { loadPasskeys } from "#worker/passkeys";
 import { KEY_HEADER, Sessions } from "#worker/sessions";
 
 export { Account } from "#worker/account";
@@ -30,6 +30,14 @@ const refuse = (status: number, code: string, headers: Record<string, string> = 
 /** Made at the first request that needs it, since workerd has no random numbers before one. */
 let sessions: Sessions | null = null;
 
+/** Throws Malformed if ONO_PASSKEYS is. */
+async function sessionsOf(env: Env): Promise<Sessions> {
+  if (sessions !== null) return sessions;
+  const passkeys = await loadPasskeys(env.ONO_PASSKEYS);
+  // Another request may have been faster. There must be one secret, or the challenges of the other would be worth nothing.
+  return sessions ??= new Sessions(passkeys);
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -52,7 +60,7 @@ export default {
 
 /** Throws Malformed if ONO_PASSKEYS is. */
 async function person(request: Request, url: URL, env: Env): Promise<Response> {
-  sessions ??= new Sessions(parsePasskeys(env.ONO_PASSKEYS));
+  const sessions = await sessionsOf(env);
   switch (`${request.method} ${url.pathname}`) {
     case "POST /api/signin/options":
       return Response.json(await sessions.options(url.origin), { headers: { "cache-control": "no-store" } });
@@ -74,11 +82,10 @@ async function person(request: Request, url: URL, env: Env): Promise<Response> {
 }
 
 async function signIn(sessions: Sessions, request: Request, origin: string): Promise<Response> {
-  // Anyone may ask this, so nobody gets to fill the memory.
-  const length = request.headers.get("content-length");
-  if (length === null || Number(length) > LONGEST_BODY) return refuse(413, "too_large");
+  const body = await readUpTo(LONGEST_BODY, request);
+  if (body === null) return refuse(413, "too_large");
   try {
-    const result = await sessions.signIn(origin, await request.text());
+    const result = await sessions.signIn(origin, body);
     if (result.type === "signed_in") {
       const { cookie, key, expires } = result;
       return Response.json({ key, expires }, { headers: { "set-cookie": cookie, "cache-control": "no-store" } });
@@ -89,6 +96,25 @@ async function signIn(sessions: Sessions, request: Request, origin: string): Pro
   } catch (error) {
     if (error instanceof Malformed) return refuse(400, "invalid_request");
     throw error;
+  }
+}
+
+/** Null if the body is longer. Anyone may sign in, so nobody gets to fill the memory, whatever length they announce. */
+async function readUpTo(limit: number, { body }: Request): Promise<string | null> {
+  if (body === null) return "";
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let length = 0;
+  let source = "";
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) return source + decoder.decode();
+    length += value.length;
+    if (length > limit) {
+      await reader.cancel();
+      return null;
+    }
+    source += decoder.decode(value, { stream: true });
   }
 }
 

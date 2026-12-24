@@ -107,7 +107,7 @@ local one.
 
 ## On one machine, without Cloudflare
 
-`src/local.ts` is the same Worker with `ono-web` on the same origin, for plain `workerd` on `127.0.0.1`. The design, and what is still to come (`ono local`,
+`src/local.ts` is the same Worker with `ono-web` on the same origin, for plain `workerd` on `127.0.0.1` and `::1`. The design, and what is still to come (`ono local`,
 `ono-web`'s side of signing in), is in [the note on the local stack](../../docs/research/2026-12-23-local-stack.md).
 
 ```sh
@@ -117,7 +117,9 @@ env -i ONO_ACCESS='[…]' ONO_PASSKEYS='[]' ./workerd serve config.capnp -d stat
 ```
 
 - `env -i`, because `workerd` would take other settings from the environment, such as where to send traces.
-- Another port: `-s http=127.0.0.1:<port>`. The config allows any address here, so name `127.0.0.1`.
+- It needs port 47800 on both addresses, and does not start if anything else has one of them. `localhost` means both, and some browsers try `::1` first,
+  so whoever had the other one could imitate the page.
+- Another port: `-s ipv4=127.0.0.1:<port> -s 'ipv6=[::1]:<port>'`. Always both, since one that is not named stays on 47800. `workerd` takes any address here, so name these two.
 - Stop it with SIGINT. After SIGTERM it waits for open connections, and `onod`'s never ends. `kill -9` loses nothing that is stored.
 - `version.json` names the version of `workerd`. Copy the data before a newer one opens it: an older one may then refuse it.
 
@@ -128,7 +130,8 @@ env -i ONO_ACCESS='[…]' ONO_PASSKEYS='[]' ./workerd serve config.capnp -d stat
 ```
 
 `id` and `publicKey` are what a browser's `credential.id` and `response.getPublicKey()` give, and `alg` is `ES256` (-7) or `RS256` (-257). `origin` is the
-page that made it, with its port, since a page on any other port of `localhost` can use the same passkey. With any mistake in the list nobody signs in (500 `misconfigured`).
+page that made it, with its port, since a page on any other port of `localhost` can use the same passkey. With any mistake in the list, also a key that is not
+one for its `alg`, nobody signs in (500 `misconfigured`, and the log says which entry).
 
 | Path | What |
 |---|---|
@@ -138,7 +141,7 @@ page that made it, with its port, since a page on any other port of `localhost` 
 
 - **A session needs both halves**: the `HttpOnly` cookie, and `key` in the header `ono-session-key`. Browsers send a cookie for `localhost` to every port, so to
   anything that an agent serves there. The key stays in the storage of the page's own origin.
-- It lasts 12 hours, or until the server stops. A stream that is already open stays open until it next reconnects, as with a token.
+- It is good for the origin where it began. It lasts 12 hours, or until the server stops. A stream that is already open stays open until it next reconnects, as with a token.
 - Only `localhost` and `127.0.0.1` are answered (421 otherwise), and a page on `127.0.0.1` is sent to `localhost`, where passkeys work.
 
 ## For ono-web

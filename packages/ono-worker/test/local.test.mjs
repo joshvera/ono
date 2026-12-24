@@ -1,6 +1,8 @@
 // The local worker as build:local makes it. The rules for assertions and sessions have their own tests.
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { readFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { after, before, test } from "node:test";
 import { Authenticator } from "./support/authenticator.mjs";
 import { Local, TOKENS } from "./support/local.mjs";
@@ -53,6 +55,8 @@ test("neither half of a session works alone, and signing out ends both", async t
   assert.equal(await status(key), 401);
   assert.equal(await status({ cookie, ...key, ...bearer("wrong") }), 401, "a token decides alone");
   assert.equal(await status({ cookie, ...key, ...bearer(TOKENS.mcp) }), 403);
+  const elsewhere = await local.ask("/api/view", { host: `127.0.0.1:${local.port}`, headers: { cookie, ...key } });
+  assert.equal(elsewhere.status, 401, "another origin with the same port");
   const out = await local.ask("/api/signout", { method: "POST", headers: { cookie, ...key, origin: local.origin } });
   assert.equal(out.status, 204);
   assert.match(out.headers["set-cookie"][0], /Max-Age=0/);
@@ -79,7 +83,36 @@ test("an assertion is refused when repeated, for another page, or from a passkey
   assert.equal(forged.status, 401);
   await eventually(() => ["challenge", "origin", "rp_id", "unknown_passkey"].every(why => local.log.includes(`A sign-in was refused: ${why}`)));
   assert.equal((await send("{}")).status, 400);
-  assert.equal((await send("x".repeat(20_000))).status, 413);
+});
+
+test("a sign-in may come in pieces, but not without end", async t => {
+  const { local, passkey } = await withPasskey(t);
+  const headers = { origin: local.origin };
+  const send = chunks => local.ask("/api/signin", { method: "POST", headers, chunks });
+  const { challenge } = (await local.ask("/api/signin/options", { method: "POST", headers })).json();
+  const good = JSON.stringify(passkey.assert(challenge));
+  assert.equal((await send([good.slice(0, 100), good.slice(100)])).status, 200);
+  assert.equal((await send(["x".repeat(16_384)])).status, 400, "the longest that is read");
+  assert.equal((await send(["x".repeat(16_384), "x"])).status, 413);
+  assert.equal((await local.ask("/api/signin", { method: "POST", headers, body: "x".repeat(16_385) })).status, 413, "with its length");
+  assert.equal((await local.ask("/api/signin", { method: "POST", headers })).status, 400, "nothing");
+});
+
+test("it holds both addresses of localhost, or does not start", async t => {
+  const { local, passkey } = await withPasskey(t);
+  const headers = await local.person(passkey);
+  for (const address of ["127.0.0.1", "::1"]) {
+    assert.equal((await local.ask("/", { address })).status, 200, address);
+    assert.equal((await local.ask("/api/view", { address, headers })).status, 200, address);
+  }
+  assert.equal((await local.ask("/", { address: "::1", host: `[::1]:${local.port}` })).status, 421, "people use localhost");
+  await local.stop("SIGKILL");
+  for (const address of ["127.0.0.1", "::1"]) {
+    const other = createServer().listen(local.port, address);
+    await once(other, "listening");
+    await assert.rejects(local.boot(), /Address already in use/, address);
+    await new Promise(resolve => other.close(resolve));
+  }
 });
 
 test("no header but a token or a session says who is calling", async t => {
@@ -134,13 +167,20 @@ test("ono-web is served from the same origin, at localhost only", async t => {
 
 test("a list of passkeys with a mistake lets nobody sign in, and leaves the tokens alone", async t => {
   const local = await Local.start(t);
-  await local.stop("SIGKILL");
-  local.passkeys = "[{}]";
-  await local.boot();
-  const answer = await local.ask("/api/signin/options", { method: "POST" });
-  assert.deepEqual([answer.status, answer.json().error.code], [500, "misconfigured"]);
-  await eventually(() => local.log.includes("ONO_PASSKEYS is wrong"));
-  await local.tool("projects_list");
+  const [good, other] = [new Authenticator(local.origin), new Authenticator(local.origin, { alg: "RS256" })];
+  // The last two look right until the key is read.
+  for (const wrong of [{}, { ...other.entry, publicKey: "AAAA" }, { ...other.entry, alg: "ES256" }]) {
+    await local.stop("SIGKILL");
+    local.passkeys = JSON.stringify([good.entry, wrong]);
+    local.log = "";
+    await local.boot();
+    for (const path of ["/api/signin/options", "/api/signin"]) {
+      const answer = await local.ask(path, { method: "POST", body: JSON.stringify(good.assert("AAAA")) });
+      assert.deepEqual([answer.status, answer.json().error.code], [500, "misconfigured"], path);
+    }
+    await eventually(() => local.log.includes("ONO_PASSKEYS is wrong: ONO_PASSKEYS[1]"));
+    await local.tool("projects_list");
+  }
 });
 
 test("kill -9 loses no stored state, and ends every session", async t => {
@@ -159,7 +199,7 @@ test("kill -9 loses no stored state, and ends every session", async t => {
 
 /** An open view stream, which keeps a server from ending in good order. */
 async function stream(local, headers) {
-  const response = await fetch(`http://127.0.0.1:${local.port}/api/view/stream`, { headers });
+  const response = await fetch(`${local.origin}/api/view/stream`, { headers });
   assert.equal(response.status, 200);
   const reader = response.body.getReader();
   // It breaks when the server ends.
@@ -187,8 +227,14 @@ test("SIGTERM waits for open connections, so launchd has to follow it with SIGKI
   assert.deepEqual((await local.tool("projects_list")).projects.map(({ name }) => name), ["Kept"]);
 });
 
+const read = path => readFile(new URL(path, import.meta.url), "utf8");
+
+test("without flags it listens on this machine only", async () => {
+  const addresses = [...(await read("../config.capnp")).matchAll(/address = "([^"]+)"/g)].map(([, address]) => address);
+  assert.deepEqual(addresses, ["127.0.0.1:47800", "[::1]:47800"]);
+});
+
 test("it runs the Worker that Cloudflare runs, on the pinned workerd", async () => {
-  const read = path => readFile(new URL(path, import.meta.url), "utf8");
   const date = /compatibility_?date"?\s*[:=]\s*"([\d-]+)"/i;
   assert.equal(date.exec(await read("../config.capnp"))[1], date.exec(await read("../wrangler.jsonc"))[1]);
   const { devDependencies } = JSON.parse(await read("../package.json"));

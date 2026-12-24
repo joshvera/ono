@@ -1,15 +1,16 @@
 // Whether one assertion is good, and which lists of passkeys are taken.
 import assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { json, Malformed } from "../src/parse.ts";
-import { assertion, flawOf, parsePasskeys } from "../src/passkeys.ts";
+import { assertion, flawOf, loadPasskeys } from "../src/passkeys.ts";
 import { Authenticator, PRESENT, VERIFIED } from "./support/authenticator.mjs";
 
 const ORIGIN = "http://localhost:47800";
 const CHALLENGE = Buffer.from("a challenge").toString("base64url");
-const listed = entry => parsePasskeys(JSON.stringify([entry]))[0];
-const flaw = (entry, given) => flawOf(listed(entry), assertion(given, "assertion"));
+const load = entries => loadPasskeys(JSON.stringify(entries));
+const flaw = async (entry, given) => flawOf((await load([entry]))[0], assertion(given, "assertion"));
 const recorded = JSON.parse(readFileSync(new URL("./support/browser-assertions.json", import.meta.url), "utf8"));
 
 for (const { browser, alg, id, publicKey, ...response } of recorded) {
@@ -100,15 +101,33 @@ test("what is no assertion is refused before anything is computed", () => {
   assert.throws(() => assertion(json("nonsense"), "assertion"), Malformed);
 });
 
-test("the list of passkeys is taken whole or not at all", () => {
+test("the list of passkeys is taken whole or not at all", async () => {
   const { entry } = new Authenticator(ORIGIN);
   const { entry: second } = new Authenticator("http://localhost:47801", { alg: "RS256" });
-  assert.equal(parsePasskeys(JSON.stringify([entry, second])).length, 2);
-  assert.deepEqual(parsePasskeys("[]"), []);
-  for (const wrong of [
-    { origin: "http://127.0.0.1:47800" }, { origin: "http://localhost" }, { origin: "http://localhost:47800/" }, { origin: "https://localhost:47800" },
-    { origin: "http://localhost:*" }, { id: "" }, { id: "not base64url!" }, { alg: "none" }, { alg: "HS256" }, { publicKey: undefined }, { account: "" }, { name: "a b" },
-  ]) assert.throws(() => parsePasskeys(JSON.stringify([second, { ...entry, ...wrong }])), Malformed, JSON.stringify(wrong));
-  assert.throws(() => parsePasskeys(JSON.stringify([entry, { ...second, id: entry.id }])), Malformed, "one id twice");
-  for (const wrong of ["", "{}", "null"]) assert.throws(() => parsePasskeys(wrong), Malformed);
+  assert.equal((await load([entry, second])).length, 2);
+  assert.deepEqual(await load([]), []);
+  for (const wrong of [{ id: "" }, { id: "not base64url!" }, { alg: "none" }, { alg: "HS256" }, { publicKey: undefined }, { account: "" }, { name: "a b" }]) {
+    await assert.rejects(load([second, { ...entry, ...wrong }]), Malformed, JSON.stringify(wrong));
+  }
+  await assert.rejects(load([entry, { ...second, id: entry.id }]), Malformed, "one id twice");
+  for (const wrong of ["", "{}", "null"]) await assert.rejects(loadPasskeys(wrong), Malformed);
+});
+
+test("an origin is one that a browser can have", async () => {
+  const { entry } = new Authenticator(ORIGIN);
+  const at = origin => load([{ ...entry, origin }]);
+  for (const port of [1, 79, 81, 65_535]) assert.equal((await at(`http://localhost:${port}`)).length, 1, String(port));
+  for (const origin of [
+    "http://localhost:0800", "http://localhost:80", "http://localhost:65536", "http://localhost:99999", "http://localhost:*", "http://localhost:",
+    "http://localhost", "http://localhost:47800/", "https://localhost:47800", "http://127.0.0.1:47800", "http://[::1]:47800",
+  ]) await assert.rejects(at(origin), Malformed, origin);
+});
+
+test("a key that is none, or of another kind, is a mistake in the list", async () => {
+  const [es256, rs256] = ["ES256", "RS256"].map(alg => new Authenticator(ORIGIN, { alg }).entry);
+  const p384 = generateKeyPairSync("ec", { namedCurve: "P-384" }).publicKey.export({ format: "der", type: "spki" }).toString("base64url");
+  for (const [what, wrong] of Object.entries({
+    "an RSA key as ES256": { ...rs256, alg: "ES256" }, "a P-256 key as RS256": { ...es256, alg: "RS256" }, "a P-384 key": { ...es256, publicKey: p384 },
+    "a key cut short": { ...es256, publicKey: es256.publicKey.slice(0, 80) }, "no key at all": { ...es256, publicKey: "AAAA" },
+  })) await assert.rejects(load([new Authenticator(ORIGIN).entry, wrong]), { constructor: Malformed, message: /^ONO_PASSKEYS\[1\]\.publicKey/ }, what);
 });
