@@ -1,5 +1,5 @@
 import type {
-  ActiveHold, AttemptState, Clear, DeliveryResult, FoundAgent, Host, HostCommand, HostFeature, HostReport, Input, Settle, State, Stop, Unresolved,
+  ActiveHold, AttemptState, Clear, DeliveryResult, FoundAgent, Host, HostCommand, HostReport, Input, OwnFeature, Settle, State, Stop, Unresolved,
 } from "./contract";
 import { notFound, sameKey, without, type Draft, type Refusal } from "#otp/draft";
 import { replaceHostHolds } from "#otp/holds";
@@ -341,7 +341,7 @@ export function understands(host: Host, command: HostCommand["command"]): boolea
 }
 
 /** What an onod is told that this knows. It keeps back what an older ono-worker would not understand. */
-const KNOWN: readonly HostFeature[] = ["names", "recovery", "adopt", "settle"];
+const KNOWN: readonly OwnFeature[] = ["names", "recovery", "adopt", "causes", "settle"];
 
 /** An onod without `adopt` would never answer, and would send all that the agent did before. */
 function failUnanswerable(draft: Draft, host: Host): void {

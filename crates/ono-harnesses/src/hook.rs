@@ -1,5 +1,5 @@
 //! A hook payload after parsing. All four adapters produce the same type.
-use crate::{Approval, Decision, Moment};
+use crate::{Approval, Decision, Moment, event::FailureCause, failure::Report};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::{fmt, path::PathBuf};
@@ -16,6 +16,7 @@ pub struct Hook {
     pub(crate) approval: Option<Approval>,
     pub(crate) resumed: bool,
     pub(crate) native: Option<String>,
+    pub(crate) failure: Option<Report>,
 }
 
 #[derive(Debug)]
@@ -133,6 +134,7 @@ impl Hook {
             approval: None,
             resumed: false,
             native: None,
+            failure: None,
         })
     }
 
@@ -146,6 +148,12 @@ impl Hook {
     /// too. Claude Code and Codex have one.
     pub fn native(&self) -> Option<&str> {
         self.native.as_deref()
+    }
+
+    /// Why the turn failed, if this hook says so. `now` is in seconds since 1970. Claude
+    /// Code and Codex write it into the transcript instead.
+    pub fn failure(&self, now: u64) -> Option<FailureCause> {
+        self.failure.as_ref().map(|report| report.cause(now))
     }
 
     /// Start, clear and prompt hooks are the ones whose text reaches the model.

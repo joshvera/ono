@@ -6,6 +6,7 @@ import { eraseEnded } from "#otp/host";
 import { replaceBlocks } from "#otp/mailbox";
 import { end, signal } from "#otp/roles";
 import { describe } from "#otp/signals";
+import * as causes from "#otp/causes";
 import * as silence from "#otp/silence";
 
 /** One session's events in order, each once. The acknowledgement lets onod forget it. */
@@ -31,6 +32,11 @@ export function ingest(draft: Draft, event: Event): Refusal {
 
 function apply(draft: Draft, session: Session, { id, sequence, event }: Event): void {
   const worker = session.id;
+  if (event.type === "failure_explained") {
+    causes.explain(draft, session, id, event);
+    return;
+  }
+  if (event.type === "working" || event.type === "turn_ended" || event.type === "ended") causes.forget(draft, worker);
   // What a later event replaces goes before the event's own signal is stored.
   switch (event.type) {
     case "ready":
@@ -93,6 +99,9 @@ function apply(draft: Draft, session: Session, { id, sequence, event }: Event): 
   // Also for a turn that nobody is told of.
   const run = event.type !== "turn_ended" ? null : follow(draft, worker, id, event, origin !== undefined,
     event.turn === session.activeTurn ? session.activeSince : undefined);
+  if (run && event.type === "turn_ended" && event.outcome === "errored" && !event.cause) {
+    causes.remember(draft, worker, { turn: event.turn, eventId: id, run: run.id, ...(origin && { requestId: origin.requestId }) });
+  }
   const heard = plain && origin?.quiet ? null : describe(event, worker, origin?.requestId);
   if (heard) {
     const counts = plain && (origin !== undefined || ![...draft.next.unplaced.values()]

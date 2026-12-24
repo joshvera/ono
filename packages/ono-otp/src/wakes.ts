@@ -2,7 +2,7 @@
 import type { Run, State, Unresolved } from "./contract";
 import { compose, type Item } from "#otp/compose";
 import { recipient, sameTarget, type Draft, type Pending, type Queued, type Sent } from "#otp/draft";
-import { isHeld, openWindow } from "#otp/runs";
+import { isHeld, joined, openWindow } from "#otp/runs";
 import { isOutcome, strike, unitsOf, waiting, withLines, type Unit } from "#otp/units";
 
 export type WakePending = Pending & { mail: Sent & { source: { type: "wake" } } };
@@ -22,6 +22,10 @@ export const tellsItsReader = (state: State, { key, mail }: WakePending) =>
 function shown(state: State): ReadonlySet<string> {
   return new Set([...state.inFlight, ...state.unresolved].filter(isWake).flatMap(({ mail }) => mail.source.events));
 }
+
+/** In any wake whose answer can still settle it. What such a signal says must not change. */
+export const namedIn = (state: State): ReadonlySet<string> =>
+  new Set([...shown(state), ...state.past.flatMap(({ events }) => events)]);
 
 /** What this session had in a wake that was given up on. */
 const triedOn = (state: State, session: string): ReadonlySet<string> =>
@@ -75,7 +79,7 @@ export function merge(draft: Draft, mail: Queued): boolean {
     && other.source.worker === source.worker && sameTarget(other.target, mail.target));
   if (!last || !isOutcome(last.source) || last.source.kind !== source.kind
     || last.source.supervision !== source.supervision || !last.source.lines) return false;
-  const named = new Set([...shown(draft.next), ...draft.next.past.flatMap(({ events }) => events)]);
+  const named = namedIn(draft.next);
   if (last.source.lines.some(({ eventId }) => named.has(eventId))) return false;
   const combined = source.kind === "completed" ? join(last, source.lines) : fold(last, source.lines, source.run);
   if (!combined) return false;
@@ -95,7 +99,11 @@ function fold(last: Queued, lines: Lines, run: Run | undefined): Queued | null {
   const { source } = last;
   if (!isOutcome(source) || !source.run || !run) return null;
   if (source.run.id !== run.id || source.run.repeats === 0 || run.repeats === 0) return null;
-  const both = { ...run, repeats: source.run.repeats + run.repeats, turns: [source.run.turns[0], run.turns[1]] as const };
+  const causes = joined([...source.run.causes ?? [], ...run.causes ?? []]);
+  const both: Run = {
+    ...run, repeats: source.run.repeats + run.repeats, turns: [source.run.turns[0], run.turns[1]],
+    ...(causes.length > 0 && { causes }),
+  };
   return withLines({ ...last, source: { ...source, run: both } }, [...source.lines?.slice(0, 1) ?? [], ...lines.slice(-1)]);
 }
 

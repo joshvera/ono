@@ -178,6 +178,7 @@ and `Effect` wherever there is one.
 - `refused` says that an event was not stored. After `sequence_gap`, start again from `expected`. After `not_found`, the session does not exist
   here (its open failed, or `ono open` made it) and repeating is no use.
 - Answer a repeated `host_command` from the stored result.
+- Send `failure_explained` only after a `hello` that names `causes`. To any other worker, send an `unblocked` for a record that no program has, with the same ID and number.
 - Send `found`, `adopt` and `renamed` only after a `hello` that names `adopt` or `names`. `found` is the whole list of agents that a person started and nobody
   has adopted, on each connection and after each change. `adopt` is `ono adopt`, and `adopt_result` its answer: `error` is `null` once the agent is registered, and the host command
   `agents_adopt` follows ([RFD 0003](../../docs/rfds/RFD0003-tab-adoption-and-rename-sync.md)).

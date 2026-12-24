@@ -144,11 +144,13 @@ impl Session {
         self.adoption = Adoption::Adopted;
         self.names = names;
         self.sequence = 0;
+        self.native = None;
         self.events.clear();
         self.owed.clear();
         self.links.clear();
         self.lost.clear();
         self.stops.clear();
+        self.unexplained = None;
         self.expecting = None;
         self.begin_parts_here();
         self.assignment = None;
@@ -246,13 +248,16 @@ impl Session {
         self.closed = None;
         self.missing = None;
         self.retry_at = 0;
+        // The next turn can come and go unseen, and a hook does not say of which one it is.
+        self.unexplained = None;
         self.sent = None;
         self.wipe = None;
         self.expecting = None;
         self.abandon(why);
         self.lose_sight();
         if let Some(t) = &mut self.turn {
-            t.unknown = true
+            t.unknown = true;
+            t.cause = None;
         }
         self.settle_notices()
     }
@@ -267,6 +272,8 @@ impl Session {
         self.abandon(Abandoned::Ended);
         self.stop_looking();
         self.turn = None;
+        self.unexplained = None;
+        self.native = None;
         self.slot = Slot::Free;
         self.refused = false;
         self.hold = None;
@@ -366,7 +373,7 @@ impl Session {
     /// The table decides turns, blocks and exits. Here follows what they mean for
     /// deliveries, stops and holds. `refresh` asks the table about the gate
     /// afterwards, once those have changed.
-    fn observe(&mut self, observation: Observation) -> io::Result<()> {
+    fn observe(&mut self, observation: Observation, clock: &impl Clock) -> io::Result<()> {
         let gap = matches!(observation, Observation::Reconnected(_)) || !self.read_since_connect;
         let reserved = self.next_event_id()?;
         let subagents = match &self.turn {
@@ -422,11 +429,31 @@ impl Session {
                 possible,
                 unknown: kept.as_ref().map_or(gap, |t| t.unknown),
                 asked: kept.as_ref().is_some_and(|t| t.asked),
+                native: kept.as_ref().and_then(|t| t.native.clone()),
+                cause: kept.as_ref().and_then(|t| t.cause),
                 agents: kept.map(|t| t.agents).unwrap_or_default(),
                 id,
             }
         });
-        for event in events {
+        if let Some(turn) = &mut self.turn {
+            turn.native = self.native.take().or(turn.native.take());
+            self.unexplained = None;
+        }
+        for mut event in events {
+            if let Lifecycle::TurnEnded {
+                turn,
+                outcome,
+                cause,
+                ..
+            } = &mut event
+            {
+                self.unexplained = None;
+                if *outcome == Outcome::Errored {
+                    *cause = self.cause_of(turn, old.as_ref(), clock);
+                }
+                // If nobody saw this turn begin, the prompt that waits for one was its own.
+                self.native = None;
+            }
             match event {
                 Lifecycle::Working => {
                     let id = self
@@ -538,16 +565,16 @@ impl Session {
         }
     }
     /// A read found the tab, so it is open whatever its records say.
-    fn reopen(&mut self, records: Records) -> io::Result<()> {
+    fn reopen(&mut self, records: Records, clock: &impl Clock) -> io::Result<()> {
         self.closing = false;
         self.read_since_connect = true;
         if self.is_held() {
             // A turn may have come and gone unseen, and taken the text.
             self.emit(Lifecycle::Gap)?;
         }
-        self.observe(Observation::Reconnected(records))
+        self.observe(Observation::Reconnected(records), clock)
     }
-    fn live(&mut self, change: Change) -> io::Result<()> {
+    fn live(&mut self, change: Change, clock: &impl Clock) -> io::Result<()> {
         if self.ended {
             return Ok(());
         }
@@ -598,11 +625,17 @@ impl Session {
                 self.closed = Some(Closed::default());
                 Ok(())
             }
-            change => self.observe(Observation::Live(change)),
+            change => self.observe(Observation::Live(change), clock),
         }
     }
     /// Takes in a read that found no tab, once every event up to it is handled.
-    pub(super) fn take_missing(&mut self, boot: &str, processed: u64, now: u64) -> io::Result<()> {
+    pub(super) fn take_missing(
+        &mut self,
+        boot: &str,
+        processed: u64,
+        clock: &impl Clock,
+    ) -> io::Result<()> {
+        let now = clock.awake_ms();
         let Some(Missing { asked_ms, seq }) = self.missing else {
             return Ok(());
         };
@@ -615,7 +648,7 @@ impl Session {
             let in_time = |quiet: &Quiet| now.saturating_sub(quiet.asked_ms) < 2 * POLL_MS;
             let since_ms = closed.quiet.filter(in_time).map_or(now, |q| q.since_ms);
             if asked_ms.saturating_sub(since_ms) >= MOVE_MS {
-                return self.observe(Observation::Live(Change::BlockClosed));
+                return self.observe(Observation::Live(Change::BlockClosed), clock);
             }
             closed.quiet = Some(Quiet { since_ms, asked_ms });
         }
@@ -697,28 +730,28 @@ impl Log {
         }
         self.update(id, |s| s.disconnect(Abandoned::LostRex))
     }
-    pub fn change(&mut self, id: &str, change: Change) -> io::Result<()> {
-        self.update(id, |s| s.live(change))
+    pub fn change(&mut self, id: &str, change: Change, clock: &impl Clock) -> io::Result<()> {
+        self.update(id, |s| s.live(change, clock))
     }
     /// Replay a buffered event after a snapshot. Untimed removals and records
     /// without a baseline require another read, never a blind replay.
-    pub fn held_change(&mut self, id: &str, change: Change) -> io::Result<()> {
+    pub fn held_change(&mut self, id: &str, change: Change, clock: &impl Clock) -> io::Result<()> {
         let s = self.session(id)?;
         match &change {
             Change::Reported { reporter, .. } if s.is_anothers(*reporter) => {
-                self.change(id, change)
+                self.change(id, change, clock)
             }
             Change::Removed { record, .. } if s.displaced.contains(record) => {
-                self.change(id, change)
+                self.change(id, change, clock)
             }
             Change::Removed {
                 why: Removal::Cleared | Removal::ByRex,
                 ..
-            } => self.change(id, Change::Hidden),
+            } => self.change(id, Change::Hidden, clock),
             Change::Reported { record, .. } if !s.records.contains_key(record) => {
-                self.change(id, Change::Hidden)
+                self.change(id, Change::Hidden, clock)
             }
-            _ => self.change(id, change),
+            _ => self.change(id, change, clock),
         }
     }
     /// Call after subscribing. `tick` repeats it. A wait ends only with a read
@@ -780,11 +813,11 @@ impl Log {
                     s.displaced = others;
                     s.unavailable = false;
                     s.boot = boot.into();
-                    s.reopen(records)
+                    s.reopen(records, clock)
                 }
                 Some(TabRead::NotFound { seq }) => {
                     s.missing = Some(Missing { asked_ms, seq });
-                    s.take_missing(boot, processed, clock.awake_ms())
+                    s.take_missing(boot, processed, clock)
                 }
                 None => Ok(()),
             }

@@ -150,6 +150,7 @@ fn turn_ended(turn: &str, outcome: Outcome) -> Lifecycle {
         outcome,
         subagents: Subagents::Count(0),
         asked: false,
+        cause: None,
     }
 }
 
@@ -530,6 +531,7 @@ fn a_codex_turn_says_what_it_left_behind() {
                 outcome: Outcome::Completed,
                 subagents: Subagents::Count(2),
                 asked: true,
+                cause: None,
             },
             Lifecycle::Ready
         ]

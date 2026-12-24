@@ -633,9 +633,9 @@ impl Driver {
             "turn_ends" if at_rest && working => h.report(Status::Done),
             "program_exits" if at_rest => {
                 h.tab.missing = true;
-                h.log.change("s", exit()).unwrap();
+                h.log.change("s", exit(), &h.time).unwrap();
             }
-            "handle_window_event" if at_rest => h.log.change("s", Change::Hidden).unwrap(),
+            "handle_window_event" if at_rest => h.log.change("s", Change::Hidden, &h.time).unwrap(),
             "read_finds_the_tab" if closing && there => h.read(),
             "return_working" if closing && there && self.late == 0 && !working => {
                 h.queue(RecordId::Main, Status::Working);
@@ -649,7 +649,7 @@ impl Driver {
                 if there {
                     h.block_closes()
                 } else {
-                    h.log.change("s", Change::BlockClosed).unwrap()
+                    h.log.change("s", Change::BlockClosed, &h.time).unwrap()
                 }
             }
             "person_moves" if there && !ended && !waiting && self.late == 0 => {
@@ -671,9 +671,9 @@ impl Driver {
             "hear_arrival" | "hear_exit"
                 if self.late == if action == "hear_exit" { 2 } else { 1 } =>
             {
-                h.log.change("s", Change::Returned).unwrap();
+                h.log.change("s", Change::Returned, &h.time).unwrap();
                 if self.late == 2 {
-                    h.log.change("s", exit()).unwrap();
+                    h.log.change("s", exit(), &h.time).unwrap();
                 }
                 h.tab.processed = h.tab.seq;
                 self.late = 0;

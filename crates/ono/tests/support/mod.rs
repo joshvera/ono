@@ -313,6 +313,7 @@ impl Rig {
             .env("ANTHROPIC_API_KEY", "e2e-key")
             .env("ANTHROPIC_BASE_URL", &url)
             .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+            .env("CLAUDE_CODE_MAX_RETRIES", "0")
             .env("E2E_KEY", "e2e-key")
             .env("GEMINI_API_KEY", "e2e-key")
             .env("GOOGLE_GEMINI_BASE_URL", &url)
@@ -572,6 +573,10 @@ impl Rig {
     /// Codex's model calls this tool in its next answer.
     pub fn call_tool(&self, call: &Value) {
         write(&self.root.0.join("call"), call);
+    }
+    /// What the model answers next: `usage`, `rate`, `drop`, `cut` or `ok`. The last one stays.
+    pub fn answer_with(&self, answers: &[&str]) {
+        write(&self.root.0.join("answers"), &json!(answers));
     }
     pub fn release_model(&self) {
         fs::remove_file(self.root.0.join("hold")).unwrap();

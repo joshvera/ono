@@ -354,7 +354,7 @@ fn a_late_prompt_and_a_refusal_are_told_on_every_connection_until_they_are_over(
         report: other.records[&RecordId::Main].clone(),
         reporter: None,
     };
-    host.log.change("t", change).unwrap();
+    host.log.change("t", change, &host.time).unwrap();
     let mail = Delivery {
         session: "t".into(),
         ..mail("b")
@@ -404,7 +404,7 @@ fn an_older_worker_hears_no_report_that_it_does_not_know() {
         report: other.records[&RecordId::Main].clone(),
         reporter: None,
     };
-    host.log.change("t", change).unwrap();
+    host.log.change("t", change, &host.time).unwrap();
     let mail = Delivery {
         session: "t".into(),
         ..mail("b")
@@ -474,6 +474,68 @@ fn an_older_worker_gets_a_gap_as_an_event_that_changes_nothing_there() {
     worker.hear();
     worker.hello(&["names", "recovery"]);
     for event in &logged[gap..] {
+        assert_eq!(&worker.event(), event);
+    }
+}
+
+/// Also one that was newer and has been rolled back: the events are still on file here.
+#[test]
+fn an_older_worker_gets_a_late_cause_as_an_event_that_changes_nothing_there() {
+    let mut host = Host::new(Harness::Pi);
+    for status in [Status::Idle, Status::Working, Status::Error] {
+        host.report(status);
+    }
+    host.log.stopped("s", Some(FailureCause::Auth)).unwrap();
+    host.report(Status::Working);
+    let logged: Vec<_> = host.s().events().iter().cloned().collect();
+    let is_late = |e: &Event| matches!(e.event, Lifecycle::FailureExplained { .. });
+    let late = logged.iter().position(is_late).expect("the cause is late");
+    assert!(late + 1 < logged.len(), "something has to follow it");
+    let machine = Machine::linked(Some(host));
+
+    for features in [
+        Some(&["names", "recovery", "adopt"][..]),
+        OLDER[0],
+        OLDER[1],
+    ] {
+        let mut worker = machine.accept(TOKEN);
+        worker.holds();
+        for event in &logged[..late] {
+            assert_eq!(&worker.event(), event);
+        }
+        // Nothing behind it is said before onod knows which worker this is.
+        match features {
+            Some(features) => {
+                worker.say(&json!({"type": "hello", "features": features, "adopted": []}));
+            }
+            None => worker.say(&json!({"type": "ack_event", "session": "s", "id": "none"})),
+        }
+        let mut heard = vec![];
+        while heard.len() < logged.len() - late {
+            match worker.hear() {
+                Said::Own(Own::Event { event }) => heard.push(event),
+                Said::Report(HostReport::ComposerRefusals { .. } | HostReport::Found { .. }) => {}
+                other => panic!("expected an event: {other:?}"),
+            }
+        }
+        let numbers = |events: &[Event]| -> Vec<_> {
+            let numbered = events.iter().map(|e| (e.id.clone(), e.sequence));
+            numbered.collect()
+        };
+        assert_eq!(numbers(&heard), numbers(&logged[late..]));
+        assert!(
+            matches!(&heard[0].event, Lifecycle::Unblocked { record: Some(_) }),
+            "{features:?}: {:?}",
+            heard[0]
+        );
+        assert_eq!(heard[1..], logged[late + 1..]);
+    }
+
+    let mut worker = machine.accept(TOKEN);
+    worker.holds();
+    worker.sequences(late);
+    worker.hello(&["names", "recovery", "causes"]);
+    for event in &logged[late..] {
         assert_eq!(&worker.event(), event);
     }
 }
@@ -1074,7 +1136,7 @@ fn settling(action: SettleAction) -> ipc::Request {
 /// Everything a worker of today knows, without the answers to it.
 fn greet(worker: &mut Worker) {
     worker.holds();
-    worker.hello(&["names", "recovery", "adopt", "settle"]);
+    worker.hello(&["names", "recovery", "adopt", "causes", "settle"]);
     assert_eq!(worker.hear(), empty_list());
 }
 

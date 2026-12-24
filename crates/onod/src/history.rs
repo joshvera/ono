@@ -153,17 +153,22 @@ fn open(path: &Path, roots: &[PathBuf]) -> io::Result<Option<File>> {
     if !roots.any(|root| parent.starts_with(root)) {
         return Err(outside());
     }
+    match open_file(&parent.join(name)) {
+        Err(error) if missing(&error) => Ok(None),
+        file => file.map(Some),
+    }
+}
+
+pub(crate) fn open_file(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         // Neither a link nor something that waits for a writer.
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(parent.join(name));
-    match file {
-        Ok(file) if file.metadata()?.is_file() => Ok(Some(file)),
-        Ok(_) => Err(io::Error::other("it is no regular file")),
-        Err(error) if missing(&error) => Ok(None),
-        Err(error) => Err(error),
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("it is no regular file"));
     }
+    Ok(file)
 }
 
 fn page(
