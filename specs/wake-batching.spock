@@ -4,12 +4,16 @@
 // `supervision-v2.spock` which turns of one worker signal and what a read strikes. So here every signal arrives once and in order. What is left:
 //   - A wake is put together when it is sent. It names lines that go on waiting until a wake that shows them is confirmed.
 //   - It has room for `ROOM` workers. What does not fit waits for the next one.
-//   - A wake that was given up on falls apart into its lines. Each is told once more by itself, and then a person decides.
+//   - The lines of a wake that was given up on are told once more, in a wake of their own. If that one is given up on too, a person decides
+//     about it as a whole.
+//   - Each line has its own reader, the role or a named session. A wake can have both.
 //   - A failure that repeats one the reader was told of wakes nobody until a window has ended.
+//   - A completion of a worker that was deleted is not told.
 //
 // History, only to state properties: `owed` is what a supervisor still has to learn. `known` is which waiting lines a session has in its own
-// conversation. `untold` says that a line was settled although the holder of the role did not have it. `heard` is whom a run of failures was
-// told to. `Line.since` is where its run really began.
+// conversation. `untold` says that a line was settled although its reader did not have it. `heard` is whom a run of failures was told to.
+// `twice` is what was given up on twice since a person decided. `since` is where a run really began, and `prompted` who may really have taken
+// a prompt.
 
 type Worker;
 
@@ -20,10 +24,13 @@ type Reader =
 const EVENTS: Int;
 const ROOM: Int;
 const HAS_BLOCKS: Bool;
+const HAS_VACANCIES: Bool;
 const HAS_HANDOVERS: Bool;
 const HAS_GIVING_UP: Bool;
 const HAS_SPLITS: Bool;
 const HAS_REPEATS: Bool;
+const HAS_NAMED: Bool;
+const HAS_DELETES: Bool;
 const BATCHES_WORKERS: Bool;
 const URGENT_FIRST: Bool;
 const WORKER_KEEPS_ITS_ORDER: Bool;
@@ -32,18 +39,25 @@ const ONLY_SHOWN_IS_SETTLED: Bool;
 const EVERY_PART_IS_SETTLED: Bool;
 const RETRY_KEEPS_THE_TEXT: Bool;
 const NEW_LINES_STAY_OUT: Bool;
-const HOLDER_IS_CHECKED: Bool;
+const READER_IS_CHECKED: Bool;
+const EACH_LINE_HAS_ITS_READER: Bool;
 const GIVEN_UP_IS_TOLD_AGAIN: Bool;
 const RETURNS_ONLY_WHAT_WAITS: Bool;
 const TOLD_AGAIN_ONLY_ONCE: Bool;
+const SECOND_TRY_IS_ITS_OWN_WAKE: Bool;
 const REPEATS_ARE_HELD: Bool;
 const REPEATS_ARE_KEPT: Bool;
 const CLEAN_TURN_ENDS_A_RUN: Bool;
-const REQUEST_ENDS_A_RUN: Bool;
+const PROMPT_ENDS_A_RUN: Bool;
+const BUSY_ENDS_THE_DOUBT: Bool;
+const TURN_ENDS_THE_DOUBT: Bool;
 const WINDOW_NEEDS_A_TOLD_FAILURE: Bool;
 const WINDOW_IS_PER_READER: Bool;
 const WINDOW_IS_PER_RUN: Bool;
 const WINDOWS_END: Bool;
+const DELETED_COMPLETIONS_ARE_DROPPED: Bool;
+const DELETED_FAILURES_ARE_KEPT: Bool;
+const DROPPED_ONLY_AT_THE_END: Bool;
 
 type Event = 0..=EVENTS;
 
@@ -68,10 +82,24 @@ struct Wake {
     taken: Bool,
 }
 
-// Given up on, but the agent may have the text, or take it yet.
-struct Late {
+// A wake that is over, but not for all of its lines. `taken`: the session has it, as `ono-otp` knows, and was no longer the reader of these.
+// Otherwise it was given up on, and the agent may have the text, or take it yet.
+struct Past {
     reader: Reader,
     lines: Set<Line>,
+    taken: Bool,
+}
+
+// It was given up on for the second time, and a person decides. `onod` has not been told to release it.
+struct Unresolved {
+    reader: Reader,
+    lines: Set<Line>,
+}
+
+// A line that this session was told in a wake that was given up on.
+struct Try {
+    reader: Reader,
+    line: Line,
 }
 
 struct Known {
@@ -84,6 +112,7 @@ struct Window {
     reader: Reader,
     worker: Worker,
     run: Event,
+    since: Event,
 }
 
 struct Heard {
@@ -98,13 +127,21 @@ struct State {
     // The run of failures each worker is in, as `ono-otp` sees it, or 0. `since` is where it really began.
     run: Map<Worker, Event>,
     since: Map<Worker, Event>,
+    // A prompt may have gone in since the worker's last turn ended: really, and as `ono-otp` sees it.
+    prompted: Set<Worker>,
+    doubt: Set<Worker>,
+    // `agents_delete` was asked for. It can still fail until the session has ended.
+    archived: Set<Worker>,
+    ended: Set<Worker>,
+    // Supervised by R1 by name. All others are supervised by the role.
+    named: Set<Worker>,
     holder: Option<Reader>,
     waiting: Set<Line>,
     open: Map<Reader, Option<Wake>>,
-    late: Set<Late>,
-    // Told to this holder in a wake that was given up on, once or twice. Those in `twice` wait for a person.
-    once: Set<Line>,
-    twice: Set<Line>,
+    past: Set<Past>,
+    again: Set<Try>,
+    twice: Set<Try>,
+    unresolved: Set<Unresolved>,
     windows: Set<Window>,
     owed: Set<Line>,
     known: Set<Known>,
@@ -114,17 +151,25 @@ struct State {
 
 impl State {
     action init() -> State {
+        let named = one_of(({w for w: Worker}).subsets());
+        require named.len() == (if HAS_NAMED { 1 } else { 0 });
         State {
             count: {w -> 0 for w: Worker},
             blocked: {},
             run: {w -> 0 for w: Worker},
             since: {w -> 0 for w: Worker},
+            prompted: {},
+            doubt: {},
+            archived: {},
+            ended: {},
+            named,
             holder: Some(R1),
             waiting: {},
             open: {r -> None for r: Reader},
-            late: {},
-            once: {},
+            past: {},
+            again: {},
             twice: {},
+            unresolved: {},
             windows: {},
             owed: {},
             known: {},
@@ -135,55 +180,89 @@ impl State {
 
     // ─── What may wake whom ──────────────────────────────────────────────────
 
-    // It repeats a failure that the holder was told of a short while ago.
+    fn is_for(self, l: Line, r: Reader) -> Bool {
+        if l.worker in self.named { r == R1 } else { self.holder == Some(r) }
+    }
+
+    // It repeats a failure that its reader was told of a short while ago.
     fn is_held(self, l: Line) -> Bool {
         REPEATS_ARE_HELD
         && l.run != l.n
         && exists w in self.windows {
             w.worker == l.worker
             && (w.run == l.run || !WINDOW_IS_PER_RUN)
-            && (Some(w.reader) == self.holder || !WINDOW_IS_PER_READER)
+            && (self.is_for(l, w.reader) || !WINDOW_IS_PER_READER)
         }
     }
 
-    // Lines that a wake may show. The others wait for a person.
-    fn tellable(self) -> Set<Line> {
-        if TOLD_AGAIN_ONLY_ONCE { self.waiting - self.twice } else { self.waiting }
+    fn tried(r: Reader, lines: Set<Line>) -> Set<Try> {
+        {Try { reader: r, line: l } for l in lines}
     }
 
-    // Lines that are worth a wake. Those that are held only come along.
-    fn due(self) -> Set<Line> {
-        {l for l in self.tellable() if !self.is_held(l)}
+    // What this session is told for the second time, if it is told at all.
+    fn once_told(self, r: Reader) -> Set<Line> {
+        {t.line for t in self.again if t.reader == r}
     }
 
-    fn rank(self, w: Worker) -> Int {
-        if exists l in self.due() {
-            l.worker == w && l.kind != Plain
-        } {
-            0
+    fn is_undecided(self, l: Line) -> Bool {
+        exists u in self.unresolved {
+            l in u.lines
+        }
+    }
+
+    // What a new wake for this session may show.
+    fn tellable(self, r: Reader) -> Set<Line> {
+        {
+            l for l in self.waiting if self.is_for(l, r)
+            && !self.is_undecided(l)
+            && !(DELETED_COMPLETIONS_ARE_DROPPED && l.kind == Plain && l.worker in self.archived)
+        }
+    }
+
+    // Blocks, failures, completions, and last what is held and not worth a wake.
+    fn rank(self, lines: Set<Line>) -> Int {
+        let ranks = {
+            match l.kind {
+                Block => 0,
+                Fail => 1,
+                Plain => 2,
+            } for l in lines if !self.is_held(l)
+        };
+        if ranks == {} { 3 } else { ranks.min() }
+    }
+
+    fn of(lines: Set<Line>, w: Worker) -> Set<Line> {
+        {l for l in lines if l.worker == w}
+    }
+
+    fn workers(lines: Set<Line>) -> Set<Worker> {
+        {l.worker for l in lines}
+    }
+
+    // Lines that are told again have a wake of their own. The one with the more urgent line goes first.
+    fn candidates(self, r: Reader) -> Set<Line> {
+        let mine = self.tellable(r);
+        let old = mine & self.once_told(r);
+        let new = mine - old;
+        if !SECOND_TRY_IS_ITS_OWN_WAKE {
+            mine
         } else {
-            if exists l in self.due() {
-                l.worker == w
-            } {
-                1
-            } else {
-                2
-            }
+            if self.rank(old) < 3 && self.rank(old) <= self.rank(new) { old } else { new }
         }
     }
 
     // A worker's text can stop early, but not before what gave the worker its place.
-    fn reaches_its_news(self, last: Line) -> Bool {
-        let urgent = {l.n for l in self.due() if l.worker == last.worker && l.kind != Plain};
-        let news = {l.n for l in self.due() if l.worker == last.worker};
-        if !CUT_REACHES_THE_NEWS {
-            true
-        } else {
-            if urgent != {} { urgent.min() <= last.n } else { news == {} || news.min() <= last.n }
-        }
+    fn reaches_its_news(self, lines: Set<Line>, last: Line) -> Bool {
+        let mine = State::of(lines, last.worker);
+        let told = {l for l in mine if l.n <= last.n};
+        !CUT_REACHES_THE_NEWS || self.rank(told) == self.rank(mine)
     }
 
     // ─── Workers ─────────────────────────────────────────────────────────────
+
+    fn can_signal(self, w: Worker) -> Bool {
+        !(w in self.blocked) && !(w in self.ended) && self.count[w] < EVENTS
+    }
 
     fn store(self, l: Line) -> State {
         let lost = !REPEATS_ARE_KEPT && self.is_held(l);
@@ -209,10 +288,18 @@ impl State {
         }
     }
 
+    fn turn_is_over(self, w: Worker) -> State {
+        State {
+            ..self,
+            prompted: self.prompted - {w},
+            doubt: if TURN_ENDS_THE_DOUBT { self.doubt - {w} } else { self.doubt },
+        }
+    }
+
     action completes(self, w: Worker) -> State {
-        require !(w in self.blocked) && self.count[w] < EVENTS;
+        require self.can_signal(w);
         let n = self.count[w] + 1;
-        let now = self.store(Line { worker: w, n, kind: Plain, run: n, since: n });
+        let now = self.store(Line { worker: w, n, kind: Plain, run: n, since: n }).turn_is_over(w);
         State {
             ..now,
             run: if CLEAN_TURN_ENDS_A_RUN { self.run.update(w, 0) } else { self.run },
@@ -220,32 +307,58 @@ impl State {
         }
     }
 
-    // `asked`: the turn took a prompt, or may have. Somebody waits for this one.
-    action fails(self, w: Worker, asked: Bool) -> State {
-        require !(w in self.blocked) && self.count[w] < EVENTS;
+    // Somebody waits for a turn that took a prompt, or may have. So it begins a run of its own.
+    action fails(self, w: Worker) -> State {
+        require self.can_signal(w);
         let n = self.count[w] + 1;
-        let since = if self.since[w] == 0 || asked { n } else { self.since[w] };
-        require HAS_REPEATS || !asked;
-        let run = if self.run[w] == 0 || asked && REQUEST_ENDS_A_RUN { n } else { self.run[w] };
-        let now = self.store(Line { worker: w, n, kind: Fail, run, since });
+        let since = if self.since[w] == 0 || w in self.prompted { n } else { self.since[w] };
+        let run = if self.run[w] == 0 || PROMPT_ENDS_A_RUN && w in self.doubt {
+            n
+        } else {
+            self.run[w]
+        };
+        let l = Line { worker: w, n, kind: Fail, run, since };
+        let now = self.store(l).turn_is_over(w);
         State {
             ..now,
             run: if HAS_REPEATS { self.run.update(w, run) } else { self.run },
             since: if HAS_REPEATS { self.since.update(w, since) } else { self.since },
             windows:
-                match self.holder {
-                    Some(h) => if WINDOW_NEEDS_A_TOLD_FAILURE {
-                        self.windows
-                    } else {
-                        self.windows | {Window { reader: h, worker: w, run }}
-                    },
-                    None => self.windows,
+                if WINDOW_NEEDS_A_TOLD_FAILURE {
+                    self.windows
+                } else {
+                    self.windows | {
+                        Window { reader: r, worker: w, run, since } for r: Reader if self.is_for(
+                            l,
+                            r
+                        )
+                    }
                 },
         }
     }
 
+    // An attempt at a prompt is sent.
+    action prompt_goes(self, w: Worker) -> State {
+        require HAS_REPEATS && self.can_signal(w) && !(w in self.prompted);
+        Self {
+            ..self,
+            prompted: self.prompted | {w},
+            doubt: self.doubt | {w},
+        }
+    }
+
+    // `Busy`, and nothing was typed.
+    action prompt_is_refused(self, w: Worker) -> State {
+        require w in self.prompted;
+        Self {
+            ..self,
+            prompted: self.prompted - {w},
+            doubt: if BUSY_ENDS_THE_DOUBT { self.doubt - {w} } else { self.doubt },
+        }
+    }
+
     action blocks(self, w: Worker) -> State {
-        require HAS_BLOCKS && !(w in self.blocked) && self.count[w] < EVENTS;
+        require HAS_BLOCKS && self.can_signal(w);
         let n = self.count[w] + 1;
         let now = self.store(Line { worker: w, n, kind: Block, run: n, since: n });
         State {
@@ -255,34 +368,43 @@ impl State {
     }
 
     // A block that is over is not worth telling any more, whatever has been typed.
-    action person_answers(self, w: Worker) -> State {
-        require w in self.blocked;
-        let over = {l for l in self.waiting if l.worker == w && l.kind == Block};
-        let now = self.without(over);
+    fn block_is_over(self, w: Worker) -> State {
+        let now = self.without({l for l in self.waiting if l.worker == w && l.kind == Block});
         State {
             ..now,
             blocked: self.blocked - {w},
         }
     }
 
-    fn without(self, lines: Set<Line>) -> State {
-        State {
-            ..self,
-            waiting: self.waiting - lines,
-            owed: self.owed - lines,
-            once: self.once - lines,
-            twice: self.twice - lines,
-            known: {k for k in self.known if !(k.line in lines)},
-            late: State::still_open(self.late, self.waiting - lines),
-        }
+    action person_answers(self, w: Worker) -> State {
+        require w in self.blocked;
+        self.block_is_over(w)
     }
 
-    fn still_open(late: Set<Late>, waiting: Set<Line>) -> Set<Late> {
-        {
-            Late {
-                reader: x.reader,
-                lines: x.lines & waiting,
-            } for x in late if x.lines & waiting != {}
+    // A wake is forgotten when none of its lines waits.
+    fn without(self, lines: Set<Line>) -> State {
+        let waiting = self.waiting - lines;
+        State {
+            ..self,
+            waiting,
+            owed: self.owed - lines,
+            again: {t for t in self.again if !(t.line in lines)},
+            twice: {t for t in self.twice if !(t.line in lines)},
+            known: {k for k in self.known if !(k.line in lines)},
+            past:
+                {
+                    Past {
+                        ..x,
+                        lines: x.lines & waiting,
+                    } for x in self.past if x.lines & waiting != {}
+                },
+            unresolved:
+                {
+                    Unresolved {
+                        ..u,
+                        lines: u.lines & waiting,
+                    } for u in self.unresolved if u.lines & waiting != {}
+                },
         }
     }
 
@@ -294,54 +416,123 @@ impl State {
         }
     }
 
-    // ─── A wake ──────────────────────────────────────────────────────────────
+    // ─── Deleting a worker ───────────────────────────────────────────────────
 
-    // The holder is ready. Workers with a block or a failure come first, and each brings all it has to tell, in order.
-    action wake_opens(self, r: Reader, chosen: Set<Worker>, last: Option<Line>) -> State {
-        require self.holder == Some(r) && self.open[r] == None && self.due() != {};
-        let there = {l.worker for l in self.tellable()};
-        let room = if BATCHES_WORKERS { ROOM } else { 1 };
-        require chosen <= there
-        && chosen.len() == (if there.len() < room { there.len() } else { room })
-        && (
-            !URGENT_FIRST
-            || all a in chosen {
-                all b in there - chosen {
-                    self.rank(a) <= self.rank(b)
+    action delete_is_asked(self, w: Worker) -> State {
+        require HAS_DELETES && !(w in self.archived);
+        let gone = {l for l in self.waiting if l.worker == w && l.kind == Plain};
+        Self {
+            ..self,
+            archived: self.archived | {w},
+            waiting: if DROPPED_ONLY_AT_THE_END { self.waiting } else { self.waiting - gone },
+        }
+    }
+
+    action delete_fails(self, w: Worker) -> State {
+        require w in self.archived && !(w in self.ended);
+        Self {
+            ..self,
+            archived: self.archived - {w},
+        }
+    }
+
+    // A session that is cut off in a turn fails first, as in `ono-otp.spock`.
+    action deleted_worker_ends(self, w: Worker) -> State {
+        require w in self.archived && !(w in self.ended);
+        let now = self.block_is_over(w);
+        State {
+            ..now,
+            ended: self.ended | {w},
+        }.drops_deleted()
+    }
+
+    // Completions of deleted workers go, unless a wake has them that is open or waits for a person.
+    fn drops_deleted(self) -> State {
+        let free = {
+            l for l in self.waiting if l.worker in self.ended
+            && !self.is_undecided(l)
+            && all r: Reader {
+                match self.open[r] {
+                    Some(w) => !(l in w.lines),
+                    None => true,
                 }
             }
-        )
-        && exists l in self.due() {
-            l.worker in chosen
         };
+        let now = if DELETED_COMPLETIONS_ARE_DROPPED {
+            self.without({l for l in free if l.kind == Plain})
+        } else {
+            self
+        };
+        State {
+            ..now,
+            waiting: if DELETED_FAILURES_ARE_KEPT { now.waiting } else { now.waiting - free },
+        }
+    }
+
+    // ─── A wake ──────────────────────────────────────────────────────────────
+
+    // Who gets a place. Workers with a block come first, then those with a failure. Which of two alike is left open.
+    fn choices(self, from: Set<Line>) -> Set<Set<Worker>> {
+        let there = State::workers(from);
+        let room = if BATCHES_WORKERS { ROOM } else { 1 };
+        let ranks = {w -> self.rank(State::of(from, w)) for w in there};
+        {
+            chosen for chosen in there.subsets() if chosen.len() == (
+                if there.len() < room {
+                    there.len()
+                } else {
+                    room
+                }
+            )
+            && (
+                !URGENT_FIRST
+                || all a in chosen {
+                    all b in there - chosen {
+                        ranks[a] <= ranks[b]
+                    }
+                }
+            )
+            && exists a in chosen {
+                ranks[a] < 3
+            }
+        }
+    }
+
+    // The session is ready. Each worker brings all it has to tell, in order.
+    action wake_opens(self, r: Reader, is_cut: Bool) -> State {
+        require self.open[r] == None && self.waiting != {} && (HAS_SPLITS || !is_cut);
+        let from = self.candidates(r);
+        let chosen = one_of(self.choices(from));
         let whole = {
-            l for l in self.tellable() if l.worker in chosen
+            l for l in from if l.worker in chosen
             && (
                 WORKER_KEEPS_ITS_ORDER || l.kind != Plain
-                || all other in self.tellable() {
+                || all other in from {
                     other.worker != l.worker || other.kind == Plain
                 }
             )
         };
-        require match last {
-            Some(x) => HAS_SPLITS && x in whole && self.reaches_its_news(x),
-            None => true,
-        };
-        let lines = match last {
-            Some(x) => ({l for l in whole if l.worker != x.worker || l.n <= x.n}),
-            None => whole,
-        };
+        let lines = one_of(if is_cut { self.cuts(whole) } else { {whole} });
         Self {
             ..self,
             open: self.open.update(r, Some(Wake { lines, taken: false })),
         }
     }
 
+    // The same, with the text of one worker stopped early.
+    fn cuts(self, whole: Set<Line>) -> Set<Set<Line>> {
+        {
+            {
+                l for l in whole if l.worker != x.worker || l.n <= x.n
+            } for x in whole if self.reaches_its_news(whole, x)
+        }
+    }
+
     // Asked again without an answer, `onod` gets the same text under the same id, so nothing changes. The control puts in what waits now.
     action asks_again(self, r: Reader) -> State {
-        require !RETRY_KEEPS_THE_TEXT && self.holder == Some(r);
+        require !RETRY_KEEPS_THE_TEXT;
         require let Some(w) = self.open[r];
-        let lines = w.lines | self.tellable();
+        let lines = w.lines | self.tellable(r);
         Self {
             ..self,
             open:
@@ -379,9 +570,11 @@ impl State {
         }
     }
 
-    // These lines wait no longer. The holder of the role should have them.
+    // These lines wait no longer, as far as this session is still their reader.
     fn settle(self, r: Reader, lines: Set<Line>) -> State {
-        let gone = lines & self.waiting;
+        let all_of_them = lines & self.waiting;
+        let mine = {l for l in all_of_them if self.is_for(l, r) || !READER_IS_CHECKED};
+        let gone = if EACH_LINE_HAS_ITS_READER || mine == all_of_them { mine } else { ({}) };
         let failed = {l for l in gone if HAS_REPEATS && l.kind == Fail};
         let now = self.without(gone);
         State {
@@ -389,12 +582,19 @@ impl State {
             untold:
                 self.untold
                 || exists l in gone {
-                    all h: Reader {
-                        self.holder == Some(h) ==> !(Known { reader: h, line: l } in self.known)
+                    exists h: Reader {
+                        self.is_for(l, h) && !(Known { reader: h, line: l } in self.known)
                     }
                 },
             windows:
-                self.windows | {Window { reader: r, worker: l.worker, run: l.run } for l in failed},
+                self.windows | {
+                    Window {
+                        reader: r,
+                        worker: l.worker,
+                        run: l.run,
+                        since: l.since,
+                    } for l in failed
+                },
             heard:
                 self.heard | {
                     Heard { reader: r, worker: l.worker, since: l.since } for l in failed
@@ -402,10 +602,24 @@ impl State {
         }
     }
 
-    // `Delivered`. After a handover the lines are the next holder's. The attempt then stays, in case the role comes back.
+    // What the session has, and others wait for. If one of those lines becomes its own again, it is settled at once.
+    fn remembers(self, r: Reader, lines: Set<Line>) -> State {
+        let left = lines & self.waiting;
+        State {
+            ..self,
+            past:
+                if left == {} {
+                    self.past
+                } else {
+                    self.past | {Past { reader: r, lines: left, taken: true }}
+                },
+        }
+    }
+
+    // `Delivered`.
     action answer_arrives(self, r: Reader) -> State {
         require let Some(w) = self.open[r];
-        require w.taken && (self.holder == Some(r) || !HOLDER_IS_CHECKED);
+        require w.taken;
         let counted = if ONLY_SHOWN_IS_SETTLED { w.lines } else { w.lines | self.waiting };
         let settled = if EVERY_PART_IS_SETTLED {
             counted
@@ -416,96 +630,141 @@ impl State {
                 }
             }
         };
-        let now = self.settle(r, settled);
+        let now = self.settle(r, settled).remembers(r, w.lines);
         State {
             ..now,
             open: self.open.update(r, None),
-        }
+        }.drops_deleted()
     }
 
-    // `onod` could not confirm it. It may have been taken all the same.
+    // `onod` could not confirm it. It may have been taken all the same. The first time, `ono-otp` releases it and tells its lines again. The
+    // second time it stays as it is, for a person.
     action gives_up(self, r: Reader) -> State {
         require HAS_GIVING_UP;
         require let Some(w) = self.open[r];
-        let back = w.lines & self.waiting;
-        let doubtful = if self.holder == Some(r) { back } else { ({}) };
-        Self {
+        let left = w.lines & self.waiting;
+        let mine = {l for l in left if self.is_for(l, r)};
+        let for_a_person = TOLD_AGAIN_ONLY_ONCE && mine & self.once_told(r) != {};
+        let now = Self {
             ..self,
             open: self.open.update(r, None),
             waiting:
                 if !GIVEN_UP_IS_TOLD_AGAIN {
-                    self.waiting - back
+                    self.waiting - mine
                 } else {
                     if RETURNS_ONLY_WHAT_WAITS { self.waiting } else { self.waiting | w.lines }
                 },
-            late:
-                if back == {} { self.late } else { self.late | {Late { reader: r, lines: back }} },
-            once: self.once | doubtful,
-            twice: self.twice | (self.once & doubtful),
-        }
+            past:
+                if left == {} {
+                    self.past
+                } else {
+                    self.past | {Past { reader: r, lines: left, taken: false }}
+                },
+            again: self.again | State::tried(r, mine),
+            twice: self.twice | (self.again & State::tried(r, mine)),
+            unresolved:
+                if for_a_person {
+                    self.unresolved | {Unresolved { reader: r, lines: mine }}
+                } else {
+                    self.unresolved
+                },
+        };
+        now.drops_deleted()
     }
 
     // The prompt of an attempt that was given up on shows up after all.
-    action late_prompt(self, x: Late) -> State {
-        require x in self.late;
-        let has = self.learns(x.reader, x.lines);
-        let now = if self.holder == Some(x.reader) || !HOLDER_IS_CHECKED {
-            has.settle(x.reader, x.lines)
-        } else {
-            has
+    action late_prompt(self, x: Past) -> State {
+        require x in self.past && !x.taken;
+        let had = State {
+            ..self,
+            past: self.past - {x},
         };
-        State {
-            ..now,
-            late: now.late - {x},
-        }
+        had.learns(x.reader, x.lines).settle(x.reader, x.lines).remembers(x.reader, x.lines)
     }
 
     // `read` is only right if the agent has it.
-    action person_says_read(self, l: Line) -> State {
-        require l in self.twice;
-        require let Some(h) = self.holder;
-        require Known { reader: h, line: l } in self.known;
-        self.settle(h, {l})
+    action person_says_read(self, u: Unresolved) -> State {
+        require u in self.unresolved
+        && all l in u.lines {
+            Known { reader: u.reader, line: l } in self.known
+        };
+        self.settle(u.reader, u.lines)
     }
 
-    action person_resends(self, l: Line) -> State {
-        require l in self.twice;
+    // The same wake, with its id and its text, as a new attempt. If that one is given up on, a person is asked again.
+    action person_resends(self, u: Unresolved) -> State {
+        require u in self.unresolved && self.open[u.reader] == None;
         Self {
             ..self,
-            once: self.once - {l},
-            twice: self.twice - {l},
+            unresolved: self.unresolved - {u},
+            twice: self.twice - State::tried(u.reader, u.lines),
+            open: self.open.update(u.reader, Some(Wake { lines: u.lines, taken: false })),
         }
     }
 
-    // The role is handed over, or its holder ends and nobody has it. The next one was told nothing yet, so nothing is in doubt.
+    // Its lines go back, as if they had never been told.
+    action person_releases(self, u: Unresolved) -> State {
+        require u in self.unresolved;
+        let now = Self {
+            ..self,
+            unresolved: self.unresolved - {u},
+            twice: self.twice - State::tried(u.reader, u.lines),
+            again: self.again - State::tried(u.reader, u.lines),
+        };
+        now.drops_deleted()
+    }
+
+    // The role is handed over, or its holder ends and nobody has it. Its lines have a new reader. If a person was to decide about them, that is
+    // settled as if they had been released. Those for a named session stay as they are.
     action role_moves(self, to: Option<Reader>) -> State {
-        require HAS_HANDOVERS && to != self.holder;
-        Self {
+        require HAS_HANDOVERS && to != self.holder && (HAS_VACANCIES || to != None);
+        let kept = {l for l in self.waiting if l.worker in self.named};
+        let released = {
+            Try { reader: u.reader, line: l } for u in self.unresolved,
+            l in u.lines - kept
+        };
+        let now = Self {
             ..self,
             holder: to,
-            once: {},
-            twice: {},
-        }
+            again: self.again - released,
+            twice: self.twice - released,
+            unresolved:
+                {
+                    Unresolved {
+                        ..u,
+                        lines: u.lines & kept,
+                    } for u in self.unresolved if u.lines & kept != {}
+                },
+        };
+        let settled = match to {
+            Some(r) => now.settle(
+                r,
+                {l for x in self.past, l in x.lines if x.reader == r && x.taken && now.is_for(l, r)}
+            ),
+            None => now,
+        };
+        settled.drops_deleted()
     }
 
     action next(self) -> State {
         any {
-            any w: Worker { self.completes(w), self.blocks(w), self.person_answers(w), },
-            any w: Worker,
-            asked: Bool {
-                self.fails(w, asked)
+            any w: Worker {
+                self.completes(w),
+                self.fails(w),
+                self.prompt_goes(w),
+                self.prompt_is_refused(w),
+                self.blocks(w),
+                self.person_answers(w),
+                self.delete_is_asked(w),
+                self.delete_fails(w),
+                self.deleted_worker_ends(w),
             },
             any w in self.windows {
                 self.window_ends(w)
             },
             any r: Reader,
-            chosen in {l.worker for l in self.waiting}.subsets() {
-                self.wake_opens(r, chosen, None)
-            },
-            any r: Reader,
-            chosen in {l.worker for l in self.waiting}.subsets(),
-            x in self.waiting {
-                self.wake_opens(r, chosen, Some(x))
+            is_cut: Bool {
+                self.wake_opens(r, is_cut)
             },
             any r: Reader {
                 self.asks_again(r),
@@ -515,10 +774,14 @@ impl State {
                 self.role_moves(Some(r)),
             },
             self.role_moves(None),
-            any x in self.late {
+            any x in self.past {
                 self.late_prompt(x)
             },
-            any l in self.twice { self.person_says_read(l), self.person_resends(l), },
+            any u in self.unresolved {
+                self.person_says_read(u),
+                self.person_resends(u),
+                self.person_releases(u),
+            },
         }
     }
 
@@ -539,35 +802,57 @@ impl State {
 
     // The first failure of a run is never held back, nor is anything from a reader who was not told of that run.
     fn held_after_the_first(self) -> Bool {
-        all l in self.tellable() {
-            all h: Reader {
-                self.holder == Some(h)
-                && self.is_held(l)
-                ==> Heard { reader: h, worker: l.worker, since: l.since } in self.heard
+        all r: Reader {
+            all l in self.tellable(r) {
+                self.is_held(l)
+                ==> Heard { reader: r, worker: l.worker, since: l.since } in self.heard
             }
         }
     }
 
-    // ─── Step properties. The first four are about a wake as it is put together ──
+    // A person decides about whole wakes, and never about a line that has had only one try.
+    fn a_person_is_asked_after_two_tries(self) -> Bool {
+        all u in self.unresolved {
+            State::tried(u.reader, u.lines) <= self.twice
+        }
+    }
 
+    // ─── Step properties. Those with `opened` are about a new wake as it is put together ──
+
+    // A wake that a person sends again is not new.
     fn opened(self, next: State, r: Reader) -> Set<Line> {
         match next.open[r] {
-            Some(w) => if self.open[r] == None { w.lines } else { ({}) },
+            Some(w) => if self.open[r] == None && next.unresolved == self.unresolved {
+                w.lines
+            } else {
+                ({})
+            },
             None => ({}),
         }
     }
 
-    fn workers(lines: Set<Line>) -> Set<Worker> {
-        {l.worker for l in lines}
+    // What it was chosen from: lines that are told again, or those that are not.
+    fn alike(self, r: Reader, lines: Set<Line>) -> Set<Line> {
+        if lines & self.once_told(r) == {} {
+            self.tellable(r) - self.once_told(r)
+        } else {
+            self.tellable(r) & self.once_told(r)
+        }
     }
 
-    // Nothing routine is told while a worker with a block or a failure is left out.
+    // The most urgent line is always in it. No worker has a place that one with more urgent news was refused, and nobody's news is cut off.
     fn urgent_is_never_hidden(self, next: State) -> Bool {
         all r: Reader {
             let lines = self.opened(next, r);
-            let urgent = {l for l in self.due() if l.kind != Plain};
-            let shown = State::workers(urgent & lines);
-            State::workers(urgent) <= shown || State::workers(lines) <= shown
+            let from = self.alike(r, lines);
+            lines != {}
+            ==> self.rank(lines) == self.rank(self.tellable(r))
+            && all a in State::workers(lines) {
+                self.rank(State::of(lines, a)) == self.rank(State::of(from, a))
+                && all b in State::workers(from) - State::workers(lines) {
+                    self.rank(State::of(lines, a)) <= self.rank(State::of(from, b))
+                }
+            }
         }
     }
 
@@ -576,7 +861,7 @@ impl State {
         all r: Reader {
             let lines = self.opened(next, r);
             all l in lines {
-                all earlier in self.waiting - self.twice {
+                all earlier in self.alike(r, lines) {
                     earlier.worker == l.worker && earlier.n < l.n ==> earlier in lines
                 }
             }
@@ -587,13 +872,13 @@ impl State {
     fn one_wake_tells_all(self, next: State) -> Bool {
         all r: Reader {
             let lines = self.opened(next, r);
-            let all_of_them = State::workers(self.waiting - self.twice);
+            let all_of_them = State::workers(self.alike(r, lines));
             lines != {}
             ==> State::workers(lines) == all_of_them || State::workers(lines).len() == ROOM
         }
     }
 
-    // Without its rule, a worker that fails again and again wakes the holder each time.
+    // A worker that fails again and again does not wake its reader each time.
     fn repeats_alone_wake_nobody(self, next: State) -> Bool {
         all r: Reader {
             let lines = self.opened(next, r);
@@ -601,26 +886,42 @@ impl State {
             ==> exists l in lines {
                 l.kind != Fail
                 || l.since == l.n
-                || !(Window { reader: r, worker: l.worker, run: l.run } in self.windows)
+                || all w in self.windows {
+                    w.reader != r || w.worker != l.worker || w.since != l.since
+                }
             }
         }
     }
 
-    // By itself, a line is typed twice at most for one holder.
+    // By itself, a line is typed twice at most for one reader.
     fn nothing_is_told_a_third_time(self, next: State) -> Bool {
         all r: Reader {
-            self.opened(next, r) & self.twice == {}
+            State::tried(r, self.opened(next, r)) & self.twice == {}
         }
     }
 
-    // A wake that ends without being given up on is over for each of its workers.
+    // A wake that ends without being given up on is over for each line that this session is the reader of.
     fn a_confirmed_wake_is_over(self, next: State) -> Bool {
         all r: Reader {
             match self.open[r] {
                 Some(w) => next.open[r] == None
-                && !(Late { reader: r, lines: w.lines & self.waiting } in next.late)
-                ==> w.lines & next.waiting == {},
+                && !exists x in next.past - self.past {
+                    x.reader == r && !x.taken
+                }
+                && next.unresolved == self.unresolved
+                && next.again == self.again
+                ==> all l in w.lines & next.waiting {
+                    !next.is_for(l, r)
+                },
                 None => true,
+            }
+        }
+    }
+
+    fn deleted_workers_have_not_completed(self, next: State) -> Bool {
+        all r: Reader {
+            all l in self.opened(next, r) {
+                l.kind != Plain || !(l.worker in self.archived)
             }
         }
     }
@@ -638,9 +939,8 @@ impl State {
     }
 
     action any_wake_opens(self) -> State {
-        any r: Reader,
-        chosen in {l.worker for l in self.waiting}.subsets() {
-            self.wake_opens(r, chosen, None)
+        any r: Reader {
+            self.wake_opens(r, false)
         }
     }
 
@@ -655,7 +955,7 @@ impl State {
         }
     }
 
-    // A failure that is held back rides along with other news.
+    // A failure that is held back comes along with other news.
     fn repeats_never_come_along(self, next: State) -> Bool {
         all r: Reader {
             !exists l in self.opened(next, r) {
@@ -671,8 +971,14 @@ impl State {
             && next.waiting <= self.waiting
             && next.open == self.open
             && next.blocked == self.blocked
-            && self.twice == {}
+            && next.holder == self.holder
+            && self.unresolved == {}
         )
+    }
+
+    // A session that gets the role back has the line already, and is not told again.
+    fn a_returning_holder_settles_nothing(self, next: State) -> Bool {
+        !(next.holder != self.holder && next.waiting != self.waiting)
     }
 }
 
@@ -684,10 +990,13 @@ model wake_batching {
     const EVENTS = 1;
     const ROOM = 2;
     const HAS_BLOCKS = true;
+    const HAS_VACANCIES = false;
     const HAS_HANDOVERS = true;
     const HAS_GIVING_UP = true;
     const HAS_SPLITS = false;
     const HAS_REPEATS = false;
+    const HAS_NAMED = false;
+    const HAS_DELETES = false;
     const BATCHES_WORKERS = true;
     const URGENT_FIRST = true;
     const WORKER_KEEPS_ITS_ORDER = true;
@@ -696,18 +1005,25 @@ model wake_batching {
     const EVERY_PART_IS_SETTLED = true;
     const RETRY_KEEPS_THE_TEXT = true;
     const NEW_LINES_STAY_OUT = true;
-    const HOLDER_IS_CHECKED = true;
+    const READER_IS_CHECKED = true;
+    const EACH_LINE_HAS_ITS_READER = true;
     const GIVEN_UP_IS_TOLD_AGAIN = true;
     const RETURNS_ONLY_WHAT_WAITS = true;
     const TOLD_AGAIN_ONLY_ONCE = true;
+    const SECOND_TRY_IS_ITS_OWN_WAKE = true;
     const REPEATS_ARE_HELD = true;
     const REPEATS_ARE_KEPT = true;
     const CLEAN_TURN_ENDS_A_RUN = true;
-    const REQUEST_ENDS_A_RUN = true;
+    const PROMPT_ENDS_A_RUN = true;
+    const BUSY_ENDS_THE_DOUBT = true;
+    const TURN_ENDS_THE_DOUBT = true;
     const WINDOW_NEEDS_A_TOLD_FAILURE = true;
     const WINDOW_IS_PER_READER = true;
     const WINDOW_IS_PER_RUN = true;
     const WINDOWS_END = true;
+    const DELETED_COMPLETIONS_ARE_DROPPED = true;
+    const DELETED_FAILURES_ARE_KEPT = true;
+    const DROPPED_ONLY_AT_THE_END = true;
     init = State::init;
     next = State::next;
     invariants = [
@@ -715,6 +1031,7 @@ model wake_batching {
         State::nothing_comes_back,
         State::settled_is_known,
         State::held_after_the_first,
+        State::a_person_is_asked_after_two_tries,
     ];
     step_properties = [
         State::urgent_is_never_hidden,
@@ -723,6 +1040,7 @@ model wake_batching {
         State::repeats_alone_wake_nobody,
         State::nothing_is_told_a_third_time,
         State::a_confirmed_wake_is_over,
+        State::deleted_workers_have_not_completed,
     ];
     symmetry = [Worker];
     deadlock = false;
@@ -745,6 +1063,7 @@ model three_workers_handed_over {
     ..wake_batching;
     type Worker = {w1, w2, w3};
     const HAS_GIVING_UP = false;
+    const HAS_VACANCIES = true;
 }
 
 // One worker with two signals, so that the second can come while the first is being told.
@@ -770,6 +1089,7 @@ model repeated_failures {
     type Worker = {w1};
     const EVENTS = 4;
     const HAS_BLOCKS = false;
+    const HAS_VACANCIES = true;
     const HAS_GIVING_UP = false;
     const HAS_REPEATS = true;
 }
@@ -787,6 +1107,22 @@ model repeated_failures_of_two {
     type Worker = {w1, w2};
     const EVENTS = 3;
     const HAS_HANDOVERS = false;
+}
+
+// Of two workers, R1 supervises one by name, and the role the other.
+model named_supervisors {
+    ..wake_batching;
+    const HAS_BLOCKS = false;
+    const HAS_NAMED = true;
+}
+
+// A worker is deleted while its signals wait. That can fail, until its session has ended.
+model deleted_workers {
+    ..wake_batching;
+    type Worker = {w1};
+    const EVENTS = 2;
+    const HAS_HANDOVERS = false;
+    const HAS_DELETES = true;
 }
 
 // If the holder stays, gets ready again and its answers arrive, everything is told in the end, also what was held.
@@ -865,7 +1201,7 @@ model news_joins_an_open_wake {
 
 model the_old_holder_settles_it {
     ..wake_batching;
-    const HOLDER_IS_CHECKED = false;
+    const READER_IS_CHECKED = false;
     expect = invariant(State::settled_is_known);
 }
 
@@ -890,6 +1226,40 @@ model a_lost_hook_wakes_without_end {
     expect = step_property(State::nothing_is_told_a_third_time);
 }
 
+// One wake with a line on its second try and one on its first is given up on. A person would get both, or `onod` be told to release both.
+model second_tries_share_a_wake {
+    ..news_during_a_wake;
+    const SECOND_TRY_IS_ITS_OWN_WAKE = false;
+    step_properties = [];
+    expect = invariant(State::a_person_is_asked_after_two_tries);
+}
+
+// The role has moved, but the wake also told of a worker that this session supervises by name.
+model a_moved_role_holds_up_the_rest {
+    ..named_supervisors;
+    const EACH_LINE_HAS_ITS_READER = false;
+    expect = step_property(State::a_confirmed_wake_is_over);
+}
+
+model a_deleted_worker_has_completed {
+    ..deleted_workers;
+    const DELETED_COMPLETIONS_ARE_DROPPED = false;
+    expect = step_property(State::deleted_workers_have_not_completed);
+}
+
+model deleting_hides_a_failure {
+    ..deleted_workers;
+    const DELETED_FAILURES_ARE_KEPT = false;
+    expect = invariant(State::nothing_is_lost);
+}
+
+// The tab could not be closed, and the worker stays.
+model a_failed_delete_loses_a_completion {
+    ..deleted_workers;
+    const DROPPED_ONLY_AT_THE_END = false;
+    expect = invariant(State::nothing_is_lost);
+}
+
 model every_failure_wakes {
     ..repeated_failures;
     const REPEATS_ARE_HELD = false;
@@ -911,8 +1281,22 @@ model a_clean_turn_changes_nothing {
 // The holder sends a prompt after a failure, that turn fails the same way, and the holder waits for it.
 model a_requested_failure_is_held {
     ..repeated_failures;
-    const REQUEST_ENDS_A_RUN = false;
+    const PROMPT_ENDS_A_RUN = false;
     expect = invariant(State::held_after_the_first);
+}
+
+// Nothing was typed, and the next failure still counts as somebody's turn.
+model a_refused_prompt_ends_a_run {
+    ..repeated_failures;
+    const BUSY_ENDS_THE_DOUBT = false;
+    expect = step_property(State::repeats_alone_wake_nobody);
+}
+
+// One prompt without a link, and no failure is ever held again.
+model a_doubt_that_never_ends {
+    ..repeated_failures;
+    const TURN_ENDS_THE_DOUBT = false;
+    expect = step_property(State::repeats_alone_wake_nobody);
 }
 
 model a_window_opens_before_it_is_told {
@@ -963,4 +1347,11 @@ model a_late_prompt_saves_a_wake {
     invariants = [];
     step_properties = [State::late_prompts_settle_nothing];
     expect = step_property(State::late_prompts_settle_nothing);
+}
+
+model a_returning_holder_knows_it_already {
+    ..wake_batching;
+    invariants = [];
+    step_properties = [State::a_returning_holder_settles_nothing];
+    expect = step_property(State::a_returning_holder_settles_nothing);
 }
