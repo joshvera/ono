@@ -216,6 +216,9 @@ impl Log {
         if s.ended {
             return Ok(DeliveryResult::SessionEnded);
         }
+        if s.held_for_restart {
+            return Ok(busy(BusyState::Closing));
+        }
         if let Some(reason) = s.busy() {
             return Ok(busy(reason));
         }
@@ -352,6 +355,7 @@ impl Log {
             }
             return Ok(false);
         }
+        self.hears_of_rest(id, &moment, prompt.is_some(), clock)?;
         let Some(text) = prompt else {
             self.detail(id, moment)?;
             return Ok(false);

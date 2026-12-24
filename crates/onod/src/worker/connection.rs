@@ -249,6 +249,7 @@ impl Connection {
                     engine.follow_hello(&adopted)?;
                 }
                 engine.worker_takes_decisions(features.iter().any(|f| f == "settle"));
+                engine.worker_takes_restarts(features.iter().any(|f| f == "restart"));
                 self.outgoing().greeted(engine, &features);
                 Ok(())
             }),
@@ -260,6 +261,10 @@ impl Connection {
                 let gone = "the worker has no such session on this machine: see `ono ls`";
                 let told = prompts.map(Told::Prompts).ok_or_else(|| gone.into());
                 engine.tell(&request, told);
+                Ok(())
+            }),
+            WorkerMessage::RestartResult { request, answer } => change(&self.shared, |engine| {
+                engine.tell(&request, Ok(Told::Restart(answer)));
                 Ok(())
             }),
             WorkerMessage::DecideResult { request, error } => change(&self.shared, |engine| {
@@ -593,7 +598,11 @@ pub(super) fn poll(files: &mut [libc::pollfd], limit: Duration) -> io::Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{decision::Decisions, log::Log, worker::link::Approvals};
+    use crate::{
+        decision::{Decisions, Restarts},
+        log::Log,
+        worker::link::Approvals,
+    };
     use ono_harnesses::event::{ActiveHold, Clear, ClearState, Harness, HostResult};
     use ono_rex::{Change, RecordId, Report, Status};
 
@@ -638,6 +647,7 @@ mod tests {
             placeholder: vec!["unused".into()],
             approvals: Approvals::at(state.join("approval.json"), u32::MAX),
             decisions: Decisions::at(state.join("settle.json"), u32::MAX),
+            restarts: Restarts::at(state.join("restart.json"), u32::MAX),
         })
         .unwrap();
         let (shared, _woken) = Shared::new(engine, state.join("sock")).unwrap();
@@ -681,6 +691,7 @@ mod tests {
             placeholder: vec!["unused".into()],
             approvals: Approvals::at(state.join("approval.json"), u32::MAX),
             decisions: Decisions::at(state.join("settle.json"), u32::MAX),
+            restarts: Restarts::at(state.join("restart.json"), u32::MAX),
         })
         .unwrap();
         let (shared, _woken) = Shared::new(engine, state.join("sock")).unwrap();

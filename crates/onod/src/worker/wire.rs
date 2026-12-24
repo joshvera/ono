@@ -49,6 +49,13 @@ pub(super) enum Own {
         request: String,
         decision: Decision,
     },
+    /// `ono restart`, which an administrator has approved. Without `apply` it only asks
+    /// whether this session can be restarted. With it, the session has ended.
+    Restart {
+        request: String,
+        session: String,
+        apply: bool,
+    },
 }
 impl From<HostReport> for HostMessage {
     fn from(report: HostReport) -> Self {
@@ -80,6 +87,11 @@ pub(super) enum WorkerMessage {
         request: String,
         /// None if this host has no such session.
         prompts: Option<Vec<Undecided>>,
+    },
+    RestartResult {
+        request: String,
+        #[serde(flatten)]
+        answer: engine::Restarted,
     },
     DecideResult {
         request: String,

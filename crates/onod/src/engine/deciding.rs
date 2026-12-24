@@ -2,18 +2,36 @@
 //! only passes on what is asked and answered. Nothing is kept for another connection: the
 //! approval is still there when the person asks again.
 use super::*;
-use crate::decision::{Decision, Undecided};
+use crate::{
+    decision::{Decision, Undecided},
+    ipc::Holder,
+};
+use serde::Deserialize;
 
 /// What onod asks the worker for `ono`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Question {
     Prompts { session: String },
     Decide(Decision),
+    Restart { session: String, apply: bool },
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Told {
     Prompts(Vec<Undecided>),
     Settled,
+    Restart(Restarted),
+}
+
+/// What the worker says of a restart.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct Restarted {
+    /// The session that resumes the conversation, once there is one.
+    #[serde(default)]
+    pub successor: Option<String>,
+    pub role: Holder,
+    /// Why it is not done, or cannot be.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug)]
@@ -28,6 +46,8 @@ pub(super) struct Questions {
     /// The worker of this connection has said that it knows them. An older one would close
     /// the connection.
     is_known: bool,
+    /// The same for restarts.
+    takes_restarts: bool,
     posed: BTreeMap<String, Posed>,
 }
 
@@ -35,6 +55,10 @@ impl Engine {
     /// The worker's `hello`.
     pub(crate) fn worker_takes_decisions(&mut self, does: bool) {
         self.questions.is_known = does;
+    }
+
+    pub(crate) fn worker_takes_restarts(&mut self, does: bool) {
+        self.questions.takes_restarts = does;
     }
 
     /// The only way to a `Question::Decide`. None if no administrator has approved it.
@@ -49,7 +73,11 @@ impl Engine {
             let refusal = "onod is not connected to a worker, see `ono daemon status`";
             return Ok(Err(refusal.into()));
         }
-        if !self.questions.is_known {
+        if matches!(question, Question::Restart { .. }) {
+            if !self.questions.takes_restarts {
+                return Ok(Err("the worker is too old to restart a session".into()));
+            }
+        } else if !self.questions.is_known {
             let refusal = "the worker is too old to settle a prompt from here: use ono-web";
             return Ok(Err(refusal.into()));
         }
@@ -95,10 +123,13 @@ impl Engine {
     /// The connection is over, and with it whatever had no answer.
     pub(super) fn end_questions(&mut self) {
         self.questions.is_known = false;
+        self.questions.takes_restarts = false;
         for posed in self.questions.posed.values_mut() {
             posed.told.get_or_insert_with(|| {
                 Err(match posed.question {
-                    Question::Prompts { .. } => "the connection to the worker broke",
+                    Question::Prompts { .. } | Question::Restart { .. } => {
+                        "the connection to the worker broke"
+                    }
                     Question::Decide(_) => {
                         "the connection to the worker broke, so it is not known whether the prompt was settled: run this again"
                     }

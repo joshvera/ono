@@ -3,7 +3,7 @@ use crate::{
     caller::{self, Refusal, Roots},
     clock::SystemClock,
     config::Config,
-    decision::Decisions,
+    decision::{Decisions, Restarts},
     delivery::{Adoption, Clock, Conversation, Injection, Place, Session, Sighting, Slot},
     ipc::{self, DaemonStatus, OpenTab, Placement, SessionView, StrayTab},
     link::{self, Ask, Link, Listing, Opened, Purpose, Queue, Said, Target, View},
@@ -41,7 +41,9 @@ use std::{
 mod adoption;
 pub(crate) use adoption::Adopted;
 mod deciding;
-pub(crate) use deciding::{Question, Told};
+mod restarting;
+pub(crate) use deciding::{Question, Restarted, Told};
+pub(crate) use restarting::{Refused, Successor};
 
 const NOT_CONNECTED: &str = "Rex is not connected";
 const RECONNECT_MS: u64 = 1000;
@@ -66,6 +68,8 @@ pub struct Settings {
     pub approvals: Approvals,
     /// Which decision about a prompt a person has approved.
     pub decisions: Decisions,
+    /// Which restart a person has approved.
+    pub restarts: Restarts,
 }
 
 /// This program itself as a placeholder. Its `main` has to know the argument.
@@ -323,6 +327,8 @@ pub struct Engine {
     forget_at: BTreeMap<String, u64>,
     asks: adoption::Asks,
     questions: deciding::Questions,
+    /// A restart is under way.
+    restarting: bool,
     /// When to read a window's label again that Rex did not tell.
     label_at: BTreeMap<String, u64>,
     /// The link that they came over. It has the token's hash only.
@@ -399,6 +405,7 @@ impl Engine {
             forget_at: BTreeMap::new(),
             asks: adoption::Asks::default(),
             questions: deciding::Questions::default(),
+            restarting: false,
             label_at: BTreeMap::new(),
             early_from: None,
             worker: WorkerStatus::default(),
@@ -2043,6 +2050,7 @@ mod tests {
             placeholder: std::iter::once(test.into()).chain(args).collect(),
             approvals: Approvals::at(state.join("approval.json"), u32::MAX),
             decisions: Decisions::at(state.join("settle.json"), u32::MAX),
+            restarts: Restarts::at(state.join("restart.json"), u32::MAX),
         }
     }
 

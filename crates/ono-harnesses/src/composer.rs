@@ -187,6 +187,25 @@ impl Screen {
         column == start && hint.peek().is_some() && hint.all(|cell| cell.style.dim)
     }
 
+    /// Whether Codex says, just above its composer, that a background terminal runs. It reports
+    /// `done` to Rex all the same, so this line is all there is to see of it.
+    pub fn shows_background_terminals(&self) -> bool {
+        const ABOVE: usize = 6;
+        let Some((at, _)) = self.cursor else {
+            return false;
+        };
+        (at.saturating_sub(ABOVE)..at).any(|row| {
+            let line: String = self.row(row).iter().map(|cell| cell.text).collect();
+            let rest = line
+                .trim_start()
+                .trim_start_matches(|c: char| c.is_ascii_digit());
+            // A number, and then these words.
+            rest.len() < line.trim_start().len()
+                && (rest.starts_with(" background terminal running")
+                    || rest.starts_with(" background terminals running"))
+        })
+    }
+
     /// Whether the text left of the cursor ends as ours does, or with the agent's sign for
     /// a paste of that size. Neither is so once a person has typed behind it.
     pub fn ends_with(&self, typed: &Typed, harness: Harness) -> bool {
@@ -439,6 +458,30 @@ mod tests {
     /// A row as agy draws it: its sign in one colour and what follows in another.
     fn agy_row(sign: &str, hint: &str, text: &str) -> String {
         format!("\x1b[0m\x1b[{sign}m>\x1b[0m \x1b[0m\x1b[{hint}m{text}\x1b[0m")
+    }
+
+    #[test]
+    fn a_running_background_terminal_is_read_above_the_composer_only() {
+        let at_composer = |above: &str| {
+            let text = format!("{above}\r\n\r\n› \r\n\x1b[3;3H");
+            Screen::parse(&text).shows_background_terminals()
+        };
+        for running in [
+            "  1 background terminal running · /ps to view · /stop to close",
+            "  12 background terminals running",
+        ] {
+            assert!(at_composer(running), "{running}");
+        }
+        for other in [
+            "",
+            "background terminal running",
+            "  the docs say: 1 background terminal running",
+            "  1 background terminal stopped",
+        ] {
+            assert!(!at_composer(other), "{other}");
+        }
+        let below = "\r\n\r\n› \r\n1 background terminal running\x1b[3;3H";
+        assert!(!Screen::parse(below).shows_background_terminals());
     }
 
     #[test]

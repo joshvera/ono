@@ -18,7 +18,7 @@ export type HostFeature = "effort" | "names" | "recovery" | "adopt";
 // What ono-otp says that it knows. onod keeps the rest back, or an older ono-worker would close the connection.
 // causes: `failure_explained`.
 // settle: a person's decisions about unresolved prompts, which it takes from onod too.
-export type OwnFeature = HostFeature | "causes" | "settle";
+export type OwnFeature = HostFeature | "causes" | "settle" | "restart";
 export type Host = { id: string; online: boolean; features?: readonly HostFeature[] };
 export type Project = {
   id: string;
@@ -392,6 +392,12 @@ export type HostCommand = {
   | { command: { name: "agents_adopt"; args: Agent }; label: string | null }
 );
 
+/** For `ono restart`. successor is the session that resumes the conversation. */
+export type RestartAnswer = {
+  successor: string | null;
+  role: "same" | "new" | "other" | "vacant" | "unknown";
+  error: string | null;};
+
 // A failed open completes the matching request with an error. Never wait for ready.
 export type Input =
   | HostReport
@@ -403,6 +409,8 @@ export type Input =
   // seen is the sequence number of the last event of that session on the person's screen.
   | { type: "settle"; settle: Settle & { seen?: number } }
   | { type: "clear"; clear: Clear }
+  // Wake an orchestrator that onod has closed for `ono restart`, and give it the role again.
+  | { type: "restart"; session: string }
   | { type: "alarm" };
 
 // Persist the next state before dispatching these in order. Assign before delivering.

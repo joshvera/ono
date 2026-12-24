@@ -3,7 +3,7 @@
 use crate::common::*;
 use onod::{
     daemon::Daemon,
-    decision::Decisions,
+    decision::{Decisions, Restarts},
     engine::Settings,
     worker::{
         WorkerStatus,
@@ -92,6 +92,10 @@ impl Machine {
             ),
             decisions: Decisions::at(
                 self.dir.0.join("settle.json"),
+                fs::metadata(&self.dir.0).unwrap().uid(),
+            ),
+            restarts: Restarts::at(
+                self.dir.0.join("restart.json"),
                 fs::metadata(&self.dir.0).unwrap().uid(),
             ),
         };

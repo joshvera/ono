@@ -2,7 +2,7 @@
 // Everything but the elicitation messages, `adopt` with its answer, and `refused` is ono-otp's own Input and Effect.
 import type {
   ActiveHold, AttemptKey, AttemptState, BusyState, Clear, Commands, ContractError, DeliveryResult, Effect, Event, FailureCause,
-  FoundAgent, Harness, HoldKey, HostFeature, HostReport, HostResult, Input, Lifecycle, StopResult, Unresolved,
+  FoundAgent, Harness, HoldKey, HostFeature, HostReport, HostResult, Input, Lifecycle, RestartAnswer, StopResult, Unresolved,
 } from "ono-otp/contract";
 import { count, flag, integer, isRecord, json, list, Malformed, nullable, object, oneOf, optional, record, text } from "#worker/parse";
 import type { Parse } from "#worker/parse";
@@ -26,6 +26,9 @@ export type HostMessage =
   // `ono settle`. onod passes a decision on only if an administrator has approved exactly this one (RFD 0001, section 6).
   | { type: "ask_unresolved"; request: string; session: string }
   | { type: "decide"; request: string; decision: Decision }
+  // `ono restart` (RFD 0009), which onod does only with an administrator's approval. Without apply it
+  // only asks whether the session can be restarted. With it, the session has ended.
+  | { type: "restart"; request: string; session: string; apply: boolean }
   | { type: "elicit_result"; request: string; answer: Answer };
 
 /** To onod. */
@@ -39,6 +42,7 @@ export type WorkerMessage =
   // null: this host has no such session.
   | { type: "unresolved_list"; request: string; prompts: readonly UnresolvedView[] | null }
   | { type: "decide_result"; request: string; error: string | null }
+  | { type: "restart_result"; request: string } & RestartAnswer
   // This event was not stored. After sequence_gap, send again from `expected`. After not_found the
   // session does not exist here, and no repeat will change that.
   | { type: "refused"; session: string; id: string; error: ContractError };
@@ -213,6 +217,7 @@ export function parseHostMessage(source: string): HostMessage {
     })(value, at) };
     case "ask_unresolved": return { type: from.type, ...object({ request: text, session: text })(value, at) };
     case "decide": return { type: from.type, ...object({ request: text, decision })(value, at) };
+    case "restart": return { type: from.type, ...object({ request: text, session: text, apply: flag })(value, at) };
     case "elicit_result": return { type: from.type, ...object({ request: text, answer })(value, at) };
     default: throw new Malformed(`unknown message type ${JSON.stringify(from.type)}`);
   }
@@ -236,6 +241,7 @@ export function sessionsOf(message: HostMessage): readonly string[] {
     case "adopt":
     case "ask_unresolved":
     case "decide":
+    case "restart":
     case "elicit_result": return [];
     default: return [message.key.session];
   }

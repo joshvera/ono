@@ -7,6 +7,7 @@ import { ingest } from "#otp/events";
 import * as host from "#otp/host";
 import { dispatch } from "#otp/mailbox";
 import { pruneTurns } from "#otp/outcomes";
+import { restart } from "#otp/restart";
 import { submission } from "#otp/queries";
 import * as projects from "#otp/projects";
 import * as stuck from "#otp/stuck";
@@ -49,6 +50,7 @@ function apply(draft: Draft, input: Input): Refusal {
     case "unresolved": return host.unresolved(draft, input.key);
     case "settle": return host.settle(draft, input.settle);
     case "clear": return host.clear(draft, input.clear);
+    case "restart": return restart(draft, input.session);
     case "alarm":
       wake(draft);
       return undefined;

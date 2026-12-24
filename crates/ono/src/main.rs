@@ -12,6 +12,7 @@ mod launchd;
 mod link;
 mod local;
 mod mcp;
+mod restart;
 mod sessions;
 mod settle;
 mod trust;
@@ -26,6 +27,7 @@ usage: ono <command>
   ls       list the sessions on this machine
   adopt    put an agent that you started yourself under ono
   watch    follow what the sessions report
+  restart  restart orchestrators, so that they load new mods and MCP servers
   settle   decide about a prompt that may not have arrived, or an open without an answer
   hooks    install, check or remove ono's hooks for a harness
   trust    choose the folders that agents may work in without asking
@@ -51,6 +53,7 @@ fn main() -> ExitCode {
         Some("ls") => sessions::list(args),
         Some("adopt") => adopt::run(args),
         Some("watch") => sessions::watch(args),
+        Some("restart") => restart::run(args),
         Some("settle") => settle::run(args),
         Some("hooks") => hooks::run(args),
         Some("trust") => trust::run(args),

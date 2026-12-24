@@ -285,7 +285,7 @@ fn fitting(size: &str) -> usize {
 
 /// Without anything that could move the cursor, hide text or change its order: the person
 /// decides by what is on the screen.
-fn printable(text: &str) -> String {
+pub fn printable(text: &str) -> String {
     let mut shown = String::with_capacity(text.len());
     for c in text.chars() {
         match c {

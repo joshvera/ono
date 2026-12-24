@@ -11,7 +11,7 @@ use ono_harnesses::event::{
 };
 use onod::{
     daemon::Daemon,
-    decision::Decisions,
+    decision::{Decisions, Restarts},
     delivery::Session,
     engine::{Action, Engine, HostCommand, Settings},
     ipc,
@@ -455,6 +455,10 @@ impl Rig {
             ),
             decisions: Decisions::at(
                 self.root.0.join("settle.json"),
+                fs::metadata(&self.root.0).unwrap().uid(),
+            ),
+            restarts: Restarts::at(
+                self.root.0.join("restart.json"),
                 fs::metadata(&self.root.0).unwrap().uid(),
             ),
         }

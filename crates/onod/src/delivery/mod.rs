@@ -6,10 +6,12 @@ mod input;
 mod marker;
 mod note;
 mod parts;
+mod rest;
 mod status;
 
 pub use note::{Abandoned, Ignored, Note, Unread};
 pub use parts::{FileId, Part, Sighting, Source};
+pub use rest::Unrest;
 
 use crate::{log::Log, names::Names, process::ProcessIdentity};
 use ono_harnesses::{Moment, event::*};
@@ -334,6 +336,15 @@ pub struct Session {
     /// Whose name the tab shows. An older file has none.
     #[serde(default)]
     names: Names,
+    /// `agy` said at its last `Stop` that it is not fully idle.
+    #[serde(default)]
+    background: bool,
+    /// When the last hook with a prompt came, on the awake clock.
+    #[serde(skip)]
+    prompted_at: Option<u64>,
+    /// A restart waits for the tab to be at rest, so nothing new is typed (RFD 0009).
+    #[serde(skip)]
+    held_for_restart: bool,
     #[serde(skip)]
     absence: Option<u64>,
     #[serde(skip)]
@@ -408,6 +419,9 @@ impl Session {
             stops: BTreeMap::new(),
             lost: BTreeSet::new(),
             names: Names::default(),
+            background: false,
+            prompted_at: None,
+            held_for_restart: false,
             absence: None,
             closed: None,
             missing: None,
@@ -486,6 +500,10 @@ impl Session {
     }
     pub fn conversation(&self) -> Option<&Conversation> {
         self.conversation.as_ref()
+    }
+    /// What the worker says it is, and for which project.
+    pub fn assignment(&self) -> Option<&Assignment> {
+        self.assignment.as_ref()
     }
     pub(crate) fn erase(&mut self) {
         self.erased = true

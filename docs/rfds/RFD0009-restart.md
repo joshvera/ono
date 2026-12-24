@@ -1,0 +1,117 @@
+# RFD 0009: `ono restart`
+
+- Status: Built
+- Date: 2026-12-24
+- Model: [`specs/restart.spock`](../../specs/restart.spock)
+- Review: by another model (Gemini, through `agy`): `REVISE`, with seven P1, five P2 and three P3 findings. They are worked in, except that no `vacatedBy` is stored (section 7)
+
+## Summary
+
+An orchestrator loads mods and MCP servers when it starts. `ono restart <project>` and `ono restart --all-orchestrators` restart orchestrator sessions from outside: wait until the session is at rest, close its tab, wait for `onod` to report the end, reopen the same conversation with the worker's `agents_wake`, and give it the role again. There is no `--fresh`.
+
+`ono open --resume` is not used: the worker would not know the new session.
+
+## 1. Who may do it
+
+Today `ono` on the local socket can stop nothing and give no role (`onod/src/ipc.rs`). A restart does both, so it follows `ono settle`:
+
+- **`onod` restarts nothing that an administrator has not approved.** `ono restart` shows which sessions it means and asks for one password. The file that `sudo` writes (`/etc/ono-sendai/<uid>.restart.json`) has an ID of its own, the session IDs, and a time two minutes ahead.
+- **An approval starts one restart.** One request names all its sessions. `onod` writes the approval's ID down in its state directory before it does anything, and never takes that ID again, also after Ctrl+C, a timeout or a restart of `onod`. So a restart that closed nothing leaves nothing behind that an agent could use. `onod` runs one restart at a time.
+- If `sudo` asks for no password, `ono restart` refuses. `--no-sudo` prints the command for another terminal and exits with 2; the command then has to be run again within the two minutes.
+- The worker takes a restart only from the host of the session, and only for a session that has held the role. It never takes the role from another session.
+
+So an agent gains nothing from this command.
+
+**From outside.** `onod` refuses to restart a session whose tab's root process is an ancestor of the caller, or whose caller it cannot identify. This is a guard against closing the tab that one is typing in, not the gate. The password is.
+
+## 2. Which sessions
+
+`<project>` is a project's name (compared without case) or ID. `onod` knows the role and project of each of its sessions from their assignments. Only sessions of this machine can be restarted.
+
+Before the password, `ono` lists the orchestrators that match, and for each one that cannot be restarted why not. Nothing that can be known beforehand is found out after the close:
+
+| Refused | Why |
+|---|---|
+| Started by hand (also if adopted) | `ono` does not know how to resume it and does not close a person's tab |
+| No conversation yet | nothing to resume |
+| Working folder gone, harness without hooks or program | the reopen would fail |
+| Not connected to a worker, or one that does not know `restart` | the role could not be restored |
+| The worker says no: not the role's holder, project gone or archived | the same |
+| A prompt to it waits for a person's decision | ending a session gives such an attempt up and sends the prompt again: only `ono settle` may decide that |
+| Placed beside a session that has ended | the reopen would fail |
+
+The worker answers the ones that are about its own state, and is asked again right before the close.
+
+Names and projects are printed as `ono settle` prints them: nothing that an agent chose can move the cursor before the password is asked for.
+
+## 3. At rest
+
+`onod` closes a tab only when all of these hold, at two looks at least a second apart, the second one right before the close:
+
+1. The gate is open: no turn, question or approval, no prompt on its way or unconfirmed, no hold, Rex in sight.
+2. **No** status record says `working` or `blocked`, not only the main one, and no subagent is owed.
+3. No prompt hook in the last five seconds. A person's prompt leaves the composer empty before the agent says that it works.
+4. The composer is clearly empty (the same reading as before a paste).
+5. No background work that `onod` can see:
+
+| Harness | Background work | Seen by |
+|---|---|---|
+| Claude Code | shells, subagents | it reports `working` with a record for each (measured, 2.1.358) |
+| Codex | background terminals | **it reports `done`** (measured). `onod` reads the line "N background terminal(s) running" in the few rows above its composer |
+| `agy` | `fullyIdle: false` | the last `Stop` hook, which `onod` now keeps. Not measured here |
+| Pi | none known | not measured |
+
+6. It is still the orchestrator of its project.
+
+What `onod` cannot see is lost by a restart: session-scoped schedules (Claude Code's `session_crons`), timers of a mod, and programs that a tool has left running in a way that its harness does not track. A Codex line that is worded otherwise, or cut off in a narrow pane, is not seen either.
+
+While it waits, **`onod` types nothing new into the sessions of this restart that it is working on**: a delivery is answered `busy(closing)`, or a busy orchestrator would never be at rest. Its mail waits in the mailbox, and goes to the role afterwards. This hold is separate from the gate, and from `closing` (a tab out of sight). When it is lifted without a close and the gate is open, `onod` reports `ready` again, so that the worker sends what waited.
+
+It waits `--wait` seconds for each session (default 600). If `ono` goes away while `onod` waits (Ctrl+C), nothing is closed.
+
+**A gap remains**, as with a paste: a person who types between the last look and the close loses that text.
+
+## 4. The restart
+
+1. **Look** (section 3).
+2. **Close** the tab through Rex.
+3. **Wait for the end**, up to 3 minutes (Rex can keep a closed tab for one or two), and for the worker to acknowledge it. Ending vacates the role, and its mail waits.
+4. **Ask the worker** to restore it. This is one step of `ono-otp`, so nothing comes between: it wakes the conversation as `agents_wake` does and, if the role is vacant and the project is not archived, gives it to the new session, without the supervision of itself that a wake would leave. `onod` gets the assignment as orchestrator along with the command that opens the tab, long before the agent can ask for it. If somebody else has the role by now, the conversation is still reopened, as a worker. Asking twice finds the session that the first opened, so `onod` asks again if the connection breaks.
+5. **Wait for the new session** to come up, up to 2 minutes: Rex has a status of it and it does not wait for a person. It may be at work already, on the mail that waited.
+
+From step 2 on, `onod` finishes by itself, whether or not `ono` is still there, and writes the outcome to its log.
+
+## 5. What is said when it fails
+
+Every failure says where the role stands: **held by the same session**, **held by the new one**, **held by another**, **vacant**, or **not known**.
+
+| Fails | Role | Also said |
+|---|---|---|
+| any check, or the wait for rest | unchanged | nothing was closed |
+| Rex does not confirm the close | not known, unless the session ends after all | look at `ono ls` |
+| the end is not reported in time | not known | look at `ono ls` |
+| the worker does not answer | not known | the commands to finish by hand |
+| the worker refuses after the close | vacant | why, and the commands |
+| the tab does not open, or the new session ends | vacant | why |
+| Rex does not answer the open | held by the new one | `ono settle --no-tab` |
+| the new session does not come up | held by the new one | what it waits for |
+| another session has the role | held by another | the conversation is open again as a worker |
+| `onod` stops | not known | the commands |
+
+The commands to finish by hand are `agents_wake` with the old session, then `projects_orchestrate` with the project, the new session and `mode: "assign"`, so that a role that somebody else has taken is left alone.
+
+`--all-orchestrators` takes them one at a time, goes on after a failure, and exits with 1 if any failed or was refused.
+
+## 6. What was tried
+
+`crates/ono/tests/restart.rs` runs the real worker in `workerd`, the real `onod` and a Rex server of its own, with the approval written by the test in place of `sudo`. Its ignored test does the same with Claude Code 2.1.358 and a stand-in for its model: the new tab goes on with the same conversation, and a background shell keeps the tab open.
+
+Not tried: the password itself (`sudo` and `/etc/ono-sendai`), a restart of Codex, `agy` or Pi, the footer of Codex in a restart (only its reading has a test), `agy`'s `fullyIdle`, `--all-orchestrators` with several, and a deployed worker.
+
+## 7. Not included
+
+- `--fresh` (a new conversation).
+- Restarting workers.
+- Recovery across a restart of `onod`: the restart is not stored. Doing it by hand is two tool calls, and the message says which.
+- Remembering who vacated a role. A restart fills a vacancy. If somebody took the role and lost it again during the few seconds of the restart, it still does.
+- The same Rex tab or place. The new tab goes where `agents_wake` puts it.

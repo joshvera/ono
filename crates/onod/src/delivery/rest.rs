@@ -1,0 +1,132 @@
+//! Whether a tab is so much at rest that it may be closed (RFD 0009), and the hold on
+//! deliveries while a restart waits for that.
+use crate::delivery::{input::READ_MS, *};
+
+/// A person's prompt leaves the composer empty before the agent says that it works.
+const AFTER_A_PROMPT_MS: u64 = 5000;
+
+/// Why a tab is not at rest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unrest {
+    Ended,
+    Busy(BusyState),
+    Subagents,
+    Background,
+    JustPrompted,
+    Composer,
+    Unread,
+}
+
+impl std::fmt::Display for Unrest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Ended => "the session has ended",
+            Self::Busy(BusyState::RexUnavailable) => "Rex does not answer",
+            Self::Busy(BusyState::Closing) => "the tab is out of sight",
+            Self::Busy(BusyState::Starting) => "the agent is starting",
+            Self::Busy(BusyState::Working) => "the agent is working",
+            Self::Busy(BusyState::Blocked) => "the agent waits for a person",
+            Self::Busy(BusyState::Typing | BusyState::Submitted) => "a prompt is on its way",
+            Self::Busy(BusyState::Dirty | BusyState::Unconfirmed) => "a prompt is unconfirmed",
+            Self::Busy(BusyState::Held) => "the tab is held",
+            Self::Busy(BusyState::Composer) | Self::Composer => "there is text in the composer",
+            Self::Subagents => "subagents are running",
+            Self::Background => "background work is running",
+            Self::JustPrompted => "a prompt has just been sent",
+            Self::Unread => "the tab cannot be read",
+        })
+    }
+}
+
+impl Log {
+    /// Keeps deliveries back, or lets them go on. The worker, which may have been told
+    /// `busy`, hears that the gate is open.
+    pub fn hold_for_restart(&mut self, id: &str, held: bool) -> io::Result<()> {
+        self.update(id, |s| {
+            let was = std::mem::replace(&mut s.held_for_restart, held);
+            if was && !held && s.gate && !s.ended {
+                s.emit(Lifecycle::Ready)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn hears_of_rest(
+        &mut self,
+        id: &str,
+        moment: &Moment,
+        has_prompt: bool,
+        clock: &impl Clock,
+    ) -> io::Result<()> {
+        if has_prompt {
+            let now = clock.awake_ms();
+            self.remember(id, |s| s.prompted_at = Some(now))?;
+        }
+        // Claude Code says `working` for as long as anything of its own runs.
+        let session = self.session(id)?;
+        let background = match moment {
+            Moment::Stopped { background } if session.harness == Harness::Agy => *background,
+            Moment::Prompt | Moment::Start => false,
+            _ => session.background,
+        };
+        if background != session.background {
+            self.update(id, |s| {
+                s.background = background;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Looks at the tab now. None if nothing that onod can see would be lost by closing it.
+    pub fn unrest(
+        &mut self,
+        id: &str,
+        tab: &mut impl Tab,
+        clock: &impl Clock,
+    ) -> io::Result<Option<Unrest>> {
+        let deadline = clock.awake_ms().saturating_add(READ_MS);
+        if self.session(id)?.ended {
+            return Ok(Some(Unrest::Ended));
+        }
+        let read = self.checked_read(id, tab, clock, deadline)?;
+        let s = self.session(id)?;
+        if s.ended {
+            return Ok(Some(Unrest::Ended));
+        }
+        if read.is_err() {
+            return Ok(Some(Unrest::Unread));
+        }
+        if let Some(busy) = s.busy() {
+            return Ok(Some(Unrest::Busy(busy)));
+        }
+        // Not only the main record: each of them is something that runs or asks.
+        let works = s.records.values().any(|r| r.status == Status::Working);
+        if works || s.turn.is_some() {
+            return Ok(Some(Unrest::Busy(BusyState::Working)));
+        }
+        if !s.owed.is_empty() {
+            return Ok(Some(Unrest::Subagents));
+        }
+        if s.background {
+            return Ok(Some(Unrest::Background));
+        }
+        let now = clock.awake_ms();
+        if s.prompted_at
+            .is_some_and(|at| now < at.saturating_add(AFTER_A_PROMPT_MS))
+        {
+            return Ok(Some(Unrest::JustPrompted));
+        }
+        let harness = s.harness;
+        let Some(screen) = tab.screen(clock.awake_ms().saturating_add(READ_MS)) else {
+            return Ok(Some(Unrest::Unread));
+        };
+        if !screen.is_empty_composer(harness) {
+            return Ok(Some(Unrest::Composer));
+        }
+        if harness == Harness::Codex && screen.shows_background_terminals() {
+            return Ok(Some(Unrest::Background));
+        }
+        Ok(None)
+    }
+}

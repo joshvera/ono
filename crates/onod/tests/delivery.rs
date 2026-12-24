@@ -2,7 +2,7 @@ mod common;
 use common::*;
 use ono_harnesses::{Moment, event::*};
 use ono_rex::*;
-use onod::decision::Decisions;
+use onod::decision::{Decisions, Restarts};
 use onod::delivery::{Abandoned, Ignored, Note, Receipt, Slot, Unread};
 use onod::engine::{Engine, Settings};
 use onod::log::Log;
@@ -812,6 +812,7 @@ fn onod_log_tells_of_an_abandoned_attempt_and_of_its_late_hook() {
         placeholder: vec!["onod".into()],
         approvals: Approvals::at(state.0.join("approval.json"), u32::MAX),
         decisions: Decisions::at(state.0.join("settle.json"), u32::MAX),
+        restarts: Restarts::at(state.0.join("restart.json"), u32::MAX),
     })
     .unwrap();
     let hook = serde_json::json!({

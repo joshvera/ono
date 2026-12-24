@@ -97,6 +97,24 @@ pub enum Refusal {
     OtherCodex,
 }
 
+/// Whether `caller` runs in the tab with this root process, or cannot be told apart from
+/// one that does.
+pub fn is_inside(caller: Option<ProcessIdentity>, root: ProcessIdentity) -> bool {
+    let Some(mut process) = caller else {
+        return true;
+    };
+    for _ in 0..MAX_ANCESTRY {
+        if process == root {
+            return true;
+        }
+        match process.parent() {
+            Some(parent) if parent.pid > 1 && parent != process => process = parent,
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// The session of the nearest tab above `caller`, if the tab's own agent sent the hook.
 pub fn session_of(caller: Option<ProcessIdentity>, roots: &Roots) -> Result<&str, Refusal> {
     let mut process = caller.ok_or(Refusal::Unidentified)?;
@@ -192,6 +210,21 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+    impl Pane {
+        fn tool(&self) -> ProcessIdentity {
+            self.1
+        }
+    }
+
+    #[test]
+    fn what_runs_in_a_tab_or_cannot_be_told_is_inside_it_and_nothing_else() {
+        let (pane, other) = (Pane::start(), Pane::start());
+        assert!(is_inside(Some(pane.tool()), pane.root()));
+        assert!(is_inside(Some(pane.root()), pane.root()));
+        assert!(is_inside(None, pane.root()));
+        assert!(!is_inside(Some(other.tool()), pane.root()));
+    }
+
     impl Drop for Pane {
         fn drop(&mut self) {
             let tool = i32::try_from(self.1.pid).unwrap();

@@ -1,0 +1,487 @@
+// RFD 0009, `ono restart`: a tab is closed only when it is at rest and a person approved, the role is never taken from
+// another session, and what is said about the role at the end is true.
+//
+// `agent`, `draft`, `paste`, `role`, `old` and `heard` are what really happens. A person can type at any time, and a
+// background job can end and start a turn. `onod` looks and closes in two steps. That nobody types between them is an
+// assumption, as for a paste. `caller` is the `ono` that asked.
+
+// The rules.
+const APPROVAL_FIRST: Bool;
+const LOOKS_AT_COMPOSER: Bool;
+const SEES_BACKGROUND: Bool;
+const TYPES_NOTHING_WHILE_WAITING: Bool;
+const STOPS_IF_CALLER_GONE: Bool;
+const FINISHES_WITHOUT_CALLER: Bool;
+const WAITS_FOR_THE_WORKER_TO_HEAR: Bool;
+const ONLY_A_VACANT_ROLE: Bool;
+const SAYS_WHERE_THE_ROLE_IS: Bool;
+const APPROVAL_IS_SPENT: Bool;
+const LOOKS_AT_THE_ROLE: Bool;
+const NOT_WITH_UNDECIDED: Bool;
+// An assumption.
+const NOBODY_ACTS_IN_THE_GAP: Bool;
+
+type Agent =
+    | Resting
+    | InTurn
+    | Background
+
+type Phase =
+    | Asked
+    | Waiting
+    | Looked
+    | Closing
+    | Restoring
+    | Opening
+    | Over
+
+type Old =
+    | Open
+    | Closed
+    | Ended
+
+type Role =
+    | Before
+    | Successor
+    | Another
+    | Vacant
+
+type Successor =
+    | Absent
+    | Coming
+    | Up
+
+type Said =
+    | Nothing
+    | Unchanged
+    | Restored
+    | Taken
+    | IsVacant
+
+struct World {
+    phase: Phase,
+    agent: Agent,
+    draft: Bool,
+    // A prompt of onod's is in the composer or on its way.
+    paste: Bool,
+    approved: Bool,
+    // The approval has started a restart. The file that says it stays.
+    spent: Bool,
+    reused: Bool,
+    // A prompt that only a person may decide about.
+    undecided: Bool,
+    resent: Bool,
+    demoted_closed: Bool,
+    caller: Bool,
+    old: Old,
+    // The worker has stored that the old session ended.
+    heard: Bool,
+    role: Role,
+    successor: Successor,
+    said: Said,
+    // History.
+    lost: Bool,
+    unapproved: Bool,
+    stolen: Bool,
+}
+
+impl World {
+    action init() -> World {
+        World {
+            phase: Asked,
+            agent: Resting,
+            draft: false,
+            paste: false,
+            approved: false,
+            spent: false,
+            reused: false,
+            undecided: false,
+            resent: false,
+            demoted_closed: false,
+            caller: true,
+            old: Open,
+            heard: false,
+            role: Before,
+            successor: Absent,
+            said: Nothing,
+            lost: false,
+            unapproved: false,
+            stolen: false,
+        }
+    }
+
+    // ─── The world ─────────────────────────────────────────────────────────
+
+    fn may_act(self) -> Bool {
+        self.old == Open && (self.phase != Looked || !NOBODY_ACTS_IN_THE_GAP)
+    }
+
+    action person_types(self) -> World {
+        require self.may_act() && !self.draft;
+        Self { ..self, draft: true }
+    }
+
+    action person_clears(self) -> World {
+        require self.may_act() && self.draft;
+        Self { ..self, draft: false }
+    }
+
+    action turn_or_job(self, agent: Agent) -> World {
+        require self.may_act() && agent != self.agent;
+        Self { ..self, agent }
+    }
+
+    // onod types mail that waits.
+    action paste(self) -> World {
+        require self.may_act() && !self.paste && self.agent == Resting && !self.draft;
+        require TYPES_NOTHING_WHILE_WAITING ==> self.phase == Asked || self.phase == Over;
+        Self { ..self, paste: true }
+    }
+
+    action paste_taken(self) -> World {
+        require self.may_act() && self.paste;
+        Self { ..self, paste: false, agent: InTurn }
+    }
+
+    action caller_leaves(self) -> World {
+        require self.caller;
+        Self { ..self, caller: false }
+    }
+
+    // A prompt stays unconfirmed, and the tab recovers around it.
+    action paste_unconfirmed(self) -> World {
+        require self.may_act() && self.paste;
+        Self { ..self, paste: false, undecided: true }
+    }
+
+    action person_settles(self) -> World {
+        require self.may_act() && self.undecided;
+        Self { ..self, undecided: false }
+    }
+
+    // `projects_orchestrate`, at any time.
+    action someone_else_takes_the_role(self) -> World {
+        require (self.role == Vacant || self.role == Before) && self.phase != Over && self.phase != Looked;
+        Self { ..self, role: Another }
+    }
+
+    action worker_hears(self) -> World {
+        require self.old == Ended && !self.heard;
+        Self { ..self, heard: true }
+    }
+
+    // Rex reports the end some time after the close. It vacates the role.
+    action tab_ends(self) -> World {
+        require self.old == Closed;
+        Self {
+            ..self,
+            old: Ended,
+            role: if self.role == Before { Vacant } else { self.role },
+            // The worker gives up an unconfirmed attempt when its session ends, and sends the prompt again.
+            resent: self.resent || self.undecided,
+        }
+    }
+
+    // ─── The restart ───────────────────────────────────────────────────────
+
+    action approve(self) -> World {
+        require self.phase == Asked && self.caller && !self.approved && !self.spent;
+        Self { ..self, approved: true }
+    }
+
+    action start(self) -> World {
+        require self.phase == Asked && self.caller;
+        require APPROVAL_FIRST ==> self.approved;
+        require APPROVAL_IS_SPENT ==> !self.spent;
+        Self { ..self, phase: Waiting, spent: true, reused: self.reused || self.spent }
+    }
+
+    // Somebody else, an agent perhaps, asks for the same restart after one that closed nothing.
+    action ask_again(self) -> World {
+        require self.phase == Over && self.old == Open;
+        Self { ..self, phase: Asked, caller: true }
+    }
+
+    fn may_close(self) -> Bool {
+        (LOOKS_AT_THE_ROLE ==> self.role == Before) && (NOT_WITH_UNDECIDED ==> !self.undecided)
+    }
+
+    fn is_at_rest(self) -> Bool {
+        (self.agent != InTurn)
+        && (SEES_BACKGROUND ==> self.agent != Background)
+        && (LOOKS_AT_COMPOSER ==> !self.draft)
+        && !self.paste
+    }
+
+    action look(self) -> World {
+        require self.phase == Waiting && self.is_at_rest() && self.may_close();
+        require STOPS_IF_CALLER_GONE ==> self.caller;
+        Self { ..self, phase: Looked }
+    }
+
+    // The wait is over, or Rex did not close the tab, or nobody waits any more.
+    action give_up(self) -> World {
+        require self.phase == Waiting || self.phase == Looked;
+        Self { ..self, phase: Over, said: Unchanged }
+    }
+
+    action close(self) -> World {
+        require self.phase == Looked;
+        Self {
+            ..self,
+            phase: Closing,
+            old: Closed,
+            lost: self.lost || self.agent != Resting || self.draft || self.paste,
+            unapproved: self.unapproved || !self.approved || self.reused,
+            demoted_closed: self.demoted_closed || self.role != Before,
+        }
+    }
+
+    // Only a caller that stayed, unless the rule says to go on without it.
+    fn goes_on(self) -> Bool {
+        FINISHES_WITHOUT_CALLER || self.caller
+    }
+
+    action ask_worker(self) -> World {
+        require self.phase == Closing && self.goes_on();
+        require self.old == Ended;
+        require WAITS_FOR_THE_WORKER_TO_HEAR ==> self.heard;
+        Self { ..self, phase: Restoring }
+    }
+
+    // One step of the worker. A wake of a session that it believes to be open does nothing.
+    action restore(self) -> World {
+        require self.phase == Restoring;
+        if !self.heard {
+            Self { ..self, phase: Over, said: if SAYS_WHERE_THE_ROLE_IS { IsVacant } else { Restored } }
+        } else {
+            let takes = self.role == Vacant || !ONLY_A_VACANT_ROLE;
+            Self {
+                ..self,
+                phase: Opening,
+                successor: Coming,
+                role: if takes { Successor } else { self.role },
+                stolen: self.stolen || (takes && self.role == Another),
+            }
+        }
+    }
+
+    action tab_opens(self) -> World {
+        require self.phase == Opening && self.successor == Coming;
+        Self {
+            ..self,
+            phase: Over,
+            successor: Up,
+            said: if self.role == Successor { Restored } else { Taken },
+        }
+    }
+
+    action open_fails(self) -> World {
+        require self.phase == Opening && self.successor == Coming;
+        let role = if self.role == Successor { Vacant } else { self.role };
+        Self {
+            ..self,
+            phase: Over,
+            successor: Absent,
+            role,
+            said: if !SAYS_WHERE_THE_ROLE_IS { Restored } else if role == Vacant { IsVacant } else { Taken },
+        }
+    }
+
+    // The end is not reported in time.
+    action no_end(self) -> World {
+        require self.phase == Closing && self.old == Closed;
+        Self { ..self, phase: Over, said: Nothing }
+    }
+
+    action next(self) -> World {
+        any {
+            self.person_types(),
+            self.person_clears(),
+            any agent: Agent {
+                self.turn_or_job(agent)
+            },
+            self.paste(),
+            self.paste_taken(),
+            self.paste_unconfirmed(),
+            self.person_settles(),
+            self.ask_again(),
+            self.caller_leaves(),
+            self.someone_else_takes_the_role(),
+            self.worker_hears(),
+            self.tab_ends(),
+            self.approve(),
+            self.start(),
+            self.look(),
+            self.give_up(),
+            self.close(),
+            self.ask_worker(),
+            self.restore(),
+            self.tab_opens(),
+            self.open_fails(),
+            self.no_end(),
+        }
+    }
+
+    // ─── What has to hold ──────────────────────────────────────────────────
+
+    fn nothing_is_lost(self) -> Bool {
+        !self.lost
+    }
+
+    fn closed_only_with_approval(self) -> Bool {
+        !self.unapproved
+    }
+
+    fn role_is_not_taken(self) -> Bool {
+        !self.stolen
+    }
+
+    fn only_the_holder_is_closed(self) -> Bool {
+        !self.demoted_closed
+    }
+
+    fn nothing_is_sent_again_unasked(self) -> Bool {
+        !self.resent
+    }
+
+    // At the moment it is said.
+    fn what_is_said_is_true(self, after: World) -> Bool {
+        self.phase != Over && after.phase == Over ==> match after.said {
+            Restored => after.role == Successor && after.successor == Up,
+            Unchanged => after.old == Open,
+            IsVacant => after.role == Vacant,
+            Taken => after.role == Another,
+            Nothing => true,
+        }
+    }
+
+    // Once closed, the restart comes to an end with something said, or with an end that never came.
+    fn a_closed_tab_is_followed_up() -> Temporal {
+        leads_to(fn(w: World) { w.old == Ended && w.phase != Over }, fn(w: World) { w.phase == Over })
+    }
+}
+
+model restart {
+    const APPROVAL_FIRST = true;
+    const LOOKS_AT_COMPOSER = true;
+    const SEES_BACKGROUND = true;
+    const TYPES_NOTHING_WHILE_WAITING = true;
+    const STOPS_IF_CALLER_GONE = true;
+    const FINISHES_WITHOUT_CALLER = true;
+    const WAITS_FOR_THE_WORKER_TO_HEAR = true;
+    const ONLY_A_VACANT_ROLE = true;
+    const SAYS_WHERE_THE_ROLE_IS = true;
+    const APPROVAL_IS_SPENT = true;
+    const LOOKS_AT_THE_ROLE = true;
+    const NOT_WITH_UNDECIDED = true;
+    const NOBODY_ACTS_IN_THE_GAP = true;
+    init = World::init;
+    next = World::next;
+    invariants = [
+        World::nothing_is_lost,
+        World::closed_only_with_approval,
+        World::role_is_not_taken,
+        World::only_the_holder_is_closed,
+        World::nothing_is_sent_again_unasked,
+    ];
+    step_properties = [World::what_is_said_is_true];
+    deadlock = false;
+}
+
+model a_closed_tab_is_followed_up {
+    ..restart;
+    properties = [World::a_closed_tab_is_followed_up];
+    fairness = [
+        weakly_fair(fn(w: World) { w.worker_hears() }),
+        weakly_fair(fn(w: World) { w.ask_worker() }),
+        weakly_fair(fn(w: World) { w.restore() }),
+        weakly_fair(fn(w: World) { w.tab_opens() }),
+    ];
+}
+
+// Controls. Each one has to fail.
+model closes_without_approval {
+    ..restart;
+    const APPROVAL_FIRST = false;
+    invariants = [World::closed_only_with_approval];
+    expect = invariant(World::closed_only_with_approval);
+}
+
+model never_looks_at_the_composer {
+    ..restart;
+    const LOOKS_AT_COMPOSER = false;
+    expect = invariant(World::nothing_is_lost);
+}
+
+model blind_to_background_work {
+    ..restart;
+    const SEES_BACKGROUND = false;
+    expect = invariant(World::nothing_is_lost);
+}
+
+model types_while_it_waits {
+    ..restart;
+    const TYPES_NOTHING_WHILE_WAITING = false;
+    const NOBODY_ACTS_IN_THE_GAP = false;
+    expect = invariant(World::nothing_is_lost);
+}
+
+model somebody_types_in_the_gap {
+    ..restart;
+    const NOBODY_ACTS_IN_THE_GAP = false;
+    expect = invariant(World::nothing_is_lost);
+}
+
+model takes_a_held_role {
+    ..restart;
+    const ONLY_A_VACANT_ROLE = false;
+    expect = invariant(World::role_is_not_taken);
+}
+
+model asks_before_the_worker_has_heard {
+    ..restart;
+    const WAITS_FOR_THE_WORKER_TO_HEAR = false;
+    const SAYS_WHERE_THE_ROLE_IS = false;
+    expect = step_property(World::what_is_said_is_true);
+}
+
+model says_restored_whatever_happened {
+    ..restart;
+    const SAYS_WHERE_THE_ROLE_IS = false;
+    expect = step_property(World::what_is_said_is_true);
+}
+
+model leaves_it_to_a_caller_that_is_gone {
+    ..restart;
+    const FINISHES_WITHOUT_CALLER = false;
+    properties = [World::a_closed_tab_is_followed_up];
+    fairness = [
+        weakly_fair(fn(w: World) { w.worker_hears() }),
+        weakly_fair(fn(w: World) { w.ask_worker() }),
+        weakly_fair(fn(w: World) { w.restore() }),
+        weakly_fair(fn(w: World) { w.tab_opens() }),
+    ];
+    expect = property(World::a_closed_tab_is_followed_up);
+}
+
+model an_approval_is_used_twice {
+    ..restart;
+    const APPROVAL_IS_SPENT = false;
+    invariants = [World::closed_only_with_approval];
+    expect = invariant(World::closed_only_with_approval);
+}
+
+model closes_a_demoted_session {
+    ..restart;
+    const LOOKS_AT_THE_ROLE = false;
+    invariants = [World::only_the_holder_is_closed];
+    expect = invariant(World::only_the_holder_is_closed);
+}
+
+model closes_around_an_undecided_prompt {
+    ..restart;
+    const NOT_WITH_UNDECIDED = false;
+    invariants = [World::nothing_is_sent_again_unasked];
+    expect = invariant(World::nothing_is_sent_again_unasked);
+}
