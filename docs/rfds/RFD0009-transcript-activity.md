@@ -65,7 +65,7 @@ still busy after 180 minutes in turn 9a2e… (a long job or a loop)
 
 There is no second report, so an orchestrator that looks and leaves the job running has to come back by itself. The contract gets this instruction. Claude Code's limit leaves 17 characters, so other text makes room:
 
-> "silent": a long job, a loop or a hang. Look once. If you leave it running, use projects_timer_set, as for anything to look at later. "stuck": do not resend it. Tell the user, or cancel it if the host is offline. A [Timer] note goes to whoever orchestrates by then.
+> "silent": a long job, a loop or a hang. Look once. If you leave it running, use projects_timer_set, as for anything to check later. "stuck": do not resend it. Tell the user, or cancel it if the host is offline. A [Timer] note goes to whoever orchestrates by then.
 
 Everything that was in the old text is still there, except the words "no event for long in a turn", which the signal says itself.
 
@@ -81,7 +81,7 @@ Either can go first, and either can go back. A stored `written` means nothing to
 
 ## 5. What the model checks
 
-`specs/role-timer.spock` gets an action for a write, one for a report that comes after a reconnect, and the third hour. The models without activity have exactly the states that they had.
+`specs/role-timer.spock` gets an action for a write, one for a report that comes after a reconnect, and the longest time. The models without activity have exactly the states that they had.
 
 | Model | States | Shows |
 |---|--:|---|

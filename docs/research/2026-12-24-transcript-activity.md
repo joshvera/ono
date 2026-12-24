@@ -52,7 +52,7 @@ From the times in the transcripts of this machine. A turn is what lies between t
 | `agy` | 2,083 | 39 | 11 | 4 | 3 |
 
 - **Of 267 turns that would have been reported after 30 minutes, 205 never paused for that long.**
-- **The other 62 are an upper limit.** The files do not say when the machine slept, when a person had to answer, or that a turn was interrupted. Of the pauses in Claude Code's, 11 of 52 came after a tool call, and four of these were questions to a person. 36 came after a line of type `user`, which is a tool's result, a prompt or an interruption.
+- **The other 62 are an upper limit.** The files do not say when the machine slept, when a person had to answer, or that a turn was interrupted. Of the pauses in Claude Code's, 11 of 51 came after a tool call, and four of these were questions to a person. 36 came after a line of type `user`, which is a tool's result, a prompt or an interruption.
 - With the transcripts of Claude Code's subagents counted as well, 45 of its turns are left instead of 47. They are files of their own.
 - 25 turns took more than 3 hours.
 
