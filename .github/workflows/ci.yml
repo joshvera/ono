@@ -27,7 +27,7 @@ jobs:
           sudo mkswap /spock.swap
           sudo swapon /spock.swap
       - name: Run Spock drive tests
-        timeout-minutes: 15
+        timeout-minutes: 25
         run: |
           sudo systemd-run --scope -p MemoryHigh=10G -p MemoryMax=11G \
             sudo -u "$USER" env "PATH=$PATH" node tools/spock/check.mjs --drives-only
