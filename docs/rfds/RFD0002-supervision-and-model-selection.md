@@ -140,7 +140,7 @@ The details matter:
 - If the turn is stopped after the hook ran and before the next model call, the next request to the model still has the answer.
 - The hook tells a subagent's call from the session's own.
 
-`agents_submission` carries receipts first, since `agents_history` is not served before Phase 4. It follows then.
+`agents_submission` carries receipts. `agents_history` does not yet.
 
 | Reader | Receipts |
 |---|---|

@@ -66,10 +66,12 @@ and no implementation yet (section 2, "Multiplexers").
 │                 ▲                  │         │      │      supervision,     │
 │       approvals │                  │◄────────┤      ▼      mailbox          │
 │              ono hook              │ prompts │   Durable Object storage     │
-│ onod: transcript tail ─────────────┼────┐    └──────────────────────────────┘
-└────────────────────────────────────┘    │    ┌──────────────────────────────┐
-                                          └───►│ ono-web / ono-ios            │
-                                    transcripts│   reader, approval inbox     │
+│ onod: transcript, read on request ◄┼────────►│   passes a page on, keeps    │
+└────────────────────────────────────┘  a page │   none of it                 │
+                                               └──────┬───────────────────────┘
+                                               ┌──────▼───────────────────────┐
+                                               │ ono-web / ono-ios            │
+                                               │   reader, approval inbox     │
                                                └──────────────────────────────┘
 ```
 
@@ -86,7 +88,8 @@ and no implementation yet (section 2, "Multiplexers").
 The Rust event types are the source of truth; `ts-rs` generates the TypeScript ones.
 
 **Control and data are separate planes.** Lifecycle events drive supervision. Transcripts are only
-for people to read. If transcript sync breaks, supervision must not notice.
+for reading: `onod` reads a page when a person or an agent asks for it (`agents_history`), on a connection of its own, and only where a person
+has allowed it. If that breaks, supervision must not notice. [The design](../research/2026-12-23-agents-history.md).
 
 ## 2. `ono` and `onod`: the host
 

@@ -2,33 +2,26 @@
 //! takeovers, which the real one shows only when something has gone wrong.
 //! `crates/ono/tests/cloud.rs` has the real one.
 mod common;
+#[path = "common/machine.rs"]
+mod machine;
 use common::*;
+use machine::*;
 use ono_harnesses::event::*;
 use ono_rex::{Change, RecordId, Status, WindowLabel};
 use onod::process::ProcessIdentity;
 use onod::{
-    daemon::Daemon,
     delivery::Adoption,
-    engine::Settings,
     ipc,
     names::{Era, Names, Now},
-    worker::{
-        WorkerStatus,
-        link::{Approval, Approvals, HostName, Link, Token, WorkerUrl},
-    },
+    worker::{WorkerStatus, link::Link},
 };
 use serde::Deserialize;
 use serde_json::json;
 use std::{
-    fs::{self, Permissions},
+    fs,
     io::Write,
-    net::{TcpListener, TcpStream},
-    os::unix::{
-        fs::{DirBuilderExt, MetadataExt, PermissionsExt},
-        net::UnixStream,
-    },
-    path::PathBuf,
-    sync::atomic::{AtomicU32, Ordering},
+    net::TcpStream,
+    os::unix::net::UnixStream,
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -37,10 +30,6 @@ use tungstenite::{
     handshake::server::{Request, Response},
     protocol::{CloseFrame, frame::coding::CloseCode},
 };
-
-const TOKEN: &str = "token-of-the-first-link-0123456789";
-const OTHER: &str = "token-of-the-other-link-0123456789";
-const LIMIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, PartialEq, Deserialize)]
 #[serde(untagged)]
@@ -69,109 +58,7 @@ enum Own {
     },
 }
 
-/// A socket's path must be short, so not in the usual temporary directory.
-fn short() -> Directory {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let id = std::process::id();
-    let next = NEXT.fetch_add(1, Ordering::Relaxed);
-    let path = PathBuf::from(format!("/tmp/onod-worker-{id}-{next}"));
-    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
-    Directory(path)
-}
-
-struct Machine {
-    // First, so that the daemon ends before its files do.
-    daemon: Option<Daemon>,
-    worker: TcpListener,
-    dir: Directory,
-}
-
 impl Machine {
-    /// With the sessions that `host` has, and no Rex.
-    fn new(host: Option<Host>) -> Self {
-        let dir = short();
-        let sessions = dir.0.join("state/sessions");
-        fs::create_dir_all(&sessions).unwrap();
-        if let Some(host) = host {
-            for entry in fs::read_dir(&host.dir.0).unwrap() {
-                let entry = entry.unwrap();
-                fs::copy(entry.path(), sessions.join(entry.file_name())).unwrap();
-            }
-        }
-        Self {
-            daemon: None,
-            worker: TcpListener::bind("127.0.0.1:0").unwrap(),
-            dir,
-        }
-    }
-
-    fn state(&self) -> PathBuf {
-        self.dir.0.join("state")
-    }
-    fn link(&self, token: &str) -> Link {
-        let port = self.worker.local_addr().unwrap().port();
-        Link {
-            worker: WorkerUrl::try_from(format!("http://127.0.0.1:{port}")).unwrap(),
-            host: HostName::try_from("mac".to_owned()).unwrap(),
-            token: Token::try_from(token.to_owned()).unwrap(),
-        }
-    }
-    fn approve(&self, link: &Link) {
-        let file = self.dir.0.join("approval.json");
-        fs::write(&file, serde_json::to_vec(&Approval::from(link)).unwrap()).unwrap();
-        fs::set_permissions(file, Permissions::from_mode(0o644)).unwrap();
-    }
-    fn start(&mut self) {
-        let settings = Settings {
-            state: self.state(),
-            rex: self.dir.0.join("no-rex.sock"),
-            placeholder: vec!["unused".into()],
-            approvals: Approvals::at(
-                self.dir.0.join("approval.json"),
-                fs::metadata(&self.dir.0).unwrap().uid(),
-            ),
-        };
-        self.daemon = Some(Daemon::start(settings).unwrap());
-    }
-    fn linked(host: Option<Host>) -> Self {
-        let mut machine = Self::new(host);
-        let link = machine.link(TOKEN);
-        machine.approve(&link);
-        link.save(&machine.state()).unwrap();
-        machine.start();
-        machine
-    }
-
-    fn status(&self) -> WorkerStatus {
-        let daemon = self.daemon.as_ref().unwrap();
-        daemon.with(|e| Ok(e.status().worker)).unwrap()
-    }
-    fn until(&self, what: &str, f: impl Fn(&WorkerStatus) -> bool) {
-        let deadline = Instant::now() + LIMIT;
-        while !f(&self.status()) {
-            assert!(Instant::now() < deadline, "no {what}: {:?}", self.status());
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-    fn journal(&self) -> String {
-        fs::read_to_string(self.state().join("onod.log")).unwrap()
-    }
-
-    fn knock(&self) -> TcpStream {
-        self.worker.set_nonblocking(true).unwrap();
-        let deadline = Instant::now() + LIMIT;
-        loop {
-            match self.worker.accept() {
-                Ok((stream, _)) => {
-                    stream.set_nonblocking(false).unwrap();
-                    stream.set_read_timeout(Some(LIMIT)).unwrap();
-                    return stream;
-                }
-                Err(e) => assert!(Instant::now() < deadline, "{e}: {:?}", self.status()),
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
     /// The next connection, which has to bring this token.
     fn accept(&self, token: &str) -> Worker {
         let expected = format!("Bearer {token}");

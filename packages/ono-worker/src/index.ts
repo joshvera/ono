@@ -1,5 +1,5 @@
 // The Worker in front: who is calling, and which account's Durable Object answers.
-import { authenticate, introduce, parseAccess } from "#worker/access";
+import { authenticate, introduce, parseAccess, recheck } from "#worker/access";
 import type { Principal } from "#worker/access";
 import { assertionOf, parseCloudflareAccess, signIn, SigningKeys, Unavailable } from "#worker/cloudflare-access";
 import { Malformed } from "#worker/parse";
@@ -47,7 +47,8 @@ async function route(request: Request, env: Env): Promise<Response> {
   const principal = await identify(request, env);
   if (principal instanceof Response) return principal;
   // The account comes from the token or JWT alone. Nothing else in the request can name another.
-  return env.ACCOUNTS.getByName(principal.account).fetch(introduce(request, principal));
+  const response = await env.ACCOUNTS.getByName(principal.account).fetch(introduce(request, principal));
+  return recheck(response, principal, () => identify(request, env));
 }
 
 /** Kept while this isolate lives. There is one team, unless CF_ACCESS changes. */

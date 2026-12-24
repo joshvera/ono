@@ -45,7 +45,7 @@ effort is the smallest. In each, `ono-worker` is deployed before `onod`, so that
 
 - [ ] `ono-otp`: a signal's source holds several events. Deduplication, a promotion's drop of own mail, and the return of a released message work with all of them.
 - [ ] Merge into the last waiting message of the same worker and supervision, without an open attempt, up to twenty turns.
-- [ ] `ono-worker`: the record as the last line of `agents_submission`, at most 512 bytes, kept for a day. `agents_history` follows in Phase 4 of RFD 0001.
+- [ ] `ono-worker`: the record as the last line of `agents_submission`, at most 512 bytes, kept for a day. `agents_history` does not carry it yet.
 - [ ] `ono-harnesses`: the hook after a tool call for Claude Code and Codex, and `tool_result` in Pi's extension, outermost tool only. `onod` sends `received { session, record }`, best effort, and only for tested versions.
 - [ ] `ono-otp`: strike the named turn if the record matches what was issued and the session is the recipient now. Tests: a changed worker, turn, outcome, request or token; a record replayed by another session.
 - [ ] A drive model that runs `ono-otp` against `specs/supervision-v2.spock`, as for the other specs.

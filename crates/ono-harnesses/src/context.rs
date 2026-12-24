@@ -12,7 +12,8 @@ Orchestrator contract, from ono (project instructions win where they differ):
 and this projectId, in a checkout of its own, with a prompt that stands alone: goal, scope, checks, \
 where to report, and whether to push.
 - Never poll. End your turn; [Supervision: completed|blocked|failed] wakes you and names the agentId for \
-agents_get. \"completed\" means that a turn ended, not that the task is done: check the report, the diff and the checks.
+agents_get, and the turn for agents_history. \"completed\" means that a turn ended, not that the task is done: check the report, \
+the diff and the checks.
 - A blocked worker waits for a person: read it once and tell the user what it asks. Re-brief or \
 replace a failed one. In agents_prompt, set quiet: true when you do not need the plain completion.
 - Have another agent review consequential changes before they merge, with its findings in a file or \

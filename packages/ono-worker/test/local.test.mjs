@@ -6,6 +6,7 @@ import { createServer } from "node:net";
 import { after, before, test } from "node:test";
 import { Authenticator } from "./support/authenticator.mjs";
 import { Local, TOKENS } from "./support/local.mjs";
+import { heard, said } from "./support/transcripts.mjs";
 import { eventually } from "./support/worker.mjs";
 
 before(() => Local.build());
@@ -61,6 +62,34 @@ test("neither half of a session works alone, and signing out ends both", async t
   assert.equal(out.status, 204);
   assert.match(out.headers["set-cookie"][0], /Max-Age=0/);
   assert.equal(await status({ cookie, ...key }), 401);
+});
+
+test("a person who signs out while a transcript is read gets none of it", async t => {
+  const { local, passkey } = await withPasskey(t);
+  const onod = await local.connect();
+  const { agent } = await local.tool("agents_create", { idempotencyKey: "create-1", harness: "claude-code", workspace: "file://mac/w" });
+  assert.ok(onod.tab(agent.id.slice("mac:".length)));
+  const host = await local.transcripts();
+  const headers = await local.person(passkey);
+  const read = (headers, args) => local.ask("/mcp", { method: "POST", headers, body: JSON.stringify({
+    jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "agents_history", arguments: { agentId: agent.id, ...args } },
+  }) });
+  await heard(async args => (await read(headers, args)).json().result.structuredContent.error.code, "staleCursor");
+  for (const [count, who] of [headers, bearer(TOKENS.mcp)].entries()) {
+    const answered = read(who);
+    host.page(await host.request(count), [said("1", "user", "canary")]);
+    const answer = await answered;
+    assert.equal(answer.status, 200, answer.text);
+    assert.equal(answer.headers["ono-recheck"], undefined);
+    assert.equal(answer.json().result.structuredContent.items[0].text, "canary");
+  }
+  const answered = read(headers);
+  const request = await host.request(2);
+  assert.equal((await local.ask("/api/signout", { method: "POST", headers: { ...headers, origin: local.origin } })).status, 204);
+  host.page(request, [said("1", "user", "canary")]);
+  const answer = await answered;
+  assert.equal(answer.status, 401);
+  assert.doesNotMatch(answer.text, /canary/);
 });
 
 test("an assertion is refused when repeated, for another page, or from a passkey that is not listed", async t => {

@@ -11,7 +11,7 @@ mod support;
 
 use ono_harnesses::{
     Moment,
-    event::{Harness, Lifecycle},
+    event::{Harness, HostReport, Lifecycle},
 };
 use ono_rex::{MuxDriver, RexDriver, TabId};
 use serde_json::{Value, json};
@@ -467,6 +467,173 @@ fn a_supervised_agy_reports_its_turns_and_takes_a_prompt_after_a_cancel() {
     until_status("idle");
     assert!(rig.asked("Now this.") > 0);
     team.until_acknowledged();
+}
+
+impl Team {
+    /// A person allows it for this machine, or takes that back.
+    fn export_history(&self, on: bool) {
+        let file = self.rig.settings().state.join("config.json");
+        let text = fs::read_to_string(&file).unwrap();
+        let mut config: Value = serde_json::from_str(&text).unwrap();
+        config["history"] = json!({"viewer": on, "mcp": false});
+        fs::write(file, config.to_string()).unwrap();
+    }
+    /// The turn that took this prompt, as a supervision message names it.
+    fn turn(&self, agent: &str, request: &str) -> String {
+        self.until_state(agent, request, "completed");
+        let links = self.rig.session(session(agent), |s| {
+            let links = s.links().filter_map(|report| match report {
+                HostReport::TurnLinked { key, turn } => Some((key.message, turn)),
+                _ => None,
+            });
+            links.collect::<Vec<_>>()
+        });
+        let is_its = |(message, _): &&(String, String)| message.contains(request);
+        links.iter().find(is_its).unwrap().1.clone()
+    }
+    fn history(&self, agent: &str, more: &Value) -> Value {
+        let mut args = json!({"agentId": agent});
+        for (field, value) in more.as_object().unwrap() {
+            args[field] = value.clone();
+        }
+        self.cloud.tool("agents_history", &args)
+    }
+}
+/// What was said, without what only some harnesses write down.
+fn said(page: &Value) -> Vec<(&str, &str)> {
+    let items = page["items"].as_array().unwrap().iter();
+    let text = |item: &'_ Value| item["text"].is_string();
+    let items = items.filter(|item| text(item));
+    items
+        .map(|item| {
+            (
+                item["kind"].as_str().unwrap(),
+                item["text"].as_str().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// `onod` reads the file that the agent wrote, and the worker passes on what was asked for.
+fn a_turn_is_read_over_mcp(team: &Team) {
+    let agent = team.create("reader", &json!({}));
+    team.until_rested(&agent);
+    let error = team
+        .cloud
+        .refused("agents_history", &json!({"agentId": agent}));
+    assert_eq!(error["code"], "agentUnavailable", "{error}");
+    team.export_history(true);
+    until("the connection for transcripts", PATIENCE, || {
+        let page = team
+            .cloud
+            .attempt("agents_history", &json!({"agentId": agent}));
+        page["isError"].is_null().then_some(())
+    });
+
+    team.prompt(&agent, "first", "Say something.");
+    let first = team.turn(&agent, "first");
+    team.prompt(&agent, "second", "And something else.");
+    let second = team.turn(&agent, "second");
+    assert_ne!(first, second);
+    let of = |prompt| vec![("user", prompt), ("assistant", "ok reply")];
+    for (turn, request, prompt) in [
+        (&first, "first", "Say something."),
+        (&second, "second", "And something else."),
+    ] {
+        let page = team.history(&agent, &json!({"turnId": turn}));
+        assert_eq!(said(&page), of(prompt), "{page}");
+        assert!(page["partial"].is_null(), "{page}");
+        let submission = format!("mac:prompt-{request}");
+        assert_eq!(page["items"][0]["submissionId"], submission, "{page}");
+        for item in page["items"].as_array().unwrap() {
+            assert_eq!(item["turnId"], **turn, "{page}");
+        }
+        // A supervision message has only the number.
+        let (_, number) = turn.rsplit_once(':').unwrap();
+        assert_eq!(team.history(&agent, &json!({"turnId": number})), page);
+    }
+
+    // Page by page from the end it is the same text.
+    let whole = team.history(&agent, &json!({"limit": 200}));
+    let all = said(&whole);
+    let end = [of("Say something."), of("And something else.")].concat();
+    assert!(all.ends_with(&end), "{whole}");
+    assert!(!whole.to_string().contains("a private thought"));
+    let (mut items, mut cursor) = (vec![], json!({"limit": 1}));
+    loop {
+        let page = team.history(&agent, &cursor);
+        items.extend(page["items"].as_array().unwrap().iter().rev().cloned());
+        let Some(next) = page["nextCursor"].as_str() else {
+            break;
+        };
+        cursor = json!({"limit": 1, "cursor": next});
+    }
+    items.reverse();
+    assert_eq!(json!(items), whole["items"]);
+
+    let args = json!({"agentId": agent, "turnId": "no-such-turn"});
+    let error = team.cloud.refused("agents_history", &args);
+    assert_eq!(error["code"], "turnUnmapped", "{error}");
+    team.export_history(false);
+    let error = team
+        .cloud
+        .refused("agents_history", &json!({"agentId": agent}));
+    let code = error["code"].as_str().unwrap();
+    assert!(["forbidden", "agentUnavailable"].contains(&code), "{error}");
+    team.prompt(&agent, "third", "Go on.");
+    team.until_state(&agent, "third", "completed");
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_transcript_is_read_when_asked_for_and_allowed() {
+    a_turn_is_read_over_mcp(&Team::new());
+}
+#[test]
+#[ignore = "needs rex, node and claude"]
+fn a_transcript_of_claude_code_is_read() {
+    a_turn_is_read_over_mcp(&Team::of(Rig::start(Harness::Claude)));
+}
+#[test]
+#[ignore = "needs rex, node and codex"]
+fn a_transcript_of_codex_is_read() {
+    a_turn_is_read_over_mcp(&Team::of(Rig::start(Harness::Codex)));
+}
+#[test]
+#[ignore = "needs rex, node and agy"]
+fn a_transcript_of_agy_is_read() {
+    a_turn_is_read_over_mcp(&Team::of(Rig::start(Harness::Agy)));
+}
+#[test]
+#[ignore = "needs rex, node and pi"]
+fn a_transcript_of_pi_is_read() {
+    a_turn_is_read_over_mcp(&Team::of(Rig::start(Harness::Pi)));
+}
+
+/// The line of an adoption is one for transcripts too (RFD 0003).
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_transcript_of_an_adopted_agent_begins_with_the_adoption() {
+    let team = Team::new();
+    team.export_history(true);
+    let pane = team.rig.shell();
+    let id = team.rig.start_in(&pane, "");
+    team.rig.say(&id, "my private words");
+    team.rig.turns(&id, 1);
+    let agent = format!("mac:{id}");
+    until("the agent to be offered", PATIENCE, || {
+        let args = json!({"agentId": agent});
+        let adopted = team.cloud.attempt("agents_adopt", &args);
+        adopted["isError"].is_null().then_some(())
+    });
+    team.until_status(&agent, "idle");
+    team.prompt(&agent, "first", "Say something.");
+    let turn = team.turn(&agent, "first");
+    for asked in [json!({}), json!({"turnId": turn})] {
+        let page = team.history(&agent, &asked);
+        let expected = [("user", "Say something."), ("assistant", "ok reply")];
+        assert_eq!(said(&page), expected, "{page}");
+    }
 }
 
 /// The model and the effort in the agent's own request with this prompt.

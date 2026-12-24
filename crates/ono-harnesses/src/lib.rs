@@ -5,6 +5,7 @@ mod codex;
 mod composer;
 mod context;
 pub mod event;
+pub mod history;
 mod hook;
 pub mod install;
 mod launch;

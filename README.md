@@ -27,7 +27,8 @@ A tab is a session: close the tab and the session ends. A project's mail belongs
   [`specs/subagents.spock`](specs/subagents.spock), [`specs/closing.spock`](specs/closing.spock),
   [`specs/cancel.spock`](specs/cancel.spock), [`specs/holds.spock`](specs/holds.spock), [`specs/open.spock`](specs/open.spock),
   [`specs/placement.spock`](specs/placement.spock), [`specs/assignment.spock`](specs/assignment.spock),
-  [`specs/supervision-v2.spock`](specs/supervision-v2.spock) and [`specs/adoption-and-rename.spock`](specs/adoption-and-rename.spock)
+  [`specs/supervision-v2.spock`](specs/supervision-v2.spock), [`specs/adoption-and-rename.spock`](specs/adoption-and-rename.spock)
+  and [`specs/history.spock`](specs/history.spock)
 
 ## Try `ono` beside Axo
 
@@ -75,6 +76,9 @@ target/debug/ono daemon status
 
 `ono link` asks for an administrator's password, because an agent could run it too. With `--no-sudo` it
 prints the command for an administrator instead. `onod` connects only once that has been run.
+
+`ono-web` and `agents_history` show what was said in a session only after a person has
+[allowed it on that machine](packages/ono-worker/README.md#transcripts). It is off by default.
 
 ### Or keep everything on one machine, without Cloudflare
 

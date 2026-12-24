@@ -23,6 +23,8 @@ export const keyOf = <T extends string>(known: Record<T, unknown>): Parse<T> => 
   isKey(known, value) ? value : fail(at, `one of ${Object.keys(known).join(", ")}`);
 
 export const nullable = <T>(inner: Parse<T>): Parse<T | null> => (value, at) => value === null ? null : inner(value, at);
+/** null for a field that is left out. */
+export const optional = <T>(inner: Parse<T>): Parse<T | null> => (value, at) => value === undefined ? null : inner(value, at);
 export const list = <T>(item: Parse<T>): Parse<T[]> => (value, at) =>
   Array.isArray(value) ? value.map((entry: unknown, index) => item(entry, `${at}[${index}]`)) : fail(at, "a list");
 

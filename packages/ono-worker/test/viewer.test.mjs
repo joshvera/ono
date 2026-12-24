@@ -146,9 +146,8 @@ test("MCP: handshake, tool list, notifications and errors", async t => {
   assert.equal((await send(null, {}, "GET")).status, 405);
 });
 
-test("tools that need transcripts say so", async t => {
+test("tools that are not here yet say so", async t => {
   const { worker: cloud, project, boss } = await team(t);
-  assert.equal(await cloud.refused("agents_history", { agentId: boss.agentId }), "unsupported");
   assert.equal(await cloud.refused("projects_usage", { projectId: project.id }), "invalid_argument");
   assert.equal(await cloud.refused("agents_models", { agentId: boss.agentId }), "invalid_argument");
 });

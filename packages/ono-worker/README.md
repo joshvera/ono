@@ -7,6 +7,7 @@ The Cloudflare Worker of RFD 0001: one Durable Object per account runs `ono-otp`
 |---|---|---|
 | `POST /mcp` | `mcp`, `viewer` | `ono-mcp`'s tools over MCP's Streamable HTTP, one JSON answer per request |
 | `GET /api/hosts/<host>/ws` | `host`, for that host only | The connection of `onod` |
+| `GET /api/hosts/<host>/history` | `host`, for that host only | A second connection of `onod`, for transcripts, if a person has allowed them there |
 | `GET /api/view` | `viewer` | Everything `ono-web` shows, as one `View` |
 | `GET /api/view/stream` | `viewer` | The same as server-sent events: a whole `View` at once and after every change |
 | `POST /api/settle` | `viewer` | `{ message, session, attempt, action }`, action `read`, `resend` or `release` |
@@ -181,6 +182,27 @@ and `Effect` wherever there is one.
   `agents_adopt` follows ([RFD 0003](../../docs/rfds/RFD0003-tab-adoption-and-rename-sync.md)).
 - Close codes are in `CLOSE`. After 4409 another connection has taken over, so do not reconnect.
 
+### Transcripts
+
+`agents_history` reads the agent's own transcript on its machine, for one answer. The worker passes the page on and keeps nothing of it: not in storage, not in the `View`, not in a log.
+[The design](../../docs/research/2026-12-23-agents-history.md) says which text belongs to a turn, and has the limits and errors.
+
+**It is off until a person turns it on**, in `config.json` in the state directory of `onod` (`~/Library/Application Support/ono` on macOS):
+
+```json
+"history": { "viewer": true, "mcp": true }
+```
+
+- `viewer` is for a person in `ono-web`, `mcp` for agents. **`mcp` lets every agent of the account read every agent on that machine**, not only its supervisor, since all of them have the same token.
+- The text can hold whatever the agent and the person wrote. `onod` takes out what looks like a secret, reasoning, and the arguments and results of tools. No such rule finds everything.
+- It counts for the next read, and `onod` needs no restart. A file that cannot be read means off.
+- **Take the key out before you go back to an older `onod`.** That one refuses a configuration with a key that it does not know, and then opens no agents.
+- An agent that a person started with another configuration directory is `unsupported`, and so is a compressed transcript. `onod` forgets an adopted agent a minute after its end, and then it is `unsupported` too.
+
+`onod` opens the connection only while one of the two is on. The messages are `HistoryReply` (from `onod`) and `HistoryRequest` (to it), and the code is in [`src/history.ts`](src/history.ts).
+First `onod` says `hello` with the two switches, and again after each change. Each answer has the `id` of its request. The worker waits 5 seconds and never asks twice.
+The ping is as above. Nothing that happens on this connection changes whether the host is online.
+
 ## What holds it together
 
 - **An input is stored whole, then its effects go out.** State and alarm are written in one transaction with no `await` before the
@@ -192,9 +214,11 @@ and `Effect` wherever there is one.
 - **A tool call waits for the host**: 30 seconds for an open, a delete or a new configuration, 15 for a `turn`, 10 for a stop. After that it answers with what is
   known: the session as `starting`, the submission as queued, the stop as `uncertain`. The request itself stays in force.
 - Questions from `elicitation_create` are not stored. They end with the call that asked.
+- **An answer with text from a transcript is checked again on its way out.** The Worker in front asks once more who is calling, and sends no text to someone whose sign-in ended during the read.
+  A token that was just taken out of `ONO_ACCESS` may still get the answer to a read that had begun.
 
-Not here yet: `agents_history` and `projects_usage` need transcripts (phase 4), and `agents_models` has no message to ask a host with.
-All three answer `unsupported`.
+Not here yet: `projects_usage` has no source for its numbers, and `agents_models` has no message to ask a host with.
+Both answer `unsupported`.
 
 ## Tests
 

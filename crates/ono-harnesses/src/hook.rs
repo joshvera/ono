@@ -15,6 +15,7 @@ pub struct Hook {
     pub(crate) prompt: Option<String>,
     pub(crate) approval: Option<Approval>,
     pub(crate) resumed: bool,
+    pub(crate) native: Option<String>,
 }
 
 #[derive(Debug)]
@@ -131,6 +132,7 @@ impl Hook {
             prompt: None,
             approval: None,
             resumed: false,
+            native: None,
         })
     }
 
@@ -138,6 +140,12 @@ impl Hook {
     /// Only Codex's hooks are asked, since its tabs can share a daemon.
     pub fn resumed(&self) -> bool {
         self.resumed
+    }
+
+    /// The harness's own ID of the submitted prompt or its turn, which the transcript has
+    /// too. Claude Code and Codex have one.
+    pub fn native(&self) -> Option<&str> {
+        self.native.as_deref()
     }
 
     /// Start, clear and prompt hooks are the ones whose text reaches the model.

@@ -49,6 +49,7 @@ struct SessionStart {
 #[derive(Deserialize)]
 struct UserPromptSubmit {
     prompt: String,
+    turn_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -269,6 +270,7 @@ impl HarnessAdapter for Codex {
             ("UserPromptSubmit", None) => {
                 let submitted: UserPromptSubmit = hook::payload(name, payload)?;
                 parsed.prompt = Some(submitted.prompt);
+                parsed.native = submitted.turn_id;
                 Moment::Prompt
             }
             ("PreToolUse", None) => {

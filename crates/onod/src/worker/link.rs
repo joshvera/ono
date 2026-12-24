@@ -66,6 +66,10 @@ impl WorkerUrl {
         let scheme = if self.secure { "wss" } else { "ws" };
         format!("{scheme}://{}/api/hosts/{host}/ws", self.authority())
     }
+    pub(super) fn history(&self, host: &HostName) -> String {
+        let scheme = if self.secure { "wss" } else { "ws" };
+        format!("{scheme}://{}/api/hosts/{host}/history", self.authority())
+    }
     fn authority(&self) -> String {
         match self.port {
             Some(port) => format!("{}:{port}", self.host),

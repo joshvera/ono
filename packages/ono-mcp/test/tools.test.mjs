@@ -287,14 +287,34 @@ test("agents_cancel reports stopped only for removed mail or a confirmed stop", 
   assert.deepEqual(await ok(account(), "agents_cancel", { agentId: "mac:w1" }), { stopped: false, status: "already_over" });
 });
 
-test("agents_history rewrites submission IDs and refuses malformed items", async () => {
+test("agents_history names what is proven, and each problem has its code", async () => {
   const otp = account();
-  otp.history = [{ id: "1", kind: "user", text: "hi", submissionId: "m" }, { id: "2", kind: "assistant", text: "yo" }];
-  assert.deepEqual(await ok(otp, "agents_history", { agentId: "mac:w1" }), {
-    items: [{ id: "1", kind: "user", text: "hi", submissionId: "mac:m" }, { id: "2", kind: "assistant", text: "yo" }], nextCursor: "older",
+  const known = { turnId: null, submissionId: null };
+  otp.history = { cursor: "older", partial: true, items: [
+    { id: "1", turnId: "t", submissionId: "m", kind: "user", text: "hi", truncated: false },
+    { id: "2", ...known, kind: "assistant", text: "yo", truncated: true }, { id: "3", ...known, kind: "tool", name: "Bash", status: "ok" },
+  ] };
+  assert.deepEqual(await ok(otp, "agents_history", { agentId: "mac:w1", turnId: "t" }), {
+    items: [
+      { id: "1", turnId: "t", submissionId: "mac:m", kind: "user", text: "hi" }, { id: "2", kind: "assistant", text: "yo", truncated: true },
+      { id: "3", kind: "tool", name: "Bash", status: "ok" },
+    ], nextCursor: "older", partial: true,
   });
-  otp.history = ["text"];
-  assert.deepEqual(await refused(otp, "agents_history", { agentId: "mac:w1" }), ["internal", "unknown"]);
+  assert.deepEqual(last(otp, "agents_history"), { from: "end", limit: 50, agentId: "w1", turnId: "t" });
+  // As a supervision message has it.
+  await ok(otp, "agents_history", { agentId: "mac:w1", turnId: "21" });
+  assert.equal(last(otp, "agents_history").turnId, "w1:21");
+  otp.history = { cursor: null, partial: false, items: [] };
+  assert.deepEqual(await ok(otp, "agents_history", { agentId: "mac:w1" }), { items: [] });
+  const codes = {
+    offline: ["agentUnavailable", "safe"], timeout: ["agentUnavailable", "safe"], busy: ["busy", "afterBackoff"],
+    pending: ["historyPending", "afterBackoff"], turn_unmapped: ["turnUnmapped", "never"], stale_cursor: ["staleCursor", "never"],
+    denied: ["forbidden", "never"], unsupported: ["unsupported", "never"], too_large: ["limitExceeded", "never"],
+  };
+  for (const [reason, code] of Object.entries(codes)) {
+    otp.intercept = name => name === "agents_history" ? { code: "history", reason } : null;
+    assert.deepEqual(await refused(otp, "agents_history", { agentId: "mac:w1" }), code, reason);
+  }
 });
 
 test("agents_delete protects the orchestrator, then archives or erases others", async () => {

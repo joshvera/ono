@@ -50,6 +50,7 @@ struct SessionStart {
 #[derive(Deserialize)]
 struct UserPromptSubmit {
     prompt: String,
+    prompt_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -172,6 +173,7 @@ impl HarnessAdapter for Claude {
                 } else {
                     parsed.moment = Moment::Prompt;
                     parsed.prompt = Some(as_typed(submitted.prompt));
+                    parsed.native = submitted.prompt_id;
                 }
             }
             "PermissionRequest" => {

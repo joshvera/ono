@@ -150,6 +150,7 @@ impl Session {
         self.lost.clear();
         self.stops.clear();
         self.expecting = None;
+        self.begin_parts_here();
         self.assignment = None;
         self.forget_injected();
         // What another account has left in the tab. This one has never heard of the message.
@@ -204,7 +205,10 @@ impl Session {
         self.drop_requests();
         self.adoption = match self.adoption {
             Adoption::Adopted | Adoption::LetGo => Adoption::LetGo,
-            Adoption::Unsaid | Adoption::Found => Adoption::Found,
+            Adoption::Unsaid | Adoption::Found => {
+                self.forget_parts();
+                Adoption::Found
+            }
         };
         self.assignment = None;
         self.marked = false;
@@ -250,6 +254,7 @@ impl Session {
         evidence: Option<ExitEvidence>,
     ) -> io::Result<()> {
         self.settle_notices()?;
+        self.end_part(self.read_since_connect);
         self.abandon(Abandoned::Ended);
         self.stop_looking();
         self.turn = None;
@@ -424,8 +429,8 @@ impl Session {
                     self.freeing.worked = self.is_held();
                     // Its end opens the gate as usual.
                     self.refused = false;
-                    if let Some(k) = self.expecting.take() {
-                        self.links.push((k, id))
+                    if let Some((key, spot)) = self.expecting.take() {
+                        self.link(key, id, spot)
                     }
                 }
                 Lifecycle::TurnEnded { ref turn, .. } => {
@@ -467,6 +472,7 @@ impl Session {
         if std::mem::take(&mut self.freeing.worked) && *outcome == Outcome::Completed {
             self.freeing.turned = true;
         }
+        self.mark_end(turn, *outcome, gap);
         if matches!(subagents, Subagents::Count(n) if *n > 0) {
             self.owed.insert(turn.clone(), agents);
         }

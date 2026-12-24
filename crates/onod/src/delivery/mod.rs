@@ -4,9 +4,11 @@ mod held;
 mod input;
 mod marker;
 mod note;
+mod parts;
 mod status;
 
 pub use note::{Abandoned, Ignored, Note, Unread};
+pub use parts::{FileId, Part, Sighting, Source};
 
 use crate::{log::Log, names::Names, process::ProcessIdentity};
 use ono_harnesses::{Moment, event::*};
@@ -18,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 pub trait Clock {
@@ -291,6 +293,15 @@ pub struct Session {
     hold: Option<String>,
     receipts: Vec<Entry>,
     links: Vec<(Unresolved, String)>,
+    /// Where the prompts of these turns are, by turn. An older file does not say.
+    #[serde(default)]
+    located: BTreeMap<String, parts::Located>,
+    /// In the order in which it wrote them. Only the last one can still grow.
+    #[serde(default)]
+    parts: Vec<Part>,
+    /// Of the hook that is being handled.
+    #[serde(skip)]
+    spot: Option<parts::Spot>,
     assignment: Option<Assignment>,
     pasted: Option<Assignment>,
     /// The assignment revision that the conversation is known to hold.
@@ -319,8 +330,9 @@ pub struct Session {
     missing: Option<Missing>,
     #[serde(skip)]
     retry_at: u64,
+    /// Its turn has not begun. Where the prompt is was seen at the hook.
     #[serde(skip)]
-    expecting: Option<Unresolved>,
+    expecting: Option<(Unresolved, Option<parts::Spot>)>,
     #[serde(skip)]
     sent: Option<String>,
     #[serde(skip)]
@@ -370,6 +382,9 @@ impl Session {
             hold: None,
             receipts: vec![],
             links: vec![],
+            located: BTreeMap::new(),
+            parts: vec![],
+            spot: None,
             assignment: None,
             pasted: None,
             injected: None,

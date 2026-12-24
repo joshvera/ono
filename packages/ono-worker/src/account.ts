@@ -2,9 +2,12 @@
 import { DurableObject } from "cloudflare:workers";
 import type { DurableObjectState, WebSocket } from "@cloudflare/workers-types";
 import { adoptionIssue, explainAdoption } from "ono-mcp";
-import type { Command, ContractError, Effect, HostFeature, Input, Result } from "ono-otp/contract";
-import { introduced } from "#worker/access";
+import type {
+  Command, ContractError, Effect, HistoryPage, HistoryProblem, HistoryReader, HistoryRequest, HostFeature, Input, Queries, Result,
+} from "ono-otp/contract";
+import { introduced, RECHECK_HEADER } from "#worker/access";
 import type { Principal } from "#worker/access";
+import { LONGEST_CURSOR, parseHistoryReply, Reads } from "#worker/history";
 import { Machine } from "#worker/machine";
 import type { Applied } from "#worker/machine";
 import { handleMcp } from "#worker/mcp";
@@ -18,8 +21,17 @@ import type { Question } from "#worker/questions";
 import { Store } from "#worker/store";
 import { view } from "#worker/view";
 
-/** Kept with the socket, so it survives hibernation. */
-type Link = { host: string; since: number; retired: boolean };
+/**
+ * Kept with the socket, so it survives hibernation. A host has one socket for control, and one for
+ * transcripts while it lets anybody read them. One without a kind is for control, from before there were two.
+ */
+type Link = Control | History;
+type Control = { kind?: "control"; host: string; since: number; retired: boolean };
+/** viewer and mcp are what the host last said of who may read. It decides itself again for each read. */
+type History = { kind: "history"; host: string; since: number; retired: boolean; viewer: boolean; mcp: boolean };
+
+/** Not the name of any host. */
+const historyTag = (host: string) => `history:${host}`;
 
 const KEEPALIVE_MS = 25_000;
 const OPEN = 1;
@@ -33,7 +45,7 @@ const settle: Parse<Extract<Input, { type: "settle" }>["settle"]> = (value, at) 
 
 export class Account extends DurableObject {
   readonly #machine: Machine;
-  readonly #otp: AccountOtp;
+  readonly #reads = new Reads();
   readonly #questions = new Questions();
   /** Wakes every open view stream. */
   readonly #watchers = new Set<() => void>();
@@ -41,11 +53,6 @@ export class Account extends DurableObject {
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env);
     this.#machine = new Machine(new Store(ctx.storage));
-    this.#otp = new AccountOtp({
-      machine: this.#machine,
-      run: command => this.#apply({ type: "command", command }),
-      ask: command => this.#ask(command),
-    });
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
     // Sockets survive hibernation but not a crash or a deploy, and then nothing reports them closed.
     for (const { id, online } of this.#machine.state.hosts.values()) {
@@ -68,14 +75,15 @@ export class Account extends DurableObject {
 
   async #route(request: Request, principal: Principal): Promise<Response> {
     const { pathname } = new URL(request.url);
-    const [, asked] = /^\/api\/hosts\/([^/]+)\/ws$/.exec(pathname) ?? [];
+    const [, asked, kind] = /^\/api\/hosts\/([^/]+)\/(ws|history)$/.exec(pathname) ?? [];
     if (asked !== undefined) {
       if (principal.role !== "host" || principal.host !== asked) return refuse({ code: "forbidden" }, 403);
       if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return refuse({ code: "upgrade_required" }, 426);
+      if (kind === "history") return this.#connectHistory(principal.host);
       return this.#connect(principal.host, featuresOf(request.headers.get(FEATURES_HEADER)));
     }
     if (principal.role === "host") return refuse({ code: "forbidden" }, 403);
-    if (pathname === "/mcp") return handleMcp(request, this.#otp);
+    if (pathname === "/mcp") return this.#mcp(request, principal.role);
     // The rest are a person's decisions, which an agent's token must not make.
     if (principal.role !== "viewer") return refuse({ code: "forbidden" }, 403);
 
@@ -91,6 +99,22 @@ export class Account extends DurableObject {
       }
       default: return refuse({ code: "not_found" }, 404);
     }
+  }
+
+  async #mcp(request: Request, reader: HistoryReader): Promise<Response> {
+    let hasText = false;
+    const response = await handleMcp(request, new AccountOtp({
+      machine: this.#machine,
+      run: command => this.#apply({ type: "command", command }),
+      ask: command => this.#ask(command),
+      history: async args => {
+        const page = await this.#history(reader, args);
+        hasText = page.ok;
+        return page;
+      },
+    }));
+    if (hasText) response.headers.set(RECHECK_HEADER, "1");
+    return response;
   }
 
   #decide(input: Input): Response {
@@ -177,7 +201,7 @@ export class Account extends DurableObject {
     const old = this.#socket(host);
     if (old) this.#retire(old, CLOSE.replaced, "This host connected again.");
     this.ctx.acceptWebSocket(server, [host]);
-    server.serializeAttachment({ host, since: Date.now(), retired: false } satisfies Link);
+    server.serializeAttachment({ kind: "control", host, since: Date.now(), retired: false } satisfies Link);
     try {
       // Sends everything without an answer again, before the host says anything.
       this.#apply({ type: "connection", host: { id: host, online: true, features } });
@@ -197,6 +221,7 @@ export class Account extends DurableObject {
     if (link.retired) return;
     try {
       if (typeof data !== "string") throw new Malformed("the message must be text");
+      if (link.kind === "history") return this.#hearHistory(socket, link, data);
       this.#hear(socket, link.host, parseHostMessage(data));
     } catch (error) {
       if (!(error instanceof Malformed)) throw error;
@@ -265,9 +290,11 @@ export class Account extends DurableObject {
   }
 
   #disconnect(socket: WebSocket, code: number, reason: string): void {
-    const { host, retired } = linkOf(socket);
+    const { kind, host, retired } = linkOf(socket);
     if (retired) return;
     this.#retire(socket, code, reason);
+    // The host itself is as online as before.
+    if (kind === "history") return this.#reads.drop(host);
     // One that was already closing when the host connected again is reported late.
     if (this.#socket(host)) return;
     this.#apply({ type: "connection", host: { id: host, online: false } });
@@ -280,6 +307,60 @@ export class Account extends DurableObject {
       const heard = this.ctx.getWebSocketAutoResponseTimestamp(socket)?.getTime() ?? 0;
       if (Math.max(heard, linkOf(socket).since) < limit) this.#disconnect(socket, CLOSE.silent, "No ping.");
     }
+  }
+
+  // ─── Transcripts ───────────────────────────────────────────────────────────
+
+  #connectHistory(host: string): Response {
+    const { 0: client, 1: server } = new WebSocketPair();
+    const old = this.#historySocket(host);
+    if (old) this.#disconnect(old, CLOSE.replaced, "This host connected again.");
+    this.ctx.acceptWebSocket(server, [historyTag(host)]);
+    // Nobody may read before the host has said who.
+    server.serializeAttachment({ kind: "history", host, since: Date.now(), retired: false, viewer: false, mcp: false } satisfies Link);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  #historySocket(host: string): WebSocket | undefined {
+    return this.ctx.getWebSockets(historyTag(host)).find(socket => socket.readyState === OPEN && !linkOf(socket).retired);
+  }
+
+  #hearHistory(socket: WebSocket, link: History, data: string): void {
+    const reply = parseHistoryReply(data);
+    if (reply.type !== "hello") return this.#reads.answer(link.host, reply);
+    const { viewer, mcp } = reply;
+    socket.serializeAttachment({ ...link, viewer, mcp } satisfies Link);
+  }
+
+  /** From the host, for this one answer. */
+  async #history(reader: HistoryReader, args: Queries["agents_history"]["args"]): Promise<Result<HistoryPage>> {
+    const no = (reason: HistoryProblem): Result<never> => ({ ok: false, error: { code: "history", reason } });
+    const gone: Result<never> = { ok: false, error: { code: "not_found", resource: "session", id: args.agentId } };
+    const { agentId, turnId = null, from = "end", cursor = null, limit = 50 } = args;
+    const session = this.#machine.state.sessions.get(agentId);
+    if (!session) return gone;
+    const socket = this.#historySocket(session.host);
+    if (!socket) return no("offline");
+    const isAllowed = () => {
+      const link = linkOf(socket);
+      return link.kind === "history" && link[reader];
+    };
+    if (!isAllowed()) return no("denied");
+    if (cursor !== null && cursor.length > LONGEST_CURSOR) return no("stale_cursor");
+    const answered = await this.#reads.ask(session.host, { reader, session: agentId, turn: turnId, from, cursor, limit },
+      request => send(socket, request));
+    if (answered.type === "problem") return no(answered.reason);
+    // Things may have changed while the host was reading.
+    const { sessions, submissions } = this.#machine.state;
+    if (!sessions.has(agentId)) return gone;
+    if (linkOf(socket).retired) return no("offline");
+    if (!isAllowed()) return no("denied");
+    const { items, cursor: next, partial } = answered.page;
+    return { ok: true, value: { cursor: next, partial, items: items.map(({ turn, message, ...item }) => {
+      const submission = message === null ? undefined : submissions.get(message);
+      // One that was sent to another agent, such as the one that this one resumes, is not found under this one.
+      return { ...item, turnId: turn, submissionId: submission?.agentId === agentId ? submission.id : null };
+    }) } };
   }
 
   // ─── Inputs and effects ────────────────────────────────────────────────────
@@ -337,7 +418,7 @@ function linkOf(socket: WebSocket): Link {
   return link;
 }
 
-function send(socket: WebSocket, message: WorkerMessage): void {
+function send(socket: WebSocket, message: WorkerMessage | HistoryRequest): void {
   try {
     socket.send(JSON.stringify(message));
   } catch {
