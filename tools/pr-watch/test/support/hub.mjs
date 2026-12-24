@@ -2,7 +2,7 @@
 export const MINUTE = 60_000;
 export const REPO = "joshvera/ono-sendai";
 export const START = Date.parse("2026-12-24T12:00:00Z");
-export const sha = digit => String(digit).repeat(40);
+export const sha = digit => String(digit).repeat(40).slice(0, 40);
 const iso = at => new Date(at).toISOString().replace(".000Z", "Z");
 
 export class Hub {
@@ -52,7 +52,10 @@ export class Hub {
       const nodes = [...this.#commits].reverse().map(([oid, { parents, checks }]) => ({
         oid, parents: { nodes: parents.slice(0, 1).map(parent => ({ oid: parent })) }, statusCheckRollup: rollup(checks),
       }));
-      return answer({ defaultBranchRef: { target: { oid: this.#head, history: { nodes } } } });
+      const from = Number(variables.after ?? 0);
+      const to = from + Hub.PAGE;
+      const history = { pageInfo: { hasNextPage: to < nodes.length, endCursor: String(to) }, nodes: nodes.slice(from, to) };
+      return answer({ defaultBranchRef: { target: { oid: this.#head, history } } });
     }
     const { checks } = this.#commits.get(variables.oid);
     const from = Number(variables.after ?? 0);

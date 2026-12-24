@@ -44,6 +44,7 @@ export function watcher(config: Pick<Config, "repos" | "maxWakesPerHour">, state
   /** False if nothing more should be sent now. */
   async function deliver(
     name: string, { projectId }: Repo, about: Pick<Entry, "pr" | "headSha">, notice: Notice, settled: () => void,
+    troubled = name,
   ): Promise<boolean> {
     const log = async (result: Entry["result"], orchestrator: string | null) => {
       const key = `${notice.requestId} ${result}`;
@@ -69,7 +70,7 @@ export function watcher(config: Pick<Config, "repos" | "maxWakesPerHour">, state
       }
       receipt = await deps.ono.prompt(orchestrator, notice.requestId, notice.text);
     } catch (error) {
-      trouble(name, error);
+      trouble(troubled, error);
       await log("failed", orchestrator);
       return false;
     }
@@ -98,18 +99,22 @@ export function watcher(config: Pick<Config, "repos" | "maxWakesPerHour">, state
       trouble(key, error);
       return false;
     }
-    troubles.delete(key);
-    if (branch === null) return true;
+    if (branch === null) {
+      troubles.delete(key);
+      return true;
+    }
     if (told === undefined) {
       remember(name, branch.broken.map(({ sha }) => sha));
       await deps.save(state);
       deps.say(`${name}: baseline of the default branch, failed commits: ${branch.broken.length}, nobody is woken`);
+      troubles.delete(key);
       return true;
     }
     for (const commit of branch.broken) {
       const notice = broken(name, branch.head, commit);
-      if (!await deliver(name, repo, { pr: null, headSha: commit.sha }, notice, () => remember(name, [commit.sha]))) return false;
+      if (!await deliver(name, repo, { pr: null, headSha: commit.sha }, notice, () => remember(name, [commit.sha]), key)) return false;
     }
+    troubles.delete(key);
     return true;
   }
 

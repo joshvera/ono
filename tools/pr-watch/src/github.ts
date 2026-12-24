@@ -158,12 +158,17 @@ export type BrokenCommit = { sha: string; checks: Checks };
 /** `broken` has the oldest first. */
 export type DefaultBranch = { head: string; broken: BrokenCommit[] };
 
-/** Of the history, which also has what merges brought in. The older a commit, the less likely that its checks still run. */
-const HISTORY = 100;
+/**
+ * How many commits of the default branch are watched. The older a commit, the less likely that its checks still run.
+ * Always as many, so that one that was never seen cannot come into view later and be taken for news.
+ */
+const WATCHED = 20;
+/** The history also has what merges brought in, so it is read until it has enough of the branch's own commits. */
+const MOST_PAGES = 10;
 const inRepo = (query: string, of = "") =>
   `query($owner:String!,$name:String!${of}){repository(owner:$owner,name:$name){${query}}}`;
-const HISTORY_QUERY = inRepo(`defaultBranchRef{target{... on Commit{oid history(first:${HISTORY}){nodes{
-  oid parents(first:1){nodes{oid}} statusCheckRollup{state}}}}}}`);
+const HISTORY_QUERY = inRepo(`defaultBranchRef{target{... on Commit{oid history(first:100,after:$after){
+  pageInfo{hasNextPage endCursor} nodes{oid parents(first:1){nodes{oid}} statusCheckRollup{state}}}}}}`, ",$after:String");
 const CHECKS_QUERY = inRepo(`object(oid:$oid){... on Commit{statusCheckRollup{contexts(first:100,after:$after){
   pageInfo{hasNextPage endCursor} nodes{__typename
     ... on CheckRun{name status conclusion startedAt completedAt checkSuite{workflowRun{workflow{name}}}}
@@ -205,16 +210,26 @@ export async function readDefaultBranch(run: Gh, repo: string, told: ReadonlySet
     return fields(fields(data, `${at}.data`).repository, `${at}.repository`);
   };
 
-  const { defaultBranchRef } = await ask(HISTORY_QUERY, {});
-  // An empty repository.
-  if (defaultBranchRef === null) return null;
-  const target = fields(fields(defaultBranchRef, at).target, `${at}.target`);
-  const head = sha(target.oid, `${at}.target.oid`);
-  const history = list(listed)(fields(target.history, `${at}.history`).nodes, `${at}.history`);
-  const bySha = new Map(history.map(one => [one.sha, one]));
-  // By first parents only: a commit that a merge brought in had the checks of its pull request, not of this branch.
-  const line: Listed[] = [];
-  for (let one = bySha.get(head); one !== undefined; one = bySha.get(one.parent ?? "")) line.push(one);
+  const bySha = new Map<string, Listed>();
+  let head = "";
+  let line: Listed[] = [];
+  let cursor: string | null = null;
+  for (let page = 0; page < MOST_PAGES && line.length < WATCHED; page++) {
+    const { defaultBranchRef } = await ask(HISTORY_QUERY, cursor === null ? {} : { after: cursor });
+    // An empty repository.
+    if (defaultBranchRef === null) return null;
+    const target = fields(fields(defaultBranchRef, at).target, `${at}.target`);
+    // The later pages are of the head that the first one had, unless it moved. Then the next look has it.
+    head ||= sha(target.oid, `${at}.target.oid`);
+    const history = fields(target.history, `${at}.history`);
+    for (const one of list(listed)(history.nodes, `${at}.history`)) bySha.set(one.sha, one);
+    // By first parents only: a commit that a merge brought in had the checks of its pull request, not of this branch.
+    line = [];
+    for (let one = bySha.get(head); one !== undefined && line.length < WATCHED; one = bySha.get(one.parent ?? "")) line.push(one);
+    const { hasNextPage, endCursor } = fields(history.pageInfo, `${at}.pageInfo`);
+    if (hasNextPage !== true) break;
+    cursor = text(endCursor, `${at}.endCursor`);
+  }
 
   const broken: BrokenCommit[] = [];
   for (const commit of line.reverse()) {

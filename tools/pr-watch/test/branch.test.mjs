@@ -84,6 +84,45 @@ test("a commit that a merge brought in is not one of the default branch", async 
   assert.equal(it.fine, true);
 });
 
+test("one large merge does not push a commit that still runs out of sight", async () => {
+  const it = await watching();
+  it.hub.land(2);
+  it.hub.commitChecks(2, { slow: null });
+  await it.poll();
+  const brought = Array.from({ length: 150 }, (_, n) => `b${n.toString(16).padStart(2, "0")}`);
+  for (const one of brought) it.hub.side(one);
+  it.hub.land(3, { merged: brought.at(-1) });
+  it.hub.commitChecks(2, { slow: "FAILURE" });
+  assert.deepEqual(await it.poll(), ["default checks-fail"]);
+});
+
+test("only the newest 20 commits are watched, so an older failure never comes into view", async () => {
+  const it = setup({ defaultBranch: true });
+  it.hub.land("f0");
+  it.hub.commitChecks("f0", { a: "FAILURE" });
+  for (let n = 10; n < 30; n++) it.hub.land(`c${n}`);
+  await it.poll();
+  it.hub.land("e0");
+  assert.deepEqual(await it.poll(), []);
+});
+
+test("a green commit is not asked for its checks", async () => {
+  const it = await watching();
+  const before = it.hub.calls.length;
+  await it.poll();
+  assert.equal(it.hub.calls.slice(before).filter(([command]) => command === "api").length, 1);
+});
+
+test("while ono-worker fails, that is said once", async () => {
+  const it = await watching();
+  it.hub.land(2);
+  it.hub.commitChecks(2, { a: "FAILURE" });
+  it.ono.orchestrator = async () => { throw new Error("no network"); };
+  await it.poll();
+  await it.poll();
+  assert.equal(it.said.filter(line => line.includes("no network")).length, 1);
+});
+
 test("a cancelled run by itself is no failure, and does not hide one", async () => {
   const it = await watching();
   it.hub.land(2);

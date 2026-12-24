@@ -77,8 +77,9 @@ It is told once, at the first failure, without waiting for the other checks, and
 > vrai-lang/vrai default branch at 7639bc1: checks failed (2 failed, 9 passed). The branch has newer commits. Notice from pr-watch — verify live state with `gh` before acting.
 
 - **An older commit counts too**, if its checks fail after a newer push. The last sentence before the notice line says so.
-- The commits are those of the branch's own line (first parents), among the last 100 of its history. What a merge brought in had
-  the checks of its pull request. A run that ends after its commit has left those 100 is missed.
+- The newest 20 commits of the branch's own line (first parents) are watched. What a merge brought in had the checks of its pull
+  request. A run that ends after its commit is no longer among the 20 is missed, and so is news that waited that long for delivery.
+- The baseline is of the repository, not of a branch. Another default branch, or one that is reset, can have old failures told.
 - **A cancelled run is not a failure**, because a newer push can cancel one. A job that sums up the others, such as `check` here, fails
   when they are cancelled, and that is told.
 - A commit that failed and passed on a rerun, both between two looks, is not told.
