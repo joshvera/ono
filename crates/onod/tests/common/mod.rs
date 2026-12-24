@@ -7,6 +7,7 @@ use onod::{
     names::Names,
     process::ProcessIdentity,
 };
+use sha2::{Digest, Sha256};
 use std::{collections::VecDeque, fs, path::PathBuf};
 
 pub struct Directory(pub PathBuf);
@@ -194,8 +195,17 @@ pub fn mail(attempt: &str) -> Delivery {
 }
 /// What onod types for `mail`, with nothing assigned.
 pub fn typed_text(attempt: &str) -> String {
-    let ids = serde_json::to_string(&(key_of(attempt).message, attempt)).unwrap();
+    let hash = Sha256::digest(ids(attempt));
+    let tag: String = hash[..6].iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("[ono {tag}]\nprivate prompt\n[/ono {tag}]")
+}
+/// What an onod from before the tags typed for it.
+pub fn old_text(attempt: &str) -> String {
+    let ids = ids(attempt);
     format!("[ono {ids}]\nprivate prompt\n[/ono {ids}]")
+}
+fn ids(attempt: &str) -> String {
+    serde_json::to_string(&(key_of(attempt).message, attempt)).unwrap()
 }
 /// Another attempt at the message of "a".
 pub fn again(attempt: &str, seen: Option<u32>) -> Delivery {

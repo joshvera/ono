@@ -317,9 +317,13 @@ has no final answer for it, for example after a lost reply. `taken` is final. `u
 again, but a late prompt can still turn it into `taken`. Any
 later delivery of the message, after `resend` or `release`, gets a new attempt, even to the same
 session. Right before the paste, `onod` puts
-a marker with the message and attempt ids in front of the text, and the session's assignment as it
-knows it then (see "Project context"). A second marker with the same ids goes behind the text: `[ono ["message","attempt"]]` and `[/ono ["message","attempt"]]`, each on
+a marker for the attempt in front of the text, and the session's assignment as it
+knows it then (see "Project context"). A second marker with the same tag goes behind the text: `[ono 7f3a9c12b4e0]` and `[/ono 7f3a9c12b4e0]`, each on
 a line of its own. The receipt records that assignment's revision.
+
+The tag is the first 12 hex digits of the SHA-256 of the JSON `["message","attempt"]`. The model reads both markers
+with every prompt, so they are short. `onod` never needs the ids back from a tag: it compares the tag with those of the attempts it has on record.
+Before 2026-12-24 the markers held that JSON itself. `onod` still accepts them, in a hook and in a transcript, but both markers of a pair must have the same form.
 
 **Each tab has one delivery state**, kept in `onod`'s last state, so a single attempt owns the tab
 from the paste until its turn has been seen:

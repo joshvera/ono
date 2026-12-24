@@ -5,14 +5,15 @@ use HistoryEnd::{End, Start};
 use ono_harnesses::{
     event::Harness,
     history::{
-        Ending, Failure, HistoryContent, HistoryEnd, HistoryItem, HistoryRefusal, Linked, PAGE,
-        Page, Position, Query, Snapshot, ToolStatus, Transcript, last_prompt,
+        Ending, Failure, HistoryContent, HistoryEnd, HistoryItem, HistoryRefusal, Linked, Markers,
+        PAGE, Page, Position, Query, Snapshot, ToolStatus, Transcript, last_prompt,
     },
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
+    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU32, Ordering},
 };
@@ -20,12 +21,19 @@ use std::{
 const HARNESSES: [Harness; 4] = [Harness::Claude, Harness::Codex, Harness::Agy, Harness::Pi];
 
 fn linked(turn: &str, message: &str, attempt: &str, hooked: u64) -> Linked {
-    let ids = json!([message, attempt]);
+    let ids = json!([message, attempt]).to_string();
+    // onod's is another hash. To the reader it is only text.
+    let mut hash = DefaultHasher::new();
+    ids.hash(&mut hash);
+    let tag = format!("{:016x}", hash.finish());
+    let markers = [&tag[..12], &ids].map(|name| Markers {
+        opening: format!("[ono {name}]"),
+        closing: format!("[/ono {name}]"),
+    });
     Linked {
         turn: turn.into(),
         message: message.into(),
-        opening: format!("[ono {ids}]"),
-        closing: format!("[/ono {ids}]"),
+        markers: markers.into(),
         native: None,
         hooked,
         until: None,
@@ -102,13 +110,18 @@ impl Written {
     }
     /// What onod types, as its hook and the transcript have it.
     fn deliver(&mut self, name: &str, text: &str) {
+        self.deliver_in(0, name, text)
+    }
+    /// `form` 0 is what onod types now, and 1 what it typed before.
+    fn deliver_in(&mut self, form: usize, name: &str, text: &str) {
         let mut link = linked(&format!("turn-{name}"), &format!("message-{name}"), name, 0);
         let native = format!("native-{name}");
         if matches!(self.harness, Harness::Claude | Harness::Codex) {
             link.native = Some(native.clone());
         }
         link.hooked = self.length();
-        let text = format!("{}\n{text}\n{}", link.opening, link.closing);
+        let Markers { opening, closing } = &link.markers[form];
+        let text = format!("{opening}\n{text}\n{closing}");
         self.prompt(&native, &text);
         if self.harness == Harness::Agy {
             link.hooked = self.length();
@@ -371,10 +384,8 @@ fn a_turn_is_not_found_anywhere_but_where_its_hook_was() {
         let mut file = Written::new(harness);
         file.turn("a", "one", "ANSWER-a");
         // The same marked text again, as after a rewind.
-        let marked = format!(
-            "{}\none\n{}",
-            file.linked[0].opening, file.linked[0].closing
-        );
+        let Markers { opening, closing } = &file.linked[0].markers[0];
+        let marked = format!("{opening}\none\n{closing}");
         file.prompt("native-other", &marked);
         file.say("native-other", "ANSWER-other", true);
         let page = file.of_turn("a", Ending::Over).unwrap();
@@ -396,6 +407,27 @@ fn a_turn_is_not_found_anywhere_but_where_its_hook_was() {
         let whole = file.whole(End, None, 200);
         let unproven = whole.items.iter().filter(|item| item.turn.is_none());
         assert_eq!(unproven.count(), 6, "{harness:?}");
+    }
+}
+
+#[test]
+fn the_lines_of_either_form_are_taken_off_but_not_one_of_each() {
+    for harness in HARNESSES {
+        let mut file = Written::new(harness);
+        for (form, name) in [(0, "new"), (1, "old")] {
+            file.deliver_in(form, name, "[ono what]\ntext");
+            file.say(&format!("native-{name}"), "ANSWER", true);
+            let page = file.of_turn(name, Ending::Over).unwrap();
+            assert_eq!(texts(&page), ["[ono what]\ntext", "ANSWER"], "{harness:?}");
+        }
+        file.deliver("mixed", "text");
+        let [new, old] = &mut file.linked[2].markers[..] else {
+            panic!("not two forms");
+        };
+        std::mem::swap(&mut new.closing, &mut old.closing);
+        file.say("native-mixed", "ANSWER", true);
+        let refused = file.of_turn("mixed", Ending::Over).unwrap_err();
+        assert_eq!(refused, HistoryRefusal::TurnUnmapped, "{harness:?}");
     }
 }
 

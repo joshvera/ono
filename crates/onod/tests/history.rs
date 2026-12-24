@@ -175,8 +175,55 @@ fn the_length_is_that_at_the_hook_however_long_working_takes() {
     assert_eq!((linked.hooked, linked.until), (hooked, None));
     assert_eq!(linked.native.as_deref(), Some("a"));
     assert_eq!(ending, Ending::Fresh, "it runs");
-    let text = typed_text("a");
-    assert!(text.starts_with(&linked.opening) && text.ends_with(&linked.closing));
+    let is_around = |text: String| {
+        let mut pairs = linked.markers.iter();
+        pairs.any(|m| text.starts_with(&m.opening) && text.ends_with(&m.closing))
+    };
+    assert!(is_around(typed_text("a")) && is_around(old_text("a")));
+}
+
+#[test]
+fn a_turn_from_an_older_onod_is_still_read_without_its_markers() {
+    for harness in [Harness::Claude, Harness::Agy] {
+        let mut agent = Agent::new(harness);
+        agent.host.report(Status::Idle);
+        assert_eq!(agent.host.send("a"), busy(BusyState::Typing));
+        *agent.host.tab.pastes.last_mut().unwrap() = old_text("a");
+        let text = old_text("a");
+        if harness == Harness::Agy {
+            agent.prompt("a", &text);
+        }
+        assert!(agent.hook(Moment::Prompt, Some(("a", &text))));
+        if harness != Harness::Agy {
+            agent.prompt("a", &text);
+        }
+        agent.host.report(Status::Working);
+        agent.say("one");
+        agent.host.report(Status::Done);
+        let turn = agent.turn_of("a");
+        agent.host = agent.host.reopen();
+
+        let source = agent.source(&turn);
+        let (place, ending) = source.turn.unwrap();
+        let file = fs::File::open(&source.part.path).unwrap();
+        let range = (0, source.part.end);
+        let id = &source.part.conversation;
+        let path = &source.part.path;
+        let transcript = Transcript::open(harness, id, path, &file, range, &source.linked).unwrap();
+        let page = transcript.read(&Query {
+            turn: Some((&source.linked[place], ending)),
+            from: HistoryEnd::Start,
+            position: None,
+            limit: 10,
+        });
+        let items = page.unwrap().items;
+        let HistoryContent::User { text, .. } = &items[0].content else {
+            panic!("no prompt: {items:?}");
+        };
+        assert_eq!(text, "private prompt", "{harness:?}");
+        assert_eq!(items[0].message.as_deref(), Some("m"), "{harness:?}");
+        assert_eq!(items.len(), 2, "{harness:?}");
+    }
 }
 
 #[test]

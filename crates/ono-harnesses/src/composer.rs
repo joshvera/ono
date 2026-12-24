@@ -636,7 +636,7 @@ mod tests {
 
     #[test]
     fn our_own_text_is_known_by_its_end_or_by_the_sign_for_its_size() {
-        let closing = r#"[/ono ["message-1","attempt-1"]]"#;
+        let closing = "[/ono 7f3a9c12b4e0]";
         let long = format!("[ono x]\n{}\n{closing}", ["a line"; 12].join("\n"));
         let typed = Typed::new(&long, closing);
         let size = long.chars().count();
@@ -658,10 +658,10 @@ mod tests {
         assert!(!ruled(other, 29).ends_with(&typed, Harness::Claude));
         for harness in ALL {
             // The end of a marker that was wrapped.
-            assert!(ruled("  \"attempt-1\"]]", 16).ends_with(&typed, harness));
-            assert!(!ruled("  \"attempt-1\"]]!", 17).ends_with(&typed, harness));
+            assert!(ruled("  3a9c12b4e0]", 14).ends_with(&typed, harness));
+            assert!(!ruled("  3a9c12b4e0]!", 15).ends_with(&typed, harness));
             assert!(
-                !ruled("  -1\"]]", 8).ends_with(&typed, harness),
+                !ruled("  12b4e0]", 10).ends_with(&typed, harness),
                 "too short"
             );
             assert!(!ruled("", 1).ends_with(&typed, harness));

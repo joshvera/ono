@@ -2,7 +2,7 @@ mod common;
 use common::*;
 use ono_harnesses::{Moment, event::*};
 use ono_rex::*;
-use onod::delivery::{Abandoned, Ignored, Note, Slot, Unread};
+use onod::delivery::{Abandoned, Ignored, Note, Receipt, Slot, Unread};
 use onod::engine::{Engine, Settings};
 use onod::log::Log;
 use onod::process::ProcessIdentity;
@@ -701,9 +701,37 @@ fn a_late_prompt_is_noted_and_counts() {
     assert!(h.take());
     assert_eq!(h.log.drain_notes(), [Note::Late { key: key() }]);
 }
-fn marked(attempt: &str) -> String {
-    let ids = serde_json::to_string(&("m", attempt)).unwrap();
-    format!("[ono {ids}]\nprivate prompt\n[/ono {ids}]")
+/// The tag of `typed_text(attempt)`.
+fn tag(attempt: &str) -> String {
+    let text = typed_text(attempt);
+    let opening = text.lines().next().unwrap();
+    opening["[ono ".len()..].trim_end_matches(']').into()
+}
+#[test]
+fn a_text_that_an_older_onod_typed_counts_before_and_after_a_restart() {
+    let mut h = typed(1);
+    assert!(h.hook(&old_text("a")));
+    assert_eq!(h.s().receipt(&key()), Some(Receipt::Taken));
+    assert_eq!(h.log.drain_notes(), []);
+
+    let mut h = typed(1).reopen();
+    assert_eq!(abandoned(&mut h), (1, Abandoned::Restarted));
+    let old = old_text("a");
+    let opening = old.lines().next().unwrap();
+    assert!(!h.hook(&format!("{opening} what is this?")));
+    assert_eq!(h.s().receipt(&key()), Some(Receipt::Abandoned));
+    assert_eq!(
+        h.log.drain_notes(),
+        [ignored("a", Some(1), Ignored::Quoted)]
+    );
+    assert!(h.hook(&format!("x{old}")));
+    assert_eq!(h.s().receipt(&key()), Some(Receipt::Taken));
+    assert_eq!(h.log.drain_notes(), [Note::Late { key: key() }]);
+    h.hook(&old);
+    assert_eq!(
+        h.log.drain_notes(),
+        [ignored("a", Some(1), Ignored::Repeated)]
+    );
 }
 #[test]
 fn only_markers_that_change_nothing_are_noted() {
@@ -715,8 +743,14 @@ fn only_markers_that_change_nothing_are_noted() {
         h.log.drain_notes(),
         [ignored("a", Some(1), Ignored::Repeated)]
     );
-    h.hook(&marked("z"));
+    h.hook(&old_text("z"));
     assert_eq!(h.log.drain_notes(), [ignored("z", None, Ignored::Unknown)]);
+    h.hook(&typed_text("z"));
+    let tagged = format!("tagged {}", tag("z"));
+    assert_eq!(
+        h.log.drain_notes(),
+        [ignored(&tagged, None, Ignored::Unknown)]
+    );
     h.hook("[ono private");
     let notes = h.log.drain_notes();
     assert!(
@@ -730,8 +764,10 @@ fn only_markers_that_change_nothing_are_noted() {
         ),
         "{notes:?}"
     );
-    h.hook(&format!("what is this? {}", marked("z")));
-    assert_eq!(h.log.drain_notes(), []);
+    for text in [old_text("z"), typed_text("z")] {
+        h.hook(&format!("what is this? {text}"));
+        assert_eq!(h.log.drain_notes(), []);
+    }
 }
 #[test]
 fn a_note_is_one_line_with_the_attempt_the_enters_and_the_reason() {
@@ -740,7 +776,7 @@ fn a_note_is_one_line_with_the_attempt_the_enters_and_the_reason() {
     h.tick(5000);
     h.tick(10_000);
     h.take();
-    h.hook(&marked("\x1b\nz"));
+    h.hook(&old_text("\x1b\nz"));
     let lines: Vec<_> = h.log.drain_notes().iter().map(Note::to_string).collect();
     assert_eq!(
         lines,

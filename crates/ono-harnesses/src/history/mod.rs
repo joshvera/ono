@@ -29,14 +29,20 @@ const RESULTS: u64 = 1024 * 1024;
 /// How much of the file before the end of a page's snapshot its hash covers.
 const HASHED: u64 = 4096;
 
+/// The lines that onod typed around a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Markers {
+    pub opening: String,
+    pub closing: String,
+}
+
 /// A turn whose prompt onod delivered, and where that prompt has to be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Linked {
     pub turn: String,
     pub message: String,
-    /// The lines that onod typed around the message.
-    pub opening: String,
-    pub closing: String,
+    /// One of these is around the message. Which one depends on the onod that typed it.
+    pub markers: Vec<Markers>,
     /// The harness's own ID, if its hook gave one.
     pub native: Option<String>,
     /// How long the file was when the hook of the prompt ran.
@@ -534,10 +540,16 @@ fn readable<'l>(line: &Line<'l>) -> Option<&'l str> {
 }
 
 impl Linked {
-    /// The message, if both lines are around all of the prompt.
+    /// The message, if both lines of a pair are around all of the prompt.
     fn unwrapped<'t>(&self, prompt: &'t str) -> Option<&'t str> {
-        let rest = prompt.trim().strip_prefix(self.opening.as_str())?;
-        let text = rest.strip_suffix(self.closing.as_str())?;
+        let prompt = prompt.trim();
+        let text = self
+            .markers
+            .iter()
+            .find_map(|Markers { opening, closing }| {
+                let rest = prompt.strip_prefix(opening.as_str())?;
+                rest.strip_suffix(closing.as_str())
+            })?;
         let text = text.strip_prefix('\n').unwrap_or(text);
         Some(text.strip_suffix('\n').unwrap_or(text))
     }
