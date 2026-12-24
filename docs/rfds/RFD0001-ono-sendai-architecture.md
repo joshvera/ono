@@ -804,7 +804,9 @@ restart, `ono-worker` sends the assignments of the host's sessions before any de
   only when a hook confirms a prompt that had it, not at the paste, which may never be taken. A person who rewinds the
   conversation to before the assignment has the same effect. `specs/assignment.spock` checks these rules.
 - **Pi and `agy` need no such count.** Pi's extension asks again until a hook has had an answer, and `agy`'s transcript shows a
-  compaction at every hook. A rewind in Pi is the exception: `onod` does not hear of it, and the assignment comes back only with the next start or revision.
+  compaction at every hook. A hook from a tab that `onod` does not know yet, as
+  just after a restart, gets an error instead of an empty answer, so Pi asks again after it too. A rewind is the exception: in Pi `onod` does not hear of it, and the
+  assignment comes back only with the next start or revision. Whether `agy`'s transcript shows a rewind was not checked.
 - **The cutoff is the paste**: the prompt goes by the newest revision `onod` knew at that moment. A handover or
   update after it does not recall the prompt, which runs under the old assignment, and the next prompt
   brings the new one. For that one turn, a replaced orchestrator may still act like one. A prompt a

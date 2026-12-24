@@ -12,6 +12,11 @@ use onod::{
 use serde_json::Value;
 use std::fs;
 
+fn adopt(h: &mut Host) {
+    let names = Names::adopted(Some("Mine".into()), None);
+    h.log.adopt("s", names).unwrap();
+}
+
 /// An agent at rest, and the conversation in its tab.
 struct Chat {
     h: Host,
@@ -32,6 +37,18 @@ impl Chat {
         };
         chat.assign(1);
         chat
+    }
+    /// With an agent that a person started.
+    fn adopted(harness: Harness) -> Self {
+        let agent = ProcessIdentity {
+            pid: 4711,
+            started: 0,
+        };
+        let mut h = Host::with_agent(harness, Some(agent));
+        h.tab.reporter = Some(agent.pid);
+        h.report(Status::Idle);
+        adopt(&mut h);
+        Self::with(h)
     }
     /// The conversation has the assignment, from a prompt that brought it.
     fn told(harness: Harness) -> Self {
@@ -187,21 +204,35 @@ fn what_onod_has_forgotten_stays_forgotten_after_a_restart() {
 #[test]
 fn a_restart_forgets_what_a_codex_that_a_person_started_holds() {
     for (harness, repeats) in [(Harness::Codex, true), (Harness::Claude, false)] {
-        let agent = ProcessIdentity {
-            pid: 4711,
-            started: 0,
-        };
-        let mut h = Host::with_agent(harness, Some(agent));
-        h.tab.reporter = Some(agent.pid);
-        h.report(Status::Idle);
-        let names = Names::adopted(Some("Mine".into()), None);
-        h.log.adopt("s", names).unwrap();
-        let mut chat = Chat::with(h);
+        let mut chat = Chat::adopted(harness);
         assert!(chat.prompt());
         assert!(!chat.prompt());
         let mut chat = chat.restart();
         assert_eq!(chat.prompt(), repeats, "{harness:?}");
         assert!(!chat.prompt());
+    }
+}
+
+/// Another account counts its revisions from the start as well.
+#[test]
+fn an_agent_that_is_let_go_or_adopted_anew_has_to_be_told_again() {
+    type Change = fn(&mut Host);
+    let changes: [(&str, Change); 2] = [
+        ("let go", |h| {
+            h.log.let_go("s").unwrap();
+            h.log.rejoin("s").unwrap();
+        }),
+        ("adopted anew", adopt),
+    ];
+    for (what, change) in changes {
+        let mut chat = Chat::adopted(Harness::Claude);
+        assert!(chat.prompt());
+        assert!(!chat.prompt());
+        change(&mut chat.h);
+        let mut chat = chat.restart();
+        chat.assign(1);
+        assert!(chat.prompt(), "{what}");
+        assert!(!chat.prompt(), "{what}");
     }
 }
 

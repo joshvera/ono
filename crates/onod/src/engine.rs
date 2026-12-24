@@ -1584,8 +1584,21 @@ impl Engine {
     /// hook is worth a short wait, or a new agent could miss its assignment.
     pub fn may_know_soon(&self, caller: Option<ProcessIdentity>) -> bool {
         let expected = self.running.values().any(|r| r.opens) || self.lacks_root();
+        expected && self.is_unknown(caller)
+    }
+
+    /// The same, however long it takes. After a restart that is so of each tab that onod
+    /// opened, until Rex has listed it.
+    pub fn may_know_later(&self, caller: Option<ProcessIdentity>) -> bool {
+        let mut tabs = self.tabs.values();
+        let expected =
+            self.running.values().any(|r| r.opens) || tabs.any(|id| !self.roots.contains_key(id));
+        expected && self.is_unknown(caller)
+    }
+
+    fn is_unknown(&self, caller: Option<ProcessIdentity>) -> bool {
         let refusal = caller::session_of(caller, &self.roots).err();
-        expected && matches!(refusal, Some(Refusal::NoTab | Refusal::OtherCodex))
+        matches!(refusal, Some(Refusal::NoTab | Refusal::OtherCodex))
     }
 
     /// A hook that `ono hook` passed on. A refused one changes nothing.
