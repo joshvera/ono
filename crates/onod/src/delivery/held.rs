@@ -1,7 +1,7 @@
 //! A tab that may still have text of ours in its composer, and one whose composer was not
 //! empty when a prompt was to be pasted. onod looks until they can be used again. Only a
 //! person's `clear` deletes anything.
-use super::{input::READ_MS, *};
+use crate::delivery::{input::READ_MS, *};
 
 /// No event says that a composer has become empty.
 pub(super) const LOOK_AGAIN_MS: u64 = 2000;
