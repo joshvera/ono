@@ -153,3 +153,100 @@ export async function readPrs(run: Gh, query: Query, wasOpen: readonly number[])
   }
   return [...found.values()].sort((a, b) => a.number - b.number);
 }
+
+export type BrokenCommit = { sha: string; checks: Checks };
+/** `broken` has the oldest first. */
+export type DefaultBranch = { head: string; broken: BrokenCommit[] };
+
+/**
+ * How many commits of the default branch are watched. The older a commit, the less likely that its checks still run.
+ * Always as many, so that one that was never seen cannot come into view later and be taken for news.
+ */
+const WATCHED = 20;
+/** The history also has what merges brought in, so it is read until it has enough of the branch's own commits. */
+const MOST_PAGES = 10;
+const inRepo = (query: string, of = "") =>
+  `query($owner:String!,$name:String!${of}){repository(owner:$owner,name:$name){${query}}}`;
+const HISTORY_QUERY = inRepo(`defaultBranchRef{target{... on Commit{oid history(first:100,after:$after){
+  pageInfo{hasNextPage endCursor} nodes{oid parents(first:1){nodes{oid}} statusCheckRollup{state}}}}}}`, ",$after:String");
+const CHECKS_QUERY = inRepo(`object(oid:$oid){... on Commit{statusCheckRollup{contexts(first:100,after:$after){
+  pageInfo{hasNextPage endCursor} nodes{__typename
+    ... on CheckRun{name status conclusion startedAt completedAt checkSuite{workflowRun{workflow{name}}}}
+    ... on StatusContext{context state createdAt}}}}}}`, ",$oid:GitObjectID!,$after:String");
+
+const sha = matching(/^[0-9a-f]{40,64}$/);
+
+type Listed = { sha: string; parent: string | null; isGreen: boolean };
+
+const listed: Parse<Listed> = (value, at) => {
+  const one = fields(value, at);
+  const [parent] = list(fields)(fields(one.parents, `${at}.parents`).nodes, `${at}.parents`);
+  const rollup = one.statusCheckRollup;
+  return {
+    sha: sha(one.oid, `${at}.oid`),
+    parent: parent === undefined ? null : sha(parent.oid, `${at}.parents.oid`),
+    // Without a check there is no rollup. Any word but this one can hide a failure.
+    isGreen: rollup === null || fields(rollup, `${at}.statusCheckRollup`).state === "SUCCESS",
+  };
+};
+
+/** As `gh pr list` has it, so that one reader does for both. Null if it was cancelled, which by itself breaks nothing. */
+const context: Parse<Record<string, unknown> | null> = (value, at) => {
+  const one = fields(value, at);
+  if (one.__typename !== "CheckRun") return { ...one, startedAt: one.createdAt };
+  if (one.conclusion === "CANCELLED") return null;
+  const { workflowRun } = fields(one.checkSuite, `${at}.checkSuite`);
+  const workflow = workflowRun === null ? null : fields(fields(workflowRun, `${at}.workflowRun`).workflow, `${at}.workflow`);
+  return { ...one, workflowName: workflow?.name ?? "" };
+};
+
+/** The commits of the default branch itself, not in `told`, that have a failed check. */
+export async function readDefaultBranch(run: Gh, repo: string, told: ReadonlySet<string>, now: number): Promise<DefaultBranch | null> {
+  const [owner, name] = repo.split("/");
+  const at = `${repo}: the answer of gh`;
+  const ask = async (query: string, variables: Record<string, string>) => {
+    const args = Object.entries({ query, owner, name, ...variables }).flatMap(([key, value]) => ["-f", `${key}=${value}`]);
+    const { data } = fields(json(await run(["api", "graphql", ...args]), at), at);
+    return fields(fields(data, `${at}.data`).repository, `${at}.repository`);
+  };
+
+  const bySha = new Map<string, Listed>();
+  let head = "";
+  let line: Listed[] = [];
+  let cursor: string | null = null;
+  for (let page = 0; page < MOST_PAGES && line.length < WATCHED; page++) {
+    const { defaultBranchRef } = await ask(HISTORY_QUERY, cursor === null ? {} : { after: cursor });
+    // An empty repository.
+    if (defaultBranchRef === null) return null;
+    const target = fields(fields(defaultBranchRef, at).target, `${at}.target`);
+    // The later pages are of the head that the first one had, unless it moved. Then the next look has it.
+    head ||= sha(target.oid, `${at}.target.oid`);
+    const history = fields(target.history, `${at}.history`);
+    for (const one of list(listed)(history.nodes, `${at}.history`)) bySha.set(one.sha, one);
+    // By first parents only: a commit that a merge brought in had the checks of its pull request, not of this branch.
+    line = [];
+    for (let one = bySha.get(head); one !== undefined && line.length < WATCHED; one = bySha.get(one.parent ?? "")) line.push(one);
+    const { hasNextPage, endCursor } = fields(history.pageInfo, `${at}.pageInfo`);
+    if (hasNextPage !== true) break;
+    cursor = text(endCursor, `${at}.endCursor`);
+  }
+
+  const broken: BrokenCommit[] = [];
+  for (const commit of line.reverse()) {
+    if (commit.isGreen || told.has(commit.sha)) continue;
+    const found: unknown[] = [];
+    let after: string | null = null;
+    do {
+      const { object } = await ask(CHECKS_QUERY, { oid: commit.sha, ...(after === null ? {} : { after }) });
+      const rollup = fields(object, `${at}.object`).statusCheckRollup;
+      if (rollup === null) break;
+      const page = fields(fields(rollup, at).contexts, `${at}.contexts`);
+      found.push(...list(context)(page.nodes, `${at}.contexts`).filter(one => one !== null));
+      const { hasNextPage, endCursor } = fields(page.pageInfo, `${at}.pageInfo`);
+      after = hasNextPage === true ? text(endCursor, `${at}.endCursor`) : null;
+    } while (after !== null);
+    const checks = summarize(found, `${at}.contexts`, now);
+    if (checks.state === "fail") broken.push({ sha: commit.sha, checks });
+  }
+  return { head, broken };
+}

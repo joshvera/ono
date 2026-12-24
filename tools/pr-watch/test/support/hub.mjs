@@ -2,7 +2,7 @@
 export const MINUTE = 60_000;
 export const REPO = "joshvera/ono-sendai";
 export const START = Date.parse("2026-12-24T12:00:00Z");
-export const sha = digit => String(digit).repeat(40);
+export const sha = digit => String(digit).repeat(40).slice(0, 40);
 const iso = at => new Date(at).toISOString().replace(".000Z", "Z");
 
 export class Hub {
@@ -12,6 +12,58 @@ export class Hub {
   calls = [];
   #prs = new Map();
   #ids = 0;
+  /** The default branch, by SHA, the head last. `parents` has the first parent first. */
+  #commits = new Map();
+  #head = null;
+  /** As GitHub does, a page of checks has no more than this. */
+  static PAGE = 100;
+
+  /** A new head without checks. `merged` is a commit that comes in as the second parent. */
+  land(digit, { merged } = {}) {
+    const parents = [this.#head, merged === undefined ? null : sha(merged)].filter(one => one !== null);
+    this.#commits.set(sha(digit), { parents, checks: [] });
+    this.#head = sha(digit);
+  }
+  /** A commit of a pull request, which is in the history only once it is merged. */
+  side(digit) { this.#commits.set(sha(digit), { parents: [], checks: [] }); }
+  /** As `checks`, for a commit of the default branch. */
+  commitChecks(digit, results) {
+    this.#commits.get(sha(digit)).checks = Object.entries(results).map(([name, conclusion]) => ({
+      __typename: "CheckRun", name, status: conclusion === null ? "IN_PROGRESS" : "COMPLETED", conclusion,
+      startedAt: iso(this.now), completedAt: conclusion === null ? null : iso(this.now),
+      checkSuite: { workflowRun: { workflow: { name: "CI" } } },
+    }));
+  }
+  status(digit, context, state) {
+    this.#commits.get(sha(digit)).checks.push({ __typename: "StatusContext", context, state, createdAt: iso(this.now) });
+  }
+
+  #graphql(args) {
+    const variables = Object.fromEntries(args.flatMap((one, index) => one === "-f" ? [args[index + 1].split(/=(.*)/s, 2)] : []));
+    const answer = repository => JSON.stringify({ data: { repository } });
+    if (variables.oid === undefined) {
+      if (this.#head === null) return answer({ defaultBranchRef: null });
+      const rollup = checks => {
+        if (checks.length === 0) return null;
+        const words = checks.map(one => one.conclusion ?? one.state ?? "PENDING");
+        return { state: words.every(word => word === "SUCCESS" || word === "SKIPPED") ? "SUCCESS" : "PENDING" };
+      };
+      // The history of GitHub also has what merges brought in.
+      const nodes = [...this.#commits].reverse().map(([oid, { parents, checks }]) => ({
+        oid, parents: { nodes: parents.slice(0, 1).map(parent => ({ oid: parent })) }, statusCheckRollup: rollup(checks),
+      }));
+      const from = Number(variables.after ?? 0);
+      const to = from + Hub.PAGE;
+      const history = { pageInfo: { hasNextPage: to < nodes.length, endCursor: String(to) }, nodes: nodes.slice(from, to) };
+      return answer({ defaultBranchRef: { target: { oid: this.#head, history } } });
+    }
+    const { checks } = this.#commits.get(variables.oid);
+    const from = Number(variables.after ?? 0);
+    const to = from + Hub.PAGE;
+    return answer({ object: { statusCheckRollup: checks.length === 0 ? null : { contexts: {
+      pageInfo: { hasNextPage: to < checks.length, endCursor: String(to) }, nodes: checks.slice(from, to),
+    } } } });
+  }
 
   /** A pull request without checks, comments or conflicts. */
   open(number, fields = {}) {
@@ -42,6 +94,7 @@ export class Hub {
   gh = async args => {
     this.calls.push(args);
     if (this.error !== null) throw new Error(this.error);
+    if (args[0] === "api") return this.#graphql(args);
     const option = name => args[args.indexOf(name) + 1];
     const show = pr => Object.fromEntries(option("--json").split(",").map(key => {
       if (!(key in pr)) throw new Error(`gh has no ${key}`);

@@ -12,6 +12,7 @@ test("the defaults", () => {
   const { workerUrl, intervalSeconds, maxWakesPerHour, repos, token } = parseConfig(config());
   assert.deepEqual([workerUrl.href, intervalSeconds, maxWakesPerHour], ["https://worker.test/mcp", 60, 30]);
   assert.equal(repos.get("o/r").trustedActors.size, 0);
+  assert.equal(repos.get("o/r").defaultBranch, false, "opt-in");
   assert.match(token.file, /^\/.*\/\.config\/ono\/tokens\.json$/);
   assert.equal(parseConfig(config({ workerUrl: "http://127.0.0.1:47800" })).workerUrl.href, "http://127.0.0.1:47800/mcp");
 });
@@ -21,7 +22,7 @@ test("a wrong configuration is refused, and the error names the place", () => {
     [{ workerUrl: "http://worker.test" }, /workerUrl/], [{ workerUrl: "worker" }, /workerUrl/],
     [{ intervalSeconds: 1 }, /intervalSeconds/], [{ maxWakesPerHour: 0 }, /maxWakesPerHour/], [{ interval: 5 }, /interval is not known/],
     [{ repos: { "--web": { projectId: "p" } } }, /repos\.--web/], [{ repos: { ["o/" + "r".repeat(77)]: { projectId: "p" } } }, /at most 78/],
-    [{ repos: { "o/r": {} } }, /repos\.o\/r\.projectId/], [{ repos: { "o/r": { projectId: "p", trusted: [] } } }, /trusted is not known/],
+    [{ repos: { "o/r": {} } }, /repos\.o\/r\.projectId/], [{ repos: { "o/r": { projectId: "p", defaultBranch: "main" } } }, /defaultBranch/], [{ repos: { "o/r": { projectId: "p", trusted: [] } } }, /trusted is not known/],
   ]) assert.throws(() => parseConfig(config(fields)), message);
 });
 

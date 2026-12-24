@@ -13,12 +13,12 @@ class Taker {
 }
 
 /** A watcher whose state is only what was last saved, so restart() is a new process. */
-export function setup({ hub = new Hub(), ono = new Taker(), maxWakesPerHour = 30, trustedActors = ["joshvera"], projectId = "p1" } = {}) {
+export function setup({ hub = new Hub(), ono = new Taker(), maxWakesPerHour = 30, trustedActors = ["joshvera"], projectId = "p1", defaultBranch = false } = {}) {
   const it = {
-    hub, ono, log: [], said: [], saved: writeState(empty()), trustedActors, fine: null, watcher: null,
+    hub, ono, log: [], said: [], saved: writeState(empty()), trustedActors, defaultBranch, fine: null, watcher: null,
     restart(saved = it.saved) {
       it.watcher = watcher(
-        { maxWakesPerHour, repos: new Map([[REPO, { projectId, trustedActors: new Set(it.trustedActors) }]]) },
+        { maxWakesPerHour, repos: new Map([[REPO, { projectId, trustedActors: new Set(it.trustedActors), defaultBranch: it.defaultBranch }]]) },
         parseState(saved, "state"),
         {
           gh: hub.gh, ono, now: () => hub.now, say: line => it.said.push(line),

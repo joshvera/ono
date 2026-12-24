@@ -9,9 +9,11 @@ export type State = {
   repos: Map<string, RepoState>;
   /** By project, when it was woken in the last hour. */
   wakes: Map<string, readonly number[]>;
+  /** By repository, the commits of its default branch that need no notice any more. Missing until its baseline. */
+  told: Map<string, readonly string[]>;
 };
 
-export const empty = (): State => ({ repos: new Map(), wakes: new Map() });
+export const empty = (): State => ({ repos: new Map(), wakes: new Map(), told: new Map() });
 
 const count = integer(0);
 
@@ -38,15 +40,21 @@ const repoState: Parse<RepoState> = (value, at) => {
 };
 
 export function parseState(source: string, at: string): State {
-  const { version, repos, wakes } = fields(json(source, at), at);
+  // A file from before there was `told` does not have it.
+  const { version, repos, wakes, told = {} } = fields(json(source, at), at);
   integer(1, 1)(version, `${at}: version`);
-  return { repos: map(repoState)(repos, `${at}: repos`), wakes: map(list(count))(wakes, `${at}: wakes`) };
+  return {
+    repos: map(repoState)(repos, `${at}: repos`),
+    wakes: map(list(count))(wakes, `${at}: wakes`),
+    told: map(list(matching(/^[0-9a-f]{40,64}$/)))(told, `${at}: told`),
+  };
 }
 
-export const writeState = ({ repos, wakes }: State): string => `${JSON.stringify({
+export const writeState = ({ repos, wakes, told }: State): string => `${JSON.stringify({
   version: 1,
   repos: Object.fromEntries([...repos].map(([name, { baselinedAt, prs }]) => [name, { baselinedAt, prs: Object.fromEntries(prs) }])),
   wakes: Object.fromEntries(wakes),
+  told: Object.fromEntries(told),
 }, null, 1)}\n`;
 
 /** Empty if there is no file. Any other trouble is thrown: to start over would silently lose what happened meanwhile. */

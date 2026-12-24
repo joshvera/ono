@@ -1,15 +1,17 @@
 import type { Config, Repo } from "#pr-watch/config";
-import { baseline, diff, settle } from "#pr-watch/diff";
-import type { Wake } from "#pr-watch/diff";
-import { readPrs } from "#pr-watch/github";
-import type { Gh, Pr } from "#pr-watch/github";
+import { baseline, broken, diff, settle } from "#pr-watch/diff";
+import type { Notice, Wake } from "#pr-watch/diff";
+import { readDefaultBranch, readPrs } from "#pr-watch/github";
+import type { DefaultBranch, Gh, Pr } from "#pr-watch/github";
 import type { Ono, Receipt } from "#pr-watch/ono";
 import type { RepoState, State } from "#pr-watch/state";
 
 const HOUR = 3_600_000;
+/** Many more than the history that is read has. */
+const MOST_TOLD = 200;
 
 export type Entry = {
-  at: string; repo: string; pr: number; headSha: string; event: string; projectId: string; requestId: string;
+  at: string; repo: string; /** Null for the default branch. */ pr: number | null; headSha: string; event: string; projectId: string; requestId: string;
   /** Null if nobody was asked. */
   orchestrator: string | null;
   result: Receipt | "vacant" | "capped" | "failed";
@@ -40,14 +42,17 @@ export function watcher(config: Pick<Config, "repos" | "maxWakesPerHour">, state
   }
 
   /** False if nothing more should be sent now. */
-  async function deliver(name: string, { projectId }: Repo, known: RepoState, pr: Pr, wake: Wake): Promise<boolean> {
+  async function deliver(
+    name: string, { projectId }: Repo, about: Pick<Entry, "pr" | "headSha">, notice: Notice, settled: () => void,
+    troubled = name,
+  ): Promise<boolean> {
     const log = async (result: Entry["result"], orchestrator: string | null) => {
-      const key = `${wake.requestId} ${result}`;
+      const key = `${notice.requestId} ${result}`;
       if (logged.has(key)) return;
       logged.add(key);
       await deps.log({
-        at: new Date(deps.now()).toISOString(), repo: name, pr: pr.number, headSha: pr.headSha, event: wake.event,
-        projectId, requestId: wake.requestId, orchestrator, result,
+        at: new Date(deps.now()).toISOString(), repo: name, ...about, event: notice.event,
+        projectId, requestId: notice.requestId, orchestrator, result,
       });
     };
     const recent = (state.wakes.get(projectId) ?? []).filter(at => deps.now() - at < HOUR);
@@ -63,17 +68,53 @@ export function watcher(config: Pick<Config, "repos" | "maxWakesPerHour">, state
         await log("vacant", null);
         return true;
       }
-      receipt = await deps.ono.prompt(orchestrator, wake.requestId, wake.text);
+      receipt = await deps.ono.prompt(orchestrator, notice.requestId, notice.text);
     } catch (error) {
-      trouble(name, error);
+      trouble(troubled, error);
       await log("failed", orchestrator);
       return false;
     }
-    const snapshot = known.prs.get(pr.number);
-    if (snapshot !== undefined) known.prs.set(pr.number, settle(snapshot, [wake]));
+    settled();
     state.wakes.set(projectId, [...recent, deps.now()]);
     await deps.save(state);
     await log(receipt, orchestrator);
+    return true;
+  }
+
+  const remember = (name: string, shas: readonly string[]) =>
+    state.told.set(name, [...state.told.get(name) ?? [], ...shas].slice(-MOST_TOLD));
+
+  async function lookAtDefaultBranch(name: string, repo: Repo): Promise<boolean> {
+    // Opting in again later starts from a new baseline.
+    if (!repo.defaultBranch) {
+      state.told.delete(name);
+      return true;
+    }
+    const key = `${name} default branch`;
+    const told = state.told.get(name);
+    let branch: DefaultBranch | null;
+    try {
+      branch = await readDefaultBranch(deps.gh, name, new Set(told), deps.now());
+    } catch (error) {
+      trouble(key, error);
+      return false;
+    }
+    if (branch === null) {
+      troubles.delete(key);
+      return true;
+    }
+    if (told === undefined) {
+      remember(name, branch.broken.map(({ sha }) => sha));
+      await deps.save(state);
+      deps.say(`${name}: baseline of the default branch, failed commits: ${branch.broken.length}, nobody is woken`);
+      troubles.delete(key);
+      return true;
+    }
+    for (const commit of branch.broken) {
+      const notice = broken(name, branch.head, commit);
+      if (!await deliver(name, repo, { pr: null, headSha: commit.sha }, notice, () => remember(name, [commit.sha]), key)) return false;
+    }
+    troubles.delete(key);
     return true;
   }
 
@@ -109,7 +150,11 @@ export function watcher(config: Pick<Config, "repos" | "maxWakesPerHour">, state
     }
     await deps.save(state);
     for (const { pr, wake } of news) {
-      if (!await deliver(name, repo, known, pr, wake)) return false;
+      const settled = () => {
+        const snapshot = known.prs.get(pr.number);
+        if (snapshot !== undefined) known.prs.set(pr.number, settle(snapshot, [wake]));
+      };
+      if (!await deliver(name, repo, { pr: pr.number, headSha: pr.headSha }, wake, settled)) return false;
     }
     troubles.delete(name);
     return true;
@@ -119,7 +164,11 @@ export function watcher(config: Pick<Config, "repos" | "maxWakesPerHour">, state
     /** Looks at every repository once. False if one of them had trouble. */
     async poll(): Promise<boolean> {
       let isFine = true;
-      for (const [name, repo] of config.repos) isFine = await look(name, repo) && isFine;
+      for (const [name, repo] of config.repos) {
+        // First, so that a broken branch is told before the hourly cap is used up. Trouble with one does not stop the other.
+        isFine = await lookAtDefaultBranch(name, repo) && isFine;
+        isFine = await look(name, repo) && isFine;
+      }
       return isFine;
     },
   };

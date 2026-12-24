@@ -1,5 +1,5 @@
-// What is news about one pull request. Pure: the caller delivers each wake and then settles it.
-import type { Checks, Mergeable, Pr, ReviewState } from "#pr-watch/github";
+// What is news about one pull request, or a commit of the default branch. Pure: the caller delivers each wake and then settles it.
+import type { BrokenCommit, Checks, Mergeable, Pr, ReviewState } from "#pr-watch/github";
 
 /** What the project was last told, or needs no telling. What waits for its delivery is not in here yet. */
 export type Snapshot = {
@@ -15,11 +15,14 @@ export type Snapshot = {
   announced: readonly string[];
 };
 
-export type Wake = {
+export type Notice = {
   /** Same news, same ID, so a retry is not a second prompt. */
   requestId: string;
   event: string;
   text: string;
+};
+
+export type Wake = Notice & {
   /** To be merged into the snapshot once it is delivered. */
   settles: Partial<Snapshot>;
 };
@@ -98,6 +101,18 @@ function resultOf(checks: Checks, announced: readonly string[]): string | null {
       return failure === undefined ? "checks-pass" : failure.replace("checks-fail-", "checks-pass-after-");
     }
   }
+}
+
+/** A commit of the default branch with a failed check. There is one notice for each, whatever fails later. */
+export function broken(repo: string, head: string, { sha, checks }: BrokenCommit): Notice {
+  const short = sha.slice(0, 7);
+  const running = checks.running > 0 ? `, ${checks.running} still running` : "";
+  const newer = sha === head ? "" : " The branch has newer commits.";
+  return {
+    requestId: ["pr-watch", ...repo.split("/"), "default", short, "checks-fail"].join(":"),
+    event: "default-checks-fail",
+    text: `${repo} default branch at ${short}: checks failed (${checks.failed} failed, ${checks.passed} passed${running}).${newer} ${NOTE}`,
+  };
 }
 
 /** How things are, with nothing to tell. */
