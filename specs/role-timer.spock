@@ -1,0 +1,1264 @@
+// RFD 0004: a worker that has been silent for too long, a timer for the orchestrator role, and the one alarm behind both.
+//
+// One project with one worker, two more sessions, and a role that any of the three can hold or nobody. `ono-worker` keeps everything in one
+// Durable Object, which has one alarm. Each input is one commit: the next state and the alarm, or nothing.
+//
+// Time is a counter. An alarm never comes early, and can come late or again. A tick is about a quarter of an hour: LIMIT is the time without an
+// event after which a worker counts as silent.
+//
+// `phase` and `active_at` are what really happens in the worker's tab. `known` and `since` are what `ono-worker` has heard. They differ
+// only while the host is offline, and after that until its log has been sent (`behind`). An event on its way over a connection that
+// works is not modeled.
+//
+// How a message is typed, given up on and released is `delivery.spock`. Here an attempt lands or returns.
+//
+// History, only to state properties: `quiet_from`, `tells`, `heard`, `fired`, `settled`, `withdrawn` and the flags at the end of State.
+
+const HORIZON: Int;
+const LIMIT: Int;
+// How many timers are set at most, all under one name.
+const SETS: Int;
+const HAS_WORKER: Bool;
+// Whether a third session can hold the role. Who the holder is matters to silence only if it is the worker.
+const HAS_SECOND: Bool;
+// A deadline that is there today: an attempt, a receipt or kept mail that expires.
+const HAS_OTHER_DEADLINES: Bool;
+// How often the runtime gives up on an alarm whose handler fails.
+const GIVES_UP: Int;
+// Silence.
+const ONCE_PER_STRETCH: Bool;
+const BLOCKED_IS_NOT_SILENT: Bool;
+const OFFLINE_IS_NOT_SILENT: Bool;
+const RECONNECT_WAITS: Bool;
+const RECONNECT_KEEPS_THE_CLOCK: Bool;
+const CLOCK_IS_STORED: Bool;
+const ONLY_ITS_ACTS_COUNT: Bool;
+const OLD_SILENCE_IS_WITHDRAWN: Bool;
+const RETURNS_ARE_CHECKED: Bool;
+const SKIPS_ITSELF: Bool;
+const TOLD_NEEDS_A_READER: Bool;
+const NEW_LINK_IS_TOLD: Bool;
+const FAILED_DELETE_STARTS_ANEW: Bool;
+// Timers.
+const FIRES_IN_ONE_COMMIT: Bool;
+const FIRES_ONLY_WHAT_IS_DUE: Bool;
+const TIMER_IS_THE_ROLES: Bool;
+const WAITS_WHILE_VACANT: Bool;
+const CANCEL_REACHES_THE_MAILBOX: Bool;
+const CANCEL_SPARES_AN_ATTEMPT: Bool;
+const SET_REPLACES: Bool;
+const ARCHIVE_WITHDRAWS: Bool;
+const SETTLES_ONLY_FOR_THE_HOLDER: Bool;
+// The alarm.
+const KEEPS_THE_EARLIER: Bool;
+const ASKS_AFTER_FIRING: Bool;
+const OVERDUE_IS_SET_AGAIN: Bool;
+const LAST: Int = HORIZON + 2;
+
+type Time = 0..=HORIZON;
+
+type Due = 0..=LAST;
+
+type Id = 1..=SETS;
+
+type Who =
+    | First
+    | Second
+    | Worker
+
+type Phase =
+    | Idle
+    | Working
+    | Blocked
+    | Ended
+
+struct Timer {
+    id: Id,
+    due: Due,
+}
+
+// A silence is named by when it began. That is its event ID too.
+type Message =
+    | Silent(Time)
+    | Fired(Id)
+
+struct Attempt {
+    message: Message,
+    to: Who,
+}
+
+struct State {
+    now: Time,
+    // The host.
+    phase: Phase,
+    active_at: Time,
+    online: Bool,
+    behind: Bool,
+    // The worker's session, as `ono-worker` has it.
+    known: Phase,
+    since: Time,
+    not_before: Due,
+    deleted: Bool,
+    // The supervision by the role, and whether it has been told of this silence.
+    link: Bool,
+    told: Bool,
+    // The project.
+    holder: Option<Who>,
+    archived: Bool,
+    timers: Set<Timer>,
+    sets: 0..=SETS,
+    other: Option<Due>,
+    mailbox: Set<Message>,
+    attempt: Option<Attempt>,
+    // The alarm: what the runtime has, and what `ono-worker` stored about it.
+    alarm: Option<Due>,
+    stored: Option<Due>,
+    failures: 0..=GIVES_UP,
+    // History.
+    quiet_from: Time,
+    tells: 0..=2,
+    heard: Bool,
+    fired: Map<Id, 0..=2>,
+    settled: Set<Id>,
+    withdrawn: Set<Id>,
+    false_alarm: Bool,
+    fired_early: Bool,
+    given_after_withdrawal: Bool,
+    settled_unheard: Bool,
+    alarm_never_rests: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            now: 0,
+            phase: Idle,
+            active_at: 0,
+            online: true,
+            behind: false,
+            known: Idle,
+            since: 0,
+            not_before: 0,
+            deleted: false,
+            link: HAS_WORKER,
+            told: false,
+            holder: Some(First),
+            archived: false,
+            timers: {},
+            sets: 0,
+            other: None,
+            mailbox: {},
+            attempt: None,
+            alarm: None,
+            stored: None,
+            failures: 0,
+            quiet_from: 0,
+            tells: 0,
+            heard: false,
+            fired: {i -> 0 for i: Id},
+            settled: {},
+            withdrawn: {},
+            false_alarm: false,
+            fired_early: false,
+            given_after_withdrawal: false,
+            settled_unheard: false,
+            alarm_never_rests: false,
+        }
+    }
+
+    // ─── What is due, and the alarm ──────────────────────────────────────────
+
+    // The worker counts as working, somebody is to hear of it, and nobody has.
+    fn silence_counts(self) -> Bool {
+        (self.known == Working || !BLOCKED_IS_NOT_SILENT && self.known == Blocked)
+        && !self.deleted
+        && (self.online || !OFFLINE_IS_NOT_SILENT)
+        && self.link
+        && !self.told
+        && (self.holder != Some(Worker) || !SKIPS_ITSELF)
+    }
+
+    fn silence_due(self) -> Int {
+        if self.since + LIMIT > self.not_before { self.since + LIMIT } else { self.not_before }
+    }
+
+    fn deadlines(self) -> Set<Int> {
+        let silence = {d for d in {self.silence_due()} if self.silence_counts()};
+        {t.due for t in self.timers} | silence | State::time_of(self.other)
+    }
+
+    fn time_of(at: Option<Due>) -> Set<Int> {
+        {d for d in 0..=LAST if at == Some(d)}
+    }
+
+    // The end of every input, in the same commit. `stored` stays if it is early enough, and an alarm that has come is used up.
+    // The earliest deadline is asked for only if it is news: `ono-otp` does not know what the alarm is set to.
+    fn commit(self, before: State, fired: Bool) -> State {
+        let due = State::earliest(self.deadlines());
+        let is_news = if fired {
+            ASKS_AFTER_FIRING
+        } else {
+            due != State::earliest(before.deadlines())
+        };
+        self.set_alarm({d for d in due if is_news}, fired)
+    }
+
+    fn earliest(times: Set<Int>) -> Set<Int> {
+        {
+            t for t in times if all other in times {
+                t <= other
+            }
+        }
+    }
+
+    fn set_alarm(self, asked: Set<Int>, fired: Bool) -> State {
+        let is_used_up = fired || !KEEPS_THE_EARLIER && asked != {};
+        let standing = {at for at in State::time_of(self.stored) if !is_used_up};
+        let all_times = asked | standing;
+        if all_times == {} {
+            State {
+                ..self,
+                stored: None,
+            }
+        } else {
+            let at = all_times.min();
+            let is_overdue = OVERDUE_IS_SET_AGAIN && at <= self.now;
+            State {
+                ..self,
+                stored: Some(at),
+                alarm:
+                    if fired || self.stored != Some(at) || is_overdue {
+                        Some(at)
+                    } else {
+                        self.alarm
+                    },
+            }
+        }
+    }
+
+    // ─── The mailbox ─────────────────────────────────────────────────────────
+
+    fn waits(self, m: Message) -> Bool {
+        m in self.mailbox
+        || match self.attempt {
+            Some(a) => a.message == m,
+            None => false,
+        }
+    }
+
+    fn timer_messages(self) -> Set<Message> {
+        {
+            m for m in self.mailbox if match m {
+                Fired(_) => true,
+                Silent(_) => false,
+            }
+        }
+    }
+
+    fn ids(messages: Set<Message>) -> Set<Id> {
+        {i for i: Id if Fired(i) in messages}
+    }
+
+    // Whether a message is still worth telling. The same check as for a block that is over.
+    fn stands(self, m: Message) -> Bool {
+        match m {
+            Silent(at) => self.known == Working
+            && self.since == at
+            && !self.deleted
+            && self.holder != Some(Worker),
+            Fired(_) => !self.archived || !ARCHIVE_WITHDRAWS,
+        }
+    }
+
+    // Take silences out of the mailbox that are over.
+    fn sweep(self) -> State {
+        if !OLD_SILENCE_IS_WITHDRAWN {
+            self
+        } else {
+            State {
+                ..self,
+                mailbox:
+                    {
+                        m for m in self.mailbox if match m {
+                            Silent(_) => self.stands(m),
+                            Fired(_) => true,
+                        }
+                    },
+            }
+        }
+    }
+
+    // ─── The alarm comes ─────────────────────────────────────────────────────
+
+    fn tell_silence(self) -> State {
+        let m = Silent(self.since);
+        let is_real = self.phase == Working && self.now - self.active_at >= LIMIT;
+        if !(self.silence_counts() && self.silence_due() <= self.now) {
+            self
+        } else {
+            if self.holder == Some(Worker) {
+                // Nobody supervises itself, so the message is dropped.
+                State {
+                    ..self,
+                    told: !TOLD_NEEDS_A_READER,
+                }
+            } else {
+                State {
+                    ..self,
+                    told: ONCE_PER_STRETCH,
+                    mailbox: self.mailbox | {m},
+                    tells:
+                        if self.waits(m) || self.tells == 2 { self.tells } else { self.tells + 1 },
+                    false_alarm: self.false_alarm || !is_real,
+                }
+            }
+        }
+    }
+
+    fn fire_timers(self) -> State {
+        let due = {t for t in self.timers if t.due <= self.now || !FIRES_ONLY_WHAT_IS_DUE};
+        let ids = {t.id for t in due};
+        let is_stored = self.holder != None || WAITS_WHILE_VACANT;
+        State {
+            ..self,
+            timers: if FIRES_IN_ONE_COMMIT { self.timers - due } else { self.timers },
+            mailbox: if is_stored { self.mailbox | {Fired(i) for i in ids} } else { self.mailbox },
+            fired:
+                {
+                    i -> if i in ids && self.fired[i] < 2 {
+                        self.fired[i] + 1
+                    } else {
+                        self.fired[i]
+                    } for i: Id
+                },
+            fired_early:
+                self.fired_early
+                || exists t in due {
+                    t.due > self.now
+                },
+        }
+    }
+
+    fn handle_alarm(self) -> State {
+        let expired = match self.other {
+            Some(d) => d <= self.now,
+            None => false,
+        };
+        let cleared = State {
+            ..self,
+            other: if expired { None } else { self.other },
+        };
+        let now = cleared.tell_silence().fire_timers();
+        let left = now.deadlines();
+        State {
+            ..now,
+            alarm_never_rests:
+                now.alarm_never_rests || FIRES_IN_ONE_COMMIT && left != {} && left.min() <= now.now,
+        }.commit(self, true)
+    }
+
+    action alarm_comes(self) -> State {
+        require let Some(at) = self.alarm;
+        require at <= self.now;
+        State {
+            ..self,
+            alarm: None,
+        }.handle_alarm()
+    }
+
+    // The runtime promises at least once: the handler had finished, and runs again.
+    action alarm_comes_again(self) -> State {
+        self.handle_alarm()
+    }
+
+    // The handler has failed seven times. The runtime forgets the alarm, and `ono-worker` does not know.
+    action alarm_is_given_up(self) -> State {
+        require self.failures < GIVES_UP;
+        require let Some(at) = self.alarm;
+        require at <= self.now;
+        Self {
+            ..self,
+            alarm: None,
+            failures: self.failures + 1,
+        }
+    }
+
+    // Only without FIRES_IN_ONE_COMMIT.
+    action fired_timer_is_removed(self, t: Timer) -> State {
+        require t in self.timers && self.fired[t.id] > 0;
+        State {
+            ..self,
+            timers: self.timers - {t},
+        }.commit(self, false)
+    }
+
+    // Any other input: a command about something else, or an event that says nothing about what the worker does, such as a gap.
+    action something_happens(self) -> State {
+        State {
+            ..self,
+            since: if ONLY_ITS_ACTS_COUNT { self.since } else { self.now },
+        }.commit(self, false)
+    }
+
+    // A deploy, a crash or hibernation. What is not stored is gone. The alarm is the runtime's, and stays.
+    action restarts(self) -> State {
+        Self {
+            ..self,
+            since: if CLOCK_IS_STORED { self.since } else { self.now },
+        }
+    }
+
+    // An open connection sends its log at once.
+    action time_passes(self) -> State {
+        require self.now < HORIZON && !(self.online && self.behind);
+        Self {
+            ..self,
+            now: self.now + 1,
+        }
+    }
+
+    // ─── The worker ──────────────────────────────────────────────────────────
+
+    // Every event about a turn or a block begins the clock anew, and what was said about the silence before it is over.
+    fn hears(self, phase: Phase) -> State {
+        State {
+            ..self,
+            behind: false,
+            known: phase,
+            since: self.now,
+            quiet_from: self.now,
+            told: false,
+            tells: 0,
+            heard: false,
+            link: self.link && phase != Ended,
+            holder: if phase == Ended && self.holder == Some(Worker) { None } else { self.holder },
+        }.sweep()
+    }
+
+    fn does(self, phase: Phase) -> State {
+        let now = State {
+            ..self,
+            phase,
+            active_at: self.now,
+        };
+        if self.online && !self.behind {
+            now.hears(phase).commit(self, false)
+        } else {
+            State {
+                ..now,
+                behind: true,
+            }
+        }
+    }
+
+    action turn_starts(self) -> State {
+        require HAS_WORKER && self.phase == Idle;
+        self.does(Working)
+    }
+
+    action turn_ends(self) -> State {
+        require self.phase == Working;
+        self.does(Idle)
+    }
+
+    action blocks(self) -> State {
+        require self.phase == Working;
+        self.does(Blocked)
+    }
+
+    action person_answers(self) -> State {
+        require self.phase == Blocked;
+        self.does(Working)
+    }
+
+    // It has stopped, and background jobs still run. The supervisor hears so, and the turn stays open.
+    action rest_is_reported(self) -> State {
+        require self.phase == Working;
+        self.does(Working)
+    }
+
+    action tab_ends(self) -> State {
+        require HAS_WORKER && self.phase != Ended;
+        self.does(Ended)
+    }
+
+    action disconnects(self) -> State {
+        require HAS_WORKER && self.online;
+        State {
+            ..self,
+            online: false,
+        }.commit(self, false)
+    }
+
+    // What the host has logged meanwhile comes right after. Until then silence proves nothing.
+    action reconnects(self) -> State {
+        require !self.online;
+        State {
+            ..self,
+            online: true,
+            not_before: if RECONNECT_WAITS { self.now + 1 } else { self.not_before },
+            since: if RECONNECT_KEEPS_THE_CLOCK { self.since } else { self.now },
+        }.commit(self, false)
+    }
+
+    action log_arrives(self) -> State {
+        require self.online && self.behind;
+        self.hears(self.phase).commit(self, false)
+    }
+
+    // ─── Commands about the worker ───────────────────────────────────────────
+
+    action supervise(self) -> State {
+        require HAS_WORKER && !self.link && self.known != Ended;
+        State {
+            ..self,
+            link: true,
+            told: self.told && !NEW_LINK_IS_TOLD,
+            tells: 0,
+            heard: false,
+        }.commit(self, false)
+    }
+
+    action unsupervise(self) -> State {
+        require self.link;
+        State {
+            ..self,
+            link: false,
+        }.commit(self, false)
+    }
+
+    // Shown as archived at once. The tab closes later, or not.
+    action delete_worker(self) -> State {
+        require HAS_WORKER && !self.deleted && self.known != Ended && self.holder != Some(Worker);
+        State {
+            ..self,
+            deleted: true,
+        }.sweep().commit(self, false)
+    }
+
+    action delete_fails(self) -> State {
+        require self.deleted && self.known != Ended;
+        let back = State {
+            ..self,
+            deleted: false,
+            tells: 0,
+            heard: false,
+        };
+        if FAILED_DELETE_STARTS_ANEW {
+            State {
+                ..back,
+                since: self.now,
+                quiet_from: self.now,
+                told: false,
+            }.sweep().commit(self, false)
+        } else {
+            back.commit(self, false)
+        }
+    }
+
+    // ─── The role ────────────────────────────────────────────────────────────
+
+    // Its holder ends, or somebody else gets it. Mail stays with the role, except mail about its new holder.
+    action role_changes(self, to: Option<Who>) -> State {
+        require to != self.holder;
+        require to != Some(Second) || HAS_SECOND;
+        require to != Some(Worker) || HAS_WORKER && self.known != Ended && !self.deleted;
+        let gone = if TIMER_IS_THE_ROLES { ({}) } else { self.timers };
+        let now = State {
+            ..self,
+            holder: to,
+            timers: self.timers - gone,
+            heard: self.heard || to == Some(Worker) && self.waits(Silent(self.since)),
+        };
+        now.sweep().commit(self, false)
+    }
+
+    // Whenever the holder's tab is free. A busy one is this not happening.
+    action delivery_starts(self, m: Message) -> State {
+        require self.attempt == None && m in self.mailbox;
+        require let Some(to) = self.holder;
+        require to != Worker || self.online && self.phase == Idle;
+        Self {
+            ..self,
+            mailbox: self.mailbox - {m},
+            attempt: Some(Attempt { message: m, to }),
+        }
+    }
+
+    fn put_back(self, m: Message) -> State {
+        let is_kept = self.stands(m) || !RETURNS_ARE_CHECKED;
+        let now = State {
+            ..self,
+            attempt: None,
+        };
+        if is_kept {
+            State {
+                ..now,
+                mailbox: self.mailbox | {m},
+            }
+        } else {
+            State {
+                ..now,
+                withdrawn: self.withdrawn | State::ids({m}),
+            }
+        }
+    }
+
+    // The agent took it. Somebody else may hold the role by now, who has not seen it.
+    action delivery_lands(self) -> State {
+        require let Some(a) = self.attempt;
+        let is_holder = self.holder == Some(a.to);
+        let now = State {
+            ..self,
+            given_after_withdrawal:
+                self.given_after_withdrawal || State::ids({a.message}) & self.withdrawn != {},
+        };
+        if is_holder || !SETTLES_ONLY_FOR_THE_HOLDER {
+            Self {
+                ..now,
+                attempt: None,
+                heard: self.heard || a.message == Silent(self.since),
+                settled: self.settled | State::ids({a.message}),
+                settled_unheard: self.settled_unheard || !is_holder,
+            }
+        } else {
+            now.put_back(a.message)
+        }
+    }
+
+    // Busy, or given up on and released.
+    action delivery_returns(self) -> State {
+        require let Some(a) = self.attempt;
+        self.put_back(a.message)
+    }
+
+    // ─── Commands about timers ───────────────────────────────────────────────
+
+    // Withdraw a timer, whether it still runs or its message waits. One that is being typed cannot be taken back, and the answer says so.
+    fn withdraw(self) -> State {
+        let running = {t.id for t in self.timers};
+        let waiting = State::ids(self.mailbox);
+        let typed = match self.attempt {
+            Some(a) => State::ids({a.message}),
+            None => ({}),
+        };
+        State {
+            ..self,
+            timers: {},
+            mailbox:
+                if CANCEL_REACHES_THE_MAILBOX {
+                    self.mailbox - self.timer_messages()
+                } else {
+                    self.mailbox
+                },
+            withdrawn:
+                self.withdrawn | running | waiting | if CANCEL_SPARES_AN_ATTEMPT {
+                    ({})
+                } else {
+                    typed
+                },
+        }
+    }
+
+    // Under a name that is taken, it replaces the timer that has it.
+    action set_timer(self, delay: 1..=2) -> State {
+        require !self.archived && self.sets < SETS;
+        let id = self.sets + 1;
+        let now = if SET_REPLACES { self.withdraw() } else { self };
+        State {
+            ..now,
+            sets: id,
+            timers: now.timers | {Timer { id, due: self.now + delay }},
+        }.commit(self, false)
+    }
+
+    action cancel_timer(self) -> State {
+        require self.timers != {}
+        || self.timer_messages() != {}
+        || match self.attempt {
+            Some(a) => State::ids({a.message}) != {},
+            None => false,
+        };
+        self.withdraw().commit(self, false)
+    }
+
+    action archive_project(self) -> State {
+        require SETS > 0 && !self.archived;
+        let now = if ARCHIVE_WITHDRAWS { self.withdraw() } else { self };
+        State {
+            ..now,
+            archived: true,
+        }.commit(self, false)
+    }
+
+    action restore_project(self) -> State {
+        require self.archived;
+        State {
+            ..self,
+            archived: false,
+        }.commit(self, false)
+    }
+
+    // Asks for its own time only, whatever else is due, as `Machine.issue` does for a receipt.
+    action other_deadline(self, delay: 1..=2) -> State {
+        require HAS_OTHER_DEADLINES && self.other == None;
+        State {
+            ..self,
+            other: Some(self.now + delay),
+        }.set_alarm({self.now + delay}, false)
+    }
+
+    action next(self) -> State {
+        any {
+            self.time_passes(),
+            self.alarm_comes(),
+            self.alarm_comes_again(),
+            self.alarm_is_given_up(),
+            self.something_happens(),
+            self.restarts(),
+            self.turn_starts(),
+            self.turn_ends(),
+            self.blocks(),
+            self.person_answers(),
+            self.rest_is_reported(),
+            self.tab_ends(),
+            self.disconnects(),
+            self.reconnects(),
+            self.log_arrives(),
+            self.supervise(),
+            self.unsupervise(),
+            self.delete_worker(),
+            self.delete_fails(),
+            self.role_changes(None),
+            any w: Who {
+                self.role_changes(Some(w))
+            },
+            any m in self.mailbox {
+                self.delivery_starts(m)
+            },
+            self.delivery_lands(),
+            self.delivery_returns(),
+            any d in 1..=2 { self.set_timer(d), self.other_deadline(d) },
+            any t in self.timers {
+                self.fired_timer_is_removed(t)
+            },
+            self.cancel_timer(),
+            self.archive_project(),
+            self.restore_project(),
+        }
+    }
+
+    // ─── Silence ─────────────────────────────────────────────────────────────
+
+    // At most one message for each silence and supervision.
+    fn silence_is_told_once(self) -> Bool {
+        self.tells <= 1
+    }
+
+    // Only of a worker that is in a turn, is not waiting for a person, and has done nothing for that long.
+    fn silence_is_true(self) -> Bool {
+        !self.false_alarm
+    }
+
+    // Once the worker does something, ends or is deleted, or holds the role itself, no message about its silence waits.
+    fn no_old_silence_waits(self) -> Bool {
+        all m in self.mailbox {
+            match m {
+                Silent(at) => self.known == Working
+                && self.since == at
+                && !self.deleted
+                && self.holder != Some(Worker),
+                Fired(_) => true,
+            }
+        }
+    }
+
+    // From what happened, not from the rules: a supervisor is owed this message, and it is on no way to them.
+    fn silence_is_owed(self) -> Bool {
+        self.phase == Working
+        && !self.behind
+        && self.online
+        && self.link
+        && !self.deleted
+        && self.holder != Some(Worker)
+        && self.now >= self.quiet_from + LIMIT
+        && self.now >= self.not_before
+        && !self.heard
+        && !self.waits(Silent(self.since))
+    }
+
+    fn silence_is_noticed() -> Temporal {
+        leads_to(fn(s: State) { s.silence_is_owed() }, fn(s: State) { !s.silence_is_owed() })
+    }
+
+    // ─── Timers ──────────────────────────────────────────────────────────────
+
+    fn a_timer_fires_once(self) -> Bool {
+        all i: Id {
+            self.fired[i] <= 1
+        }
+    }
+
+    fn no_timer_fires_early(self) -> Bool {
+        !self.fired_early
+    }
+
+    // Every timer that was set still runs, waits, was given to the holder of the role, or was withdrawn by a command. Never two of these.
+    fn no_timer_is_lost(self) -> Bool {
+        all i: Id {
+            let places = {
+                p for p in 1..=4 if match p {
+                    1 => exists t in self.timers {
+                        t.id == i
+                    },
+                    2 => self.waits(Fired(i)),
+                    3 => i in self.settled,
+                    _ => i in self.withdrawn,
+                }
+            };
+            places.len() == if i <= self.sets { 1 } else { 0 }
+        }
+    }
+
+    // If the answer was "cancelled", nobody gets it.
+    fn cancelled_is_final(self) -> Bool {
+        !self.given_after_withdrawal
+        && all i in self.withdrawn {
+            !(Fired(i) in self.mailbox)
+        }
+    }
+
+    fn one_timer_has_the_name(self) -> Bool {
+        self.timers.len() <= 1
+    }
+
+    fn an_archived_project_is_quiet(self) -> Bool {
+        self.archived ==> self.timers == {} && self.timer_messages() == {}
+    }
+
+    // What counts as delivered was given to whoever held the role then.
+    fn settled_is_heard(self) -> Bool {
+        !self.settled_unheard
+    }
+
+    fn due_timers_fire() -> Temporal {
+        all i: Id {
+            leads_to(
+                fn(s: State) {
+                    exists t in s.timers {
+                        t.id == i && t.due <= s.now
+                    }
+                },
+                fn(s: State) {
+                    !(
+                        exists t in s.timers {
+                            t.id == i
+                        }
+                    )
+                }
+            )
+        }
+    }
+
+    // ─── The alarm ───────────────────────────────────────────────────────────
+
+    // It is set for the earliest deadline or before. If the runtime gave up on it, the next input sets it again.
+    fn the_alarm_covers_everything(self) -> Bool {
+        let due = self.deadlines();
+        due == {}
+        || match self.alarm {
+            Some(at) => at <= due.min(),
+            None => match self.stored {
+                Some(at) => at <= self.now && self.failures > 0,
+                None => false,
+            },
+        }
+    }
+
+    // When it has been handled, nothing is left that is due already. Otherwise it would come again at once, for ever.
+    fn the_alarm_rests(self) -> Bool {
+        !self.alarm_never_rests
+    }
+
+    // ─── Witnesses ───────────────────────────────────────────────────────────
+
+    fn no_successor_hears_a_timer(self, next: State) -> Bool {
+        !(self.settled != next.settled && self.holder == Some(Second))
+    }
+
+    fn no_timer_waits_for_a_vacant_role(self) -> Bool {
+        !(self.holder == None && self.timer_messages() != {})
+    }
+
+    fn no_waiting_timer_is_cancelled(self, next: State) -> Bool {
+        !(
+            self.timer_messages() != {}
+            && next.timer_messages() == {}
+            && next.withdrawn != self.withdrawn
+            && self.sets == next.sets
+            && !next.archived
+        )
+    }
+
+    fn one_alarm_never_does_both(self, next: State) -> Bool {
+        !(self.mailbox == {} && next.mailbox.len() == 2)
+    }
+
+    fn no_silence_is_told_after_a_reconnect(self, next: State) -> Bool {
+        !(self.tells < next.tells && self.not_before > self.since + LIMIT)
+    }
+
+    // It has worked for too long already when it loses the role.
+    fn no_demoted_worker_is_reported(self, next: State) -> Bool {
+        !(
+            self.holder == Some(Worker) && next.holder != self.holder && next.alarm != None
+            && next.silence_is_owed()
+        )
+    }
+
+    fn no_given_up_alarm_comes_back(self, next: State) -> Bool {
+        !(self.failures > 0 && self.alarm == None && next.alarm != None && self.now == HORIZON)
+    }
+}
+
+// ─── What holds ──────────────────────────────────────────────────────────────
+
+model silence {
+    const HORIZON = 4;
+    const LIMIT = 2;
+    const SETS = 0;
+    const HAS_WORKER = true;
+    const HAS_SECOND = false;
+    const HAS_OTHER_DEADLINES = false;
+    const GIVES_UP = 0;
+    const ONCE_PER_STRETCH = true;
+    const BLOCKED_IS_NOT_SILENT = true;
+    const OFFLINE_IS_NOT_SILENT = true;
+    const RECONNECT_WAITS = true;
+    const RECONNECT_KEEPS_THE_CLOCK = true;
+    const CLOCK_IS_STORED = true;
+    const ONLY_ITS_ACTS_COUNT = true;
+    const OLD_SILENCE_IS_WITHDRAWN = true;
+    const RETURNS_ARE_CHECKED = true;
+    const SKIPS_ITSELF = true;
+    const TOLD_NEEDS_A_READER = true;
+    const NEW_LINK_IS_TOLD = true;
+    const FAILED_DELETE_STARTS_ANEW = true;
+    const FIRES_IN_ONE_COMMIT = true;
+    const FIRES_ONLY_WHAT_IS_DUE = true;
+    const TIMER_IS_THE_ROLES = true;
+    const WAITS_WHILE_VACANT = true;
+    const CANCEL_REACHES_THE_MAILBOX = true;
+    const CANCEL_SPARES_AN_ATTEMPT = true;
+    const SET_REPLACES = true;
+    const ARCHIVE_WITHDRAWS = true;
+    const SETTLES_ONLY_FOR_THE_HOLDER = true;
+    const KEEPS_THE_EARLIER = true;
+    const ASKS_AFTER_FIRING = true;
+    const OVERDUE_IS_SET_AGAIN = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::silence_is_told_once,
+        State::silence_is_true,
+        State::no_old_silence_waits,
+        State::settled_is_heard,
+        State::the_alarm_covers_everything,
+        State::the_alarm_rests,
+    ];
+    deadlock = false;
+}
+
+// Three timers under one name, and the deadlines of today.
+model role_timer {
+    ..silence;
+    const SETS = 3;
+    const HAS_WORKER = false;
+    const HAS_SECOND = true;
+    const HAS_OTHER_DEADLINES = true;
+    const GIVES_UP = 1;
+    invariants = [
+        State::a_timer_fires_once,
+        State::no_timer_fires_early,
+        State::no_timer_is_lost,
+        State::cancelled_is_final,
+        State::one_timer_has_the_name,
+        State::an_archived_project_is_quiet,
+        State::settled_is_heard,
+        State::the_alarm_covers_everything,
+        State::the_alarm_rests,
+    ];
+}
+
+// Both in one, with one timer: silence and timers share the alarm and the mailbox.
+model one_alarm_for_all {
+    ..silence;
+    const HORIZON = 2;
+    const LIMIT = 1;
+    const SETS = 1;
+    invariants = [
+        State::silence_is_told_once,
+        State::silence_is_true,
+        State::no_old_silence_waits,
+        State::a_timer_fires_once,
+        State::no_timer_fires_early,
+        State::no_timer_is_lost,
+        State::cancelled_is_final,
+        State::an_archived_project_is_quiet,
+        State::settled_is_heard,
+        State::the_alarm_covers_everything,
+        State::the_alarm_rests,
+    ];
+}
+
+// If an alarm that is due comes at some point, and something else happens now and then, a silence that somebody should hear of is told.
+model silence_is_reported {
+    ..silence;
+    const HORIZON = 3;
+    const GIVES_UP = 1;
+    invariants = [];
+    properties = [State::silence_is_noticed];
+    fairness = [
+        weakly_fair(fn(s: State) { s.alarm_comes() }),
+        weakly_fair(fn(s: State) { s.something_happens() }),
+    ];
+}
+
+model timers_fire {
+    ..role_timer;
+    const SETS = 2;
+    invariants = [];
+    properties = [State::due_timers_fire];
+    fairness = [
+        weakly_fair(fn(s: State) { s.alarm_comes() }),
+        weakly_fair(fn(s: State) { s.something_happens() }),
+    ];
+}
+
+// ─── Negative controls: drop one rule, break the property it protects ────────
+
+model silence_is_told_again_and_again {
+    ..silence;
+    const ONCE_PER_STRETCH = false;
+    invariants = [State::silence_is_told_once];
+    expect = invariant(State::silence_is_told_once);
+}
+
+model a_blocked_worker_counts_as_silent {
+    ..silence;
+    const BLOCKED_IS_NOT_SILENT = false;
+    invariants = [State::silence_is_true];
+    expect = invariant(State::silence_is_true);
+}
+
+model an_offline_worker_counts_as_silent {
+    ..silence;
+    const OFFLINE_IS_NOT_SILENT = false;
+    invariants = [State::silence_is_true];
+    expect = invariant(State::silence_is_true);
+}
+
+model a_reconnect_does_not_wait_for_the_log {
+    ..silence;
+    const RECONNECT_WAITS = false;
+    invariants = [State::silence_is_true];
+    expect = invariant(State::silence_is_true);
+}
+
+model a_reconnect_starts_the_clock_anew {
+    ..silence_is_reported;
+    const GIVES_UP = 0;
+    const RECONNECT_KEEPS_THE_CLOCK = false;
+    expect = property(State::silence_is_noticed);
+}
+
+model a_gap_starts_the_clock_anew {
+    ..silence_is_reported;
+    const GIVES_UP = 0;
+    const ONLY_ITS_ACTS_COUNT = false;
+    expect = property(State::silence_is_noticed);
+}
+
+model a_restart_starts_the_clock_anew {
+    ..silence_is_reported;
+    const GIVES_UP = 0;
+    const CLOCK_IS_STORED = false;
+    expect = property(State::silence_is_noticed);
+}
+
+model an_old_silence_stays {
+    ..silence;
+    const OLD_SILENCE_IS_WITHDRAWN = false;
+    invariants = [State::no_old_silence_waits];
+    expect = invariant(State::no_old_silence_waits);
+}
+
+model an_old_silence_comes_back {
+    ..silence;
+    const RETURNS_ARE_CHECKED = false;
+    invariants = [State::no_old_silence_waits];
+    expect = invariant(State::no_old_silence_waits);
+}
+
+model an_orchestrator_asks_for_its_own_silence {
+    ..silence;
+    const SKIPS_ITSELF = false;
+    invariants = [State::the_alarm_rests];
+    expect = invariant(State::the_alarm_rests);
+}
+
+model a_silence_that_nobody_got_counts_as_told {
+    ..silence_is_reported;
+    const GIVES_UP = 0;
+    const SKIPS_ITSELF = false;
+    const TOLD_NEEDS_A_READER = false;
+    expect = property(State::silence_is_noticed);
+}
+
+model a_new_supervisor_is_not_told {
+    ..silence_is_reported;
+    const GIVES_UP = 0;
+    const NEW_LINK_IS_TOLD = false;
+    expect = property(State::silence_is_noticed);
+}
+
+model a_failed_delete_hides_the_silence {
+    ..silence_is_reported;
+    const GIVES_UP = 0;
+    const FAILED_DELETE_STARTS_ANEW = false;
+    expect = property(State::silence_is_noticed);
+}
+
+model firing_takes_two_commits {
+    ..role_timer;
+    const FIRES_IN_ONE_COMMIT = false;
+    invariants = [State::a_timer_fires_once];
+    expect = invariant(State::a_timer_fires_once);
+}
+
+model any_alarm_fires_every_timer {
+    ..role_timer;
+    const FIRES_ONLY_WHAT_IS_DUE = false;
+    invariants = [State::no_timer_fires_early];
+    expect = invariant(State::no_timer_fires_early);
+}
+
+model a_timer_goes_with_its_orchestrator {
+    ..role_timer;
+    const TIMER_IS_THE_ROLES = false;
+    invariants = [State::no_timer_is_lost];
+    expect = invariant(State::no_timer_is_lost);
+}
+
+model a_vacant_role_loses_the_timer {
+    ..role_timer;
+    const WAITS_WHILE_VACANT = false;
+    invariants = [State::no_timer_is_lost];
+    expect = invariant(State::no_timer_is_lost);
+}
+
+model cancel_forgets_the_mailbox {
+    ..role_timer;
+    const CANCEL_REACHES_THE_MAILBOX = false;
+    invariants = [State::cancelled_is_final];
+    expect = invariant(State::cancelled_is_final);
+}
+
+model cancel_takes_back_what_is_typed {
+    ..role_timer;
+    const CANCEL_SPARES_AN_ATTEMPT = false;
+    invariants = [State::cancelled_is_final];
+    expect = invariant(State::cancelled_is_final);
+}
+
+model setting_again_adds_a_timer {
+    ..role_timer;
+    const SET_REPLACES = false;
+    invariants = [State::one_timer_has_the_name];
+    expect = invariant(State::one_timer_has_the_name);
+}
+
+model an_archived_project_goes_on {
+    ..role_timer;
+    const ARCHIVE_WITHDRAWS = false;
+    invariants = [State::an_archived_project_is_quiet];
+    expect = invariant(State::an_archived_project_is_quiet);
+}
+
+model the_old_orchestrator_settles_it {
+    ..role_timer;
+    const SETTLES_ONLY_FOR_THE_HOLDER = false;
+    invariants = [State::settled_is_heard];
+    expect = invariant(State::settled_is_heard);
+}
+
+model a_later_deadline_moves_the_alarm {
+    ..role_timer;
+    const KEEPS_THE_EARLIER = false;
+    invariants = [State::the_alarm_covers_everything];
+    expect = invariant(State::the_alarm_covers_everything);
+}
+
+model a_fired_alarm_asks_for_no_other {
+    ..role_timer;
+    const ASKS_AFTER_FIRING = false;
+    invariants = [State::the_alarm_covers_everything];
+    expect = invariant(State::the_alarm_covers_everything);
+}
+
+// This is what `store.ts` does today.
+model an_alarm_that_was_given_up_is_never_set_again {
+    ..timers_fire;
+    const OVERDUE_IS_SET_AGAIN = false;
+    expect = property(State::due_timers_fire);
+}
+
+// ─── Witnesses: the interesting states are reachable ─────────────────────────
+
+model a_successor_hears_a_timer {
+    ..role_timer;
+    invariants = [];
+    step_properties = [State::no_successor_hears_a_timer];
+    expect = step_property(State::no_successor_hears_a_timer);
+}
+
+model a_timer_waits_for_a_vacant_role {
+    ..role_timer;
+    invariants = [State::no_timer_waits_for_a_vacant_role];
+    expect = invariant(State::no_timer_waits_for_a_vacant_role);
+}
+
+model a_waiting_timer_is_cancelled {
+    ..role_timer;
+    invariants = [];
+    step_properties = [State::no_waiting_timer_is_cancelled];
+    expect = step_property(State::no_waiting_timer_is_cancelled);
+}
+
+model one_alarm_does_both {
+    ..one_alarm_for_all;
+    invariants = [];
+    step_properties = [State::one_alarm_never_does_both];
+    expect = step_property(State::one_alarm_never_does_both);
+}
+
+model a_silence_is_told_after_a_reconnect {
+    ..silence;
+    invariants = [];
+    step_properties = [State::no_silence_is_told_after_a_reconnect];
+    expect = step_property(State::no_silence_is_told_after_a_reconnect);
+}
+
+model a_demoted_worker_is_reported {
+    ..silence;
+    invariants = [];
+    step_properties = [State::no_demoted_worker_is_reported];
+    expect = step_property(State::no_demoted_worker_is_reported);
+}
+
+model a_given_up_alarm_comes_back {
+    ..role_timer;
+    invariants = [];
+    step_properties = [State::no_given_up_alarm_comes_back];
+    expect = step_property(State::no_given_up_alarm_comes_back);
+}
