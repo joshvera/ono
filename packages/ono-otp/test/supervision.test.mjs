@@ -11,9 +11,9 @@ for (const [name, event, kind, words] of [
   ["a turn with subagents left", turnEnded({ subagents: 2 }), "completed", /2 of its subagents still running/],
   ["a turn with unknown subagents", turnEnded({ subagents: "unknown" }), "completed", /unknown whether its subagents/],
   ["a turn that asked", turnEnded({ asked: true }), "completed", /question tool/],
-  ["an errored turn", turnEnded({ outcome: "errored" }), "failed", /ended with an error/],
-  ["an interrupted turn", turnEnded({ outcome: "interrupted" }), "failed", /interrupted/],
-  ["an unseen outcome", turnEnded({ outcome: "unknown" }), "failed", /not seen\. Read the session/],
+  ["an errored turn", turnEnded({ outcome: "errored" }), "failed", /turn t1 ended with an error/],
+  ["an interrupted turn", turnEnded({ outcome: "interrupted" }), "failed", /turn t1 was interrupted/],
+  ["an unseen outcome", turnEnded({ outcome: "unknown" }), "failed", /turn t1 was not seen\. Read the session/],
   ["finished subagents", { type: "subagents_ended", turn: "t1", outcome: "finished" }, "completed", /subagents of turn t1 have finished/],
   ["lost subagents", { type: "subagents_ended", turn: "t1", outcome: "unknown" }, "failed", /lost track of the subagents of turn t1/],
   ["a block", { type: "blocked", on: "permission\nprompt", record: null }, "blocked", /Waiting for a person: permission prompt\./],
@@ -29,6 +29,19 @@ for (const [name, event, kind, words] of [
     assert.match(mail.text, words);
   });
 }
+
+test("a signal names the agent and each of its turns as the tools want them, also when signals are merged", () => {
+  const account = Account.team();
+  const { worker } = account;
+  account.tell(worker, turnEnded({ turn: "t1" }));
+  account.tell(worker, turnEnded({ turn: "t2" }));
+  const [{ text }, ...others] = account.state.mailbox;
+  assert.deepEqual(others, []);
+  assert.match(text, /Turn t1 completed\.[^]*Turn t2 completed\./);
+  const lines = text.split("\n");
+  assert.ok(lines[0].includes(`(h:${worker})`), lines[0]);
+  assert.equal(lines.at(-1), `Use agents_get(agentId: "h:${worker}") or agents_history(agentId: "h:${worker}") to inspect.`);
+});
 
 test("a normal end between turns is silent, and so are ready, working and unblocked", () => {
   const account = Account.team();

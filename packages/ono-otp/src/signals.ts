@@ -28,9 +28,9 @@ export function describe(event: Lifecycle): { kind: Signal; detail: string } | n
     case "turn_ended": {
       if (event.outcome !== "completed") {
         const detail = {
-          errored: "Reason: the turn ended with an error.",
-          interrupted: "Reason: the turn was interrupted.",
-          unknown: "Reason: the outcome of the turn was not seen. Read the session.",
+          errored: `Reason: turn ${event.turn} ended with an error.`,
+          interrupted: `Reason: turn ${event.turn} was interrupted.`,
+          unknown: `Reason: the outcome of turn ${event.turn} was not seen. Read the session.`,
         }[event.outcome];
         return { kind: "failed", detail };
       }
@@ -58,10 +58,12 @@ export function describe(event: Lifecycle): { kind: Signal; detail: string } | n
 }
 
 export function format(kind: Signal, worker: Session, detail: string, supervision: string): string {
+  // As the tools want it.
+  const agentId = `${worker.host}:${worker.id}`;
   const label = inline(`${worker.emoji} ${worker.name}`) || worker.id;
   return [
-    `[Supervision: ${kind}] ${label} (${worker.id}), supervision ${supervision}`,
+    `[Supervision: ${kind}] ${label} (${agentId}), supervision ${supervision}`,
     detail,
-    `Use agents_get(agentId: "${worker.id}") or agents_history(agentId: "${worker.id}") to inspect.`,
+    `Use agents_get(agentId: "${agentId}") or agents_history(agentId: "${agentId}") to inspect.`,
   ].join("\n");
 }
