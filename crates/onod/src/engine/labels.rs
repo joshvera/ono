@@ -7,8 +7,8 @@ use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Any client of Rex but onod, such as its app.
-struct Person {
-    driver: RexDriver,
+pub(super) struct Person {
+    pub(super) driver: RexDriver,
     _events: RexEvents,
 }
 impl Person {
@@ -26,14 +26,14 @@ impl Person {
     }
 }
 
-struct Rig {
+pub(super) struct Rig {
     engine: Option<Engine>,
-    person: Person,
+    pub(super) person: Person,
     server: Server,
-    state: PathBuf,
+    pub(super) state: PathBuf,
 }
 impl Rig {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let (engine, server, state) = connected();
         Self {
             engine: Some(engine),
@@ -43,7 +43,7 @@ impl Rig {
         }
     }
 
-    fn engine(&mut self) -> &mut Engine {
+    pub(super) fn engine(&mut self) -> &mut Engine {
         self.engine.as_mut().unwrap()
     }
 
@@ -74,17 +74,17 @@ impl Rig {
         rig
     }
 
-    fn tab(&mut self, session: &str) -> TabId {
+    pub(super) fn tab(&mut self, session: &str) -> TabId {
         self.engine().tab(session).unwrap().unwrap()
     }
 
     /// Of the window, and not of the block.
-    fn label(&mut self, session: &str) -> Label {
+    pub(super) fn label(&mut self, session: &str) -> Label {
         let tab = self.tab(session);
         self.person.window(&tab).label
     }
 
-    fn rename(&mut self, session: &str, label: Option<&str>) {
+    pub(super) fn rename(&mut self, session: &str, label: Option<&str>) {
         let tab = self.tab(session);
         self.person.rename(&tab, label);
     }
@@ -112,13 +112,13 @@ impl Rig {
         session.names().unwrap().is_guest()
     }
 
-    fn tell(&mut self, session: &str, label: Option<&str>, taken: u32) {
+    pub(super) fn tell(&mut self, session: &str, label: Option<&str>, taken: u32) {
         let label = label.map(str::to_owned);
         self.engine().name(session, label, taken).unwrap();
     }
 
     /// What the worker has not taken.
-    fn untaken(&mut self) -> Vec<(String, u32, Label)> {
+    pub(super) fn untaken(&mut self) -> Vec<(String, u32, Label)> {
         let renamed = |report| match report {
             HostReport::Renamed {
                 session,
@@ -131,13 +131,15 @@ impl Rig {
     }
 
     /// Until onod knows of all that has happened, and has nothing to ask or to write.
-    fn settle(&mut self) {
+    pub(super) fn settle(&mut self) {
         let is_idle = |e: &Engine| {
             let link = e.link.as_ref();
             link.is_some_and(|link| !link.asks_any())
                 && e.tabs.values().all(|id| {
-                    let names = e.log.session(id).unwrap().names().unwrap();
-                    !names.wants_read() && names.stored().writing.is_none()
+                    let names = e.log.session(id).unwrap().names();
+                    names
+                        .is_none_or(|names| !names.wants_read() && names.stored().writing.is_none())
+                        && e.seen.get(id).is_none_or(|seen| !seen.wants_read())
                 })
         };
         // A write is followed by its event, and an event by a write.
@@ -153,18 +155,18 @@ impl Rig {
         until(self.engine(), "labels", is_idle);
     }
 
-    fn stop(&mut self) {
+    pub(super) fn stop(&mut self) {
         self.engine = None;
     }
 
     /// onod is there again, and has not heard of Rex.
-    fn start(&mut self) {
+    pub(super) fn start(&mut self) {
         self.stop();
         let settings = settings(&self.state, &self.server.socket);
         self.engine = Some(Engine::open(settings).unwrap());
     }
 
-    fn restart(&mut self) {
+    pub(super) fn restart(&mut self) {
         self.start();
         self.settle();
     }
@@ -189,7 +191,7 @@ fn report_of(command: &HostCommand, result: HostResult) -> HostReport {
     super::report(&command.request, &command.session, result)
 }
 
-fn renamed(session: &str, count: u32, label: Option<&str>) -> (String, u32, Label) {
+pub(super) fn renamed(session: &str, count: u32, label: Option<&str>) -> (String, u32, Label) {
     (session.into(), count, label.map(str::to_owned))
 }
 

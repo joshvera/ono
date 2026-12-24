@@ -59,6 +59,8 @@ pub enum Abandoned {
     OutOfSight,
     LostRex,
     Restarted,
+    /// Another account did, while the text was still in the composer.
+    Adopted,
     Ended,
 }
 impl fmt::Display for Abandoned {
@@ -76,6 +78,7 @@ impl fmt::Display for Abandoned {
             Self::OutOfSight => "the tab went out of sight",
             Self::LostRex => "the connection to Rex was lost",
             Self::Restarted => "onod restarted",
+            Self::Adopted => "another account has adopted the agent",
             Self::Ended => "the session ended",
         })
     }

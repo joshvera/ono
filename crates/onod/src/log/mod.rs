@@ -102,11 +102,20 @@ impl Log {
     }
     fn sweep(&mut self, id: &str) -> io::Result<()> {
         if self.session(id)?.erasable() {
-            fs::remove_file(self.file(id)?)?;
-            self.directory.sync_all()?;
-            self.sessions.remove(id);
+            self.forget(id)?;
         }
         Ok(())
+    }
+    /// Removes the session, whatever it still has to say.
+    pub(crate) fn forget(&mut self, id: &str) -> io::Result<()> {
+        fs::remove_file(self.file(id)?)?;
+        self.directory.sync_all()?;
+        self.sessions.remove(id);
+        Ok(())
+    }
+    /// Those that the worker has.
+    fn managed(&self) -> impl Iterator<Item = &Session> {
+        self.sessions().filter(|s| s.is_managed())
     }
     fn publish(&mut self, mut state: Session) -> io::Result<()> {
         if self.poisoned {
@@ -118,9 +127,16 @@ impl Log {
         self.poisoned = false;
         self.notes.append(&mut state.notes);
         if let Some(old) = self.sessions.get(state.id()) {
-            self.reports.extend(state.changes_since(old));
+            // At an adoption there is no before. The connection tells of the holds then.
+            if state.is_managed() && old.is_managed() {
+                self.reports.extend(state.changes_since(old));
+            }
         }
-        self.reports.append(&mut state.answers);
+        // Nobody waits for an answer about an agent that the worker does not have.
+        let answers = std::mem::take(&mut state.answers);
+        if state.is_managed() {
+            self.reports.extend(answers);
+        }
         self.sessions.insert(state.id().to_owned(), state);
         Ok(())
     }
@@ -187,24 +203,24 @@ impl Log {
         self.reports.clear();
         let mut reports = vec![HostReport::TabHolds {
             host,
-            holds: self.sessions().flat_map(Session::holds).collect(),
+            holds: self.managed().flat_map(Session::holds).collect(),
         }];
-        reports.extend(self.sessions().flat_map(Session::links));
+        reports.extend(self.managed().flat_map(Session::links));
         reports
     }
     /// Replaces every refusal that the worker has from this host, even with an empty list.
     pub fn refusals(&self, host: String) -> HostReport {
-        let refused = self.sessions().filter(|s| s.is_refused());
+        let refused = self.managed().filter(|s| s.is_refused());
         HostReport::ComposerRefusals {
             host,
             sessions: refused.map(|s| s.id().to_owned()).collect(),
         }
     }
     pub fn unresolved(&self) -> impl Iterator<Item = &Unresolved> {
-        self.sessions().flat_map(Session::unresolved)
+        self.managed().flat_map(Session::unresolved)
     }
     pub fn taken_late(&self) -> impl Iterator<Item = &Unresolved> {
-        self.sessions().flat_map(Session::taken_late)
+        self.managed().flat_map(Session::taken_late)
     }
 }
 

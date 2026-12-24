@@ -10,7 +10,9 @@ use crate::{
         wire::{HostMessage, Own, Refusal},
     },
 };
-use ono_harnesses::event::{BusyState, ClearState, DeliveryResult, Event, HostReport, Lifecycle};
+use ono_harnesses::event::{
+    BusyState, ClearState, DeliveryResult, Event, FoundAgent, HostReport, Lifecycle,
+};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Whether the worker knows of late prompts, refusals, failed clears and gaps. One that
@@ -40,6 +42,12 @@ pub(super) struct Outgoing {
     restarted: BTreeMap<String, u32>,
     /// Whether the worker knows of renames. It says so in its `hello`.
     tells_renames: bool,
+    /// The same for adoptions.
+    tells_found: bool,
+    /// The last list of agents that nobody has adopted.
+    found: Option<Vec<FoundAgent>>,
+    /// Where the log of each agent that a person started began when it was last sent.
+    lines: BTreeMap<String, u64>,
     recovery: Recovery,
     /// What this machine is called there.
     host: String,
@@ -58,6 +66,11 @@ impl Outgoing {
             .into_iter()
             .partition(|report| matches!(report, HostReport::TabHolds { .. }));
         outgoing.queue.extend(holds.into_iter().map(Into::into));
+        let managed = engine.log().sessions().filter(|s| s.is_managed());
+        let by_hand = managed.filter(|s| s.by_hand().is_some());
+        outgoing
+            .lines
+            .extend(by_hand.map(|s| (s.id().to_owned(), s.line())));
         outgoing.add_news(engine);
         outgoing.queue.extend(links.into_iter().map(Into::into));
         outgoing
@@ -68,7 +81,8 @@ impl Outgoing {
         for report in engine.drain_reports() {
             self.report(engine.log(), report);
         }
-        for session in engine.log().sessions() {
+        for session in engine.log().sessions().filter(|s| s.is_managed()) {
+            let is_new = self.begins(session);
             if self.mute.contains(session.id()) {
                 continue;
             }
@@ -84,6 +98,18 @@ impl Outgoing {
                 self.sent.insert(session.id().to_owned(), event.sequence);
                 self.queue.push_back(Own::Event { event }.into());
             }
+            if is_new {
+                let holds = session.holds().into_iter().map(|hold| HostReport::TabHold {
+                    change: ClearState::Active(hold),
+                });
+                let refusal = session.is_refused().then(|| HostReport::ComposerRefusal {
+                    session: session.id().to_owned(),
+                    refused: true,
+                });
+                for report in holds.chain(refusal).chain(session.links()) {
+                    self.report(engine.log(), report);
+                }
+            }
         }
         for key in engine.log().unresolved() {
             let id = (key.session.clone(), key.attempt.clone());
@@ -92,16 +118,52 @@ impl Outgoing {
                     .push_back(Own::Unresolved { key: key.clone() }.into());
             }
         }
-        if self.recovery != Recovery::Known {
-            return;
-        }
-        for key in engine.log().taken_late() {
-            let id = (key.session.clone(), key.attempt.clone());
-            if self.taken.insert(id) {
-                self.queue
-                    .push_back(HostReport::Taken { key: key.clone() }.into());
+        if self.recovery == Recovery::Known {
+            for key in engine.log().taken_late() {
+                let id = (key.session.clone(), key.attempt.clone());
+                if self.taken.insert(id) {
+                    self.queue
+                        .push_back(HostReport::Taken { key: key.clone() }.into());
+                }
             }
         }
+        if !self.tells_found {
+            return;
+        }
+        let found = engine.found(&self.host);
+        if self.found.as_ref() != Some(&found) {
+            self.found = Some(found.clone());
+            let report = HostReport::Found {
+                host: self.host.clone(),
+                agents: found,
+            };
+            self.queue.push_back(report.into());
+        }
+        for ask in engine.drain_asks() {
+            let (request, session) = (ask.request, ask.session);
+            let (name, emoji) = (ask.name, ask.emoji);
+            let ask = Own::Adopt {
+                request,
+                session,
+                name,
+                emoji,
+            };
+            self.queue.push_back(ask.into());
+        }
+    }
+
+    /// Whether the worker has this agent since the last time, or its log has started over.
+    /// Then nothing counts that was said of it before on this connection.
+    fn begins(&mut self, session: &Session) -> bool {
+        let id = session.id();
+        if session.by_hand().is_none() || self.lines.get(id) == Some(&session.line()) {
+            return false;
+        }
+        self.lines.insert(id.to_owned(), session.line());
+        self.sent.remove(id);
+        self.mute.remove(id);
+        self.restarted.remove(id);
+        true
     }
 
     /// The worker's `hello`. What it knows of is told from now on, and as it stands.
@@ -114,6 +176,11 @@ impl Outgoing {
             self.queue.push_back(refusals.into());
         } else {
             self.recovery = Recovery::Unknown;
+        }
+        if knows("adopt") {
+            // The whole list, now and after each change.
+            self.tells_found = true;
+            self.add_news(engine);
         }
         if knows("names") {
             self.tells_renames = true;

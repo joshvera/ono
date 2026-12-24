@@ -710,7 +710,8 @@ A hook belongs to the tab whose root process it descends from. Two kinds of hook
     conversation, for example after it was resumed in a second one, it belongs to neither until a
     marker decides again. The same goes for a marker that two tabs are being sent at once, which takes the same message and attempt for both.
 
-**`onod` finds agents that a person started** by the status they report, and gives each a session of its own ([measurements](../research/2026-12-23-agents-started-by-hand.md)):
+**`onod` finds agents that a person started** by the status they report, and gives each a session of its own ([measurements](../research/2026-12-23-agents-started-by-hand.md)).
+`ono-worker` gets only a list of them, until `agents_adopt` or `ono adopt` takes one over ([RFD 0003](RFD0003-tab-adoption-and-rename-sync.md)). All of this is true before and after that:
 
 - **Such a session is untied**, whatever the harness, until a prompt with the marker of an attempt in progress is confirmed. Until then approvals stay at the
   keyboard and no hook adds context. Its turns and holds are followed like any other's, as far as its hooks descend from the agent itself.
@@ -852,7 +853,9 @@ transactions.
 
 A project has an orchestrator or is `vacant`.
 
-- `agents_delete` refuses the current orchestrator. Promote another session first.
+- `agents_delete` refuses the current orchestrator. Promote another session first. It also refuses an adopted agent that is still
+  open, since closing its tab would close the person's shell ([RFD 0003](RFD0003-tab-adoption-and-rename-sync.md)).
+- `agents_adopt` can fill the role in the same step, if it is vacant.
 - If the orchestrator's tab closes, crashes or is lost to a reboot, the project becomes `vacant`.
   So does one whose orchestrator is moved to another project. Its unresolved deliveries are released, as
   for any session that ends or loses the role (section 2).
@@ -936,7 +939,8 @@ session (`axo:packages/axo-api-worker/src/http/managed-agents-mcp.ts:1233`, `:23
 
 `ono-mcp` keeps Axo's names and result shapes for the tools it serves: `hosts_list`, `agents_*`, `projects_*` and
 `elicitation_create`. New: `placement` on `agents_create`, `prompt` on `agents_create`, and `orchestrator: vacant` in
-project results.
+project results. `agents_adoptable` and `agents_adopt` are new too, and `agents_update` also renames the tab
+([RFD 0003](RFD0003-tab-adoption-and-rename-sync.md)).
 
 The role is the exception. Axo calls it the coordinator. Here it is the orchestrator: Axo's `projects_coordinate` with mode
 `coordinate` or `promote` is `projects_orchestrate` with mode `assign` or `promote`, and project results say `orchestrator`. The

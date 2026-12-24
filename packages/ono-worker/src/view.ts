@@ -2,7 +2,8 @@
 import type {
   Clear, EndReason, Harness, Host, Mail, Placement, Role, Session, State, StopResult, Unresolved,
 } from "ono-otp/contract";
-import { sessionStatus, waitsFor } from "ono-otp/queries";
+import { readLabel } from "ono-otp/label";
+import { adoptable, sessionStatus, waitsFor } from "ono-otp/queries";
 import type { SessionStatus } from "ono-otp/queries";
 import type { Question } from "#worker/questions";
 
@@ -13,6 +14,8 @@ export type View = {
   projects: readonly ProjectView[];
   /** Without archived ones. Oldest first. */
   sessions: readonly SessionView[];
+  /** Agents that a person started and nobody has adopted. Take one with the tool agents_adopt. */
+  adoptable: readonly AdoptableView[];
   /** Something in a tab waits for a person. Answer it in that tab. */
   approvals: readonly ApprovalView[];
   /** Questions from elicitation_create. Answer with POST /api/questions/<request>. */
@@ -68,6 +71,18 @@ export type SessionView = {
   ended: { reason: EndReason; stranded: boolean } | null;
   /** Messages that wait for this session itself, not for its role. */
   waiting: number;
+};
+
+export type AdoptableView = {
+  /** <host>:<id>, as agents_adopt takes it. */
+  agentId: string;
+  host: string;
+  harness: Harness;
+  /** Null if the machine does not know the folder. */
+  workspace: string | null;
+  /** What the tab is called. Empty if nobody named it. */
+  name: string;
+  emoji: string;
 };
 
 export type ApprovalView = { session: string; agentId: string; /** Null is the agent itself. */ record: string | null; on: string; eventId: string };
@@ -144,6 +159,8 @@ export function view(state: State, questions: readonly Question[]): View {
       ended: session.ended && { reason: session.ended.reason, stranded: session.ended.stranded },
       waiting: state.mailbox.filter(({ target }) => "session" in target && target.session === session.id).length,
     })),
+    adoptable: adoptable(state).flatMap(({ host, agents }) => agents.map(({ session, harness, workspace, label }) =>
+      ({ agentId: `${host}:${session}`, host, harness, workspace, ...readLabel(label) }))),
     // Also of archived sessions: one being deleted can still ask.
     approvals: [...state.sessions.values()].flatMap(({ id, blocks }) =>
       [...blocks].map(([record, { on, eventId }]) => ({ session: id, agentId: address(id), record, on, eventId }))),

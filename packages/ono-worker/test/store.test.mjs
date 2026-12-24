@@ -140,18 +140,24 @@ test("every field of a busy account is read back as it was, after every input", 
   account.ready(lost);
   account.prompt(lost, "unconfirmed");
   account.must({ type: "unresolved", key: account.state.inFlight.at(-1).key });
+
+  // Agents that a person started, one of them adopted.
+  account.must({ type: "connection", host: { id: "h", online: true, features: ["effort", "names", "adopt"] } });
+  account.must({ type: "found", host: "h", agents: ["s", "t"].map(session => ({ session, harness: "pi", workspace: null, label: null })) });
+  account.run("agents_adopt", { host: "h", agentId: "s" });
   assert.deepEqual(Object.keys(empty).filter(field => !seen.has(field)), [], "fields this test never filled");
 });
 
-test("a session stored before it had a request or a count of renames reads as one without either", () => {
+test("a session stored before it had a request, a count of renames or an adoption reads as one without", () => {
   const account = Account.team();
   const storage = persisted(account);
   const old = structuredClone(account.state.sessions.get(account.worker));
   delete old.requested;
   delete old.renamesTaken;
+  delete old.adoption;
   storage.db.prepare("UPDATE entries SET value = ? WHERE field = 'sessions' AND key = ?").run(encode(old), account.worker);
   const loaded = new Store(storage).load();
-  assert.deepEqual(loaded.sessions.get(account.worker), { ...old, requested: { model: null, effort: null }, renamesTaken: 0 });
+  assert.deepEqual(loaded.sessions.get(account.worker), { ...old, requested: { model: null, effort: null }, renamesTaken: 0, adoption: null });
   same([...loaded.sessions.keys()], [...account.state.sessions.keys()]);
 });
 

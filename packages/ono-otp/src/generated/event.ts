@@ -31,7 +31,16 @@ export type Assignment = { role: Role, projectId: string | null, projectName: st
 export type Role = "orchestrator" | "worker";
 export type Harness = "claude" | "codex" | "agy" | "pi";
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
-export type HostReport = { "type": "received", session: string, record: string, } | { "type": "settled", key: Unresolved, gateOpen: boolean, } | { "type": "cleared", key: Clear, gateOpen: boolean, } | { "type": "clear_failed", key: Clear, } | { "type": "taken", key: Unresolved, } | { "type": "composer_refusal", session: string, refused: boolean, } | { "type": "composer_refusals", host: string, sessions: Array<string>, } | { "type": "confirmed", key: Unresolved, gateOpen: boolean, } | { "type": "turn_linked", key: Unresolved, turn: string, } | { "type": "stop_result", stop: Stop, result: StopResult, } | { "type": "tab_holds", host: string, holds: Array<ActiveHold>, } | { "type": "tab_hold", } & ({ "state": "freed", key: Clear, } | ActiveHold) | { "type": "host_result", request: string, session: string, result: HostResult, } | { "type": "renamed", session: string, count: number, label: string | null, };
+export type HostReport = { "type": "received", session: string, record: string, } | { "type": "settled", key: Unresolved, gateOpen: boolean, } | { "type": "cleared", key: Clear, gateOpen: boolean, } | { "type": "clear_failed", key: Clear, } | { "type": "taken", key: Unresolved, } | { "type": "composer_refusal", session: string, refused: boolean, } | { "type": "composer_refusals", host: string, sessions: Array<string>, } | { "type": "confirmed", key: Unresolved, gateOpen: boolean, } | { "type": "turn_linked", key: Unresolved, turn: string, } | { "type": "stop_result", stop: Stop, result: StopResult, } | { "type": "tab_holds", host: string, holds: Array<ActiveHold>, } | { "type": "tab_hold", } & ({ "state": "freed", key: Clear, } | ActiveHold) | { "type": "host_result", request: string, session: string, result: HostResult, } | { "type": "renamed", session: string, count: number, label: string | null, } | { "type": "found", host: string, agents: Array<FoundAgent>, };
+export type FoundAgent = { session: string, harness: Harness, 
+/**
+ * `file://<host>/<path>`, or none if Rex does not tell the folder.
+ */
+workspace: string | null, 
+/**
+ * What its tab is called.
+ */
+label: string | null, };
 export type ActiveHold = { "state": "dirty", key: AttemptKey, } | { "state": "submitted", key: AttemptKey, } | { "state": "held", key: HoldKey, };
 export type ClearState = { "state": "freed", key: Clear, } | ActiveHold;
 export type HostResult = { "type": "ok" } | { "type": "failed", reason: string, };

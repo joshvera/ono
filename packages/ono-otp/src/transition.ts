@@ -1,4 +1,5 @@
 import type { Command, Input, State, Transition } from "./contract";
+import { adopt } from "#otp/adoption";
 import * as agents from "#otp/agents";
 import { Draft, notFound, type Refusal } from "#otp/draft";
 import { ingest } from "#otp/events";
@@ -9,7 +10,7 @@ import { submission } from "#otp/queries";
 import * as projects from "#otp/projects";
 
 export const empty: State = {
-  revision: 0, hosts: new Map(), projects: new Map(), sessions: new Map(), supervisions: new Map(),
+  revision: 0, hosts: new Map(), found: new Map(), projects: new Map(), sessions: new Map(), supervisions: new Map(),
   unplaced: new Map(), origins: new Map(), records: new Map(), endedTurns: new Map(), seenEvents: new Set(), submissions: new Map(), creations: new Map(), mailbox: [], inFlight: [],
   unresolved: [], uncleared: [], stops: [], pendingHostCommands: new Map(), pendingSettles: [],
   pendingClears: [], failedClears: new Map(), refusals: new Map(), pendingConfirmations: [], retained: [],
@@ -53,6 +54,7 @@ function run(draft: Draft, command: Command): Refusal {
     case "projects_move": return projects.move(draft, command.args);
     case "projects_orchestrate": return projects.orchestrate(draft, command.args);
     case "agents_create": return agents.create(draft, command);
+    case "agents_adopt": return adopt(draft, command.args);
     case "agents_update": return agents.update(draft, command.args);
     case "agents_configure": return agents.configure(draft, command);
     case "agents_prompt": return agents.prompt(draft, command.args);

@@ -31,6 +31,13 @@ pub(super) enum Own {
     Unresolved {
         key: Unresolved,
     },
+    /// `ono adopt`. It has no field for a project or a role, since an agent can run it.
+    Adopt {
+        request: String,
+        session: String,
+        name: Option<String>,
+        emoji: Option<String>,
+    },
 }
 impl From<HostReport> for HostMessage {
     fn from(report: HostReport) -> Self {
@@ -49,6 +56,14 @@ pub(super) enum WorkerMessage {
     /// The first message, if this worker knows any of onod's features.
     Hello {
         features: Vec<String>,
+        /// The agents of this host that a person started and the worker has.
+        #[serde(default)]
+        adopted: Vec<engine::Adopted>,
+    },
+    AdoptResult {
+        request: String,
+        /// None if the agent is registered.
+        error: Option<String>,
     },
     /// What an agent is called, and how many renames of its tab the worker has taken.
     Name {
@@ -118,7 +133,11 @@ pub(super) struct HostCommand {
 #[serde(untagged)]
 enum What {
     Open(Box<Open>),
-    Other { command: Command },
+    Other {
+        command: Command,
+        /// What the tab of an adopted agent was called on onod's list.
+        label: Option<String>,
+    },
 }
 #[derive(Debug, Deserialize)]
 struct Open {
@@ -146,10 +165,14 @@ enum Opening {
     },
 }
 #[derive(Debug, Deserialize)]
-#[serde(tag = "name", content = "args", rename_all = "snake_case")]
+#[serde(tag = "name", content = "args")]
 enum Command {
-    AgentsDelete { mode: Mode },
-    AgentsConfigure {},
+    #[serde(rename = "agents_delete")]
+    Delete { mode: Mode },
+    #[serde(rename = "agents_configure")]
+    Configure {},
+    #[serde(rename = "agents_adopt")]
+    Adopt {},
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -178,12 +201,18 @@ impl HostCommand {
                 |tab| Action::Open(Box::new(tab)),
             ),
             What::Other {
-                command: Command::AgentsDelete { mode },
+                command: Command::Delete { mode },
+                ..
             } => Action::Delete {
                 erase: mode == Mode::Erase,
             },
             What::Other {
-                command: Command::AgentsConfigure {},
+                command: Command::Adopt {},
+                label,
+            } => Action::Adopt { label },
+            What::Other {
+                command: Command::Configure {},
+                ..
             } => Action::Refuse {
                 reason: "onod cannot change the model of an open agent: use the agent's own tab"
                     .into(),
