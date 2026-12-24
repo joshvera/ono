@@ -224,6 +224,15 @@ impl Session {
         }
         Ok(())
     }
+    /// onod has started again.
+    pub(crate) fn restarted(&mut self) -> io::Result<()> {
+        if self.harness == Harness::Codex && self.by_hand().is_some() {
+            // Which conversation of Codex's shared daemon is its own is not on file, so onod
+            // may not hear that it was compacted, or resumed in another tab.
+            self.forget_injected();
+        }
+        self.disconnect(Abandoned::Restarted)
+    }
     pub(crate) fn disconnect(&mut self, why: Abandoned) -> io::Result<()> {
         self.read_since_connect = false;
         // No hook waits for an answer from a daemon that has gone.
