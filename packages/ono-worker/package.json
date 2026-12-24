@@ -9,7 +9,8 @@
   "imports": { "#worker/*": "./src/*.ts" },
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "token": "node scripts/token.mjs"
+    "token": "node scripts/token.mjs",
+    "build:local": "node scripts/build-local.mjs"
   },
   "dependencies": {
     "ono-mcp": "workspace:*",
@@ -19,6 +20,7 @@
     "@cloudflare/workers-types": "5.20261217.1",
     "esbuild": "0.28.2",
     "miniflare": "5.20261217.1",
+    "workerd": "1.20261217.1",
     "wrangler": "4.177.0"
   }
 }
