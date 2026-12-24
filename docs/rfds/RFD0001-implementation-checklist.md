@@ -1,47 +1,6 @@
 # RFD 0001 implementation checklist
 
-Moves the agent-running part of Axo into this repository piece by piece. Design:
-[RFD0001-ono-sendai-architecture.md](RFD0001-ono-sendai-architecture.md).
-
-**Axo stays the live system for the Vrai and Spock projects until Phase 5.** Nothing here edits the
-Axo repository, its daemon, its database or its deployed worker.
-
-Paths of the form `axo:path` are in the Axo repository at `8644886f` plus its uncommitted changes.
-
-## Rules while both exist
-
-- [ ] **Separate names.** LaunchAgent `dev.ono-sendai.onod`, state in
-  `~/Library/Application Support/ono`, its own socket and its own worker hostname.
-- [ ] **Separate Rex server.** `axod` scans every tab of the default Rex server about every ten
-  seconds, adopts any agent it recognizes, and closes a tab when its session is archived
-  (`axo:crates/axo-server/src/rex.rs:261`, `:588`). Development tabs must live on a second server,
-  reached with `rex -S`. Phase 0 proves that this works.
-- [ ] **Separate hook configuration.** If both daemons hook the same Claude, both try to answer its
-  permission requests. Until cutover, `ono` installs hooks only into a directory given by
-  `CLAUDE_CONFIG_DIR` or `CODEX_HOME`, never the default one. `agy` reads
-  `~/.gemini/config/hooks.json` with no override in Axo's installer
-  (`axo:crates/axo-agent/src/hooks_install.rs:74`), so `agy` and Pi run under a separate `HOME`.
-- [ ] **Copy, then adapt.** Copied code gets its first commit unmodified, naming the source commit,
-  so later changes are reviewable.
-
-## What moves
-
-| From Axo | Lines | To | How |
-|---|--:|---|---|
-| `axo:crates/axo-rex/src/lib.rs` | 911 | `crates/ono-rex` | Copy. Add `child_exited`, a server address and a driver trait. |
-| `axo:crates/axo-server/src/rex.rs` | 2,474 | split | Launch arguments and hook parsing to `ono-harnesses`; reconcile to `onod`. The follow-up queue is not copied. |
-| `axo:crates/axo-agent/src/hooks_install.rs` | 320 | `crates/ono-harnesses` | Copy. Codex moves from `notify` to its hooks file, because `notify` holds only one command and the installer fails if it is taken. |
-| `axo:crates/axod/src/hook.rs` | 102 | `crates/ono` | Rewrite: approvals, project context, prompt confirmation and the conversation id, over the socket; silent when `onod` is down. |
-| `axo:crates/axo-agent/src/agy/transcript.rs` | 894 | `crates/ono-harnesses` | Copy. |
-| `axo:crates/axo-server/src/callers.rs` | 477 | `crates/onod` | Copy the Rex ancestry check; drop panes and the app signature. |
-| `axo:crates/axo-ipc/src` | 1,724 | `crates/onod` | Copy the socket server and peer credentials only. |
-| `axo:packages/axo-api-worker/src/project-store.ts` | 242 | `packages/ono-otp` | Reimplement as pure transitions; keep its tests' cases. |
-| `axo:packages/axo-api-worker/src/supervision-store.ts` | 355 | `packages/ono-otp` | Reimplement, addressed to the role. |
-| `axo:packages/axo-api-worker/src/supervision-signals.ts` | 182 | `packages/ono-otp` | Copy the message formatting. Drop everything that reads a transcript. |
-| `axo:packages/axo-api-worker/src/http/managed-agents-mcp.ts` | 2,585 | `packages/ono-mcp` | Take the schemas and result shapes of the tools in scope. |
-| `axo:packages/axo-api-worker/src/mcp/projects-fleet.ts`, `supervision-fleet.ts` | 1,599 | `packages/ono-mcp` | Same. |
-| `axo:packages/axo-api-worker/src/mcp/inbox.ts` | 983 | none | Replaced by the mailbox. Its test cases are worth reading. |
-| `axo:packages/axo-web-app/src/chat` | | `packages/ono-web` | Phase 4. Transcript and approval views only. |
+Builds the design piece by piece: [RFD0001-ono-sendai-architecture.md](RFD0001-ono-sendai-architecture.md).
 
 ## Phase 0: settle the contracts
 
@@ -70,7 +29,7 @@ One short lane, before anything runs in parallel. Everyone else builds against i
   work, Phase 1 checks recorded runs with `spock trace` instead.
 - [ ] The driver trait in `ono-rex` and the adapter trait in `ono-harnesses`, signatures only where a
   Phase 1 lane implements them.
-- [x] Show that a second Rex server can run beside the default one, and that `axod` ignores it.
+- [x] Show that a second Rex server can run beside the default one.
 - [x] For each harness, record which hook fires when a turn finishes, is interrupted with Esc, fails
   on an API error, and has a permission denied or cancelled. Any ending with no event would leave the
   session busy forever. [Done](../research/2026-12-22-turn-endings.md): Codex and `agy` have gaps.
@@ -113,7 +72,7 @@ The lanes share only the Phase 0 contracts. A lane that needs one changed stops 
 | **P1-harness** | `crates/ono-harnesses` | Four adapters: launch, resume, approval hooks, project context in each harness's own format, conversation id, transcript path; the hook installer; the status table from RFD section 2 as a pure function | Recorded hook payloads parse for all four; each real CLI runs a launch prompt, started by hand in a tab; status sequences recorded from all four give the expected events, including repeats, a startup question answered before any turn, a blocked record that is cleared, and another record's `done` during a turn |
 | **P1-log** | `crates/onod/src/log`, `crates/onod/src/delivery` | The durable event log with `onod` as its only writer, acknowledgement, the last state per session (RFD section 2) and its comparison with Rex's on start, receipts per message, session and attempt, boot id; the per-tab delivery states as a state machine whose tab and clock are passed in | Killing `onod` at any point loses no completed append and yields no torn event; every row of the start table in RFD section 2 has a test; drive models for the delivery and stop code (below) |
 | **P1-otp** | `packages/ono-otp` | The state machine as a pure function | Drive models (below) for the rules of `specs/ono-otp.spock` and `specs/placement.spock` and the worker's steps of `specs/delivery.spock`. The models coalesce blocks by worker, so replacing them by record is tested apart from that |
-| **P1-mcp** | `packages/ono-mcp` | Tool schemas, argument checks, result and error mapping, over an in-memory `ono-otp` interface | Results match recorded Axo results for the tools in scope, apart from the additions in RFD section 5 |
+| **P1-mcp** | `packages/ono-mcp` | Tool schemas, argument checks, result and error mapping, over an in-memory `ono-otp` interface | Arguments, results and errors of every tool in RFD section 5 have the documented shapes |
 
 **The models drive the code.** With Spock's `mode = drive`, Spock picks a step, a small driver runs it
 against the real code over stdin and stdout, and Spock compares the states and shrinks a failure to a short
@@ -398,28 +357,3 @@ it runs long, ship Claude Code and Codex and let the other two follow.
 - [ ] `ono-web`: session list, reader, approval inbox, unresolved deliveries with read, resend and
   release, stuck and uncleared tabs with clear, vacancy notice, push notifications.
 - [ ] `ono-ios`, or the web app on the phone until it earns its own.
-
-## Phase 5: cutover, one project at a time
-
-- [ ] Run a scratch project on `ono` for a week with real work.
-- [ ] Pick the first of Vrai and Spock with its owner. For that project:
-  - [ ] Let its Axo agents reach the end of their turns, and its queues empty.
-  - [ ] Recreate the project, its instructions and its placement in `ono`.
-  - [ ] Reopen each conversation with the harness's own resume; promote the orchestrator.
-  - [ ] Point the orchestrator's MCP configuration at `ono-mcp`.
-  - [ ] Keep the Axo project untouched for two weeks. Going back is reopening the same
-    conversations there.
-- [ ] Move the hooks: remove Axo's, install `ono`'s in the default directories. This is
-  machine-wide, so it waits until the last Rex project on that machine moves.
-- [ ] Repeat for the other project.
-- [ ] Decide separately what happens to the rest of Axo.
-
-## Worth fixing in Axo meanwhile
-
-Axo stays live through Phase 5, so these are worth small fixes there. They are not part of this work.
-
-- [ ] Refuse or queue `followUp` and `steer` when a Rex session is `NeedsAttention` or has not
-  reported ready (`axo:crates/axo-server/src/sessions.rs:1041`). Today the text and Enter can land in
-  a permission dialog. Confirm by reproducing it first.
-- [ ] Claim a supervision signal after it is delivered or queued, not before
-  (`axo:packages/axo-api-worker/src/host-do.ts:1630`).
