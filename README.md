@@ -102,10 +102,11 @@ ono doctor
 1. **Connect your agents.** `init` shows a token once. For Claude Code:
 
    ```sh
-   claude mcp add --transport http ono http://127.0.0.1:47800/mcp --header "Authorization: Bearer <token>"
+   claude mcp add --scope user --transport http ono http://127.0.0.1:47800/mcp --header "Authorization: Bearer <token>"
    ```
 
-   Any other MCP client needs the same address and header.
+   `--scope user` adds it for every folder. Any other MCP client needs the same address and header. `ono doctor` flags a harness that has
+   ono's hooks but not this server.
 2. **Let your browser in.** Open <http://localhost:47800> and make a passkey. The page shows one line, `ono local allow <name> <passkey>`. Run it on this machine, and compare
    the ID that it prints with the one in your browser before you enter the password: an agent could show you a line of its own.
 
@@ -176,7 +177,7 @@ When the worker has news, `onod` types a wake into the orchestrator's tab, the f
 
 | Command | What it is for |
 |---|---|
-| `ono doctor` | Is everything in place? Checks the daemon, Rex, the link, the local server, the hooks and the agents' programs |
+| `ono doctor` | Is everything in place? Checks the daemon, Rex, the link, the local server, the hooks, each harness's ono MCP server and the agents' programs, and says who can read transcripts |
 | `ono daemon install\|restart\|status\|remove\|run` | The daemon. A restart touches no tab |
 | `ono ls [--all] [--json]` | The sessions on this machine, and what each one waits for |
 | `ono watch [SESSION]` | Follow what they report |

@@ -5,7 +5,7 @@ use crate::{
     client::Client,
     config::{self, State},
     daemon::describe,
-    hooks, local,
+    hooks, local, mcp,
 };
 use onod::{
     ipc::{Request, Response},
@@ -54,6 +54,8 @@ pub fn run(mut args: Args) -> Outcome {
     }
     checks.extend(local::checks(&state));
     checks.extend(hooks::check(&config));
+    checks.extend(mcp::checks(&state, &config)?);
+    checks.extend(state.transcript_checks());
     for name in config.harnesses.keys() {
         checks.push(match config::find_program(name) {
             Some(program) => (format!("{name}: runs {}", program.display()), true),

@@ -10,6 +10,7 @@ pub mod history;
 mod hook;
 pub mod install;
 mod launch;
+pub mod mcp;
 mod pi;
 mod status;
 pub mod trust;

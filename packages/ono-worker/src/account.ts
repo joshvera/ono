@@ -26,8 +26,10 @@ import { unresolvedOf, view } from "#worker/view";
  */
 type Link = Control | History;
 type Control = { kind?: "control"; host: string; since: number; retired: boolean };
-/** viewer and mcp are what the host last said of who may read. It decides itself again for each read. */
-type History = { kind: "history"; host: string; since: number; retired: boolean; viewer: boolean; mcp: boolean };
+/** viewer and mcp are what the host last said of who may read, if it has. It decides itself again for each read. */
+type History = {
+  kind: "history"; host: string; since: number; retired: boolean; said: boolean; viewer: boolean; mcp: boolean;
+};
 
 /** Not the name of any host. */
 const historyTag = (host: string) => `history:${host}`;
@@ -332,7 +334,7 @@ export class Account extends DurableObject {
     if (old) this.#disconnect(old, CLOSE.replaced, "This host connected again.");
     this.ctx.acceptWebSocket(server, [historyTag(host)]);
     // Nobody may read before the host has said who.
-    server.serializeAttachment({ kind: "history", host, since: Date.now(), retired: false, viewer: false, mcp: false } satisfies Link);
+    server.serializeAttachment({ kind: "history", host, since: Date.now(), retired: false, said: false, viewer: false, mcp: false } satisfies Link);
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -344,7 +346,7 @@ export class Account extends DurableObject {
     const reply = parseHistoryReply(data);
     if (reply.type !== "hello") return this.#reads.answer(link.host, reply);
     const { viewer, mcp } = reply;
-    socket.serializeAttachment({ ...link, viewer, mcp } satisfies Link);
+    socket.serializeAttachment({ ...link, said: true, viewer, mcp } satisfies Link);
   }
 
   /** From the host, for this one answer. */
@@ -354,8 +356,11 @@ export class Account extends DurableObject {
     const { agentId, turnId = null, from = "end", cursor = null, limit = 50 } = args;
     const session = this.#machine.state.sessions.get(agentId);
     if (!session) return gone;
+    // Why there is no connection for transcripts.
+    const away = () => no(this.#machine.state.hosts.get(session.host)?.online === true ? "unconnected" : "offline");
     const socket = this.#historySocket(session.host);
-    if (!socket) return no("offline");
+    const before = socket && linkOf(socket);
+    if (!socket || (before?.kind === "history" && !before.said)) return away();
     const isAllowed = () => {
       const link = linkOf(socket);
       return link.kind === "history" && link[reader];
@@ -364,11 +369,11 @@ export class Account extends DurableObject {
     if (cursor !== null && cursor.length > LONGEST_CURSOR) return no("stale_cursor");
     const answered = await this.#reads.ask(session.host, { reader, session: agentId, turn: turnId, from, cursor, limit },
       request => send(socket, request));
-    if (answered.type === "problem") return no(answered.reason);
+    if (answered.type === "problem") return answered.reason === "offline" ? away() : no(answered.reason);
     // Things may have changed while the host was reading.
     const { sessions, submissions } = this.#machine.state;
     if (!sessions.has(agentId)) return gone;
-    if (linkOf(socket).retired) return no("offline");
+    if (linkOf(socket).retired) return away();
     if (!isAllowed()) return no("denied");
     const { items, cursor: next, partial } = answered.page;
     return { ok: true, value: { cursor: next, partial, items: items.map(({ turn, message, ...item }) => {

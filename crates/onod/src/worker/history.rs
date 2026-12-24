@@ -1,6 +1,7 @@
-//! The second connection to `ono-worker`, only for reading transcripts. There is one only
-//! while somebody may read them. It shares nothing with the first one, so that whatever
-//! happens here, supervision does not notice.
+//! The second connection to `ono-worker`, only for reading transcripts. It is there also
+//! while the person has turned them off, so that the worker can tell that from a machine
+//! that is away. It shares nothing with the first one, so that whatever happens here,
+//! supervision does not notice.
 use crate::{
     config::HistoryExport,
     daemon::Shared,
@@ -42,8 +43,7 @@ pub(crate) fn run(shared: &Arc<Shared>, state: &Path, approvals: &Approvals) {
     let mut told = String::new();
     while !shared.is_stopping() {
         let link = usable(state, approvals).ok().flatten();
-        let export = HistoryExport::load(state);
-        let Some(link) = link.filter(|_| !export.is_off()) else {
+        let Some((link, export)) = link.zip(HistoryExport::said(state)) else {
             resting = None;
             thread::sleep(LOOK_AGAIN);
             continue;
@@ -61,7 +61,7 @@ pub(crate) fn run(shared: &Arc<Shared>, state: &Path, approvals: &Approvals) {
             Ok(_) if !still_linked() => End::Relinked,
             Ok(socket) => {
                 told.clear();
-                note(shared, "transcripts can be read through the worker");
+                note_export(shared, export);
                 serve(shared, state, socket, export, still_linked)
             }
             Err(reason) => End::Lost(reason),
@@ -90,6 +90,17 @@ fn note(shared: &Shared, line: &str) {
     if let Ok(mut engine) = shared.engine() {
         engine.note(line);
     }
+}
+
+fn note_export(shared: &Shared, export: HistoryExport) {
+    note(
+        shared,
+        if export.is_off() {
+            "transcripts are not exported"
+        } else {
+            "transcripts can be read through the worker"
+        },
+    );
 }
 
 /// One of the few reads that may run at once.
@@ -211,12 +222,14 @@ fn talk(
         }
         if checked.elapsed() >= CHECK_EXPORT {
             checked = Instant::now();
-            let now = HistoryExport::load(&reading.state);
-            if now.is_off() {
+            let Some(now) = HistoryExport::said(&reading.state) else {
                 note(&reading.shared, "transcripts are not exported any more");
                 return End::Relinked;
-            }
+            };
             if now != export {
+                if now.is_off() != export.is_off() {
+                    note_export(&reading.shared, now);
+                }
                 export = now;
                 let _ = reading.replies.send(hello(export));
             }

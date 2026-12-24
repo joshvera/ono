@@ -29,6 +29,15 @@ impl State {
         config.save(&self.0)
     }
 
+    /// For `ono doctor`. Off is a choice that only a person makes, so neither is a failure.
+    pub fn transcript_checks(&self) -> [(String, bool); 2] {
+        let export = HistoryExport::load(&self.0);
+        [("viewer", export.viewer), ("mcp", export.mcp)].map(|(reader, is_on)| {
+            let word = if is_on { "on" } else { "off" };
+            (format!("transcripts for {reader}: {word}"), true)
+        })
+    }
+
     /// Who can read transcripts once this machine is linked, and how a person changes it.
     pub fn transcripts(&self) -> String {
         let HistoryExport { viewer, mcp } = HistoryExport::load(&self.0);

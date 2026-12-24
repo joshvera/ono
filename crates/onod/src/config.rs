@@ -101,10 +101,12 @@ impl HistoryExport {
     /// As the file says now. One that cannot be read allows nothing. Nor does one that is
     /// missing: `ono link` writes it, so it was lost, perhaps with a no in it.
     pub fn load(state: &Path) -> Self {
-        match Config::read(state) {
-            Ok(Some(config)) => config.history.unwrap_or(Self::UNSAID),
-            Ok(None) | Err(_) => Self::OFF,
-        }
+        Self::said(state).unwrap_or(Self::OFF)
+    }
+    /// Nothing if there is no file to go by. Only with one can a person have said no.
+    pub(crate) fn said(state: &Path) -> Option<Self> {
+        let config = Config::read(state).ok().flatten()?;
+        Some(config.history.unwrap_or(Self::UNSAID))
     }
     pub fn is_off(&self) -> bool {
         !self.viewer && !self.mcp

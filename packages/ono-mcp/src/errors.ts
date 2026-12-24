@@ -63,9 +63,10 @@ const CODES: Record<Family, Codes> = {
 };
 
 const HISTORY: Record<HistoryProblem, ToolError> = {
-  offline: {
+  offline: { code: "agentUnavailable", retry: "safe", message: "The agent's machine is offline." },
+  unconnected: {
     code: "agentUnavailable", retry: "safe",
-    message: "No transcripts come from the agent's machine now. It is offline, or they are turned off there.",
+    message: "The agent's machine is online, but has no connection for transcripts. It is still connecting, its onod cannot read its config.json, or its onod is older and has them turned off.",
   },
   timeout: { code: "agentUnavailable", retry: "safe", message: "The agent's machine did not answer in time." },
   busy: { code: "busy", retry: "afterBackoff", message: "The agent's machine is busy with other transcripts." },
@@ -80,7 +81,7 @@ const HISTORY: Record<HistoryProblem, ToolError> = {
   },
   denied: {
     code: "forbidden", retry: "never",
-    message: "The agent's machine does not show transcripts to this kind of reader. A person can allow it in its config.json.",
+    message: "Transcripts are turned off on the agent's machine for this kind of reader. A person can allow it in its config.json.",
   },
   unsupported: { code: "unsupported", retry: "never", message: "The agent has no transcript that ono can read." },
   too_large: { code: "limitExceeded", retry: "never", message: "The transcript is too large to read this from it." },

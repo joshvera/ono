@@ -251,12 +251,13 @@ fn the_length_at_the_end_of_a_turn_is_kept_only_if_onod_saw_that_end() {
 #[test]
 fn a_turn_may_miss_its_end_for_five_seconds_unless_somebody_stopped_it() {
     let mut agent = Agent::new(Harness::Codex);
+    let done = agent.turn("a", "one");
+    // After the turn, which can take more than a second on a busy machine.
     let now = Instant::now();
     let ending = |agent: &Agent, turn: &str, after| {
         let source = agent.source_at(turn, now + Duration::from_secs(after));
         source.unwrap().turn.unwrap().1
     };
-    let done = agent.turn("a", "one");
     assert_eq!(ending(&agent, &done, 4), Ending::Fresh);
     assert_eq!(ending(&agent, &done, 6), Ending::Over);
     agent.takes("b");
@@ -805,20 +806,25 @@ fn a_config_that_says_nothing_of_transcripts_lets_both_read() {
     assert!(matches!(reader.0.read(), Ok(Message::Close(_))));
 }
 
+/// So the worker can tell that from a machine that is away.
 #[test]
-fn without_an_export_there_is_only_the_first_connection() {
-    let machine = Machine::exporting(Agent::new(Harness::Claude), false, false);
-    let (_control, path) = machine.accept();
-    assert_eq!(path, "/api/hosts/mac/ws");
-    std::thread::sleep(Duration::from_millis(1500));
-    assert!(
-        machine.worker.accept().is_err(),
-        "nobody asked for transcripts"
-    );
+fn without_an_export_the_second_connection_says_so_and_reads_nothing() {
+    let mut agent = Agent::new(Harness::Claude);
+    agent.turn("a", "one");
+    let machine = Machine::exporting(agent, false, false);
+    let (_control, mut reader) = machine.both();
+    let hello = |viewer, mcp| HistoryReply::Hello { viewer, mcp };
+    assert_eq!(reader.hear(), hello(false, false));
+    for who in [HistoryReader::Viewer, HistoryReader::Mcp] {
+        let read = HistoryRead {
+            reader: who,
+            ..whole()
+        };
+        assert_eq!(reader.read(read), Err(HistoryRefusal::Denied), "{who:?}");
+    }
     machine.export(true, false);
-    let (socket, path) = machine.accept();
-    assert_eq!(path, "/api/hosts/mac/history");
-    drop(socket);
+    assert_eq!(reader.hear(), hello(true, false));
+    assert!(reader.read(whole()).is_ok());
 }
 
 /// One that takes a while: 60 MiB behind the prompt, in which nothing ends the turn. The

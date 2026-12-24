@@ -69,7 +69,7 @@ test("a host says who may read, for each kind of reader, also after the worker h
   const { worker: cloud, crew: [{ agentId }] } = await team(t);
   assert.equal(await read(cloud, { agentId }), "agentUnavailable", "no connection for it");
   const host = await Transcripts.open(cloud, null, { readers: null });
-  assert.equal(await read(cloud, { agentId }), "forbidden", "it has said nothing yet");
+  assert.equal(await read(cloud, { agentId }), "agentUnavailable", "it has said nothing yet");
   for (const allowed of ["viewer", "mcp"]) {
     host.hello({ viewer: allowed === "viewer", mcp: allowed === "mcp" });
     for (const role of ["viewer", "mcp"]) {
@@ -85,6 +85,34 @@ test("a host says who may read, for each kind of reader, also after the worker h
     }
   }
   assert.equal(await isOnline(cloud), true);
+});
+
+test("a machine that is away, one without the connection and one with transcripts off are told apart", async t => {
+  const { worker: cloud, onod, crew: [{ agentId }] } = await team(t);
+  const why = async () => {
+    const { result: { structuredContent: { error } } } = await (await call(cloud, { agentId })).json();
+    return [error.code, error.message];
+  };
+  const [code, message] = await why();
+  assert.equal(code, "agentUnavailable");
+  assert.match(message, /is online, but has no connection for transcripts/);
+
+  // Both readers off, as onod says it.
+  const host = await Transcripts.open(cloud, null, { readers: null });
+  host.hello({ viewer: false, mcp: false });
+  await eventually(async () => /turned off/.test((await why())[1]), "the hello");
+  assert.equal((await why())[0], "forbidden");
+
+  // The connection goes during a read, and the machine stays.
+  host.hello({ viewer: true, mcp: true });
+  await heard(args => read(cloud, { agentId, ...args }), "staleCursor");
+  const cut = why();
+  await host.request(host.asked.length);
+  host.close();
+  assert.match((await cut)[1], /is online, but has no connection/);
+  assert.match((await why())[1], /is online, but has no connection/);
+  await cloud.disconnect(onod);
+  assert.deepEqual(await why(), ["agentUnavailable", "The agent's machine is offline."]);
 });
 
 test("each refusal of the host has its own code", async t => {

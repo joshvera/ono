@@ -266,8 +266,11 @@ export type ContractError =
   | { code: "unsupported" | "unavailable"; reason: string }
   | { code: "history"; reason: HistoryProblem };
 
-/** Why there is no page. offline: the host has no connection for transcripts, or lost it meanwhile. */
-export type HistoryProblem = HistoryRefusal | "offline" | "timeout";
+/**
+ * Why there is no page. offline: the host is. unconnected: it is online, but has no connection for transcripts,
+ * or lost it meanwhile. Turned off there is the host's own "denied".
+ */
+export type HistoryProblem = HistoryRefusal | "offline" | "unconnected" | "timeout";
 
 export type Result<T> = { ok: true; value: T } | { ok: false; error: ContractError };
 

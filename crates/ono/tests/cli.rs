@@ -341,3 +341,92 @@ fn link_says_who_can_read_transcripts_and_how_to_turn_each_reader_off() {
         assert!(line(&said, reader).contains(" off "), "{said}");
     }
 }
+
+/// What `ono doctor` says of this state, a line each. It fails here for want of onod.
+fn doctor(env: &TempEnv) -> String {
+    let output = env.run(&["doctor"]);
+    assert!(!output.status.success());
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn doctor_flags_a_harness_with_hooks_and_no_ono_mcp_server() {
+    let env = TempEnv::new();
+    let config_dirs = [
+        ("claude", env.home.join(".claude")),
+        ("codex", env.home.join(".codex")),
+        ("agy", env.home.clone()),
+        ("pi", env.home.clone()),
+    ];
+    let harnesses: serde_json::Map<String, Value> = config_dirs
+        .iter()
+        .map(|(name, dir)| {
+            let hooks = env.home.join(format!("{name}-hooks"));
+            (
+                (*name).to_owned(),
+                json!({ "config_dir": dir, "hooks": hooks }),
+            )
+        })
+        .collect();
+    let configure = || {
+        let config = json!({ "harnesses": harnesses });
+        fs::write(env.config(), config.to_string()).unwrap();
+    };
+    configure();
+    // Without a worker there is nothing for an agent to reach.
+    let output = doctor(&env);
+    assert!(!output.contains("MCP"), "{output}");
+
+    env.link();
+    configure();
+    let output = doctor(&env);
+    for (name, _) in &config_dirs {
+        let line = format!("FAIL {name}: has no ono MCP server");
+        assert!(output.contains(&line), "{output}");
+    }
+
+    let server = json!({ "mcpServers": { "ono": { "url": "https://ono.test/mcp" } } }).to_string();
+    let files = [
+        (".claude.json", server.clone()),
+        (
+            ".codex/config.toml",
+            "[mcp_servers.ono]\nurl = \"https://ono.test/mcp\"\n".to_owned(),
+        ),
+        (".gemini/config/mcp_config.json", server.clone()),
+        (".pi/agent/mcp.json", server),
+    ];
+    for (file, text) in &files {
+        let file = env.home.join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+    let output = doctor(&env);
+    for (name, _) in &config_dirs {
+        let line = format!("ok   {name}: has ono's MCP server");
+        assert!(output.contains(&line), "{output}");
+    }
+    // It only reads.
+    for (file, text) in &files {
+        assert_eq!(&fs::read_to_string(env.home.join(file)).unwrap(), text);
+    }
+}
+
+#[test]
+fn doctor_says_who_may_read_transcripts_and_takes_no_for_an_answer() {
+    let env = TempEnv::new();
+    for (history, viewer, mcp) in [
+        (json!({}), "on", "on"),
+        (json!({ "mcp": false }), "on", "off"),
+        (json!({ "viewer": false }), "off", "on"),
+        (json!({ "viewer": false, "mcp": false }), "off", "off"),
+    ] {
+        let config = json!({ "harnesses": {}, "history": history }).to_string();
+        fs::write(env.config(), &config).unwrap();
+        let output = doctor(&env);
+        for (reader, word) in [("viewer", viewer), ("mcp", mcp)] {
+            let line = format!("ok   transcripts for {reader}: {word}\n");
+            assert!(output.contains(&line), "{history}: {output}");
+        }
+        assert_eq!(fs::read_to_string(env.config()).unwrap(), config);
+    }
+}
