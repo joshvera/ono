@@ -122,6 +122,9 @@ export class Worker {
   /** The next so many alarms fail. Only with a speed. */
   failAlarms(count) { return this.fetch(`/test/failAlarms/${count}`); }
 
+  /** The hosts send no more pings, and nothing closes. Only with a speed. */
+  stopPings() { return this.fetch("/test/stopPings/0"); }
+
   /** One field of the stored State, as its rows' JSON. */
   async stored(field, account = "vera") {
     const storage = await this.#flare.unsafeGetDurableObjectStorage("ono", "Account", { name: account });

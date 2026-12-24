@@ -10,13 +10,14 @@ const realTime = at => Math.ceil(start + (at - start) / speed);
 
 export class Account extends Shipped {
   #failures = 0;
+  #lastPing = null;
 
   constructor(ctx, bindings) {
     const { storage } = ctx;
     const setAlarm = storage.setAlarm.bind(storage);
     storage.setAlarm = at => setAlarm(realTime(at));
-    // Ninety seconds are soon over. The host is taken to have sent its ping.
-    ctx.getWebSocketAutoResponseTimestamp = () => new Date(Date.now());
+    // Ninety seconds are soon over. The host is taken to have sent its ping, until a test stops that.
+    ctx.getWebSocketAutoResponseTimestamp = () => new Date(this.#lastPing ?? Date.now());
     super(ctx, bindings);
   }
 
@@ -36,12 +37,14 @@ export class Account extends Shipped {
   /** How it is once the runtime has given up on an alarm. */
   loseAlarm() { return this.ctx.storage.deleteAlarm(); }
   failAlarms(count) { this.#failures = count; }
+  /** As when a laptop goes to sleep: the socket stays open. */
+  stopPings() { this.#lastPing = Date.now(); }
 }
 
 export default {
   ...worker,
   async fetch(request, bindings, ctx) {
-    const [, call, argument] = /^\/test\/(loseAlarm|failAlarms)\/(\d+)$/.exec(new URL(request.url).pathname) ?? [];
+    const [, call, argument] = /^\/test\/(loseAlarm|failAlarms|stopPings)\/(\d+)$/.exec(new URL(request.url).pathname) ?? [];
     if (call === undefined) return worker.fetch(request, bindings, ctx);
     await bindings.ACCOUNTS.get(bindings.ACCOUNTS.idFromName("vera"))[call](Number(argument));
     return new Response();

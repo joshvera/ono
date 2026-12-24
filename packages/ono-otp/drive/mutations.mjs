@@ -109,6 +109,8 @@ export const mutations = {
   a_failed_delete_hides_the_silence: ["host", "{ archived: false });\n        silence.begin(draft, session);", "{ archived: false });"],
   one_reader_with_two_supervisions: ["silence", "mine.includes(supervision)", "mine[0] === supervision"],
   the_role_counts_as_told_with_its_new_supervision: ["roles", "toldSilence: _told, ...options", "...options"],
+  a_dropped_silence_counts_as_told: ["roles", "[id, isUntold ? rest : supervision]", "[id, supervision]"],
+  a_dropped_silence_was_only_the_roles: ["roles", "(named !== null && sameTarget(supervision.target, named))", "false"],
   an_open_gate_does_not_end_the_silence: ["host", "if (open) silence.over(draft, session);", ""],
   a_refused_silence_is_sent_again: ["wakes", "next.inFlight.filter(pending => !isWake(pending) || hasLeft(next, pending.mail.source.events))", "next.inFlight"],
   a_refused_timer_is_sent_after_archiving: ["timers", "source.projectId === project) forget(draft, message);", "source.projectId === project) {\n      draft.next.mailbox = draft.next.mailbox.filter(mail => mail.message !== message);\n    }"],

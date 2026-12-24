@@ -10,6 +10,8 @@ Design: [RFD0005-role-timer-and-silence.md](RFD0005-role-timer-and-silence.md). 
 - [x] Second review, of the revision: `ACCEPT`.
 - [x] RFD 0004 is merged first, and this is built on it (section 5 of the RFD).
 
+- [x] Review of the code. It found that a report which a promotion drops unread was lost if the worker was then replaced. Repaired in the model and the code.
+
 ## A. The alarm
 
 - [x] `store.ts`: a commit that finds the stored time at or before now calls `setAlarm` again, for `Math.max(at, now)`. Tests: `store.ts` alone, failing before the change, and with real `workerd`, where the alarm is deleted, which is what is left once the runtime gives up, and the next input brings the overdue timer.

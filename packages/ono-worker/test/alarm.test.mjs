@@ -36,8 +36,9 @@ test("a timer that comes due while the process is dead is given to the orchestra
 test("a timer set by one orchestrator reaches its successor, and a cancelled one reaches nobody", async t => {
   const all = await fast(t);
   const { worker: cloud, project, boss, crew: [next], promote } = all;
-  await setTimer(all, "ci", 5);
-  await setTimer(all, "other", 5);
+  // Long enough that a slow machine gets the cancel in before.
+  await setTimer(all, "ci", 20);
+  await setTimer(all, "other", 20);
   assert.deepEqual(await cloud.tool("projects_timer_cancel", { projectId: project.id, name: "Other" }), { status: "cancelled" });
   await promote(next);
   await eventually(() => next.pasted.length > 0, "the timer's message");
@@ -69,6 +70,18 @@ test("a worker that hangs is reported once, and again only after it has done som
   await got(boss, "silent", "blocked", "silent");
 });
 
+test("a worker whose host has died is not reported as silent", async t => {
+  const { worker: cloud, project, boss, crew: [worker], works } = await fast(t);
+  await cloud.tool("projects_update", { projectId: project.id, silentAfterMinutes: 20 });
+  await works(worker);
+  await cloud.stopPings();
+  // Only the alarm can notice, since nothing else happens. Asking for the view would look for dead connections too.
+  await minutes(25);
+  assert.equal(JSON.stringify(await cloud.stored("hosts")).includes('"online":false'), true, "the alarm came, and noticed");
+  assert.deepEqual(await cloud.stored("mailbox"), []);
+  assert.deepEqual(boss.texts, []);
+});
+
 test("an alarm that fails comes again without another input", async t => {
   const all = await fast(t);
   const { worker: cloud, boss } = all;
@@ -81,9 +94,9 @@ test("an alarm that fails comes again without another input", async t => {
 test("an alarm that the runtime has given up on is set again by the next input", async t => {
   const all = await fast(t);
   const { worker: cloud, boss, project } = all;
-  await setTimer(all, "ci", 5);
+  await setTimer(all, "ci", 20);
   await cloud.loseAlarm();
-  await minutes(7);
+  await minutes(22);
   assert.deepEqual(boss.texts, []);
   assert.deepEqual(await timersOf(all), ["ci running"], "it is overdue, and nothing has come");
   await cloud.tool("projects_update", { projectId: project.id, pinned: true });

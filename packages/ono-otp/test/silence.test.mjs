@@ -238,6 +238,49 @@ test("a worker that gets the role does not hear of its own silence", () => {
   assert.equal(told(account), 0);
 });
 
+test("a report that nobody had read is told again if its worker gets the role and loses it", () => {
+  const account = Account.team();
+  const { projectId, orchestrator, worker } = account;
+  const next = account.open(projectId);
+  account.tell(worker, { type: "working" });
+  account.pass(30);
+  account.promote(projectId, worker);
+  account.pass(10);
+  account.promote(projectId, next);
+  account.pass(1);
+  account.ready(next);
+  account.ready(orchestrator);
+  assert.equal(account.given.filter(text => text.includes("nothing heard")).length, 1);
+  assert.match(account.given[0], /nothing heard for 4\d minutes/);
+});
+
+test("a supervisor whose copy was the role's hears of it when that is dropped", () => {
+  const account = Account.team();
+  const { projectId, orchestrator, worker } = account;
+  account.run("agents_supervise", { supervisor: orchestrator, worker });
+  account.tell(worker, { type: "working" });
+  account.pass(30);
+  account.promote(projectId, worker);
+  account.pass(1);
+  account.ready(orchestrator);
+  assert.equal(account.given.filter(text => text.includes("nothing heard")).length, 1);
+});
+
+test("a report that was read is not told again after such a handover", () => {
+  const account = Account.team();
+  const { projectId, orchestrator, worker } = account;
+  const next = account.open(projectId);
+  account.tell(worker, { type: "working" });
+  account.pass(30);
+  account.ready(orchestrator);
+  account.answer(account.state.inFlight[0].key, { type: "delivered" });
+  account.promote(projectId, worker);
+  account.promote(projectId, next);
+  account.pass(60);
+  account.ready(next);
+  assert.equal(account.given.length, 1);
+});
+
 test("a supervision that lists its events gets only those, and silence does not use up one for a single completion", () => {
   const account = working();
   const watch = options => account.run("agents_supervise", { supervisor: account.orchestrator, worker: account.worker, ...options });

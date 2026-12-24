@@ -1113,8 +1113,8 @@ RFD0102 and are not listed. `AxoDaemonManager` (1,802 lines, a separate package)
 
 ## 7. What the models check
 
-`node tools/spock/check.mjs` runs 400 models with Spock v0.18.0. Twenty-nine of them belong to
-[RFD 0002](RFD0002-supervision-and-model-selection.md), forty-four to [RFD 0003](RFD0003-tab-adoption-and-rename-sync.md), forty-three to [RFD 0004](RFD0004-wake-batching.md), fifty-two to [RFD 0005](RFD0005-role-timer-and-silence.md)
+`node tools/spock/check.mjs` runs 401 models with Spock v0.18.0. Twenty-nine of them belong to
+[RFD 0002](RFD0002-supervision-and-model-selection.md), forty-four to [RFD 0003](RFD0003-tab-adoption-and-rename-sync.md), forty-three to [RFD 0004](RFD0004-wake-batching.md), fifty-three to [RFD 0005](RFD0005-role-timer-and-silence.md)
 and thirty-two to [`agents_history`](../research/2026-12-23-agents-history.md), and are described there. Of the other 200, twenty-five are searched in full and hold:
 
 | Model | States | Shows |

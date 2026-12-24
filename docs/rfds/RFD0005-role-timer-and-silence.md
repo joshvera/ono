@@ -68,7 +68,7 @@ It is called `silent` and not `stalled`, because `ono` does not know that anythi
   message the mailbox has already. Otherwise the second stays due, and the alarm comes again for ever. The only supervision that is not marked is one whose reader is the worker itself, and that one is not due.
 - **If a supervisor that was named ends**, its supervision goes to the role (`end()` in `roles.ts`), and `toldSilence` is not taken along: the orchestrator was never told. If the role supervises the worker already, that supervision stays as it is.
   A signal that still waits moves to the role too, with the same event ID, so the orchestrator does not get two.
-- **It is withdrawn when it is over**, as a block is: by everything in the table that begins or removes the clock, by an archived session, and by a promotion of the worker itself. A signal stays in the mailbox until a wake that names it is confirmed ([RFD 0004](RFD0004-wake-batching.md)), so none has to come back.
+- **It is withdrawn when it is over**, as a block is: by everything in the table that begins or removes the clock, by an archived session, and by a promotion of the worker itself. After a promotion the silence can go on. If the dropped signal was unread, it no longer counts as told, neither for the role nor for the old holder's own supervision, so whoever replaces the worker hears of it. A signal stays in the mailbox until a wake that names it is confirmed ([RFD 0004](RFD0004-wake-batching.md)), so none has to come back.
 - **Withdrawing takes the signal out of the mailbox**, and before anything is sent, a wake that has nothing left to tell goes too (`tidy()` in `wakes.ts`). So a signal that has only met `Busy` is not sent again.
   If the text was being typed, the orchestrator may still read it, as today for a block. A wake that a person has to decide about (`unresolved`) stays.
 - **It is never merged**, struck by a read, silenced by `quiet`, or counted for `once`.
@@ -178,19 +178,19 @@ The alarm survives a restart. Cloudflare promises it, and in the local `workerd`
 `specs/role-timer.spock` has one worker, supervised by the role and by a session, a role that the worker or others can hold or nobody, timers under one name, today's deadlines as one more, and the alarm as the runtime has it beside what `ono-worker` stored about it. Time is a counter. An alarm can be
 late, come again, or be given up on. The connection can break, and `onod`'s log then arrives later. An attempt that met `Busy` stays open and is sent again without a look at the mailbox, as in `mailbox.ts`.
 
-All 52 expectations match. Fourteen models are searched in full and hold. Seven of them are the design:
+All 53 expectations match. Fourteen models are searched in full and hold. Seven of them are the design:
 
 | Model | States | Shows |
 |---|--:|---|
-| `silence` | 825,998 | A silence is told once, only when it is true, and no message about one that is over waits or is sent again. The alarm is set for the earliest deadline or before, and rests after it was handled |
-| `two_supervisions` | 38,918 | The same with a second supervision by a session, which can hold the role as well, and can end. No broken connections or deletes |
+| `silence` | 798,872 | A silence is told once, only when it is true, and no message about one that is over waits or is sent again. The alarm is set for the earliest deadline or before, and rests after it was handled |
+| `two_supervisions` | 37,859 | The same with a second supervision by a session, which can hold the role as well, and can end. No broken connections or deletes |
 | `role_timer` | 107,991 | With three timers under one name and today's deadlines: each fires once and not early, and runs, waits, was given to the role's holder or was withdrawn, never two of these. Nobody gets one that was `cancelled`, and none is sent for an archived project |
-| `one_alarm_for_all` | 2,603,690 | Both together, with one timer and a shorter clock |
-| `silence_is_reported` | 596,308 | If a due alarm comes at some point and other inputs go on, a silence that somebody should hear of is told, also if the runtime gave up on an alarm once |
-| `both_supervisors_hear` | 39,848 | The same for two supervisions, and for the role after the session that was named has ended |
+| `one_alarm_for_all` | 2,489,120 | Both together, with one timer and a shorter clock |
+| `silence_is_reported` | 586,048 | If a due alarm comes at some point and other inputs go on, a silence that somebody should hear of is told, also if the runtime gave up on an alarm once |
+| `both_supervisors_hear` | 37,657 | The same for two supervisions, and for the role after the session that was named has ended |
 | `timers_fire` | 28,869 | The same for a timer that is due |
 
-Thirty more each drop one rule and must fail:
+Thirty-one more each drop one rule and must fail:
 
 | Rule dropped | What breaks |
 |---|---|
@@ -209,6 +209,7 @@ Thirty more each drop one rule and must fail:
 | A failed delete begins a new silence | the withdrawn signal is lost |
 | All supervisions of a reader are told together | the alarm comes again for ever |
 | What a named supervisor was told is not the role's | the orchestrator hears nothing |
+| An unread signal that a promotion drops does not count as told | the worker is replaced while it still hangs, and nobody hears of it |
 | An open gate ends the silence | the orchestrator hears of a worker that has finished |
 | Withdrawing a silence reaches its attempt | it is sent again after `Busy`, although it is over |
 | Archiving reaches the attempt of a timer | it is sent again after `Busy` for an archived project |
@@ -231,7 +232,7 @@ is due a report, two supervisors are both told, and an alarm that was given up o
 The model corrected one thing: the first version always asked for the earliest of all deadlines, and then rule 1 of section 3 could be dropped without harm. It is needed because `Machine.issue` asks only for its own.
 
 **The other seven drive the shipped code.** Spock picks steps, `packages/ono-otp/drive/role-timer.mjs` turns them into inputs, and what `ono-otp` then has is compared with the model. They leave out what other drives cover (handovers during an attempt, wakes that are
-given up on) and what no command does. The runtime's alarm and what `Store.commit` does with it belong to the driver. The real ones are tested in `packages/ono-worker`, with `workerd`'s own alarm. Twenty-three controls each break one rule in the shipped code, and all are noticed.
+given up on) and what no command does. The runtime's alarm and what `Store.commit` does with it belong to the driver. The real ones are tested in `packages/ono-worker`, with `workerd`'s own alarm. Twenty-five controls each break one rule in the shipped code, and all are noticed.
 
 **Not modeled:** more than one worker, timer name or attempt at a time; a text that is being typed when its message is forgotten, which the orchestrator may still read; a change of the limit, or a move to another project (both follow from what is stored where); the rules for names, the limit of 20 and
 the answers of the tools; what `projects_get` shows; a connection that has died and is not yet noticed; how an attempt is typed, given up on and released, and that a session takes a message once (`delivery.spock`); that a wake tells several signals (`wake-batching.spock`); `alarm()` catching its own errors; the clock of the machine being set back.

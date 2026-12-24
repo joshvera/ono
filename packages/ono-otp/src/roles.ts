@@ -28,8 +28,28 @@ export function promote(draft: Draft, project: string, session: string): void {
     draft.assign(old.session, { role: "worker" });
     superviseByRole(draft, old.session, project);
   }
+  untell(draft, project, session, old === "vacant" ? null : old.session);
   releaseMisdirected(draft);
   dropOwnMail(draft);
+}
+
+/**
+ * A waiting report of the new holder's silence is dropped with its other mail. Nobody has read it, so it does not count:
+ * whoever gets the role next hears of it, and so does the old holder if that one message was for both its supervisions.
+ */
+function untell(draft: Draft, project: string, worker: string, old: string | null): void {
+  const reports = draft.next.mailbox.filter(({ source }) =>
+    source.type === "signal" && source.kind === "silent" && source.worker === worker);
+  const waits = (target: Target) => reports.some(mail => sameTarget(mail.target, target));
+  const role = { orchestratorOf: project };
+  if (!waits(role)) return;
+  const named = old === null || waits({ session: old }) ? null : { session: old };
+  draft.next.supervisions = new Map([...draft.next.supervisions].map(([id, supervision]) => {
+    const { toldSilence: _told, ...rest } = supervision;
+    const isUntold = supervision.worker === worker
+      && (sameTarget(supervision.target, role) || (named !== null && sameTarget(supervision.target, named)));
+    return [id, isUntold ? rest : supervision];
+  }));
 }
 
 // ─── Supervision ─────────────────────────────────────────────────────────────

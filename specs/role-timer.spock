@@ -49,6 +49,7 @@ const FAILED_DELETE_STARTS_ANEW: Bool;
 const TELLS_ALL_LINKS_OF_A_READER: Bool;
 const ROLE_IS_TOLD_ANEW: Bool;
 const OPEN_GATE_ENDS_SILENCE: Bool;
+const DROPPED_SILENCE_IS_UNTOLD: Bool;
 // Both.
 const SWEEP_REACHES_AN_ATTEMPT: Bool;
 // Timers.
@@ -685,16 +686,20 @@ impl State {
         require to != Some(First) || !self.first_ended;
         require to != Some(Worker) || HAS_WORKER && self.known != Ended && !self.deleted;
         let gone = if TIMER_IS_THE_ROLES { ({}) } else { self.timers };
+        // The worker does not get the message about its own silence. If that waits, nobody has read it, and it does not count as told. It was also
+        // for the other supervision of the old holder, if that has no message of its own.
+        let unread = {
+            t for t: Target if to == Some(Worker)
+            && self.waits(Silent(self.since, Role))
+            && (t == Role || self.holder == Some(First) && !self.waits(Silent(self.since, Named)))
+        };
         let now = State {
             ..self,
             holder: to,
             timers: self.timers - gone,
-            heard:
-                self.heard | {
-                    t for t: Target if t == Role
-                    && to == Some(Worker)
-                    && self.waits(Silent(self.since, t))
-                },
+            told: if DROPPED_SILENCE_IS_UNTOLD { self.told - unread } else { self.told },
+            tells: {t -> if t in unread { 0 } else { self.tells[t] } for t: Target},
+            heard: self.heard - unread,
         };
         now.sweep().commit(self, false)
     }
@@ -1236,6 +1241,7 @@ model silence {
     const TELLS_ALL_LINKS_OF_A_READER = true;
     const ROLE_IS_TOLD_ANEW = true;
     const OPEN_GATE_ENDS_SILENCE = true;
+    const DROPPED_SILENCE_IS_UNTOLD = true;
     const SWEEP_REACHES_AN_ATTEMPT = true;
     const FIRES_IN_ONE_COMMIT = true;
     const FIRES_ONLY_WHAT_IS_DUE = true;
@@ -1495,6 +1501,14 @@ model one_reader_with_two_supervisions {
 model the_role_counts_as_told_with_its_new_supervision {
     ..both_supervisors_hear;
     const ROLE_IS_TOLD_ANEW = false;
+    expect = property(State::silence_is_noticed);
+}
+
+// The worker gets the role and loses it again, still in the same silence.
+model a_dropped_silence_counts_as_told {
+    ..silence_is_reported;
+    const GIVES_UP = 0;
+    const DROPPED_SILENCE_IS_UNTOLD = false;
     expect = property(State::silence_is_noticed);
 }
 
@@ -1859,5 +1873,17 @@ test a_fired_alarm_asks_for_no_other {
     ..timers_drive;
     seeds = 512;
     args = ["driven_timers", "a_fired_alarm_asks_for_no_other"];
+    expect = diverges;
+}
+
+test a_dropped_silence_counts_as_told {
+    ..silence_delivery_drive;
+    args = ["delivered_silence", "a_dropped_silence_counts_as_told"];
+    expect = diverges;
+}
+
+test a_dropped_silence_was_only_the_roles {
+    ..supervisions_delivery_drive;
+    args = ["delivered_supervisions", "a_dropped_silence_was_only_the_roles"];
     expect = diverges;
 }

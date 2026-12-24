@@ -245,6 +245,11 @@ export function roleTimer({ horizon, limit, sets: maxSets, hasWorker, hasSecond,
       if (isWorkerLed && (name === null || !hasLink("Role"))) return false;
       if ((name === "Second" && !hasSecond) || (name === "First" && firstEnded())) return false;
       if (name === "Worker" && (!hasWorker || known() === "Ended" || isDeleted() || gateIsOpen())) return false;
+      if (name === "Worker") {
+        const reports = [...waiting()].filter(({ source }) => source.type === "signal").map(({ target }) => targetOf(target));
+        const isNamedToo = holder() === "First" && !reports.includes("Named");
+        if (reports.includes("Role")) left = left.filter(({ target }) => target === "Named" && !isNamedToo);
+      }
       setHolder(name);
     },
     delivery_starts(message) {
