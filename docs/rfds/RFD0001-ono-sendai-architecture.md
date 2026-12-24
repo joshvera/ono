@@ -799,14 +799,17 @@ restart, `ono-worker` sends the assignments of the host's sessions before any de
   the block is typed, not even its tag, which `agy`'s transcript check looks for.
 - **In Claude Code and Codex, after fifty confirmed prompts without it, the next one has it again.** Claude Code and Codex keep the
   conversation's id when they compact it, so if `onod` never hears of that start hook, nothing else tells that the text is gone.
-  The same goes for a compaction while `onod` is down.
+  The same goes for a compaction in Claude Code while `onod` is down. Codex runs its start hook only with the next prompt, so there that prompt
+  has to come while `onod` is down too.
   Up to fifty typed prompts then run without it, and so do those a person types in between. The count is on file too, and starts again
   only when a hook confirms a prompt that had it, not at the paste, which may never be taken. A person who rewinds the
   conversation to before the assignment has the same effect. `specs/assignment.spock` checks these rules.
 - **Pi and `agy` need no such count.** Pi's extension asks again until a hook has had an answer, and `agy`'s transcript shows a
   compaction at every hook. A hook from a tab that `onod` does not know yet, as
-  just after a restart, gets an error instead of an empty answer, so Pi asks again after it too. A rewind is the exception: in Pi `onod` does not hear of it, and the
+  just after a restart, waits up to 0.3 s for Rex to list the tab. After that it gets an error instead of an empty answer, so Pi asks again after it too. A rewind is the exception: in Pi `onod` does not hear of it, and the
   assignment comes back only with the next start or revision. Whether `agy`'s transcript shows a rewind was not checked.
+- **An Esc can go unseen** if it took the text back out of the conversation while `onod` was down, and another turn was completed before `onod`
+  came back. In Claude Code and Codex the count makes up for that. Pi kept the text after an Esc when it was tried.
 - **The cutoff is the paste**: the prompt goes by the newest revision `onod` knew at that moment. A handover or
   update after it does not recall the prompt, which runs under the old assignment, and the next prompt
   brings the new one. For that one turn, a replaced orchestrator may still act like one. A prompt a
@@ -1249,7 +1252,7 @@ The last twenty-six are witnesses. Twenty show that the case is reached at all: 
 earlier turn while another runs, a tab `onod` emptied is
 prompted again, an orchestrator does end
 with mail waiting, a session spawned, readied and then promoted does receive it, and a message that
-was given up on and released is delivered after the role comes back. The other six show limits: nine prompts in a row can run without the assignment, a message can be taken twice if its first prompt comes after the second attempt was entered, one turn can
+was given up on and released is delivered after the role comes back. The other six show limits: fifty prompts in a row can run without the assignment, a message can be taken twice if its first prompt comes after the second attempt was entered, one turn can
 get two Escs after a gap, and, as section 2 says, a turn can pass unseen while `onod` is down, an agent that has ended can be reported as `failed`,
 and an open can be left for a person to settle.
 

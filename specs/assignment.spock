@@ -9,7 +9,8 @@
 //
 // Not modeled: whether a prompt arrives at all, which is `delivery.spock`, and that `agy` finds the assignment by
 // its tag, so that a bare prompt must not have one. A rewind is a compaction whose start hook is lost. Nor that `onod`
-// forgets which conversation of Codex's shared daemon is whose when it restarts, and so `injected` of those as well.
+// forgets which conversation of Codex's shared daemon is whose when it restarts, and so `injected` of those as well. Nor an Esc
+// that `onod` never sees, because another turn was completed after it while `onod` was down: `esc_unseen` always ends.
 
 const REVISIONS: Int;
 // Bare prompts that may be confirmed before a full one. `onod` has 50.
