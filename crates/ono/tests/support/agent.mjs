@@ -80,8 +80,11 @@ if (print) {
   process.exit(0);
 }
 
-// The shell sets the terminal back while the agent is stopped.
-process.on("SIGCONT", () => process.stdin.setRawMode(false).setRawMode(true));
+// The shell sets the terminal back while the agent is stopped, and writes over its composer.
+process.on("SIGCONT", () => {
+  process.stdin.setRawMode(false).setRawMode(true);
+  draw();
+});
 
 // As Claude Code draws its composer, with a sign for a long paste.
 function draw() {
