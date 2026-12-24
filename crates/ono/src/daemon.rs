@@ -4,6 +4,7 @@ use crate::{
     args::Args,
     client::Client,
     config::{self, State},
+    launchd::{self, Service},
 };
 use onod::{
     daemon,
@@ -11,15 +12,8 @@ use onod::{
     ipc::{Request, Response},
     worker::{WorkerStatus, link::Approvals},
 };
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::{Command, ExitCode},
-    thread,
-    time::{Duration, Instant},
-};
+use std::{path::PathBuf, process::ExitCode};
 
-const LABEL: &str = "dev.ono-sendai.onod";
 const USAGE: &str = "\
 usage: ono daemon install [--rex SOCKET | --default-rex]   start onod now and at every login
        ono daemon restart                                  no tab notices
@@ -56,17 +50,18 @@ pub fn run(mut args: Args) -> Outcome {
             let selection = parse_rex(&mut args)?;
             args.done()?;
             resolve_rex(&state, selection)?;
-            install(&state)?;
+            service(&state)?.install()?;
+            println!("onod runs now and at every login");
         }
         Some("restart") => {
             args.done()?;
-            launchctl(&["kickstart", "-k", &service()?])?;
+            service(&state)?.restart()?;
         }
         Some("remove") => {
             args.done()?;
-            launchctl(&["bootout", &service()?])?;
-            let plist = plist_path()?;
-            fs::remove_file(&plist).map_err(|e| format!("{}: {e}", plist.display()))?;
+            if !service(&state)?.remove()? {
+                return Err("launchd does not run onod".into());
+            }
         }
         Some("status") => {
             args.done()?;
@@ -151,177 +146,20 @@ fn resolve_rex(state: &State, selection: RexSelection) -> Result<(PathBuf, bool)
     Ok((path, config.allow_default_rex))
 }
 
-/// Slightly above launchd's default 20 s ExitTimeOut.
-const BOOTOUT_WAIT: Duration = Duration::from_secs(25);
-const BOOTOUT_POLL: Duration = Duration::from_millis(100);
-
-fn install(state: &State) -> Result<(), String> {
-    let ono = std::env::current_exe().map_err(|e| e.to_string())?;
-    let path = plist_path()?;
-    let write = || {
-        if let Some(directory) = path.parent() {
-            fs::create_dir_all(directory)?;
-        }
-        fs::write(&path, plist(&ono, &state.0))
-    };
-    write().map_err(|e: std::io::Error| format!("{}: {e}", path.display()))?;
-    // An older one would keep its old arguments. Wait for launchd to finish
-    // unloading it before bootstrapping the replacement.
-    let service = service()?;
-    match launchctl(&["bootout", &service]) {
-        Ok(()) => wait_for_unload(&service)?,
-        Err(err) => {
-            if service_loaded(&service)? {
-                return Err(err);
-            }
-        }
-    }
-    launchctl(&["bootstrap", &domain()?, &path.to_string_lossy()])?;
-    println!("onod runs now and at every login");
-    Ok(())
-}
-
-fn service_loaded(service: &str) -> Result<bool, String> {
-    if !cfg!(target_vendor = "apple") {
-        return Err("there is no launchd here; run `ono daemon run` under your own".into());
-    }
-    let status = Command::new("/bin/launchctl")
-        .args(["print", service])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|e| format!("launchctl: {e}"))?;
-    Ok(status.success())
-}
-
-fn wait_for_unload(service: &str) -> Result<(), String> {
-    let deadline = Instant::now() + BOOTOUT_WAIT;
-    while service_loaded(service)? {
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "timed out after {}s waiting for launchd to unload {service}",
-                BOOTOUT_WAIT.as_secs()
-            ));
-        }
-        thread::sleep(BOOTOUT_POLL);
-    }
-    Ok(())
-}
-
-fn plist_path() -> Result<PathBuf, String> {
-    Ok(config::home()?.join(format!("Library/LaunchAgents/{LABEL}.plist")))
-}
-
-fn plist(ono: &Path, state: &Path) -> String {
-    let text = |path: &Path| {
-        path.to_string_lossy()
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-    };
-    let (ono, errors, state) = (text(ono), text(&state.join("onod.stderr.log")), text(state));
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>{LABEL}</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>{ono}</string>
-    <string>daemon</string>
-    <string>run</string>
-    <string>--state</string>
-    <string>{state}</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>ProcessType</key>
-  <string>Interactive</string>
-  <key>StandardErrorPath</key>
-  <string>{errors}</string>
-</dict>
-</plist>
-"#
-    )
-}
-
-fn domain() -> Result<String, String> {
-    let output = Command::new("/usr/bin/id")
-        .arg("-u")
-        .output()
-        .map_err(|e| format!("id: {e}"))?;
-    Ok(format!(
-        "gui/{}",
-        String::from_utf8_lossy(&output.stdout).trim()
-    ))
-}
-
-fn service() -> Result<String, String> {
-    Ok(format!("{}/{LABEL}", domain()?))
-}
-
-fn launchctl(args: &[&str]) -> Result<(), String> {
-    if !cfg!(target_vendor = "apple") {
-        return Err("there is no launchd here; run `ono daemon run` under your own".into());
-    }
-    let output = Command::new("/bin/launchctl")
-        .args(args)
-        .output()
-        .map_err(|e| format!("launchctl: {e}"))?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let error = String::from_utf8_lossy(&output.stderr);
-    Err(format!("launchctl {}: {}", args.join(" "), error.trim()))
+fn service(state: &State) -> Result<Service, String> {
+    Ok(Service {
+        label: "dev.ono-sendai.onod".into(),
+        arguments: launchd::own(&["daemon", "run"], &state.0)?,
+        stdout: None,
+        stderr: state.0.join("onod.stderr.log"),
+        exit_seconds: None,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    #[cfg_attr(not(target_vendor = "apple"), ignore = "requires plutil")]
-    fn the_plist_is_valid_whatever_the_paths_hold() {
-        let text = plist(
-            Path::new("/a & b/ono"),
-            Path::new("/Application Support/<x>"),
-        );
-        let file = std::env::temp_dir().join(format!("ono-plist-{}", std::process::id()));
-        fs::write(&file, text).unwrap();
-        let output = Command::new("/usr/bin/plutil")
-            .args(["-extract", "ProgramArguments", "json", "-o", "-"])
-            .arg(&file)
-            .output()
-            .unwrap();
-        fs::remove_file(file).unwrap();
-        let arguments: Vec<String> = serde_json::from_slice(&output.stdout).unwrap();
-        let state = "/Application Support/<x>";
-        assert_eq!(arguments, ["/a & b/ono", "daemon", "run", "--state", state]);
-    }
-
-    /// launchd throttles any other type. On a busy machine that is enough for onod to miss
-    /// the time it has to check a tab between the paste and Enter.
-    #[test]
-    #[cfg_attr(not(target_vendor = "apple"), ignore = "requires plutil")]
-    fn launchd_does_not_throttle_onod() {
-        let text = plist(Path::new("/ono"), Path::new("/state"));
-        let file = std::env::temp_dir().join(format!("ono-plist-type-{}", std::process::id()));
-        fs::write(&file, text).unwrap();
-        let output = Command::new("/usr/bin/plutil")
-            .args(["-extract", "ProcessType", "raw", "-o", "-"])
-            .arg(&file)
-            .output()
-            .unwrap();
-        fs::remove_file(file).unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout).trim(),
-            "Interactive"
-        );
-    }
+    use std::fs;
 
     #[test]
     fn switching_from_default_rex_to_custom_clears_allow_default_rex() {

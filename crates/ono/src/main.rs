@@ -1,4 +1,5 @@
-//! The `ono` command. Everything but `hooks`, `trust`, `link` and `daemon` asks a running onod.
+//! The `ono` command. Everything but `hooks`, `trust`, `link`, `local` and `daemon` asks a running onod.
+mod admin;
 mod args;
 mod client;
 mod config;
@@ -6,7 +7,9 @@ mod daemon;
 mod doctor;
 mod hook;
 mod hooks;
+mod launchd;
 mod link;
+mod local;
 mod sessions;
 mod settle;
 mod trust;
@@ -24,6 +27,7 @@ usage: ono <command>
   hooks    install, check or remove ono's hooks for a harness
   trust    choose the folders that agents may work in without asking
   link     connect this machine to an ono-worker
+  local    run the worker and ono-web on this machine, and let browsers in
   daemon   install, restart, check or remove onod, or run it here
   doctor   check that everything ono needs is in place
   hook     what the harnesses run; not for people
@@ -47,6 +51,7 @@ fn main() -> ExitCode {
         Some("hooks") => hooks::run(args),
         Some("trust") => trust::run(args),
         Some("link") => link::run(args),
+        Some("local") => local::run(args),
         Some("daemon") => daemon::run(args),
         Some("doctor") => doctor::run(args),
         Some("--version" | "-V") => {
@@ -64,4 +69,14 @@ fn main() -> ExitCode {
         eprintln!("{error}");
         ExitCode::FAILURE
     })
+}
+
+/// Tests that start programs take turns. A program inherits whatever socket or lock another
+/// thread has just opened, and a port then seems taken for as long as it runs.
+#[cfg(test)]
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // A test that failed leaves nothing behind that matters to the next one.
+    TURN.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

@@ -107,8 +107,9 @@ local one.
 
 ## On one machine, without Cloudflare
 
-`src/local.ts` is the same Worker with `ono-web` on the same origin, for plain `workerd` on `127.0.0.1` and `::1`. The design, and what is still to come (`ono local`),
-is in [the note on the local stack](../../docs/research/2026-12-23-local-stack.md).
+`src/local.ts` is the same Worker with `ono-web` on the same origin, for plain `workerd` on `127.0.0.1` and `::1`.
+[`ono local`](../../README.md#or-keep-everything-on-one-machine-without-cloudflare) sets it up and keeps its lists of tokens and passkeys. The design is in
+[the note on the local stack](../../docs/research/2026-12-23-local-stack.md). By hand, for work on the worker itself:
 
 ```sh
 pnpm --filter ono-worker build:local             # packages/ono-worker/dist/local: workerd, its config, the Worker, ono-web

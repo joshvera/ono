@@ -5,7 +5,7 @@ use crate::{
     client::Client,
     config::{self, State},
     daemon::describe,
-    hooks,
+    hooks, local,
 };
 use onod::{
     ipc::{Request, Response},
@@ -52,6 +52,7 @@ pub fn run(mut args: Args) -> Outcome {
             false,
         )),
     }
+    checks.extend(local::checks(&state));
     checks.extend(hooks::check(&config));
     for name in config.harnesses.keys() {
         checks.push(match config::find_program(name) {
