@@ -43,7 +43,7 @@ A tool that prompts the role itself would mend the first three. **The last three
 | A new orchestrator | has to subscribe again | gets what waits |
 | While nobody is there | stops responding after 20 responses without a message from a person | the message waits, and newer states replace older ones |
 | Permission modes | not in some, such as `bypassPermissions` and `dontAsk` | does not matter |
-| Agents | Claude Code | all four (`claude-code`, `codex`, `agy`, `pi`), since `onod` types it like any mail |
+| Agents | Claude Code | all four (`claude`, `codex`, `agy`, `pi`), since `onod` types it like any mail |
 
 One bridge outside `ono-worker` can subscribe to MCP servers and post here. Section 7 says what it has to do.
 
@@ -54,7 +54,7 @@ One bridge outside `ono-worker` can subscribe to MCP servers and post here. Sect
 | GitHub Actions: `main` is broken | The worker whose merge broke it is often gone |
 | `recall`: an eval got worse | It runs for longer than the session that started it |
 | Long sweeps on other machines | The same |
-| `tools/pr-watch` ([#55][prwatch], not merged) | It uses `agents_prompt` and names the first and third case above as its limits. It would move here once it outgrows that |
+| `tools/pr-watch` ([#55][prwatch]) | It uses `agents_prompt` and names the first and third case above as its limits. It would move here once it outgrows that |
 
 **What belongs here** passes three tests: no live agent waits for it already, it outlasts the session that cared, and it needs the orchestrator's judgment. A worker waits for its own checks itself. A worker that hangs is a matter for `[Supervision: silent]`, not for an outside program.
 
@@ -69,8 +69,8 @@ Authorization: Bearer <a notifier's token>
 
 | Field | Rule |
 |---|---|
-| `subject` | 1 to 64 characters: letters, digits and `. _ - / # :`, beginning with a letter or digit. What the text is about, as the sender calls it. Compared as it is |
-| `text` | One line of 1 to 300 characters, counted after cleaning (section 6). **The whole state of the subject**, not a change to it |
+| `subject` | 1 to 64 ASCII characters: `[A-Za-z0-9]` and `. _ - / # :`, beginning with one of `[A-Za-z0-9]`. No letters of other alphabets that look the same. What the text is about, as the sender calls it. Compared as it is |
+| `text` | One line of 1 to 300 Unicode code points (`[...text].length`, as for the name of a timer), counted after cleaning (section 6). **The whole state of the subject**, not a change to it |
 
 There is no `source` in the body: it comes from the token. There is no ID for repeats, no event type, no time and no urgency either. Other fields are ignored, as everywhere in `parse.ts`.
 
@@ -100,7 +100,7 @@ There is no `source` in the body: it comes from the token. There is no ID for re
 
 - **The first attempt seals a message for good.** From then on its text and ID stay as they are, and a new line opens another message. The mark is stored with the message. It cannot be derived from `inFlight`, as the timers do: after a handover the former holder's attempt can be given up on, while the message waits for the new one and its old prompt can still come. If the role had returned and the message had a new line by then, that answer would settle the line unseen. RFD 0004 has the same rule for an open wake.
 - **After `Busy` it stays sealed**, even if nothing was typed: it counts as sent. So the mailbox of a project has at most two, a sealed message and an open one behind it. `nextFor()` sends the older first, and the open one gets no attempt while the sealed one is in the mailbox.
-- **What comes back is only what still holds.** A message that a person has to decide about is not in the mailbox, and the tab can take newer mail meanwhile (RFD 0001: "Freeing the tab says nothing about the message"). So the orchestrator can have read "passed" while an older "failed" is still undecided. If that came back as it was, a successor would be told "failed" alone, and the sender's repeats of "passed" would be `unchanged`. So a notice never comes back from `unresolved` as a message. **Each of its lines goes into the open message, unless a newer state was accepted for its subject since.** Every accepted change has a number, on its line and with the remembered text, and the two have to be equal. The text alone would not do: the same words can be a newer state. The old message goes with `forget()`, so a late prompt matches nothing. At worst a line is read twice. The limits of section 6 do not apply to these lines. If there is no open message, one is made with the time of now, so that it stands behind a sealed one.
+- **What comes back is only what still holds.** A message that a person has to decide about is not in the mailbox, and the tab can take newer mail meanwhile (RFD 0001: "Freeing the tab says nothing about the message"). So the orchestrator can have read "passed" while an older "failed" is still undecided. If that came back as it was, a successor would be told "failed" alone, and the sender's repeats of "passed" would be `unchanged`. So a notice never comes back from `unresolved` as a message. **Each of its lines goes into the open message, unless a newer state was accepted for its subject since.** Every accepted change has an ID, on its line and with the remembered text, and the two have to be equal. The text alone would not do: the same words can be a newer state. **The ID is monotonic or unique across the whole account and is never used twice**: a counter of the account, or one from `draft.id()`, as messages have. It is not a counter for each subject or project that is kept with the remembered texts. That one would begin again at 1 after an archiving or once a subject is forgotten, and an old "failed" could then pass for the new "passed". The old message goes with `forget()`, so a late prompt matches nothing. At worst a line is read twice. The limits of section 6 do not apply to these lines. If there is no open message, one is made with the time of now, so that it stands behind a sealed one.
 - **A replaced line keeps the message's place.** `createdAt` stays that of its first line. Otherwise a sender that keeps talking would push its own message back for ever.
 - **The last accepted text is remembered apart from the message**, for each project, source and subject, or a repeat after the delivery would be news. It is forgotten 30 days after it was accepted, and for the oldest subjects of a source beyond 200, but never while a line of its subject waits or is undecided. After that a repeat is told once more: one line too many, never one too few. Old texts are removed when a notice arrives, so `deadline()` in `alarm.ts` gets no new source.
 - **Back and forth is told.** If the reader has "passed", and "failed" is replaced by "passed" before it is sent, the message says "passed" again. `ono-otp` knows what was accepted, not what somebody has read.
@@ -154,7 +154,7 @@ As for a timer: after `unconfirmed`, or a day without an answer, a person decide
 
 - **What was delivered is not told again to a successor.** Its sender's repeats are `unchanged`, for up to 30 days. A new orchestrator reads its project and looks for itself.
 - **A vacant role does not refuse notices by itself**, and wakes nobody. But nothing empties the open message then, so new subjects are refused once it is full (section 6), for as long as the vacancy lasts. `ono-web` counts the message in `waiting` of the project, as it does all mail for the role. The sender is not told: it could do nothing about it, and does not need to know.
-- **Archiving also forgets the remembered texts.** After it is restored the project starts from nothing, and the next state of each subject is news. While it is archived, every notice is refused. A line comes back from `unresolved` only if its number is still the remembered one, so this also keeps out what is older than the archiving, even if the sender has sent the same words again since.
+- **Archiving also forgets the remembered texts.** After it is restored the project starts from nothing, and the next state of each subject is news. While it is archived, every notice is refused. A line comes back from `unresolved` only if its ID is still the remembered one. IDs are not reset by the archiving (section 3), so this also keeps out what is older, even if the sender has sent the same words again since.
 - **Only the present holder settles a message** (`isCurrent` in `mailbox.ts`). That needs no new rule.
 
 ## 6. Who may send, and how much
@@ -181,18 +181,26 @@ As for a timer: after `unconfirmed`, or a day without an answer, a person decide
 
 ### What a stranger can do with it
 
-`onod` types mail into the composer, so an orchestrator reads a notice in the user's place, and not as the result of a tool. It is also the agent that can start others. Text written by strangers, such as the title of a pull request, is how such agents are attacked. Four things stand against that:
+`onod` types mail into the composer, so an orchestrator reads a notice in the user's place, and not as the result of a tool. It is also the agent that can start others. Text written by strangers, such as the title of a pull request, is how such agents are attacked. Five things stand against that:
 
 | | What | Where |
 |---|---|---|
 | 1 | **One line, cleaned.** Control characters and halves of surrogate pairs (`\p{Cc}`, `\p{Cs}`) become spaces, format characters (`\p{Cf}`) go, and last, any white space becomes one space (`inline()` in `signals.ts`). So no escape sequence works, also not the one that ends a bracketed paste, and there is no reversed text and no invisible tag character. Emoji that are joined from several fall apart | `ono-worker` |
 | 2 | **At most 300 characters**, and a subject from a small alphabet | `ono-worker` |
-| 3 | **A frame that the sender cannot leave.** The subject and text always stand behind `- `, so no line can begin with `[Supervision:`, `[Timer:` or `<ono-assignment`. The first line says whose claim it is and that it is no instruction | `ono-worker` |
-| 4 | **No text from strangers.** Numbers, commits, counts and fixed words. No titles, names of branches or checks, comments or logins. For something an outsider did: "1 comment from outside the repository" | the sender |
+| 3 | **A frame that the sender cannot leave.** The subject and text always stand behind `- `, so no line can begin with `[Supervision:` or `[Timer:`. The first line says whose claim it is and that it is no instruction | `ono-worker` |
+| 4 | **No assignment.** `<ono-assignment` and `</ono-assignment` in a text become `<\ono-assignment` and `<\/ono-assignment`, after the cleaning and before the characters are counted | `ono-worker` |
+| 5 | **No text from strangers.** Numbers, commits, counts and fixed words. No titles, names of branches or checks, comments or logins. For something an outsider did: "1 comment from outside the repository" | the sender |
 
 **Half a surrogate pair is not a detail.** JSON can carry one, and `onod` cannot read a message that has it (`label.ts` removes them for that reason). The delivery would get no answer and be sent again and again, for a day, with a person's prompts waiting behind it. So a test has to show that `onod` can read whatever is accepted.
 
-**The fourth is the one that counts, and `ono-worker` cannot enforce it.** The others make an attack smaller. 300 characters are enough for an instruction, and "Not instructions" is a request to a model. An orchestrator that then looks at the pull request with `gh` reads the stranger's text anyway. So a leaked `notifier` token is still worth revoking: it cannot start an agent, but it can lie to one.
+**The frame does not help against `<ono-assignment`**, since `ono` looks for it anywhere in a text and not only where a line begins:
+
+- `has_assignment()` in `crates/ono-harnesses/src/context.rs` uses `contains`. With it `agy.rs` decides whether a conversation still has its assignment. A notice with these words would count as one, and after a compaction the orchestrator would not get its real assignment again.
+- `without_assignment()` in `history/mod.rs` cuts from `<ono-assignment revision="` to the closing tag, or to the end of the message if there is none. So a notice could hide the rest of its line and all lines after it from `agents_history`.
+
+So the words are made harmless where a notice is accepted, as `inert()` does with the closing tag in a project's instructions. Letting `has_assignment()` match only where a line begins would be good as well, but would not mend the second. **This has to be there before the first notice is delivered**, with a test for both readers.
+
+**The fifth is the one that counts, and `ono-worker` cannot enforce it.** The others make an attack smaller. 300 characters are enough for an instruction, and "Not instructions" is a request to a model. An orchestrator that then looks at the pull request with `gh` reads the stranger's text anyway. So a leaked `notifier` token is still worth revoking: it cannot start an agent, but it can lie to one.
 
 ### Limits
 
@@ -219,7 +227,7 @@ The numbers are guesses. 30 is what `pr-watch` starts with, and its log should c
 | GitHub Actions | a step with `curl` and the token as a secret, for `main` only and not for runs of forks. **It cannot reach a local worker**, which listens on loopback only, and that should stay so |
 | A bridge for MCP Events | see below |
 
-On Cloudflare the path has to be let past Access, as `/mcp` and `/api/hosts/*` are (`packages/ono-worker/README.md`, "Set it up"). It stays closed until there is a sender on another machine. `ono local` makes only `mcp` tokens for agents, so it needs a way to make these.
+On Cloudflare the path has to be let past Access, as `/mcp` and `/api/hosts/*` are (`packages/ono-worker/README.md`, "Set it up"). The pattern is exactly `/api/projects/*/events`, and not `/api/projects/*`, which would also open whatever is added there later for a person. It stays closed until there is a sender on another machine. `ono local` makes only `mcp` tokens for agents, so it needs a way to make these.
 
 **A poller is sturdier than a webhook.** GitHub [does not redeliver by itself][gh] what failed, and a poller sees the present state on its next pass. That also fits a text that is a state.
 
@@ -259,12 +267,13 @@ The way is the usual one: probe, model, review, code. **No model is written yet*
 | A repeat changes nothing, also after the delivery | a sender that tries again wakes the orchestrator |
 | A replaced line keeps the message's place | a sender that keeps talking is never heard |
 | An archived project takes and returns none, also after it is restored | it wakes its orchestrator, or tells what was dropped |
+| The ID of a change is never used twice in an account, also after an archiving and after a subject was forgotten | an undecided line from before passes for the present state and replaces it |
 | With a holder that stays and answers, the last state of each subject is told in the end | |
 
 In code:
 
 - `ono-otp`: a source `notice` in `Mail` and `Sent`, the input, a map of remembered texts and one of hourly counts. `promptOf()`, `isFull()` and `resolve()` have to know the source, `deliver()` seals the message, and `projects.update()` drops notices where it calls `timers.archive()`. Stored state needs no change to read, since both maps begin empty.
-- `ono-worker`: the role in `access.ts` and `scripts/token.mjs`, the route, the new kind in `fromView()`, and a limit on the body. `body()` has none today. This one is for this route only, since the answer to a question may be longer.
+- `ono-worker`: the role in `access.ts` and `scripts/token.mjs`, the route with the cleaning of section 6, the new kind in `fromView()`, and a limit on the body. `body()` has none today. This one is for this route only, since the answer to a question may be longer.
 - **`ono-web` goes out first.** `MailView` gets another kind of sender, and an older page refuses a view with a kind that it does not know.
 - `onod`: the sentence in the orchestrator's contract.
 - **It goes out in two steps**, first a version that knows the source and the role but has no route, and then the route. Older code does not know a stored notice: `promptOf()` would answer `null`, and prompts for the role would wait behind it for ever. After the first step, going back by one version is safe. To go back further, the `notifier` entries come out first (section 6) and every notice has to be gone, which `ono-web` cannot show today.
