@@ -111,7 +111,16 @@ impl Lane {
         Self { jobs, busy }
     }
     fn idle(&self) -> bool {
-        !*lock(&self.busy.0)
+        self.idle_within(Duration::ZERO)
+    }
+    fn idle_within(&self, wait: Duration) -> bool {
+        let busy = lock(&self.busy.0);
+        let (busy, _) = self
+            .busy
+            .1
+            .wait_timeout_while(busy, wait, |busy| *busy)
+            .unwrap_or_else(PoisonError::into_inner);
+        !*busy
     }
     /// The answer, or None if an earlier call or this one takes too long.
     fn call<T: Send + 'static>(
@@ -616,7 +625,7 @@ pub fn close(driver: &RexDriver, tab: &TabId) -> io::Result<()> {
 /// What a read is for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Purpose {
-    /// Something is typed next, so a key still on its way rules it out.
+    /// Something is typed next, so a key still on its way has to arrive first.
     Type,
     /// A hook, for which even a late answer counts. A key that has not returned
     /// does not matter.
@@ -665,10 +674,12 @@ impl<C: Clock> Tab for View<'_, C> {
         if wait.is_zero() {
             return None;
         }
-        let link = self.link.as_deref_mut()?;
-        if self.purpose == Purpose::Type && !link.keys.idle() {
+        // It can be the Enter of another tab, which takes some 20 ms.
+        if self.purpose == Purpose::Type && !self.link.as_ref()?.keys.idle_within(wait) {
             return None;
         }
+        let wait = self.left(deadline_ms);
+        let link = self.link.as_deref_mut()?;
         // With a hung Rex, only a hook is worth the wait. The others come back.
         if self.purpose != Purpose::Look && !link.reads.idle() {
             return None;
@@ -786,6 +797,46 @@ mod tests {
         link.adopt(first);
         link.adopt(second);
         assert!(!returned(&link));
+    }
+
+    /// Enter does not wait for its reply. Two tabs can be due at the same moment, and the
+    /// check of the second one then finds the key of the first one still on its way.
+    #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+    fn a_check_waits_for_another_tabs_key_but_not_longer_than_it_may_take() {
+        let server = support::Server::start();
+        let mut link = Link::connect(&server.socket, &[]).unwrap();
+        let launch = Launch {
+            program: "/bin/sleep".into(),
+            args: vec!["60".into()],
+            cwd: "/tmp".into(),
+            env: BTreeMap::new(),
+            env_remove: Default::default(),
+            key: "test".into(),
+        };
+        let target = Target::Group {
+            group: "tests".into(),
+            label: None,
+        };
+        let tab = open(&Arc::clone(link.driver()), &target, &launch)
+            .unwrap()
+            .tab;
+        let clock = crate::clock::SystemClock;
+        let mut read = |key: Duration, within: u64| {
+            link.keys.call(Duration::ZERO, move |_| thread::sleep(key));
+            assert!(!link.keys.idle(), "the key has arrived already");
+            let mut view = View {
+                link: Some(&mut link),
+                tab: tab.clone(),
+                purpose: Purpose::Type,
+                only_to: None,
+                clock: &clock,
+            };
+            view.read(clock.awake_ms() + within)
+        };
+        let found = read(Duration::from_millis(100), 5000);
+        assert!(matches!(found, Some(TabRead::Found { .. })), "{found:?}");
+        assert_eq!(read(Duration::from_secs(2), 100), None);
     }
 
     #[test]
