@@ -189,6 +189,15 @@ test("a cause waits for the next holder of a vacant role", () => {
   assert.deepEqual(told(a, next), ["turn 4 failed because the provider rejected the login"]);
 });
 
+test("a failure that waits for a vacant role gets its cause in place, and no second signal", () => {
+  const a = team();
+  a.command({ name: "projects_move", args: { sessions: [a.orchestrator], projectId: null } });
+  a.fails(4);
+  a.explains(4, auth);
+  assert.deepEqual(failures(a).map(({ source }) => source.lines.map(({ detail }) => detail)),
+    [["turn 4 failed: the provider rejected the login"]]);
+});
+
 test("a late cause uses up no superviseOnce", () => {
   const a = team();
   const named = watch(a, { once: true });
@@ -311,8 +320,8 @@ test("three held failures with three causes are told in one line that names all 
 
 test("a folded signal has the latest time of a usage limit, and takes a late cause", () => {
   const a = toldOf(limit(RESET));
-  a.fails(2, limit(RESET + 3_600));
-  a.fails(3, limit(RESET));
+  a.fails(2, limit(RESET));
+  a.fails(3, limit(RESET + 3_600));
   a.fails(4);
   assert.equal(wake(a), null);
   a.explains(4, auth);
@@ -370,6 +379,15 @@ test("after the update an old window holds what says no more than it did", () =>
     a.fails(2, cause);
     assert.equal(wake(a) !== null, wakes, JSON.stringify(cause));
   }
+});
+
+test("an old window that goes on after the update still counts as told of an error", () => {
+  const a = toldOf(undefined);
+  a.state = { ...a.state, windows: new Map([...a.state.windows].map(([key, { told: _told, ...old }]) => [key, old])) };
+  a.fails(2, auth);
+  assert.equal(told(a).length, 1);
+  a.fails(3, other);
+  assert.equal(wake(a), null);
 });
 
 test("a failure from before the update is told, and gets no cause", () => {

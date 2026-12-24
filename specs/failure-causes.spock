@@ -1188,3 +1188,9 @@ test a_cause_in_the_middle_is_lost {
     args = ["held_causes", "a_cause_in_the_middle_is_lost"];
     expect = diverges;
 }
+
+test the_first_reset_time_stays {
+    ..held_times_drive;
+    args = ["held_times", "the_first_reset_time_stays"];
+    expect = diverges;
+}

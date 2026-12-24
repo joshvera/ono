@@ -111,8 +111,9 @@ const isTime = (value: unknown): value is number =>
  * A newer onod can know more kinds. Malformed would close the connection of the whole host, so a kind that is not known
  * is "other", and a time that is none is left out.
  */
-const failureCause: Parse<FailureCause> = (value, at) => {
-  const { type, resets_at } = record(value, at);
+const failureCause: Parse<FailureCause> = value => {
+  if (!isRecord(value)) return { type: "other" };
+  const { type, resets_at } = value;
   switch (type) {
     case "usage_limit": return { type, ...(isTime(resets_at) && { resets_at }) };
     case "auth":

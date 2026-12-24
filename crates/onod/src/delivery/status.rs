@@ -246,7 +246,8 @@ impl Session {
         self.abandon(why);
         self.lose_sight();
         if let Some(t) = &mut self.turn {
-            t.unknown = true
+            t.unknown = true;
+            t.cause = None;
         }
         self.settle_notices()
     }

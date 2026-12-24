@@ -20,7 +20,7 @@ Design: [RFD0008-failure-causes.md](RFD0008-failure-causes.md).
 - [x] `onod` keeps `native` from `UserPromptSubmit` for every turn, and not only in `located` for linked ones. Tests: a prompt that a person typed, the launch prompt, a hook before and after `working`, and a second prompt in the same turn.
 - [x] Pi: `extension.ts` follows the table of section 2. It clears its record in `before_provider_request` (not in `message_start`, which comes after the answer), reports only in `agent_settled` and only after an error, and sends the status and the parsed numbers, not `errorMessage`.
 - [x] Pi, tests with the real program and a local server (`pi_tells_only_of_its_last_attempt` and `why_a_turn_failed` in `crates/ono/tests/live.rs`):
-  - 429 on attempt 1, dropped connection on attempt 2: nothing is reported, the wake says "failed with an error", and no trace of the 429.
+  - 429 on attempt 1, dropped connection on attempt 2: nothing is reported, and no trace of the 429. (That a failure without a cause is told as "failed with an error" is tested in `ono-otp`.)
   - Dropped connection, then 429: `overloaded`.
   - 429, then success: nothing is reported.
   - A call of the model that succeeds, then in the same turn one that is dropped: nothing is reported. *This one only with a simulated Pi (`crates/ono-harnesses/tests/extension.test.mjs`).*
@@ -61,5 +61,5 @@ Design: [RFD0008-failure-causes.md](RFD0008-failure-causes.md).
 - [x] RFD 0004: the hold and the first point of "Limits" refer here.
 - [x] README: the causes, and a row for this RFD.
 - [ ] `ono-worker` is deployed before `onod`.
-- [x] With real agents and a local model: a connection that is cut, in each harness (`why_a_turn_failed`). Also a rate limit, and a usage limit in all but Claude Code, which tells one apart only with a subscription.
+- [x] With real agents and a local model: a connection that is cut, in each harness (`why_a_turn_failed`). Also a rate limit in all but `agy`, which tries that again for over two minutes, and a usage limit in all but Claude Code, which tells one apart only with a subscription.
 - [ ] The first real usage limit is compared with the measurements.

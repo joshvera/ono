@@ -30,6 +30,10 @@ impl Search {
 }
 
 impl Session {
+    /// Whether a hook brings the cause. For the others it is in the transcript.
+    fn is_told_by_hooks(&self) -> bool {
+        matches!(self.harness, Harness::Agy | Harness::Pi)
+    }
     /// The cause of this failure, if it is known by now. Otherwise the question is open.
     pub(super) fn cause_of(
         &mut self,
@@ -41,7 +45,7 @@ impl Session {
         let native = ended.and_then(|turn| turn.native.clone());
         // A turn that nobody saw begin has not taken the ID from the hook.
         let native = native.or_else(|| self.native.take());
-        let has_hook = matches!(self.harness, Harness::Agy | Harness::Pi);
+        let has_hook = self.is_told_by_hooks();
         let cause = noted.or_else(|| self.look_for_cause(native.as_deref()?, clock));
         if cause.is_none() && (has_hook || native.is_some()) {
             let search = native.filter(|_| !has_hook).map(|native| Search {
@@ -86,10 +90,27 @@ impl Log {
             None => s.native = Some(native.to_owned()),
         })
     }
+    /// A hook says that a run begins. The hooks of agy and Pi name no turn, so what was
+    /// known or asked before is about another one.
+    pub fn begins(&mut self, id: &str) -> io::Result<()> {
+        if !self.session(id)?.is_told_by_hooks() {
+            return Ok(());
+        }
+        self.remember(id, |s| {
+            s.unexplained = None;
+            if let Some(turn) = &mut s.turn {
+                turn.cause = None;
+            }
+        })
+    }
     /// A hook that comes at the end of a turn says why it failed, or that it did not. It
     /// can come before the status or after it.
     pub fn stopped(&mut self, id: &str, cause: Option<FailureCause>) -> io::Result<()> {
         let session = self.session(id)?;
+        // Out of sight a turn can have come and gone, so the hook may be about another one.
+        if session.closing {
+            return Ok(());
+        }
         if session.turn.is_some() {
             return self.remember(id, |s| {
                 if let Some(turn) = &mut s.turn {

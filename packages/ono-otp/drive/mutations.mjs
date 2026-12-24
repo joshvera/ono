@@ -152,6 +152,7 @@ export const mutations = {
   other_is_told_late: ["signals", 'if (cause.type === "other") return null;', 'if (cause.type === "other") return "with an error";'],
   only_the_last_cause_is_remembered: ["runs", "told: [...new Set([...before, ...kinds])]", "told: kinds"],
   another_time_is_news: ["runs", "causes.every(({ type }) => told.includes(type))", 'causes.every(cause => cause.type !== "usage_limit" && told.includes(cause.type))'],
+  the_first_reset_time_stays: ["runs", "if (!known || until(cause) > until(known))", "if (!known)"],
   a_cause_in_the_middle_is_lost: ["wakes", "joined([...source.run.causes ?? [], ...run.causes ?? []])", "run.causes ?? []"],
 };
 

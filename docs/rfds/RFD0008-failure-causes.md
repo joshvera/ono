@@ -67,7 +67,7 @@ Program status alone ends a turn, as today.
 | The next turn begins, the session ends, `onod` restarts or loses sight of the tab | The question is closed. The cause stays unknown |
 
 - **At `error`, `onod` reads the end of the transcript once**, as it does today for the model. The read is local and limited in size, and it waits for nothing. If it finds no evidence, it tries again after 50 ms, 200 ms, 1 s and 5 s, and then gives up. The latest line that was measured came after 0.3 s.
-- **Evidence has to name its turn.** Codex: `turn_id`. Claude Code: the error line follows the prompt with this turn's `promptId`, with no other prompt between them, and is not a subagent's. `agy` and Pi: the turn that is open when the hook comes, or else the one whose question is open.
+- **Evidence has to name its turn.** Codex: `turn_id`. Claude Code: the error line follows the prompt with this turn's `promptId`, with no other prompt between them, and is not a subagent's. `agy` and Pi: the turn that is open when the hook comes, or else the one whose question is open. Their next prompt hook closes that question and drops what was noted, and a hook that comes while the tab is out of sight counts for no turn.
 - **`onod` keeps the harness's ID for every turn.** Before, it stored `native` (`prompt_id`, `turn_id`) only in `located`, for turns that it links to a prompt of its own. A turn that a person starts in the tab, or that begins with the launch prompt, would never get a cause. So the ID is taken from `UserPromptSubmit` itself: for the open turn, or the next one if none is open. If a turn takes several prompts, the latest counts. A turn without such a hook, such as one that a background job starts, gets no cause.
 - **An attempt that was tried again is forgotten.** Transcript lines and `agy`'s hook come only for the end of the turn. Pi's events come for each attempt, so its extension needs the rules below.
 - **Claude Code's `StopFailure` hook is not installed.** It comes before the transcript line, but cannot tell a usage limit from a rate limit. With both, a turn would have two causes that contradict each other.
@@ -231,7 +231,7 @@ Five more models are witnesses. They show that these can happen at all: a cause 
 | `times_drive` | Reset times |
 | `held_drive`, `held_times_drive` | Only the short ways to a failure that is held, or that ends a hold |
 
-Twelve more each break one rule in the shipped code, and the drive has to notice. Three things are left out: failed attempts, of which `ono-otp` never hears, wakes that are given up on, and a handover while a wake is open. The tests of `ono-otp` and the drives of `wake-batching.spock` have those.
+Thirteen more each break one rule in the shipped code, and the drive has to notice. Three things are left out: failed attempts, of which `ono-otp` never hears, wakes that are given up on, and a handover while a wake is open. The tests of `ono-otp` and the drives of `wake-batching.spock` have those.
 
 One difference is allowed for. If a folded signal stands for a failure with a known cause and one without, `ono-otp` adds only the known kind to `told` (section 3), and the model adds `other` too. The wake did not say "an error", so an `other` that follows is told and not held.
 

@@ -318,6 +318,37 @@ fn a_hook_after_a_gap_explains_nothing() {
 }
 
 #[test]
+fn a_hook_while_the_tab_is_out_of_sight_counts_for_no_turn() {
+    for is_before in [false, true] {
+        let mut h = host(Harness::Agy);
+        h.report(Status::Working);
+        if is_before {
+            h.log.stopped("s", Some(limit())).unwrap();
+        }
+        h.log.change("s", Change::Hidden, &h.time).unwrap();
+        if !is_before {
+            h.log.stopped("s", Some(limit())).unwrap();
+        }
+        h.queue(RecordId::Main, Status::Error);
+        h.read();
+        assert_eq!(told(&h), [FAILED]);
+    }
+}
+
+/// The hooks of agy and Pi do not name a turn, and the status can be behind them.
+#[test]
+fn a_hook_after_the_next_prompt_does_not_explain_the_turn_before() {
+    let mut h = host(Harness::Agy);
+    h.report(Status::Working);
+    h.report(Status::Error);
+    h.log.begins("s").unwrap();
+    h.log.stopped("s", Some(limit())).unwrap();
+    h.report(Status::Working);
+    h.report(Status::Error);
+    assert_eq!(told(&h), [FAILED, FAILED]);
+}
+
+#[test]
 fn a_time_that_onods_clock_does_not_believe_is_left_out() {
     let mut h = host(Harness::Claude);
     h.time.0 = RESET * 1000;

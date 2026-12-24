@@ -2,7 +2,7 @@
 //! 1.6.4 and Pi 1.10.0 with a model server that answers with errors. The lines were cut to
 //! the fields that say something about the failure, and the paths shortened.
 use ono_harnesses::{
-    Agy, HarnessAdapter, Pi,
+    Agy, HarnessAdapter, Moment, Pi,
     event::{FailureCause, Harness, ResetsAt},
     failure::in_transcript,
 };
@@ -401,6 +401,28 @@ fn agys_text_is_compared_only_where_agy_writes_itself() {
         Other
     );
     assert_eq!(failed("Error 4290, Message: x, Details: []"), Other);
+}
+
+#[test]
+fn agys_hook_still_says_that_the_turn_stopped_if_its_error_has_another_form() {
+    for (reason, error, expected) in [
+        (
+            json!("ERROR"),
+            json!({"code": 429}),
+            Some(FailureCause::Other),
+        ),
+        (json!(3), json!("Error 429, Message: x"), None),
+    ] {
+        let payload = json!({
+            "hookEventName": "Stop", "conversationId": "c", "rootConversationId": "c",
+            "fullyIdle": true, "terminationReason": reason, "error": error,
+        });
+        let hook = Agy::default().parse_hook("Stop", payload.to_string().as_bytes());
+        let hook = hook.unwrap();
+        assert_eq!(hook.failure(NOW), expected);
+        let stopped = Moment::Stopped { background: false };
+        assert_eq!(Agy::default().moment(&hook), stopped);
+    }
 }
 
 #[test]

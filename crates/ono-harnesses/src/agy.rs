@@ -11,7 +11,7 @@ use crate::{
 };
 use ono_rex::Launch;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
     ffi::OsString,
@@ -53,8 +53,9 @@ struct Payload {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Stop {
-    termination_reason: Option<String>,
-    error: Option<String>,
+    // Of any type. If agy changes one, the hook still says that the turn stopped.
+    termination_reason: Option<Value>,
+    error: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -263,8 +264,9 @@ impl HarnessAdapter for Agy {
                     background: common.fully_idle == Some(false),
                 };
                 let stop: Stop = hook::payload(name, payload)?;
-                if stop.termination_reason.as_deref() == Some("ERROR") {
-                    parsed.failure = Some(Report::Known(failure::of_agy(stop.error.as_deref())));
+                if stop.termination_reason.as_ref().and_then(Value::as_str) == Some("ERROR") {
+                    let error = stop.error.as_ref().and_then(Value::as_str);
+                    parsed.failure = Some(Report::Known(failure::of_agy(error)));
                 }
             }
             // It carries the prompt too, but the PreInvocation that follows

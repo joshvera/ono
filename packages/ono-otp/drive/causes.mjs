@@ -1,4 +1,3 @@
-import { joined } from "#otp/runs";
 import { unitsOf } from "#otp/units";
 import { World } from "./world.ts";
 
@@ -13,6 +12,13 @@ const sentAs = cause => cause === "Connection" ? { type: "connection" } : cause 
   : { type: "usage_limit", ...(cause.Usage !== "Unnamed" && { resets_at: RESETS[cause.Usage] }) };
 const readAs = ({ type, resets_at: at }) => type !== "usage_limit" ? KINDS[type]
   : { Usage: Object.keys(RESETS).find(name => RESETS[name] === at) ?? "Unnamed" };
+
+/** Of several usage limits the latest time counts. Worked out here and not with ono-otp's own function, or that would be compared with itself. */
+function expectedOf(causes) {
+  const times = causes.flatMap(cause => typeof cause === "object" ? [cause.Usage] : []);
+  const latest = ["Later", "Sooner", "Unnamed"].find(time => times.includes(time));
+  return [...new Set(causes.filter(cause => typeof cause === "string")), ...(latest ? [{ Usage: latest }] : [])];
+}
 
 /**
  * The harness and onod belong to the driver: turns, evidence, what is noted, and whether a question is open. The rest is
@@ -56,9 +62,8 @@ export function failureCauses({ turns, handovers, times }) {
       return [{ id: { turn: number(first), is_late: first.startsWith("late/") }, since, cause: some(known[0] ?? null) }];
     }
     const all = Array.from({ length: number(last) - number(first) + 1 }, (_, at) => number(first) + at);
-    const expected = joined(all.flatMap(at => causes.get(at) ?? []).map(sentAs));
-    const isRight = isSame(new Set(expected.map(({ type }) => type)).size, known.length)
-      && expected.every(cause => run.causes?.some(other => isSame(other, cause)));
+    const expected = expectedOf(all.flatMap(at => causes.get(at) ?? []));
+    const isRight = expected.length === known.length && expected.every(cause => known.some(other => isSame(other, cause)));
     // A cause that got lost shows as the others being told of every turn.
     return all.map(at => ({ id: { turn: at, is_late: false }, since, cause: some((isRight ? causes.get(at) : known[0]) ?? null) }));
   };
@@ -137,18 +142,24 @@ export function failureCauses({ turns, handovers, times }) {
       }
       const { message, session, attempt } = sent;
       const { events } = w.state.inFlight.find(({ key }) => key.attempt === attempt).mail.source;
-      const shown = units().filter(unit => unit.events.some(id => events.includes(id))).flatMap(linesOf);
-      open = { key: { message, session, attempt }, reader: holder(), lines: lines.filter(line => shown.some(other => isSame(line, other))) };
+      const typed = units().filter(unit => unit.events.some(id => events.includes(id))).map(linesOf);
+      const shown = typed.flat();
+      // The runs with a folded signal that stands for failures with and without a cause.
+      const mixed = typed.filter(own => own.some(({ cause }) => cause === "None") && own.some(({ cause }) => cause !== "None"))
+        .map(([{ since }]) => since);
+      open = {
+        key: { message, session, attempt }, reader: holder(), mixed,
+        lines: lines.filter(line => shown.some(other => isSame(line, other))),
+      };
     },
     wake_is_confirmed() {
       if (!open) return false;
-      const { key, reader, lines } = open;
+      const { key, reader, lines, mixed } = open;
       open = null;
       w.must({ type: "reply", key, result: { type: "delivered" } });
       const since = Math.max(...lines.map(line => line.since));
       // A folded signal has the kinds that are known. For the spec it also says that another failure had none.
-      const isMixed = lines.some(line => line.since === since && line.cause === "None");
-      told[reader] = { since, isMixed: isMixed || (told[reader]?.since === since && told[reader].isMixed) };
+      told[reader] = { since, isMixed: mixed.includes(since) || (told[reader]?.since === since && told[reader].isMixed) };
       // The spec has one window for each reader, so another run ends the one before.
       endWindows(windows(reader).filter(([, window]) => number(window.run) !== since));
     },

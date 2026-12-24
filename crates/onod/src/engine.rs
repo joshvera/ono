@@ -1738,6 +1738,10 @@ impl Engine {
         if let (Moment::Prompt | Moment::Start, Some(native)) = (&moment, parsed.hook.native()) {
             self.log.prompted(id, native)?;
         }
+        let begins = matches!(moment, Moment::Prompt | Moment::Start | Moment::AgentPrompt);
+        if begins {
+            self.log.begins(id)?;
+        }
         let failure = parsed.hook.failure(self.clock.unix_ms() / 1000);
         if failure.is_some() || matches!(moment, Moment::Stopped { .. }) {
             self.log.stopped(id, failure)?;
