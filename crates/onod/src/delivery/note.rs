@@ -1,5 +1,5 @@
 //! What onod's own log says about deliveries that went wrong. It never quotes a prompt:
-//! only the ids in a marker, and those of an unknown one cut short.
+//! only the attempt that a marker names. An unknown one is cut short, or has only its tag.
 use crate::delivery::{
     Session,
     marker::{is_closed, openings, starts_with_one},
@@ -191,9 +191,12 @@ impl Session {
                     } else {
                         Ignored::NotSent
                     };
-                    note(Some(marker.attempt), entry.enters, why)
+                    note(Some(entry.key.attempt.clone()), entry.enters, why)
                 }
-                _ if first => note(Some(printable(&marker.attempt)), None, Ignored::Unknown),
+                _ if first => {
+                    let attempt = printable(&marker.unknown_attempt());
+                    note(Some(attempt), None, Ignored::Unknown)
+                }
                 _ => continue,
             };
             if !notes.contains(&found) {

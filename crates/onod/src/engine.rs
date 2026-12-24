@@ -2289,7 +2289,7 @@ mod tests {
             answer.output.is_some()
         };
         // The start hook was missed. The delivered text has the assignment in it.
-        assert!(!prompt("[ono [\"m\",\"a\"]]\nfirst\n[/ono [\"m\",\"a\"]]"));
+        assert!(!prompt("[ono 5db0040dce52]\nfirst\n[/ono 5db0040dce52]"));
         assert!(!prompt("second"));
         assert_eq!(
             engine.deliver(&delivery).unwrap(),

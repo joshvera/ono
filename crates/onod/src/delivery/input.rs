@@ -1,9 +1,9 @@
 use crate::delivery::{
     held::LOOK_AGAIN_MS,
-    marker::{closing, is_closed, opening, openings},
+    marker::{is_closed, markers, openings},
     *,
 };
-use ono_harnesses::assignment_text;
+use ono_harnesses::{assignment_text, history::Markers};
 
 pub(super) const READ_MS: u64 = 500;
 /// How long a prompt hook may take after an Enter. Codex once needed 4.8 s.
@@ -240,7 +240,8 @@ impl Log {
                 Ok(busy(BusyState::Unconfirmed))
             });
         }
-        let (mut text, closing) = (opening(&key)?, closing(&key)?);
+        let Markers { opening, closing } = markers(&key);
+        let mut text = opening;
         text.push('\n');
         self.update(id, |s| {
             s.receipts

@@ -1,9 +1,6 @@
 //! Which parts of which transcripts are a session's, and where in them its turns begin.
 //! Here only the lengths of the files are taken. They are read when somebody asks.
-use crate::delivery::{
-    marker::{closing, opening},
-    *,
-};
+use crate::delivery::{marker::ever_typed, *};
 use ono_harnesses::history::{Ending, HistoryRefusal, Linked};
 use std::{
     fs::{self, Metadata},
@@ -253,8 +250,7 @@ impl Session {
         let found = self.parts.get(number).ok_or(HistoryRefusal::StaleCursor)?;
 
         let linked = self.located.iter().filter(|(_, l)| l.part == number);
-        let linked: io::Result<Vec<_>> = linked.map(|(id, l)| l.linked(&self.id, id)).collect();
-        let mut linked = linked.map_err(|_| HistoryRefusal::Unsupported)?;
+        let mut linked: Vec<_> = linked.map(|(id, l)| l.linked(&self.id, id)).collect();
         linked.sort_by_key(|linked| linked.hooked);
         let place = turn.and_then(|turn| linked.iter().position(|linked| linked.turn == turn));
         Ok(Source {
@@ -282,21 +278,20 @@ impl Session {
 }
 
 impl Located {
-    fn linked(&self, session: &str, turn: &str) -> io::Result<Linked> {
+    fn linked(&self, session: &str, turn: &str) -> Linked {
         let key = Unresolved {
             message: self.message.clone(),
             session: session.into(),
             attempt: self.attempt.clone(),
         };
-        Ok(Linked {
+        Linked {
             turn: turn.into(),
-            opening: opening(&key)?,
-            closing: closing(&key)?,
+            markers: ever_typed(&key),
             message: key.message,
             native: self.native.clone(),
             hooked: self.hooked,
             until: self.until,
-        })
+        }
     }
 }
 
