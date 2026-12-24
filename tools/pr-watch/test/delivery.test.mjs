@@ -1,0 +1,174 @@
+// Against the shipped ono-worker, in workerd on this machine, with a simulated onod.
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { eventually, quiet, team, tokenOf } from "../../../packages/ono-worker/test/support/worker.mjs";
+import { connect } from "../src/ono.ts";
+import { REPO } from "./support/hub.mjs";
+import { setup } from "./support/watch.mjs";
+
+const TOKEN = tokenOf("vera", "mcp");
+const MCP = new URL("https://worker.test/mcp");
+const through = worker => (url, { headers, method, body }) => worker.fetch(url.pathname, { headers, method, body });
+
+/** A watcher past its baseline, on a project with an orchestrator. */
+async function watching(t) {
+  const it = await team(t);
+  const watch = setup({ ono: connect(MCP, TOKEN, through(it.worker)), projectId: it.project.id });
+  await watch.poll();
+  const results = () => watch.log.map(({ result }) => result);
+  return { ...it, hub: watch.hub, watch, results };
+}
+
+test("the orchestrator gets the notice as one prompt", async t => {
+  const { boss, crew, hub, watch, project } = await watching(t);
+  hub.open(7, { mergeable: "CONFLICTING" });
+  await watch.poll();
+  await eventually(() => boss.texts.length === 1);
+  assert.equal(boss.texts[0], `${REPO}#7 at 1111111: conflicts with its base branch. Notice from pr-watch — verify live state with \`gh\` before acting.`);
+  await watch.poll();
+  await quiet();
+  assert.equal(boss.texts.length, 1);
+  assert.deepEqual(crew[0].texts, []);
+  assert.deepEqual(watch.log.map(({ at, ...entry }) => entry), [{
+    repo: REPO, pr: 7, headSha: "1".repeat(40), event: "conflicting", projectId: project.id,
+    requestId: "pr-watch:joshvera:ono-sendai:7:1111111:conflicting", orchestrator: boss.agentId, result: "delivered",
+  }]);
+});
+
+test("while the role is vacant nothing is sent. Its next holder is told how things are by then", async t => {
+  const { boss, crew: [next], hub, watch, results, promote, vacancy } = await watching(t);
+  boss.end();
+  await eventually(vacancy);
+  hub.open(7);
+  hub.checks(7, { a: "FAILURE" });
+  await watch.poll();
+  await watch.poll();
+  assert.equal(watch.fine, true);
+  assert.deepEqual(results(), ["vacant"], "logged once");
+  hub.checks(7, { a: "SUCCESS" });
+  await promote(next);
+  await watch.poll();
+  await eventually(() => next.texts.length === 1);
+  assert.match(next.texts[0], /checks passed/);
+  assert.deepEqual(boss.texts, []);
+});
+
+test("after a handover the new orchestrator is told", async t => {
+  const { boss, crew: [next], hub, watch, promote } = await watching(t);
+  await promote(next);
+  hub.open(7, { mergeable: "CONFLICTING" });
+  await watch.poll();
+  await eventually(() => next.texts.length === 1);
+  assert.deepEqual(boss.texts, []);
+});
+
+test("a crash before the state is saved leads to no second prompt, also if the counts changed", async t => {
+  const { boss, hub, watch, results } = await watching(t);
+  hub.open(7);
+  hub.checks(7, { a: "FAILURE", b: null });
+  const before = watch.saved;
+  await watch.poll();
+  watch.restart(before);
+  await watch.poll();
+  hub.checks(7, { a: "FAILURE", b: "SUCCESS" });
+  watch.restart(before);
+  await watch.poll();
+  await watch.poll();
+  assert.deepEqual(results(), ["delivered", "duplicate", "conflict"]);
+  await quiet();
+  assert.equal(boss.texts.length, 1);
+});
+
+test("a worker that refuses or fails is tried again at the next poll", async t => {
+  const { worker, hub, project, boss } = await watching(t);
+  let post = through(worker);
+  const watch = setup({ hub, ono: connect(MCP, TOKEN, (...args) => post(...args)), projectId: project.id });
+  await watch.poll();
+  hub.open(7, { mergeable: "CONFLICTING" });
+  for (const broken of [
+    async () => new Response("no", { status: 401 }), async () => new Response("<html>"), async () => { throw new Error("no network"); },
+  ]) {
+    post = broken;
+    await watch.poll();
+    assert.equal(watch.fine, false);
+  }
+  post = through(worker);
+  await watch.poll();
+  assert.equal(watch.fine, true);
+  assert.deepEqual(watch.log.map(({ result }) => result), ["failed", "delivered"]);
+  assert.equal((watch.said.join() + JSON.stringify(watch.log)).includes(TOKEN), false);
+  await eventually(() => boss.texts.length === 1);
+});
+
+test("a project that does not exist is trouble, not a vacancy", async t => {
+  const { worker } = await team(t);
+  await assert.rejects(connect(MCP, TOKEN, through(worker)).orchestrator("none"), /projects_get was refused: not_found/);
+});
+
+test("the program: a baseline, a dry run that leaves no trace, then one prompt", async t => {
+  const { worker, boss, project } = await team(t);
+  const directory = await mkdtemp(join(tmpdir(), "pr-watch-"));
+  const server = createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    const { authorization } = request.headers;
+    const answer = await worker.fetch(request.url, { method: request.method, headers: { authorization }, body });
+    response.writeHead(answer.status).end(await answer.text());
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    server.close();
+    await rm(directory, { recursive: true });
+  });
+  // A gh that prints a file for each kind of list.
+  await writeFile(join(directory, "gh"), `#!/bin/sh\ncat "${directory}/$4.json"\n`, { mode: 0o755 });
+  const show = open => writeFile(join(directory, "open.json"), JSON.stringify(open));
+  await writeFile(join(directory, "closed.json"), "[]");
+  await writeFile(join(directory, "tokens.json"), JSON.stringify({ mcp: TOKEN }));
+  await writeFile(join(directory, "config.json"), JSON.stringify({
+    workerUrl: `http://127.0.0.1:${server.address().port}`, mcpTokenFile: join(directory, "tokens.json"),
+    repos: { [REPO]: { projectId: project.id } },
+  }));
+  const pr = {
+    number: 7, state: "OPEN", headRefOid: "a".repeat(40), createdAt: "2026-12-24T00:00:00Z", mergeable: "MERGEABLE",
+    reviewDecision: "", comments: [], reviews: [], statusCheckRollup: [],
+  };
+  const main = fileURLToPath(new URL("../src/main.ts", import.meta.url));
+  const run = (...options) => new Promise(resolve => execFile(
+    process.execPath, [main, "--config", join(directory, "config.json"), ...options],
+    { env: { ...process.env, PATH: directory + delimiter + process.env.PATH } },
+    (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout, stderr }),
+  ));
+
+  await show([pr]);
+  const first = await run("--once");
+  assert.deepEqual([first.code, first.stdout], [0, ""], first.stderr);
+  assert.match(first.stderr, /baseline of 1 open/);
+
+  await show([{ ...pr, mergeable: "CONFLICTING" }]);
+  const baseline = await readFile(join(directory, "state.json"), "utf8");
+  const dry = await run("--dry-run");
+  assert.match(dry.stdout, /^pr-watch:joshvera:ono-sendai:7:aaaaaaa:conflicting\n  joshvera\/ono-sendai#7 at aaaaaaa: conflicts/);
+  assert.equal(await readFile(join(directory, "state.json"), "utf8"), baseline);
+  assert.equal((await readdir(directory)).includes("wakes.jsonl"), false);
+  assert.deepEqual(boss.texts, []);
+
+  assert.equal((await run("--once")).code, 0);
+  assert.equal((await run("--once")).code, 0);
+  await eventually(() => boss.texts.length === 1);
+  await quiet();
+  assert.equal(boss.texts.length, 1);
+  const lines = (await readFile(join(directory, "wakes.jsonl"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
+  assert.deepEqual(lines.map(({ event, result }) => [event, result]), [["conflicting", "delivered"]]);
+
+  await writeFile(join(directory, "gh"), "#!/bin/sh\necho 'no network' >&2; exit 4\n");
+  const failed = await run("--once");
+  assert.equal(failed.code, 1);
+  assert.match(failed.stderr, /gh failed \(4\): no network/);
+});

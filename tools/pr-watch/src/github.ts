@@ -1,0 +1,147 @@
+// What GitHub says about the pull requests of one repository, through `gh` and its sign-in. Names, titles and texts
+// that a stranger can choose end here: what leaves this file is numbers, fixed words, SHAs and hashes.
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { fields, integer, json, list, matching, oneOf, text, time } from "#pr-watch/parse";
+import type { Parse } from "#pr-watch/parse";
+
+export const MERGEABLE = ["MERGEABLE", "CONFLICTING", "UNKNOWN"] as const;
+export const REVIEW_STATES = ["APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED", "NONE"] as const;
+export type Mergeable = (typeof MERGEABLE)[number];
+export type ReviewState = (typeof REVIEW_STATES)[number];
+
+export type Checks = {
+  state: "pending" | "pass" | "fail";
+  passed: number; failed: number; running: number;
+  /** Stands for the set of checks that failed. */
+  failing: string;
+};
+/** Comments and reviews, by who wrote them. */
+export type Activity = { trusted: number; outsiders: number; /** Stands for all of them. */ digest: string };
+
+type Common = { number: number; headSha: string; createdAt: number };
+export type OpenPr = Common & {
+  state: "OPEN"; checks: Checks; mergeable: Mergeable; reviewState: ReviewState; activity: Activity;
+};
+export type EndedPr = Common & { state: "MERGED" | "CLOSED" };
+export type Pr = OpenPr | EndedPr;
+
+/** Runs `gh` and returns what it printed. */
+export type Gh = (args: readonly string[]) => Promise<string>;
+
+export const gh: Gh = args => new Promise((resolve, reject) => {
+  execFile("gh", args, { maxBuffer: 64 * 1024 * 1024, timeout: 60_000 }, (error, stdout, stderr) => {
+    if (error === null) return resolve(stdout);
+    reject(new Error(`gh failed (${error.code ?? "stopped"}): ${stderr.trim().split("\n")[0] ?? ""}`));
+  });
+});
+
+const digest = (parts: readonly string[]): string =>
+  createHash("sha256").update(JSON.stringify([...parts].sort())).digest("hex").slice(0, 8);
+
+type Verdict = "passed" | "skipped" | "failed" | "running";
+const VERDICTS: ReadonlyMap<unknown, Verdict> = new Map<unknown, Verdict>([
+  ["SUCCESS", "passed"], ["SKIPPED", "skipped"], ["NEUTRAL", "skipped"],
+  ...["FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"].map(one => [one, "failed"] as const),
+]);
+
+type Check = { name: string; verdict: Verdict; startedAt: number; completedAt: number };
+
+const check: Parse<Check> = (value, at) => {
+  const one = fields(value, at);
+  const isRun = oneOf("CheckRun", "StatusContext")(one.__typename, `${at}.__typename`) === "CheckRun";
+  const when = (key: string) => typeof one[key] === "string" && one[key] !== "" ? time(one[key], `${at}.${key}`) : 0;
+  return {
+    name: JSON.stringify(isRun ? [one.workflowName, one.name] : [one.context]),
+    // Whatever is not known here, such as a new word of GitHub's, does not count as finished.
+    verdict: (isRun && one.status !== "COMPLETED" ? undefined : VERDICTS.get(isRun ? one.conclusion : one.state)) ?? "running",
+    startedAt: when("startedAt"),
+    completedAt: when(isRun ? "completedAt" : "startedAt"),
+  };
+};
+
+/** A job that waits for others has no check yet when the last of them ends. All green has to last this long. */
+const QUIET_MS = 30_000;
+
+export function summarize(rollup: unknown, at: string, now: number): Checks {
+  // Of two runs with one name, the later one counts, as in `gh pr checks`.
+  const latest = new Map<string, Check>();
+  for (const one of list(check)(rollup, at)) {
+    const other = latest.get(one.name);
+    if (other === undefined || one.startedAt >= other.startedAt) latest.set(one.name, one);
+  }
+  const checks = [...latest.values()];
+  const count = (verdict: Verdict) => checks.filter(one => one.verdict === verdict).length;
+  const [passed, failed, running] = [count("passed"), count("failed"), count("running")];
+  const isQuiet = checks.every(one => now - one.completedAt >= QUIET_MS);
+  return {
+    // Without any check that passed there is nothing to call green: they may not have started.
+    state: failed > 0 ? "fail" : passed > 0 && running === 0 && isQuiet ? "pass" : "pending",
+    passed, failed, running,
+    failing: digest(checks.filter(one => one.verdict === "failed").map(one => one.name)),
+  };
+}
+
+function summarizeActivity(comments: unknown, reviews: unknown, at: string, trustedActors: ReadonlySet<string>): Activity {
+  const entry: Parse<{ id: string; isTrusted: boolean; isDraft: boolean }> = (value, where) => {
+    const one = fields(value, where);
+    // A deleted account has no login. It is an outsider.
+    const login = one.author === null ? "" : fields(one.author, `${where}.author`).login;
+    return {
+      id: text(one.id, `${where}.id`),
+      isTrusted: typeof login === "string" && trustedActors.has(login.toLowerCase()),
+      // Not submitted yet. Only its own author sees it.
+      isDraft: one.state === "PENDING",
+    };
+  };
+  const all = [...list(entry)(comments, `${at}.comments`), ...list(entry)(reviews, `${at}.reviews`)].filter(one => !one.isDraft);
+  const trusted = all.filter(one => one.isTrusted).length;
+  return { trusted, outsiders: all.length - trusted, digest: digest(all.map(one => one.id)) };
+}
+
+const COMMON = ["number", "state", "headRefOid", "createdAt"];
+const OPEN = [...COMMON, "mergeable", "reviewDecision", "comments", "reviews", "statusCheckRollup"];
+const MOST_OPEN = 200;
+const RECENTLY_ENDED = 30;
+
+const common = (value: Record<string, unknown>, at: string): Common => ({
+  number: integer(1)(value.number, `${at}.number`),
+  headSha: matching(/^[0-9a-f]{40,64}$/)(value.headRefOid, `${at}.headRefOid`),
+  createdAt: time(value.createdAt, `${at}.createdAt`),
+});
+
+const ended: Parse<EndedPr | null> = (value, at) => {
+  const one = fields(value, at);
+  const state = oneOf("OPEN", "MERGED", "CLOSED")(one.state, `${at}.state`);
+  // It was reopened between two calls. The next poll has it among the open ones.
+  return state === "OPEN" ? null : { ...common(one, at), state };
+};
+
+type Query = { repo: string; trustedActors: ReadonlySet<string>; now: number };
+
+const open = ({ trustedActors, now }: Query): Parse<OpenPr> => (value, at) => {
+  const one = fields(value, at);
+  return {
+    ...common(one, at), state: "OPEN",
+    checks: summarize(one.statusCheckRollup ?? [], `${at}.statusCheckRollup`, now),
+    mergeable: oneOf(...MERGEABLE)(one.mergeable, `${at}.mergeable`),
+    reviewState: oneOf(...REVIEW_STATES)(one.reviewDecision || "NONE", `${at}.reviewDecision`),
+    activity: summarizeActivity(one.comments, one.reviews, at, trustedActors),
+  };
+};
+
+/** All open pull requests, those that ended lately, and each in `wasOpen`, however long ago it ended. */
+export async function readPrs(run: Gh, query: Query, wasOpen: readonly number[]): Promise<Pr[]> {
+  const ask = async (args: string[], keys: string[]) =>
+    json(await run([...args, "--repo", query.repo, "--json", keys.join(",")]), `${query.repo}: the answer of gh`);
+  const opened = list(open(query))(await ask(["pr", "list", "--state", "open", "--limit", String(MOST_OPEN)], OPEN), "open");
+  // "closed" has the merged ones too, newest first. So whatever was opened and merged since the last poll is among them.
+  const over = list(ended)(await ask(["pr", "list", "--state", "closed", "--limit", String(RECENTLY_ENDED)], COMMON), "closed");
+  const found = new Map<number, Pr>(opened.map(pr => [pr.number, pr]));
+  for (const pr of over) if (pr !== null) found.set(pr.number, pr);
+  for (const number of wasOpen.filter(one => !found.has(one))) {
+    const pr = ended(await ask(["pr", "view", String(number)], COMMON), `pr ${number}`);
+    if (pr !== null) found.set(number, pr);
+  }
+  return [...found.values()].sort((a, b) => a.number - b.number);
+}

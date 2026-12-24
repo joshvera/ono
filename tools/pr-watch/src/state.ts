@@ -1,0 +1,66 @@
+import { readFile, rename, writeFile } from "node:fs/promises";
+import type { Snapshot } from "#pr-watch/diff";
+import { MERGEABLE, REVIEW_STATES } from "#pr-watch/github";
+import { fields, integer, json, list, map, matching, oneOf, text } from "#pr-watch/parse";
+import type { Parse } from "#pr-watch/parse";
+
+export type RepoState = { /** Older pull requests than this are never news when they first show up. */ baselinedAt: number; prs: Map<number, Snapshot> };
+export type State = {
+  repos: Map<string, RepoState>;
+  /** By project, when it was woken in the last hour. */
+  wakes: Map<string, readonly number[]>;
+};
+
+export const empty = (): State => ({ repos: new Map(), wakes: new Map() });
+
+const count = integer(0);
+
+const snapshot: Parse<Snapshot> = (value, at) => {
+  const one = fields(value, at);
+  return {
+    state: oneOf("OPEN", "MERGED", "CLOSED")(one.state, `${at}.state`),
+    headSha: matching(/^[0-9a-f]{40,64}$/)(one.headSha, `${at}.headSha`),
+    checksState: oneOf("pending", "pass", "fail")(one.checksState, `${at}.checksState`),
+    mergeable: oneOf(...MERGEABLE)(one.mergeable, `${at}.mergeable`),
+    reviewState: oneOf(...REVIEW_STATES)(one.reviewState, `${at}.reviewState`),
+    trusted: count(one.trusted, `${at}.trusted`),
+    outsiders: count(one.outsiders, `${at}.outsiders`),
+    announced: list(text)(one.announced, `${at}.announced`),
+  };
+};
+
+const repoState: Parse<RepoState> = (value, at) => {
+  const { baselinedAt, prs } = fields(value, at);
+  return {
+    baselinedAt: count(baselinedAt, `${at}.baselinedAt`),
+    prs: new Map([...map(snapshot)(prs, `${at}.prs`)].map(([number, one]) => [integer(1)(Number(number), `${at}.prs`), one])),
+  };
+};
+
+export function parseState(source: string, at: string): State {
+  const { version, repos, wakes } = fields(json(source, at), at);
+  integer(1, 1)(version, `${at}: version`);
+  return { repos: map(repoState)(repos, `${at}: repos`), wakes: map(list(count))(wakes, `${at}: wakes`) };
+}
+
+export const writeState = ({ repos, wakes }: State): string => `${JSON.stringify({
+  version: 1,
+  repos: Object.fromEntries([...repos].map(([name, { baselinedAt, prs }]) => [name, { baselinedAt, prs: Object.fromEntries(prs) }])),
+  wakes: Object.fromEntries(wakes),
+}, null, 1)}\n`;
+
+/** Empty if there is no file. Any other trouble is thrown: to start over would silently lose what happened meanwhile. */
+export async function loadState(path: string): Promise<State> {
+  try {
+    return parseState(await readFile(path, "utf8"), path);
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return empty();
+    throw error;
+  }
+}
+
+/** Whole or not at all. */
+export async function saveState(path: string, state: State): Promise<void> {
+  await writeFile(`${path}.new`, writeState(state), { mode: 0o600 });
+  await rename(`${path}.new`, path);
+}
