@@ -144,7 +144,8 @@ test("a prompt for an offline host waits, and its assignment goes first", () => 
   account.ready(worker);
   account.offline();
   account.prompt(worker, "m");
-  assert.deepEqual(account.effects, []);
+  // Only the alarm for the report that it is stuck.
+  assert.deepEqual(account.effects.map(({ type }) => type), ["alarm"]);
   account.online();
   const order = account.effects.filter(({ type }) => type === "assign" || type === "deliver").map(({ type }) => type);
   assert.deepEqual(order, ["assign", "assign", "deliver"]);
@@ -175,14 +176,16 @@ test("an attempt without a final answer for a day goes to a person, and is not s
   account.ready(account.worker);
   account.prompt(account.worker, "m");
   const { key } = account.delivery();
-  const [alarm] = account.sent("alarm");
-  assert.equal(alarm.at, account.state.inFlight[0].startedAt + DAY);
+  const [look] = account.sent("alarm");
+  assert.equal(look.at, account.clock + 5 * 60_000);
+  const expiry = account.state.inFlight[0].startedAt + DAY;
   const at = now => transition(account.state, { type: "alarm" }, { now, inputId: "late", mailboxLimit: 9 });
-  const early = at(alarm.at - 1);
+  const early = at(expiry - 1);
   assert.deepEqual(early.value.effects.map(({ type }) => type), ["deliver", "alarm"]);
-  const late = at(alarm.at);
+  assert.equal(early.value.effects[1].at, expiry);
+  const late = at(expiry);
   assert.deepEqual(late.value.state.unresolved.map(pending => pending.key), [key]);
-  assert.deepEqual(late.value.effects, []);
+  assert.deepEqual(late.value.effects.map(({ type }) => type), ["alarm"]);
 });
 
 test("a cancel removes waiting mail, but not one that may be in the composer", () => {

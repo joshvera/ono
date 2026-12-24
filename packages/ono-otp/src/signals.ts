@@ -1,5 +1,4 @@
-import type { About, Lifecycle, Outcome, Run, Session } from "./contract";
-import type { Signal } from "./draft";
+import type { About, Lifecycle, Outcome, Run, Session, Signal, SignalKind, StuckCause } from "./contract";
 
 export const inline = (text: string) => text.replace(/\s+/g, " ").trim();
 
@@ -79,6 +78,15 @@ export function describe(
 export const silent = (turn: string, worker: string, minutes: number, request?: string) =>
   `nothing heard for ${minutes} minutes in ${turnName(turn, worker)}${request === undefined ? "" : ` for ${request}`} (a long job or a hang)`;
 
+const STUCK: Record<StuckCause, string> = {
+  unconfirmed: "nobody knows whether the agent got it, and a person has to decide. Do not send it again",
+  offline: "its host is offline",
+  composer: "a person has to look at the tab, which takes no prompt",
+};
+
+export const stuck = (cause: StuckCause, requestId: string, minutes: number) =>
+  `prompt ${clip(inline(requestId), 60)} has been stuck for ${minutes} minutes: ${STUCK[cause]}`;
+
 export const aboutOf = ({ host, emoji, name }: Session): About => ({ host, label: inline(`${emoji} ${name}`) });
 
 /** With the agentId that the agents_* tools take. */
@@ -93,5 +101,5 @@ export function clip(text: string, limit: number): string {
 }
 
 /** A signal by itself, as it waits and as a person can read it. */
-export const format = (kind: Signal, about: About, worker: string, detail: string) =>
+export const format = (kind: SignalKind, about: About, worker: string, detail: string) =>
   `[Supervision: ${kind}] ${address(about, worker)}\n${detail}`;

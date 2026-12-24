@@ -123,6 +123,23 @@ export const mutations = {
   setting_again_adds_a_timer: ["timers", "const replaced = withdraw(draft, projectId, name);", "const replaced = false;"],
   an_archived_project_goes_on: ["timers", "new Map([...draft.next.timers].filter(([, { projectId }]) => projectId !== project));", "draft.next.timers;"],
   a_fired_alarm_asks_for_no_other: ["alarm", "const isNews = woken || ", "const isNews = "],
+  // stuck-prompt.spock
+  a_busy_worker_has_stuck_prompts: ["stuck", "  if (isInTurn(worker)) return null;\n", ""],
+  a_turn_hides_an_undecided_prompt: ["stuck", 'if (isUndecided) return "unconfirmed";', 'if (isUndecided && !isInTurn(worker)) return "unconfirmed";'],
+  a_stale_turn_hides_a_dead_host: ["stuck", "?.online !== true) return", "?.online !== true && !isInTurn(worker)) return"],
+  a_deleted_worker_has_stuck_prompts: ["stuck", "  if (worker.archived) return null;\n", ""],
+  a_new_cause_does_not_wait: ["stuck", "notBefore: isNew ? now + WAIT : old?.notBefore ?? now", "notBefore: now"],
+  a_reconnect_does_not_wait_for_the_tabs: ["host", "  stuck.reconnect(draft, host.id);\n", ""],
+  each_cause_has_a_clock_of_its_own: ["stuck", "(old.cause === null) === (cause === null)", "old.cause === cause"],
+  nobody_looks_again: ["stuck", "if (cause === null) return since + LIMIT;", "if (cause === null) return null;"],
+  a_look_does_not_count: ["stuck", "{ ...entry, since: draft.now }", "entry"],
+  an_alert_that_was_read_stays_due: ["stuck", "told: [...entry.told, cause]", "told: entry.told"],
+  one_cause_is_enough: ["stuck", "return told.includes(cause) || ", "return told.length > 0 || "],
+  an_old_alert_stays: ["stuck", "return !entry || entry.cause !== source.cause || ", "return !entry || "],
+  a_withdrawn_alert_counts_as_told: ["stuck", "told: entry.told.filter(other => other !== cause)", "told: entry.told"],
+  a_dropped_alert_counts_as_told: ["roles", "  stuck.untell(draft, project, session);\n", ""],
+  a_worker_asks_for_its_own_alert: ["stuck", "\n  && recipient(state, { orchestratorOf: entry.project }) !== entry.worker;", ";"],
+  an_archived_project_has_stuck_prompts: ["stuck", "?.archived === false", "?.archived !== undefined"],
 };
 
 export function breakRule(name) {

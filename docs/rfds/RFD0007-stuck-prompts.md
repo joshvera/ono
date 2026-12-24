@@ -1,6 +1,6 @@
 # RFD 0007: the orchestrator hears of a stuck prompt
 
-- Status: Draft, for review. **Only the model exists**, no code
+- Status: Implemented. One check with real agents is open
 - Date: 2026-12-24
 - Checklist: [RFD0007-implementation-checklist.md](RFD0007-implementation-checklist.md)
 - Model: [`specs/stuck-prompt.spock`](../../specs/stuck-prompt.spock)
@@ -26,7 +26,7 @@ A prompt counts if it was sent with `agents_prompt` to a session that has not en
 |--:|---|---|---|
 | 1 | `unconfirmed` | the prompt is in `unresolved` | a person says in `ono-web` whether the agent got it |
 | 2 | `offline` | the host is offline | the machine comes back, or the work goes elsewhere |
-| | **none** | **the worker is in a turn, or waits for a person in one** | nothing is wrong. A question is reported as `blocked` already |
+| | **none** | **the worker is in a turn, or waits for a person** (`sessionStatus` says `working` or `input_required`) | nothing is wrong. A question is reported as `blocked` already |
 | 3 | `composer` | `refusals` has the session (`Busy(composer)`), or `uncleared` does (`held`, `dirty` or `submitted`) | a person looks at the tab |
 | | none | anything else: the prompt is on its way | |
 
@@ -35,9 +35,11 @@ A prompt counts if it was sent with `agents_prompt` to a session that has not en
 - **`unconfirmed` comes before the turn.** Such a prompt is not in the queue any more, and no turn brings it back. If a turn hid it, a worker that goes on with other prompts would hide it for good. So this is reported during a turn too. It is not the false alarm that the turn's row is there to prevent.
 - **`offline` comes before the turn as well.** What `ono-worker` last heard of a worker on an offline host proves nothing. A laptop that was shut during a turn would otherwise count as working until it is opened.
 
+**A turn that is over can look open.** After a restart of the host, `activeTurn` can be stale. While the gate is open, `sessionStatus` says `idle` all the same. But the delivery of the very prompt that is watched shuts the gate, and then it says `working` again. That the gate was open is remembered by the worker's `silence` (RFD 0005), which is `null` then. So `working` counts only if `silence` is not `null`. A question of a subagent can outlast the turn, and counts without one.
+
 ### The clock
 
-Each prompt that waits has an entry: `{ cause, since, notBefore, told }`. After every input, `ono-otp` works out the cause anew and compares it with the entry. It does not look for the event that changed it. So no place in the code can forget to start or stop a clock.
+Each prompt that waits has an entry: `{ worker, project, cause, since, notBefore, told }`. `project` is `null` for a worker without one. After every input, `ono-otp` works out the cause anew and compares it with the entry. It does not look for the event that changed it. So no place in the code can forget to start or stop a clock.
 
 - **`since` is when the prompt became stuck, for whichever cause.** It stays when one cause follows another. Otherwise a connection that breaks every four minutes would hide a draft for good.
 - **Without a cause the clock is cleared**, and so it is by a turn. It begins anew the next time.
@@ -65,13 +67,15 @@ prompt fix-auth-2 has been stuck for 5 minutes: a person has to look at the tab,
 | `offline` | its host is offline |
 | `unconfirmed` | nobody knows whether the agent got it, and a person has to decide. Do not send it again |
 
-- **It is a signal** with the kind `stuck`, in the short format of RFD 0004. Several prompts of one worker share its line. The ID of the prompt is cut at 60 characters.
+- **It is a signal** with the kind `stuck`, in the short format of RFD 0004. Several prompts of one worker share its line. The ID of the prompt is put on one line and cut at 60 characters.
 - **Its rank is after `failed` and before `silent`:** `blocked`, `failed`, `stuck`, `silent`, `completed`. A stuck prompt surely needs somebody. A silence may be a long build.
 - **It is never merged, struck by a read, silenced by `quiet`, or counted for `once`**, like a silence.
 
 ### Who gets it
 
-**The orchestrator role of the worker's project**: the target is `{ orchestratorOf: project }`, and no supervision is involved. A worker without a project has no orchestrator, and its prompts are only shown in `ono-web`.
+**The orchestrator role of the worker's project**: the target is `{ orchestratorOf: project }`, and no supervision is involved.
+
+- **A worker without a project** has no orchestrator, and its prompts are only shown in `ono-web`. No alarm is asked for, neither for an alert nor for a look. The clock of a prompt that is stuck runs all the same, so that a project which gets the worker hears of it at once if it has been stuck for long.
 
 - **A handover** takes the alert along, as it does all mail to the role. While the role is vacant, it waits. The former holder's answer settles nothing.
 - **A worker never hears of itself.** While it holds the role, nothing is due, and no alarm is asked for either, or it would come again at once, for ever. An alert that waits when the worker is promoted is dropped.
@@ -82,7 +86,9 @@ prompt fix-auth-2 has been stuck for 5 minutes: a person has to look at the tab,
 
 **An alert that is withdrawn before anybody has read it does not count as told.** So the next orchestrator hears of a prompt that was stuck while the worker held the role. As a signal leaves the mailbox only once its wake is confirmed, "still in the mailbox" is the same as "unread".
 
-The ID of the alert is the message and the cause, without a time. If a wake that is open still names an alert that was withdrawn and has come back, its answer settles both.
+**Getting the role needs a step of its own.** `promote()` drops all mail about the new holder at once, before anything is compared. An alert that is gone from the mailbox would then look as if it had been read. So `promote()` calls `stuck.untell()` before `dropOwnMail()`, as it does for a silence.
+
+The ID of the alert is the message, the project and the cause, without a time. With the project, a wake of the old one that is still open cannot settle an alert of the new one. If a wake that is open still names an alert that was withdrawn and has come back, its answer settles both.
 
 ### When it goes away
 
@@ -106,21 +112,21 @@ It uses `forget()`, and `tidy()` drops a wake that has nothing left to tell. So 
 
 **What an alarm handles is no longer due afterwards:** an alert is told, or was not due because nobody can hear of it, and a look moves on by 5 minutes. One function says when an entry is due, for `deadline()` and for the alarm.
 
-The order within one input is: apply it, compare, send, compare again, ask for the alarm. The first comparison is before `dispatch()`, so that nothing is sent that is over. The second is after it, since `dispatch()` gives up on attempts that are a day old.
+The order within one input is: apply it, compare, send, compare again, ask for the alarm. An alarm also compares before it looks and tells, as in the model. The first comparison is before `dispatch()`, so that nothing is sent that is over. The second is after it, since `dispatch()` gives up on attempts that are a day old.
 
 ## 4. Deploying it
 
 **`State` gets one field, `stuck`, a map from message to entry.** `Store.load` begins a field that it does not find with its value in `empty`, so nothing has to be migrated.
 
-- **Prompts that are stuck at the deploy** have no entry. The first input makes one, with `since` at that time, so there is no flood of alerts for old prompts, and each is reported 5 minutes later. That input always comes: a deploy closes every socket, and each host connects again.
-- **After a rollback** the older code does not read `stuck`. A stored alert is told by its `compose()` with an empty heading, `[Supervision: ]`, and its text as it should be. This was tried with today's `compose()`. Entries from before the rollback are compared with the state at the next deploy like any others.
+- **Prompts that are stuck at the deploy** have no entry. The first input makes one, with `since` at that time, so there is no flood of alerts for old prompts, and each is reported 5 minutes later. A host that was online gives that input at once: the deploy closes its socket, and `ono-worker` marks it as offline when it starts. If every host was offline before the deploy, the first input is whatever comes next, a host that connects or a request of the orchestrator. Until then the prompt has no clock. Nobody is there to hear of it either, since an orchestrator needs a host that is online.
+- **After a rollback** the older code does not read `stuck`. A stored alert is told by its `compose()` with an empty heading, `[Supervision: ]`, and its text as it should be. This was tried with today's `compose()`. Entries from before the rollback are compared with the state at the next deploy like any others. One whose cause is still the same keeps its old clock, and can be told at once.
 - **An older `onod`** works. It says `Busy { composer }` as `Busy { working }` and reports no refusals until it knows `recovery`, so that one cause is missed there, as it is in `ono-web`.
 
 ## 5. What the model checks
 
 `specs/stuck-prompt.spock` is a file of its own. Put into `role-timer.spock`, its states would multiply with those of silences and timers. It has one prompt to one worker, a tab that a person uses too, a connection that can break with or without a word, a host whose log comes late, a role that the worker, two others or nobody can hold, and the alarm of `role-timer.spock`.
 
-All 41 expectations match. Seven models are searched in full and hold:
+All 46 expectations match. Seven models are searched in full and hold, and so do the five that drive the shipped code:
 
 | Model | States | Shows |
 |---|--:|---|
@@ -166,11 +172,17 @@ Ten show that the interesting cases happen: each cause is read, two causes of on
 
 **Not modeled:** more than one prompt or worker, and a wake that names several alerts (`wake-batching.spock`); a move to another project; how a prompt is typed, given up on and settled (`delivery.spock`); that a dead connection is only noticed 90 seconds after its last ping, so a look can come too early and the next one finds it; a text that is being typed when its alert is withdrawn; the words.
 
-**No code is driven yet.** `spock test` finds nothing to run in this file. The drive tests come with the code, as for the other specs.
+### The shipped code
 
-## 6. For the review
+Five models with all rules (`driven_*` and `reported_*`, up to 1,064,456 states) drive `ono-otp` for 512 random runs each. Sixteen more runs break one rule in the shipped code as it loads, and each has to be noticed.
 
-| Question | Proposed |
+The drive leaves out a handover while a wake is open (`wake-batching.spock` has that), what no command does, and the state from before this was built, which has tests of its own. The spec looks for dead connections and handles the alarm in one step. `Account.alarm` commits twice, and the first finds the alarm overdue and sets it again. If the second then has nothing to ask for, the alarm comes once more and does nothing. The driver takes that as the spec's `alarm_comes_again`.
+
+## 6. Decided in the review
+
+By Gemini Neon, before there was code. It accepted all of these:
+
+| Question | Decision |
 |---|---|
 | Is an `unconfirmed` prompt reported while its worker is in a turn? | Yes. It is not in the queue, and a turn does not settle it |
 | Once for each prompt, or for each cause? | For each cause. "The host is offline" and "a draft is in the way" need different people, and after the first the orchestrator expects the prompt to go in |

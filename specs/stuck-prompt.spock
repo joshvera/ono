@@ -834,6 +834,73 @@ impl State {
         }
     }
 
+    // ─── The drive ───────────────────────────────────────────────────────────
+
+    // What the shipped code is driven through, and what its driver leaves out:
+    // - A handover during an attempt: `mailbox.spock` and `wake-batching.spock` have drives for that.
+    // - What no command does: to take the role from a worker, or to give away that of an archived project.
+    // - A state from before this was built. It has a test of its own.
+    action driven(self) -> State {
+        any {
+            self.driven_to_an_alert(),
+            self.alarm_comes_again(),
+            self.something_happens(),
+            self.restarts(),
+            any d in 1..=2 {
+                self.other_deadline(d)
+            },
+            self.tab_ends(),
+            self.delete_worker(),
+            self.delete_fails(),
+            self.prompt_is_confirmed(),
+            self.prompt_is_cancelled(),
+        }
+    }
+
+    // The shorter ways to an alert that is read or withdrawn. Random steps seldom get there among all the others.
+    action driven_to_an_alert(self) -> State {
+        any {
+            self.time_passes(),
+            self.alarm_comes(),
+            self.alarm_is_given_up(),
+            any shut: Bool {
+                self.turn_starts(shut)
+            },
+            self.turn_ends(),
+            self.tab_shuts(),
+            self.tab_is_freed(),
+            self.connection_dies(),
+            self.disconnects(),
+            self.reconnects(),
+            self.log_arrives(),
+            self.prompt_comes(),
+            self.prompt_is_sent(),
+            self.prompt_is_given_up(),
+            any read: Bool {
+                self.prompt_is_settled(read)
+            },
+            any b in {
+                b for b: Bool if b
+                && self.wake == None
+                && !self.archived
+                && self.holder != Some(Worker)
+            } {
+                self.role_changes(None)
+            },
+            any w in {w for w: Who if self.wake == None && !self.archived} {
+                self.role_changes(Some(w))
+            },
+            self.archive_project(),
+            self.restore_project(),
+            any c in self.mailbox {
+                self.wake_is_sent(c)
+            },
+            self.wake_is_refused(),
+            self.wake_is_repeated(),
+            self.wake_is_read(),
+        }
+    }
+
     // ─── What has to hold ────────────────────────────────────────────────────
 
     // Only of a prompt that really is stuck, and has been for that long.
@@ -1107,6 +1174,33 @@ model one_stored_before_is_reported {
     init = State::init_from_before;
 }
 
+// What the shipped code is driven through. See `driven`.
+
+model driven_prompt {
+    ..stuck_prompt;
+    next = State::driven;
+}
+
+model driven_roles {
+    ..stuck_prompt_and_roles;
+    next = State::driven;
+}
+
+model driven_alarm {
+    ..one_alarm_for_all;
+    next = State::driven;
+}
+
+model reported_prompt {
+    ..stuck_prompt;
+    next = State::driven_to_an_alert;
+}
+
+model reported_to_roles {
+    ..stuck_prompt_and_roles;
+    next = State::driven_to_an_alert;
+}
+
 // ─── Negative controls: drop one rule, break the property it protects ────────
 
 model a_busy_worker_counts_as_stuck {
@@ -1339,4 +1433,141 @@ model a_given_up_alarm_comes_back {
     invariants = [];
     step_properties = [State::no_given_up_alarm_comes_back];
     expect = step_property(State::no_given_up_alarm_comes_back);
+}
+
+// ─── The shipped code ────────────────────────────────────────────────────────
+
+test prompt_drive {
+    model = driven_prompt;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-otp/drive/driver.mjs";
+    args = ["driven_prompt"];
+    seeds = 512;
+    steps = 40;
+    coverage = partial;
+    disabled_every = 4;
+    expect = ok;
+}
+
+test roles_drive {
+    ..prompt_drive;
+    model = driven_roles;
+    args = ["driven_roles"];
+}
+
+test alarm_drive {
+    ..prompt_drive;
+    model = driven_alarm;
+    args = ["driven_alarm"];
+}
+
+test prompt_alert_drive {
+    ..prompt_drive;
+    model = reported_prompt;
+    args = ["reported_prompt"];
+}
+
+test roles_alert_drive {
+    ..prompt_drive;
+    model = reported_to_roles;
+    args = ["reported_to_roles"];
+}
+
+// Each of these breaks one rule in the shipped code as it loads (packages/ono-otp/drive/mutations.mjs).
+
+test a_busy_worker_has_stuck_prompts {
+    ..prompt_alert_drive;
+    args = ["reported_prompt", "a_busy_worker_has_stuck_prompts"];
+    expect = diverges;
+}
+
+test a_turn_hides_an_undecided_prompt {
+    ..prompt_alert_drive;
+    args = ["reported_prompt", "a_turn_hides_an_undecided_prompt"];
+    expect = diverges;
+}
+
+test a_stale_turn_hides_a_dead_host {
+    ..prompt_alert_drive;
+    args = ["reported_prompt", "a_stale_turn_hides_a_dead_host"];
+    expect = diverges;
+}
+
+test a_deleted_worker_has_stuck_prompts {
+    ..prompt_drive;
+    args = ["driven_prompt", "a_deleted_worker_has_stuck_prompts"];
+    expect = diverges;
+}
+
+test a_new_cause_does_not_wait {
+    ..prompt_alert_drive;
+    args = ["reported_prompt", "a_new_cause_does_not_wait"];
+    expect = diverges;
+}
+
+test a_reconnect_does_not_wait_for_the_tabs {
+    ..prompt_alert_drive;
+    args = ["reported_prompt", "a_reconnect_does_not_wait_for_the_tabs"];
+    expect = diverges;
+}
+
+test each_cause_has_a_clock_of_its_own {
+    ..prompt_alert_drive;
+    args = ["reported_prompt", "each_cause_has_a_clock_of_its_own"];
+    expect = diverges;
+}
+
+test nobody_looks_again {
+    ..prompt_alert_drive;
+    args = ["reported_prompt", "nobody_looks_again"];
+    expect = diverges;
+}
+
+test a_look_does_not_count {
+    ..prompt_alert_drive;
+    args = ["reported_prompt", "a_look_does_not_count"];
+    expect = diverges;
+}
+
+test an_alert_that_was_read_stays_due {
+    ..prompt_alert_drive;
+    args = ["reported_prompt", "an_alert_that_was_read_stays_due"];
+    expect = diverges;
+}
+
+test one_cause_is_enough {
+    ..prompt_alert_drive;
+    args = ["reported_prompt", "one_cause_is_enough"];
+    expect = diverges;
+}
+
+test an_old_alert_stays {
+    ..prompt_alert_drive;
+    args = ["reported_prompt", "an_old_alert_stays"];
+    expect = diverges;
+}
+
+test a_withdrawn_alert_counts_as_told {
+    ..prompt_alert_drive;
+    args = ["reported_prompt", "a_withdrawn_alert_counts_as_told"];
+    expect = diverges;
+}
+
+test a_dropped_alert_counts_as_told {
+    ..roles_alert_drive;
+    args = ["reported_to_roles", "a_dropped_alert_counts_as_told"];
+    expect = diverges;
+}
+
+test a_worker_asks_for_its_own_alert {
+    ..roles_alert_drive;
+    args = ["reported_to_roles", "a_worker_asks_for_its_own_alert"];
+    expect = diverges;
+}
+
+test an_archived_project_has_stuck_prompts {
+    ..roles_alert_drive;
+    args = ["reported_to_roles", "an_archived_project_has_stuck_prompts"];
+    expect = diverges;
 }
