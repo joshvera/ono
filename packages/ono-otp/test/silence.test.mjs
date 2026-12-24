@@ -281,6 +281,30 @@ test("a report that was read is not told again after such a handover", () => {
   assert.equal(account.given.length, 1);
 });
 
+for (const [read, promoted] of [["first", "second"], ["first", "first"]]) {
+  test(`the ${read} of two silent workers was read about, and the ${promoted} gets the role and loses it: only the unread one is told`, () => {
+    const account = Account.team();
+    const { projectId, orchestrator } = account;
+    const workers = { first: account.worker, second: account.open(projectId) };
+    const next = account.open(projectId);
+    account.tell(workers.first, { type: "working" });
+    account.pass(10);
+    account.tell(workers.second, { type: "working" });
+    account.pass(20);
+    account.ready(orchestrator);
+    account.answer(account.state.inFlight[0].key, { type: "delivered" });
+    account.pass(10);
+    account.given.length = 0;
+    account.promote(projectId, workers[promoted]);
+    account.promote(projectId, next);
+    account.pass(60);
+    account.ready(next);
+    assert.equal(account.given.length, 1);
+    assert.match(account.given[0], /^\[Supervision: silent\]/);
+    assert.ok(account.given[0].includes(workers.second) && !account.given[0].includes(workers.first), account.given[0]);
+  });
+}
+
 test("a supervision that lists its events gets only those, and silence does not use up one for a single completion", () => {
   const account = working();
   const watch = options => account.run("agents_supervise", { supervisor: account.orchestrator, worker: account.worker, ...options });
