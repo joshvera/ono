@@ -50,7 +50,7 @@ worker and the Mac app together, because they ship together.
 In: Claude Code, Codex, `agy` and Pi in Rex on macOS; projects, supervision and the MCP tools those
 need; reading transcripts and answering approvals from web and phone.
 
-Out: computer use, timers, apps and connectors, file uploads, session forking and sharing, raw
+Out: computer use, timers other than the role's ([RFD 0005](RFD0005-role-timer-and-silence.md)), apps and connectors, file uploads, session forking and sharing, raw
 terminals over MCP, OpenCode, Windows. They stay in Axo. Other multiplexers get a seam in `ono-rex`
 and no implementation yet (section 2, "Multiplexers").
 
@@ -899,15 +899,15 @@ closing a worker's tab mid-turn leaves the orchestrator waiting for a result tha
 This extends the original brief and was confirmed on 2026-12-22.
 
 [RFD 0002](RFD0002-supervision-and-model-selection.md) adds a signal for an agent that rests while its background jobs run on, and says which
-completed turns do not signal. [RFD 0005](RFD0005-role-timer-and-silence.md) proposes a signal for a worker that has been silent for 30 minutes.
+completed turns do not signal. [RFD 0005](RFD0005-role-timer-and-silence.md) adds one for a worker that has been silent for 30 minutes.
 
 A signal is stored before the session is shown as ended, so nobody sees a dead worker with no
 explanation.
 
 ### The mailbox
 
-One per project, and the only place a prompt waits. It holds signals and `agents_prompt` messages
-when the target is `Busy`, its host is offline or the role is vacant.
+One per project, and the only place a prompt waits. It holds signals, timers of the role that are due ([RFD 0005](RFD0005-role-timer-and-silence.md))
+and `agents_prompt` messages when the target is `Busy`, its host is offline or the role is vacant.
 
 - **Order:** a session's events are taken in sequence, so `blocked` cannot arrive after the outcome
   of its turn.
@@ -1003,7 +1003,7 @@ Without a submission it stops the turn that is open when `ono-worker` handles th
 
 | Axo tool | Verdict | Why |
 |---|---|---|
-| Timers | First candidate, in a narrower form | Supervision reports what happened, never that a worker has been silent for an hour. An agent's own timer belongs to its session; this one must outlive a change of orchestrator. So: a message to the role with a due time, in the same mailbox. Designed in [RFD 0005](RFD0005-role-timer-and-silence.md), with a signal for silent workers. |
+| Timers | Built, in a narrower form | An agent's own timer belongs to its session; this one must outlive a change of orchestrator. So: a message to the role with a due time, in the same mailbox: `projects_timer_set` and `projects_timer_cancel` ([RFD 0005](RFD0005-role-timer-and-silence.md)). |
 | Files | Not yet | Git moves code. The possible gap is screenshots and logs between machines. |
 | Terminals | No | `rex -S HOST` reaches other machines. A remote shell over MCP adds much more risk than use. |
 | Computer use | No | It acts on an application, not on agents. Claude Code and Codex bring their own. |
@@ -1113,8 +1113,9 @@ RFD0102 and are not listed. `AxoDaemonManager` (1,802 lines, a separate package)
 
 ## 7. What the models check
 
-`node tools/spock/check.mjs` runs 318 models with Spock v0.18.0. Twenty-nine of them belong to
-[RFD 0002](RFD0002-supervision-and-model-selection.md), forty-four to [RFD 0003](RFD0003-tab-adoption-and-rename-sync.md) and forty-five to [RFD 0005](RFD0005-role-timer-and-silence.md), and are described there. Of the other 200, twenty-five are searched in full and hold:
+`node tools/spock/check.mjs` runs 400 models with Spock v0.18.0. Twenty-nine of them belong to
+[RFD 0002](RFD0002-supervision-and-model-selection.md), forty-four to [RFD 0003](RFD0003-tab-adoption-and-rename-sync.md), forty-three to [RFD 0004](RFD0004-wake-batching.md), fifty-two to [RFD 0005](RFD0005-role-timer-and-silence.md)
+and thirty-two to [`agents_history`](../research/2026-12-23-agents-history.md), and are described there. Of the other 200, twenty-five are searched in full and hold:
 
 | Model | States | Shows |
 |---|--:|---|
@@ -1358,7 +1359,7 @@ the part we modeled.
   Reading the screen has its own cost: Herdr's documentation warns that a mistaken idle state can lead
   automation to type into an approval dialog.
 - **Silence needs an answer.** OpenClaw stops counting a run as active after two hours without an end.
-  We have nothing like it yet. That is the case for the role timer in section 5.
+  We report a worker that has been silent for 30 minutes, and give the role a timer ([RFD 0005](RFD0005-role-timer-and-silence.md)).
 
 Sources: OpenClaw [Gateway on macOS](https://docs.openclaw.ai/platforms/mac/bundled-gateway)
 ([2026.2.25](https://cdn.jsdelivr.net/npm/openclaw@2026.2.25/docs/platforms/mac/bundled-gateway.md),
@@ -1408,7 +1409,7 @@ Decided on 2026-12-22:
 1. **A normal close in mid-turn signals `failed`**, with the reason `tab closed`.
 2. **`ono link` uses `sudo` at first**, on macOS and Linux. An optional signed Mac app may become a
    second way to prove a person asked (section 6).
-3. **Timers, computer use, files and terminals stay out of `ono-mcp` for now.** Section 5 has the
+3. **Computer use, files and terminals stay out of `ono-mcp` for now, and so do timers other than the role's.** Section 5 has the
    rule for adding one. Agents that need them keep Axo's MCP server connected.
 4. **Agent state comes from Rex's program status events, not from hooks.** This replaces the original
    brief's "hooks and exit codes". The intent stays: the agent declares its state, and nothing is

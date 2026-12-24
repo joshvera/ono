@@ -1,11 +1,11 @@
 # RFD 0005: silent workers, and a timer for the orchestrator role
 
-- Status: Draft. Reviewed by another model, revised, and up for a second review. No code before it is accepted.
+- Status: Accepted, implemented in `packages/ono-otp`, `packages/ono-worker` and `packages/ono-mcp`
 - Date: 2026-12-23
 - Checklist: [RFD0005-implementation-checklist.md](RFD0005-implementation-checklist.md)
 - Model: [`specs/role-timer.spock`](../../specs/role-timer.spock)
 - Measurements: [2026-12-23-durable-object-alarms.md](../research/2026-12-23-durable-object-alarms.md)
-- Related: RFD 0004 (batched wakes), on `feat/wake-batching-and-caps`. Section 5 says how the two fit
+- Related: [RFD 0004](RFD0004-wake-batching.md) (batched wakes), which was built first. Section 5 says how the two fit
 - Changes RFD 0001: "Supervision", "The mailbox", and the verdict on timers in "Adding a tool"
 
 ## Summary
@@ -14,7 +14,7 @@ Supervision reports what happened. It says nothing about a worker that hangs, be
 
 1. **A worker that has been working for 30 minutes without an event is reported once**, as `[Supervision: silent]`.
 2. **`projects_timer_set` and `projects_timer_cancel`**: a message to the project's orchestrator role with a due time.
-3. **Both use the one alarm that `ono-worker` has already**, and a mistake in how it is kept today is repaired.
+3. **Both use the one alarm that `ono-worker` has already**, and a mistake in how it was kept is repaired.
 
 The rule behind 1: **silence is a fact about events, not a verdict about the worker.** The signal says how long nothing was heard. A long build looks the same as a hang, so the reader has to look.
 
@@ -45,7 +45,7 @@ The rule behind 2: **a timer belongs to the role.** Whoever holds the role when 
 
 A new link, a handover, a restart of `ono-worker` and a lost connection do not begin it anew either. Otherwise a connection that breaks every 20 minutes would hide a hang for good.
 
-**Why an open gate ends it.** `gate()` in `host.ts` only sets `ready`, and `activeTurn` can be left over from before. `agents_list` then says `idle`. But the next delivery closes the gate, and the status is `working` again, with the `since` of a turn that is long over.
+**Why an open gate ends it.** By itself an answer about the gate only sets `ready`, and `activeTurn` can be left over from before. `agents_list` then says `idle`. But the next delivery closes the gate, and the status is `working` again, with the `since` of a turn that is long over.
 So it is not enough to look at the status: `silence` has to become `null`, and a waiting signal goes with it.
 
 **A session from before this change** has no `silence` at all, so nothing is due. If it is `working` when its host connects, its silence begins then, or with its next event if that comes first. This is only for a missing `silence`. One that is `null` was ended, and stays so until the next turn.
@@ -56,22 +56,21 @@ goes on after its rest and then hangs would never be reported, since going on is
 ### The signal
 
 ```text
-[Supervision: silent] 🔥 builder (4f1c…), supervision 9a2e…
-Still in a turn, and nothing heard for 30 minutes: no end, no question, no new turn. It may be a long job or a hang.
-Use agents_get(agentId: "4f1c…") or agents_history(agentId: "4f1c…") to inspect.
+[Supervision: silent] 🔥 builder (mac:4f1c…)
+nothing heard for 30 minutes in turn 9a2e… (a long job or a hang)
 ```
 
 It is called `silent` and not `stalled`, because `ono` does not know that anything has stalled.
 
 - **Once for each silence and supervision.** The supervision stores the `since` that it was told of, as `toldSilence`. So a second supervisor, or the orchestrator of another project that the worker is moved to, still hears of it, and the first does not hear twice.
   `agents_supervise` for a link that exists keeps what it was told.
-- **One reader gets one message, and all its supervisions count as told.** The orchestrator can also supervise a worker by its session. `signal()` in `roles.ts` then stores one message for both and skips the second supervision. Both get `toldSilence`. So does one whose
+- **One reader gets one message, and all its supervisions count as told.** The orchestrator can also supervise a worker by its session. `store()` in `roles.ts` then stores one message for both and skips the second supervision. Both get `toldSilence`. So does one whose
   message the mailbox has already. Otherwise the second stays due, and the alarm comes again for ever. The only supervision that is not marked is one whose reader is the worker itself, and that one is not due.
 - **If a supervisor that was named ends**, its supervision goes to the role (`end()` in `roles.ts`), and `toldSilence` is not taken along: the orchestrator was never told. If the role supervises the worker already, that supervision stays as it is.
   A signal that still waits moves to the role too, with the same event ID, so the orchestrator does not get two.
-- **It is withdrawn when it is over**, as a block is: by everything in the table that begins or removes the clock, by an archived session, and by a promotion of the worker itself. `isReplaced` checks a signal that comes back: its `since` must still be the session's, and the status `working`.
-- **Withdrawing uses `forget()`**, which takes the message out of the mailbox *and* its attempt out of `inFlight`. A message with an attempt is in both, and `dispatch()` sends attempts again without asking whether they are still worth it. So a signal that has only met `Busy` is not sent again.
-  If the text was being typed, the orchestrator may still read it. The late answer matches nothing, and an attempt that `onod` gives up on is released, as today for a block. An attempt that a person has to decide about (`unresolved`) stays, and is checked if it is released.
+- **It is withdrawn when it is over**, as a block is: by everything in the table that begins or removes the clock, by an archived session, and by a promotion of the worker itself. A signal stays in the mailbox until a wake that names it is confirmed ([RFD 0004](RFD0004-wake-batching.md)), so none has to come back.
+- **Withdrawing takes the signal out of the mailbox**, and before anything is sent, a wake that has nothing left to tell goes too (`tidy()` in `wakes.ts`). So a signal that has only met `Busy` is not sent again.
+  If the text was being typed, the orchestrator may still read it, as today for a block. A wake that a person has to decide about (`unresolved`) stays.
 - **It is never merged**, struck by a read, silenced by `quiet`, or counted for `once`.
 - **`on` gets a fourth value, `silent`.** A supervision without `on` has it. One that lists its events gets only those, as today.
 - Its event ID is made from the session and `since`, so the mailbox recognizes a repeat.
@@ -131,12 +130,12 @@ Both pass the test in RFD 0001: they act on the role and the mailbox, and an age
 ### From due to delivered
 
 ```text
-[Timer: ci] Due at 14:32 UTC, set 45 minutes before, for the orchestrator of ono-sendai.
+[Timer: ci] Due 2026-12-23 14:32 UTC, set 45 minutes before, for the orchestrator of ono-sendai.
 Check whether the nightly run is green, then merge #48.
 ```
 
 When a timer is due, one commit removes it and puts its message into the mailbox, addressed to the role. From there it is mail like any other: it waits while the orchestrator is busy, its host is offline or the role is vacant, and goes to whoever holds the role then. Like a signal it is
-stored even if the mailbox is full. An alarm can be late, so the message says when it was due.
+stored even if the mailbox is full. An alarm can be late and a role vacant for days, so the message says when it was due, with the date.
 
 | | The timer runs | Its message waits | It has an attempt (`inFlight`) | A person has to decide (`unresolved`) |
 |---|---|---|---|---|
@@ -145,41 +144,41 @@ stored even if the mailbox is full. An alarm can be late, so the message says wh
 | The project is archived | removed | removed | forgotten, with the attempt | stays. Dropped if it is released while the project is archived |
 | The role changes hands, or becomes vacant | stays | stays, for the next holder | as for all mail to the role | as for all mail to the role |
 
-**`cancelled` means that nobody will get it. `unconfirmed` means that somebody may**, as with `agents_cancel`. For that, a cancel and a set touch only messages that are not `frozen()`. A message with an attempt is still in the mailbox, so looking there is not enough.
+**`cancelled` means that nobody will get it. `unconfirmed` means that somebody may**, as with `agents_cancel`. For that, a cancel and a set touch only messages without an attempt. One with an attempt is still in the mailbox, so looking there is not enough.
 
 **One name can have two**: an old message with an attempt, and a new timer that was set since. A cancel then removes the new timer *and* answers `unconfirmed`, because of the old one. `not_found` is the answer if there is neither, also for a cancel that is repeated after its answer was lost.
 
 **After `Busy` an attempt stays open today, even if nothing was typed.** So a timer's message that has met a busy orchestrator once can no longer be cancelled, until the rule for `Busy` in [RFD 0002](RFD0002-supervision-and-model-selection.md) is built. It is still delivered once. This lane does not wait for that rule.
 
-**Archiving goes further than a cancel, and uses `forget()`** as a silence that is over does (section 1): `dispatch()` has then nothing to send again. It can, since it promises nobody that the message was not read. `isReplaced` also drops a timer's message that comes back while its project is archived.
+**Archiving goes further than a cancel, and uses `forget()`** as a silence that is over does (section 1): `dispatch()` has then nothing to send again. It can, since it promises nobody that the message was not read. `place()` also drops a timer's message that comes back while its project is archived.
 An archived project refuses new timers, and restoring it brings none back that were removed.
 
 ## 3. One alarm
 
-A Durable Object has one alarm. `ono-otp` computes the earliest deadline from the state and asks for it when that changes, and `ono-worker` keeps the earliest time that was asked for. That stays. `deadline` in `mailbox.ts` gets two more sources, the running timers and
-the supervisions that are due a signal, beside the attempts, receipts and kept mail of today. When the alarm comes, everything that is due is handled in one commit, which also asks for the next one.
+A Durable Object has one alarm. `ono-otp` computes the earliest deadline from the state and asks for it when that changes, and `ono-worker` keeps the earliest time that was asked for. That stays. `deadline` in `alarm.ts` has two more sources, the running timers and
+the supervisions that are due a signal, beside the attempts, receipts, kept mail and windows of before. When the alarm comes, everything that is due is handled in one commit, which also asks for the next one.
 
 Four rules keep it right. The first two exist:
 
 1. **The earlier time wins.** An input can ask for its own time only, as a receipt does.
 2. **After an alarm, the next one is always asked for.**
 3. **What an alarm handles is no longer due afterwards.** Each source has to guarantee that. If not, the alarm comes again at once, for ever. For silence it means that *every* supervision that was due is marked, also one that got no message of its own (section 1).
-4. **An alarm that is overdue is set again** by the next commit, for `Math.max(at, now)`, since Cloudflare does not say what it does with a time in the past. This is new, and repairs a mistake that is there today.
+4. **An alarm that is overdue is set again** by the next commit, for `Math.max(at, now)`, since Cloudflare does not say what it does with a time in the past. This is new, and repairs a mistake that was there before.
 
-**The mistake.** The runtime gives up on an alarm after seven failures, on Cloudflare and in the local `workerd`. `store.ts` does not notice: it still has the old time, finds it earlier than everything else, and never calls `setAlarm` again. That account then has no alarm for good
+**The mistake.** The runtime gives up on an alarm after seven failures, on Cloudflare and in the local `workerd`. `store.ts` did not notice: it still had the old time, found it earlier than everything else, and never called `setAlarm` again. That account then had no alarm for good
 ([measurements](../research/2026-12-23-durable-object-alarms.md)). It takes two and a half minutes of failures, and no case of it is known. But a lost timer is silent, so it is worth the one condition. In addition `alarm()` catches its own errors, logs them and tries again in a minute, so that
 an account without other inputs recovers too. For that it becomes `async alarm(): Promise<void>` and awaits `this.ctx.storage.setAlarm(...)` in the `catch`. If that fails too, `alarm()` fails, and the runtime tries again.
 
 The alarm survives a restart. Cloudflare promises it, and in the local `workerd` it was measured: an alarm that came due while the process was dead came when it ran again, without any request.
 
-**Nothing changes in `onod`**, except the orchestrator's contract, which should name the new signal and the timer. An older `onod` works.
+**Nothing changes in `onod`**, except the orchestrator's contract, which names the new signal and the timer. An older `onod` works.
 
 ## 4. What the model checks
 
 `specs/role-timer.spock` has one worker, supervised by the role and by a session, a role that the worker or others can hold or nobody, timers under one name, today's deadlines as one more, and the alarm as the runtime has it beside what `ono-worker` stored about it. Time is a counter. An alarm can be
 late, come again, or be given up on. The connection can break, and `onod`'s log then arrives later. An attempt that met `Busy` stays open and is sent again without a look at the mailbox, as in `mailbox.ts`.
 
-All 45 expectations match, in 133 seconds on a busy laptop, with 6.4 GB at the peak. Seven models are searched in full and hold:
+All 52 expectations match. Fourteen models are searched in full and hold. Seven of them are the design:
 
 | Model | States | Shows |
 |---|--:|---|
@@ -224,26 +223,27 @@ Thirty more each drop one rule and must fail:
 | Only the role's holder settles a message | the successor never hears of it |
 | The earlier time wins | a deadline has no alarm |
 | After an alarm, ask for the next | the same |
-| An overdue alarm is set again | no timer ever fires again. This is the code of today |
+| An overdue alarm is set again | no timer ever fires again. This was the code before |
 
 Eight show that the interesting cases happen: a successor gets a timer, one waits for a vacant role, one is cancelled while it waits, one alarm handles a silence and a timer, a silence is reported after a reconnect, a worker that loses the role
 is due a report, two supervisors are both told, and an alarm that was given up on comes back.
 
 The model corrected one thing: the first version always asked for the earliest of all deadlines, and then rule 1 of section 3 could be dropped without harm. It is needed because `Machine.issue` asks only for its own.
 
+**The other seven drive the shipped code.** Spock picks steps, `packages/ono-otp/drive/role-timer.mjs` turns them into inputs, and what `ono-otp` then has is compared with the model. They leave out what other drives cover (handovers during an attempt, wakes that are
+given up on) and what no command does. The runtime's alarm and what `Store.commit` does with it belong to the driver. The real ones are tested in `packages/ono-worker`, with `workerd`'s own alarm. Twenty-three controls each break one rule in the shipped code, and all are noticed.
+
 **Not modeled:** more than one worker, timer name or attempt at a time; a text that is being typed when its message is forgotten, which the orchestrator may still read; a change of the limit, or a move to another project (both follow from what is stored where); the rules for names, the limit of 20 and
-the answers of the tools; what `projects_get` shows; a connection that has died and is not yet noticed; how an attempt is typed, given up on and released, and that a session takes a message once (`delivery.spock`); batched wakes; `alarm()` catching its own errors; the clock of the machine being set back.
+the answers of the tools; what `projects_get` shows; a connection that has died and is not yet noticed; how an attempt is typed, given up on and released, and that a session takes a message once (`delivery.spock`); that a wake tells several signals (`wake-batching.spock`); `alarm()` catching its own errors; the clock of the machine being set back.
 
 ## 5. With batched wakes
 
-RFD 0004 changes `dispatch` as well. Whichever is built second adapts:
+[RFD 0004](RFD0004-wake-batching.md) was built first, so this adapts to it:
 
-- **A silence is a signal**, so it can be a line in a wake. It is never held as a repeat.
-- **A wake that is open is fixed there**, also after `Busy`. So a silence that ends is treated as a block that ends: it leaves the mailbox, and the text of the open wake stays as it is. That is weaker than section 1, and the price of a wake about several workers.
-- **A timer is not a signal.** It goes alone, like a prompt, and is not told again without a person.
-- **The text of the signal** follows the shorter format of RFD 0004 if that is there first.
-
-Where a silence ranks in a wake is still to be agreed with that lane. The proposal is after failures and before completions.
+- **A silence is a signal**, so it is a line in a wake, in the short format of RFD 0004. It is never held as a repeat. A worker with a silence is ranked after failures and before completions: it may need somebody, and a completion does not.
+- **A wake that is open is fixed**, also after `Busy`. A silence that ends is treated as a block that ends: it leaves the mailbox. If the wake tells nothing else, it is not sent again. If it also tells of other workers, its text stays as it is and still names the silence.
+  That is the price of a wake about several workers.
+- **A timer is not a signal.** It goes alone, like a prompt. If `onod` could not confirm it, a person decides, and it is not told again without one.
 
 ## 6. Decided
 
