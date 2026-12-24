@@ -11,6 +11,7 @@ mod hooks;
 mod launchd;
 mod link;
 mod local;
+mod mcp;
 mod sessions;
 mod settle;
 mod trust;

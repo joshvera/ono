@@ -308,7 +308,7 @@ test("agents_history names what is proven, and each problem has its code", async
   otp.history = { cursor: null, partial: false, items: [] };
   assert.deepEqual(await ok(otp, "agents_history", { agentId: "mac:w1" }), { items: [] });
   const codes = {
-    offline: ["agentUnavailable", "safe"], timeout: ["agentUnavailable", "safe"], busy: ["busy", "afterBackoff"],
+    offline: ["agentUnavailable", "safe"], unconnected: ["agentUnavailable", "safe"], timeout: ["agentUnavailable", "safe"], busy: ["busy", "afterBackoff"],
     pending: ["historyPending", "afterBackoff"], turn_unmapped: ["turnUnmapped", "never"], stale_cursor: ["staleCursor", "never"],
     denied: ["forbidden", "never"], unsupported: ["unsupported", "never"], too_large: ["limitExceeded", "never"],
   };

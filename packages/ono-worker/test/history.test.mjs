@@ -87,6 +87,28 @@ test("a host says who may read, for each kind of reader, also after the worker h
   assert.equal(await isOnline(cloud), true);
 });
 
+test("a machine that is away, one without the connection and one with transcripts off are told apart", async t => {
+  const { worker: cloud, onod, crew: [{ agentId }] } = await team(t);
+  const why = async () => {
+    const { result: { structuredContent: { error } } } = await (await call(cloud, { agentId })).json();
+    return [error.code, error.message];
+  };
+  const [code, message] = await why();
+  assert.equal(code, "agentUnavailable");
+  assert.match(message, /is online, but has no connection for transcripts/);
+
+  // Both readers off, as onod says it.
+  const host = await Transcripts.open(cloud, null, { readers: null });
+  host.hello({ viewer: false, mcp: false });
+  await eventually(async () => /turned off/.test((await why())[1]), "the hello");
+  assert.equal((await why())[0], "forbidden");
+
+  host.close();
+  await eventually(async () => /no connection/.test((await why())[1]), "the connection to go");
+  await cloud.disconnect(onod);
+  assert.deepEqual(await why(), ["agentUnavailable", "The agent's machine is offline."]);
+});
+
 test("each refusal of the host has its own code", async t => {
   const { worker: cloud, crew: [{ agentId }] } = await team(t);
   const host = await Transcripts.open(cloud, agentId);

@@ -166,13 +166,14 @@ type Item = { id: string; turnId?: string; submissionId?: string } & (
 
 | Wire | MCP `code` | Retry | When |
 |---|---|---|---|
-| `offline` | `agentUnavailable` | `safe` | no data socket, or it was lost during the read |
+| `offline` | `agentUnavailable` | `safe` | the host is offline |
+| `unconnected` | `agentUnavailable` | `safe` | the host is online, but has no data socket, or it was lost during the read |
 | `timeout` | `agentUnavailable` | `safe` | nothing after 5 s |
 | `busy` | `busy` | `afterBackoff` | 4 reads already run on that host |
 | `pending` | `historyPending` | `afterBackoff` | the turn runs, or ended within 5 s and its end is not on disk |
 | `turn_unmapped` | `turnUnmapped` | `never` | the rule fails. The message says to read without `turnId` |
 | `stale_cursor` | `staleCursor` | `never` | see below. Start again without a cursor |
-| `denied` | `forbidden` | `never` | the host does not export to this kind of reader |
+| `denied` | `forbidden` | `never` | transcripts are turned off there for this kind of reader |
 | `unsupported` | `unsupported` | `never` | no transcript, or a format the reader does not know |
 | `too_large` | `limitExceeded` | `never` | a limit was reached before anything was proven |
 
@@ -203,7 +204,7 @@ and the position.
 
 ### Data socket
 
-`GET /api/hosts/<host>/history`, opened by `onod` with the host's token, only while the export is on.
+`GET /api/hosts/<host>/history`, opened by `onod` with the host's token, also while the person has the export off.
 
 ```text
 host   → worker   hello  { viewer: bool, mcp: bool }     first, and again after each change
@@ -213,11 +214,11 @@ host   → worker   refuse { id, reason }
 ```
 
 - It has its own tag, lookup, retirement and close codes. Today `#socket(host)`, `#dropSilent` and `#disconnect` take each socket of a host for the control socket, so a second one would end supervision (`data_socket_replaces_control`).
-- A reply counts only for the request with its `id`, on the socket that asked. When the socket goes, its requests fail with `offline`. Nothing is sent again.
+- A reply counts only for the request with its `id`, on the socket that asked. When the socket goes, its requests fail with `offline` or `unconnected`. Nothing is sent again.
 - **The flags of `hello` stay with the socket.** An idle Durable Object loses its memory [after 10 seconds](https://developers.cloudflare.com/durable-objects/concepts/durable-object-lifecycle/), while the socket stays open. So each `hello` writes the whole attachment again with `serializeAttachment`:
   `{ kind: "history", host, since, retired, viewer, mcp }`. The control socket's gets `kind: "control"`, and one without a `kind` is a control socket from before the update. Before the first `hello` both flags are false.
   The worker uses them only to say `denied` at once. `onod` decides.
-- When a person changes the setting, `onod` sends a new `hello`. When both are off, it closes the socket.
+- When a person changes the setting, `onod` sends a new `hello`. Also when both are off, so that the worker can say so, and `onod` refuses every read then. Without a `config.json` that it can read, it closes the socket.
 - No bodies in the Durable Object's storage, in OTP state, in `View`, in SSE or in logs.
 - In `onod` the reads run beside the loop that handles hooks, with at most 4 at once.
 - Types come from Rust through `ts-rs`.
@@ -313,7 +314,7 @@ What the model leaves out:
 5. A prompt that a person queues in Claude Code during a turn is shown as a `user` item of that turn, which gets `partial`.
 6. A system message of `agy` after a final answer ends the turn.
 7. `submissionId` is given only if the submission is one of the agent that was asked about. One that was sent to an earlier session of the conversation cannot be looked up under the new one.
-8. `offline` has one message for a host that is away and for one where a person has turned the export off. The worker sees only that the connection is not there.
+8. An `onod` from before it kept the data socket with both readers off closes it then. The worker sees only that an online host has none, and answers `unconnected`.
 
 ## Method
 

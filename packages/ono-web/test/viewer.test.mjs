@@ -122,7 +122,7 @@ test("each session shows its derived status and holds, and its page works withou
   await cloud.disconnect(onod);
   await eventually(() => /machine offline/.test(row("worker2")), "an offline machine");
   page.row("worker1").click();
-  await page.shows("No transcripts come from the agent's machine now.");
+  await page.shows("The agent's machine is offline.");
   assert.equal(page.dom.window.location.pathname, `/sessions/${encodeURIComponent(first.agentId)}`);
   assert.match(page.document.querySelector("article").textContent, /Run rm\?/);
   page.dom.window.history.back();

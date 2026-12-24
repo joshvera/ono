@@ -7,7 +7,7 @@ The Cloudflare Worker of RFD 0001: one Durable Object per account runs `ono-otp`
 |---|---|---|
 | `POST /mcp` | `mcp`, `viewer` | `ono-mcp`'s tools over MCP's Streamable HTTP, one JSON answer per request |
 | `GET /api/hosts/<host>/ws` | `host`, for that host only | The connection of `onod` |
-| `GET /api/hosts/<host>/history` | `host`, for that host only | A second connection of `onod`, for transcripts, unless a person has turned them off there |
+| `GET /api/hosts/<host>/history` | `host`, for that host only | A second connection of `onod`, for transcripts. While a person has them turned off there, it only says so |
 | `GET /api/view` | `viewer` | Everything `ono-web` shows, as one `View` |
 | `GET /api/view/stream` | `viewer` | The same as server-sent events: a whole `View` at once and after every change |
 | `POST /api/settle` | `viewer` | `{ message, session, attempt, action }`, action `read`, `resend` or `release` |

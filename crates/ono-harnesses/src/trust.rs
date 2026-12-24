@@ -6,6 +6,7 @@
 use crate::{
     event::Harness,
     install::{InstallError, parse, read, replace, resolve, unexpected},
+    mcp,
 };
 use serde_json::{Map, Value};
 use std::{
@@ -84,11 +85,7 @@ impl TrustedWorkspace {
             return Err(InstallError::ConfigDirNotAbsolute(config_dir.to_owned()));
         }
         let file = match harness {
-            // Claude Code keeps this file beside its default directory, and in any other.
-            Harness::Claude if resolve(config_dir)? == resolve(&user_home.join(".claude"))? => {
-                user_home.join(".claude.json")
-            }
-            Harness::Claude => config_dir.join(".claude.json"),
+            Harness::Claude => mcp::claude_file(config_dir, user_home)?,
             Harness::Codex => config_dir.join("config.toml"),
             Harness::Agy => config_dir.join(".gemini/antigravity-cli/settings.json"),
             Harness::Pi => return Ok(None),
@@ -292,7 +289,7 @@ fn codex(
 }
 
 /// The TOML key that the text starts with, in parts, and what comes after it.
-fn dotted_key(text: &str) -> Option<(Vec<String>, &str)> {
+pub(crate) fn dotted_key(text: &str) -> Option<(Vec<String>, &str)> {
     let mut parts = Vec::new();
     let mut rest = text;
     loop {
