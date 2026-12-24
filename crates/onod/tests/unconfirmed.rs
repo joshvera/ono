@@ -127,6 +127,16 @@ fn a_draft_or_a_menu_keeps_the_prompt_out_and_the_tab_free() {
     }
 }
 #[test]
+fn a_prompt_is_typed_into_a_composer_that_shows_only_the_mode_of_agy() {
+    let mut h = ready(Harness::Agy);
+    h.tab.hint = true;
+    // It is still there after a turn that nobody typed.
+    turn(&mut h, Status::Done);
+    assert_eq!(h.send("a"), busy(BusyState::Typing));
+    assert!(h.take());
+    assert_eq!(pastes(&h), 1);
+}
+#[test]
 fn a_refused_attempt_is_typed_once_after_the_draft_is_gone() {
     for restart in [false, true] {
         let mut h = ready(Harness::Claude);

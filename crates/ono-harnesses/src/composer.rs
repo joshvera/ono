@@ -11,9 +11,22 @@ const RULE_WIDTH: usize = 20;
 const MARKER_TAIL: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Colour {
+    Indexed(u8),
+    Rgb(u8, u8, u8),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Style {
+    dim: bool,
+    /// None is the terminal's own colour for text.
+    colour: Option<Colour>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Cell {
     text: char,
-    dim: bool,
+    style: Style,
 }
 
 /// One answer of Rex's `format` with `vt`, `extra_style` and `extra_cursor`.
@@ -62,7 +75,7 @@ impl Screen {
             rows: vec![vec![]],
             cursor: None,
         };
-        let (mut dim, mut row, mut column) = (false, 0, 0);
+        let (mut style, mut row, mut column) = (Style::default(), 0, 0);
         let mut rest = vt;
         while let Some(next) = rest.chars().next() {
             rest = &rest[next.len_utf8()..];
@@ -78,7 +91,7 @@ impl Screen {
                         given.and_then(|n| n.parse::<usize>().ok()).unwrap_or(0)
                     };
                     match last {
-                        'm' => dim = dims(parameters, dim),
+                        'm' => style = style.after(parameters),
                         'C' => column += number(0).max(1),
                         'H' => {
                             let at = |n| number(n).saturating_sub(1);
@@ -96,13 +109,13 @@ impl Screen {
                 text => {
                     let blank = Cell {
                         text: ' ',
-                        dim: false,
+                        style: Style::default(),
                     };
                     let cells = &mut screen.rows[row];
                     if cells.len() <= column {
                         cells.resize(column + 1, blank);
                     }
-                    cells[column] = Cell { text, dim };
+                    cells[column] = Cell { text, style };
                     column += 1;
                 }
             }
@@ -124,8 +137,8 @@ impl Screen {
         drawn.take_while(|c| RULE.contains(c)).count() >= RULE_WIDTH
     }
 
-    /// Whether the whole composer is clearly empty. Dim text that the agent itself shows
-    /// in an empty one does not count.
+    /// Whether the whole composer is clearly empty. A hint that the agent itself shows in
+    /// an empty one does not count.
     pub fn is_empty_composer(&self, harness: Harness) -> bool {
         let Some((at, column)) = self.cursor else {
             return false;
@@ -158,6 +171,9 @@ impl Screen {
                 return true;
             }
         }
+        if harness == Harness::Agy {
+            return column == start && row.first().is_some_and(|sign| is_agy_hint(*sign, rest));
+        }
         // Claude Code draws the letter under the cursor as usual.
         let under_cursor = usize::from(harness == Harness::Claude);
         let mut hint = rest
@@ -165,7 +181,7 @@ impl Screen {
             .skip(under_cursor)
             .filter(|cell| !cell.text.is_whitespace())
             .peekable();
-        column == start && hint.peek().is_some() && hint.all(|cell| cell.dim)
+        column == start && hint.peek().is_some() && hint.all(|cell| cell.style.dim)
     }
 
     /// Whether the text left of the cursor ends as ours does, or with the agent's sign for
@@ -187,6 +203,25 @@ impl Screen {
         let is_tail = left.chars().count() >= MARKER_TAIL && typed.closing.ends_with(left);
         is_tail || is_paste_sign(left, typed, harness)
     }
+}
+
+/// Whether agy shows only its mode, as in `Auto mode: edits & safe commands auto-approved`.
+/// It cuts the end off in a narrow tab. The hint is not dim but has a colour of its own,
+/// which depends on the colour scheme. Typed text has none, except for a known command
+/// such as `/help`, which has the colour of the sign. So neither the words nor a colour alone
+/// are enough, and without colours the hint counts as a draft.
+fn is_agy_hint(sign: Cell, rest: &[Cell]) -> bool {
+    let text: String = rest.iter().map(|cell| cell.text).collect();
+    let Some((name, _)) = text.split_once(" mode: ") else {
+        return false;
+    };
+    let is_name = !name.is_empty() && name.chars().all(|c| c.is_alphabetic() || c == '-');
+    let mut colours = rest
+        .iter()
+        .filter(|cell| !cell.text.is_whitespace())
+        .map(|cell| cell.style.colour);
+    let colour = colours.next().flatten();
+    is_name && colour.is_some() && colour != sign.style.colour && colours.all(|c| c == colour)
 }
 
 /// Whether a row ends with, for example, `[Pasted text #1 +41 lines]`.
@@ -250,24 +285,43 @@ fn escape(text: &str) -> (Escape<'_>, &str) {
     (Escape::Other, rest.as_str())
 }
 
-/// Whether text is dim after these style parameters.
-fn dims(parameters: &str, before: bool) -> bool {
-    let mut dim = before;
-    let mut parts = parameters.split(';');
-    while let Some(part) = parts.next() {
-        match part {
-            "" | "0" | "22" => dim = false,
-            "2" => dim = true,
-            // A colour. Its numbers follow, and one of them can be a 2.
-            "38" | "48" | "58" => match parts.next() {
-                Some("2") => drop(parts.by_ref().take(3).count()),
-                Some("5") => drop(parts.next()),
-                _ => {}
-            },
-            _ => {}
+impl Style {
+    /// The style after these parameters of an SGR sequence.
+    fn after(self, parameters: &str) -> Self {
+        let mut style = self;
+        let mut parts = parameters.split(';');
+        while let Some(part) = parts.next() {
+            match part {
+                "" | "0" => style = Self::default(),
+                "2" => style.dim = true,
+                "22" => style.dim = false,
+                "38" => style.colour = colour(&mut parts),
+                "39" => style.colour = None,
+                // Of the background and of underlines. One of its numbers can be a 2.
+                "48" | "58" => drop(colour(&mut parts)),
+                _ => match part.parse() {
+                    Ok(n @ 30..=37) => style.colour = Some(Colour::Indexed(n - 30)),
+                    Ok(n @ 90..=97) => style.colour = Some(Colour::Indexed(n - 82)),
+                    _ => {}
+                },
+            }
         }
+        style
     }
-    dim
+}
+
+/// Takes the numbers behind a 38, 48 or 58.
+fn colour<'a>(parts: &mut impl Iterator<Item = &'a str>) -> Option<Colour> {
+    let kind = parts.next()?;
+    let mut number = || parts.next().map(|n| n.parse().ok());
+    match kind {
+        "2" => {
+            let (red, green, blue) = (number()?, number()?, number()?);
+            Some(Colour::Rgb(red?, green?, blue?))
+        }
+        "5" => number()?.map(Colour::Indexed),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -340,6 +394,108 @@ mod tests {
             let menu = screen(&["Select a model", "* 1. Default", "  2. Other"], 1);
             assert!(!menu.is_empty_composer(harness));
             assert!(!Screen::parse("").is_empty_composer(harness));
+        }
+    }
+
+    // agy 1.6.3, as Rex 1.1.0-preview.2 gave it in "solarized dark" and 80 columns, with
+    // the cursor at 13;3. The hint stays until someone types, also after a turn.
+    const AGY_RULE: &str = "\x1b[0m\x1b[38;2;7;54;66m────────────────────────────────────────────────────────────────────────────────\x1b[0m";
+    const AGY_HINT: &str = "\x1b[0m\x1b[38;2;38;139;210m>\x1b[0m \x1b[0m\x1b[38;2;131;148;150mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[0m";
+    /// The same words, typed. The cursor was moved to their start.
+    const AGY_TYPED: &str = "\x1b[0m\x1b[38;2;38;139;210m>\x1b[0m Auto mode: edits & safe commands auto-approved (shift+tab to cycle)";
+    /// A command that agy knows, typed. The cursor was moved to its start.
+    const AGY_COMMAND: &str =
+        "\x1b[0m\x1b[38;2;38;139;210m>\x1b[0m \x1b[0m\x1b[38;2;38;139;210m/help\x1b[0m";
+    const AGY_FOOTER: &str = "\x1b[0m\x1b[38;2;131;148;150m? for shortcuts\x1b[38C\x1b[0m\x1b[38;2;203;75;22mauto\x1b[0m\x1b[38;2;131;148;150m · Gemini Neon · medium\x1b[0m";
+
+    fn agy(row: &str, column: usize) -> Screen {
+        screen(&[AGY_RULE, row, AGY_RULE, AGY_FOOTER], column)
+    }
+    /// A row as agy draws it: its sign in one colour and what follows in another.
+    fn agy_row(sign: &str, hint: &str, text: &str) -> String {
+        format!("\x1b[0m\x1b[{sign}m>\x1b[0m \x1b[0m\x1b[{hint}m{text}\x1b[0m")
+    }
+
+    #[test]
+    fn the_hint_that_agy_shows_in_an_empty_composer_is_no_draft() {
+        assert!(agy(AGY_HINT, 3).is_empty_composer(Harness::Agy));
+        // The sign and the hint in each colour scheme, and with 16 colours.
+        for (sign, hint) in [
+            ("38;5;12", "38;5;8"),
+            ("38;5;12", "38;5;7"),
+            // The short codes for the same colours. Rex did not use them here.
+            ("94", "90"),
+            ("34", "37"),
+            ("38;2;66;133;244", "38;2;95;99;104"),
+            ("38;2;38;139;210", "38;2;101;123;131"),
+            ("38;2;138;180;248", "38;2;154;160;166"),
+            ("38;2;38;139;210", "38;2;131;148;150"),
+            ("38;2;122;162;247", "38;2;126;134;173"),
+        ] {
+            for text in [
+                "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+                "Plan mode: research & plan only (shift+tab to cycle)",
+                // In 60, 45 and 30 columns.
+                "Accept-edits mode: file edits auto-approved (shift+tab...",
+                "Accept-edits mode: file edits auto-appr...",
+                "Accept-edits mode: file ...",
+            ] {
+                let row = agy_row(sign, hint, text);
+                assert!(agy(&row, 3).is_empty_composer(Harness::Agy), "{row:?}");
+            }
+        }
+        // Rex can skip a blank instead of writing it.
+        let skipped = AGY_HINT.replacen("m>\x1b[0m ", "m>\x1b[1C", 1);
+        assert!(agy(&skipped, 3).is_empty_composer(Harness::Agy));
+    }
+
+    #[test]
+    fn a_draft_in_agy_is_never_taken_for_its_hint() {
+        let words = "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)";
+        let blue = "38;2;38;139;210";
+        let gray = "38;2;131;148;150";
+        for (what, row) in [
+            ("the words of the hint, typed", AGY_TYPED.to_owned()),
+            ("a command, which has a colour", AGY_COMMAND.into()),
+            ("a draft", AGY_TYPED.replace(words, "fix the bug")),
+            (
+                "a paste",
+                AGY_TYPED.replace(words, "[Pasted text #1 +30 lines]"),
+            ),
+            // Without colours the two look the same.
+            ("no colours", format!("> {words}")),
+            // Not seen in agy.
+            ("the colour of the sign", agy_row(blue, blue, words)),
+            ("the same in two codes", agy_row("94", "38;5;12", words)),
+            ("other gray words", agy_row(blue, gray, "fix the bug")),
+            ("more words before", agy_row(blue, gray, "In plan mode: go")),
+            ("no name", agy_row(blue, gray, " mode: go")),
+            ("typed behind the hint", format!("{AGY_HINT} and")),
+            (
+                "two colours",
+                AGY_HINT.replace("commands", "\x1b[38;5;1mcommands"),
+            ),
+            (
+                "the colour ends early",
+                AGY_HINT.replace("commands", "\x1b[39mcommands"),
+            ),
+            // The hint is there in a shell mode too, which takes no prompts.
+            ("a shell mode", AGY_HINT.replacen('>', "!", 1)),
+        ] {
+            assert!(
+                !agy(&row, 3).is_empty_composer(Harness::Agy),
+                "{what}: {row:?}"
+            );
+        }
+        for column in [1, 2, 4, 70] {
+            let screen = agy(AGY_HINT, column);
+            assert!(!screen.is_empty_composer(Harness::Agy), "{column}");
+        }
+        let more = screen(&[AGY_RULE, AGY_HINT, "  below", AGY_RULE], 3);
+        assert!(!more.is_empty_composer(Harness::Agy));
+        // The hint is agy's alone.
+        for harness in [Harness::Claude, Harness::Codex, Harness::Pi] {
+            assert!(!agy(AGY_HINT, 3).is_empty_composer(harness));
         }
     }
 
