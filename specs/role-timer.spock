@@ -923,6 +923,104 @@ impl State {
         }
     }
 
+    // ─── The drive ───────────────────────────────────────────────────────────
+
+    // What the shipped code is driven through, and what its driver leaves out:
+    // - A handover or the holder's end during an attempt: `mailbox.spock` and `delivery.spock` have drives for that.
+    // - A silence that is given up on. It is told by a wake, which `wake-batching.spock` has drives for. A timer is typed like a prompt.
+    // - Sending while two messages wait, since one wake can name both. For the same reason `First` becomes a supervisor only between attempts.
+    // - A free tab of the worker while it holds the role and its log is late. The shipped code would send at once.
+    // - What no command does: to take the role from a worker, or to give the role its supervision back.
+    action driven(self) -> State {
+        any {
+            self.driven_to_a_delivery(),
+            self.alarm_comes_again(),
+            self.something_happens(),
+            self.restarts(),
+            self.blocks(),
+            self.person_answers(),
+            self.rest_is_reported(),
+            any b in {b for b: Bool if b && (self.attempt == None || self.holder != Some(Worker))} {
+                self.tab_ends()
+            },
+            any b in {b for b: Bool if b && self.online} {
+                self.delete_worker()
+            },
+            self.delete_fails(),
+            any d in 1..=2 {
+                self.other_deadline(d)
+            },
+            any t: Target {
+                self.unsupervise(t)
+            },
+            self.restore_project(),
+        }
+    }
+
+    // The shorter ways to a delivery, and what can go wrong with one. Random steps seldom get there among all the others.
+    action driven_to_a_delivery(self) -> State {
+        let is_quiet = self.attempt == None;
+        let is_worker_led = self.holder == Some(Worker);
+        any {
+            self.time_passes(),
+            self.alarm_comes(),
+            self.alarm_is_given_up(),
+            self.turn_starts(),
+            self.turn_ends(),
+            self.disconnects(),
+            self.reconnects(),
+            self.log_arrives(),
+            any b in {b for b: Bool if b && is_quiet} {
+                self.supervise(Named)
+            },
+            any t in {t for t: Target if HAS_NAMED} {
+                self.unsupervise(t)
+            },
+            self.first_ends(),
+            any b in {b for b: Bool if b && !is_worker_led} {
+                self.gate_opens()
+            },
+            any b in {b for b: Bool if b && is_quiet && !self.archived && !is_worker_led} {
+                self.role_changes(None)
+            },
+            any w in {
+                w for w: Who if is_quiet
+                && !self.archived
+                && (!is_worker_led || Role in self.links)
+                && (w != Worker || !self.gate_open)
+            } {
+                self.role_changes(Some(w))
+            },
+            any m in {
+                m for m in self.mailbox if self.mailbox.len() == 1
+                && (self.reader_of(m) != Some(Worker) || !self.behind)
+            } {
+                self.delivery_starts(m)
+            },
+            self.delivery_lands(),
+            self.delivery_returns(),
+            self.delivery_is_refused(),
+            any b in {
+                b for b: Bool if b
+                && (!is_worker_led || self.online && !self.behind && self.phase == Idle)
+            } {
+                self.delivery_is_repeated()
+            },
+            any b in {b for b: Bool if b && self.open_message() == self.timer_attempt()} {
+                self.delivery_is_given_up()
+            },
+            any d in 1..=2 {
+                self.set_timer(d)
+            },
+            self.cancel_timer(),
+            self.archive_project(),
+        }
+    }
+
+    fn timer_attempt(self) -> Set<Message> {
+        {m for m in self.open_message() if State::is_timer(m)}
+    }
+
     // ─── Silence ─────────────────────────────────────────────────────────────
 
     // At most one message for each silence and supervision.
@@ -1251,6 +1349,48 @@ model timers_fire {
     ];
 }
 
+// ─── Driven through the shipped code ─────────────────────────────────────────
+
+model driven_silence {
+    ..silence;
+    next = State::driven;
+}
+
+model driven_timers {
+    ..role_timer;
+    next = State::driven;
+}
+
+model driven_together {
+    ..one_alarm_for_all;
+    next = State::driven;
+}
+
+model driven_supervisions {
+    ..two_supervisions;
+    next = State::driven;
+}
+
+model delivered_silence {
+    ..driven_silence;
+    const HORIZON = 3;
+    const LIMIT = 1;
+    next = State::driven_to_a_delivery;
+}
+
+model delivered_timers {
+    ..driven_timers;
+    const SETS = 2;
+    next = State::driven_to_a_delivery;
+}
+
+model delivered_supervisions {
+    ..driven_supervisions;
+    const HORIZON = 2;
+    const LIMIT = 1;
+    next = State::driven_to_a_delivery;
+}
+
 // ─── Negative controls: drop one rule, break the property it protects ────────
 
 model silence_is_told_again_and_again {
@@ -1518,4 +1658,206 @@ model two_supervisors_are_told {
     const HAS_SECOND = true;
     invariants = [State::no_two_supervisors_are_told];
     expect = invariant(State::no_two_supervisors_are_told);
+}
+
+test silence_drive {
+    model = driven_silence;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-otp/drive/driver.mjs";
+    args = ["driven_silence"];
+    seeds = 64;
+    steps = 40;
+    coverage = partial;
+    disabled_every = 4;
+    expect = ok;
+}
+
+test timers_drive {
+    ..silence_drive;
+    model = driven_timers;
+    args = ["driven_timers"];
+}
+
+test together_drive {
+    ..silence_drive;
+    model = driven_together;
+    args = ["driven_together"];
+}
+
+test supervisions_drive {
+    ..silence_drive;
+    model = driven_supervisions;
+    args = ["driven_supervisions"];
+}
+
+test silence_delivery_drive {
+    ..silence_drive;
+    model = delivered_silence;
+    args = ["delivered_silence"];
+    seeds = 512;
+}
+
+test timers_delivery_drive {
+    ..silence_drive;
+    model = delivered_timers;
+    args = ["delivered_timers"];
+    seeds = 512;
+}
+
+test supervisions_delivery_drive {
+    ..silence_drive;
+    model = delivered_supervisions;
+    args = ["delivered_supervisions"];
+    seeds = 512;
+}
+
+// Each of these breaks one rule in the shipped code as it loads (packages/ono-otp/drive/mutations.mjs).
+
+test silence_is_told_again_and_again {
+    ..silence_delivery_drive;
+    args = ["delivered_silence", "silence_is_told_again_and_again"];
+    expect = diverges;
+}
+
+test an_offline_worker_counts_as_silent {
+    ..silence_drive;
+    seeds = 512;
+    args = ["driven_silence", "an_offline_worker_counts_as_silent"];
+    expect = diverges;
+}
+
+test a_reconnect_does_not_wait_for_the_log {
+    ..silence_delivery_drive;
+    args = ["delivered_silence", "a_reconnect_does_not_wait_for_the_log"];
+    expect = diverges;
+}
+
+test a_reconnect_starts_the_clock_anew {
+    ..silence_delivery_drive;
+    args = ["delivered_silence", "a_reconnect_starts_the_clock_anew"];
+    expect = diverges;
+}
+
+test a_gap_starts_the_clock_anew {
+    ..silence_drive;
+    seeds = 512;
+    args = ["driven_silence", "a_gap_starts_the_clock_anew"];
+    expect = diverges;
+}
+
+test an_old_silence_stays {
+    ..silence_delivery_drive;
+    args = ["delivered_silence", "an_old_silence_stays"];
+    expect = diverges;
+}
+
+test a_silence_that_nobody_got_counts_as_told {
+    ..silence_drive;
+    seeds = 512;
+    args = ["driven_silence", "a_silence_that_nobody_got_counts_as_told"];
+    expect = diverges;
+}
+
+test a_new_supervisor_is_not_told {
+    ..supervisions_drive;
+    seeds = 512;
+    args = ["driven_supervisions", "a_new_supervisor_is_not_told"];
+    expect = diverges;
+}
+
+test a_failed_delete_hides_the_silence {
+    ..silence_drive;
+    seeds = 512;
+    args = ["driven_silence", "a_failed_delete_hides_the_silence"];
+    expect = diverges;
+}
+
+test one_reader_with_two_supervisions {
+    ..supervisions_delivery_drive;
+    args = ["delivered_supervisions", "one_reader_with_two_supervisions"];
+    expect = diverges;
+}
+
+test the_role_counts_as_told_with_its_new_supervision {
+    ..supervisions_delivery_drive;
+    args = ["delivered_supervisions", "the_role_counts_as_told_with_its_new_supervision"];
+    expect = diverges;
+}
+
+test an_open_gate_does_not_end_the_silence {
+    ..silence_delivery_drive;
+    args = ["delivered_silence", "an_open_gate_does_not_end_the_silence"];
+    expect = diverges;
+}
+
+test a_refused_silence_is_sent_again {
+    ..silence_delivery_drive;
+    args = ["delivered_silence", "a_refused_silence_is_sent_again"];
+    expect = diverges;
+}
+
+test a_refused_timer_is_sent_after_archiving {
+    ..timers_delivery_drive;
+    args = ["delivered_timers", "a_refused_timer_is_sent_after_archiving"];
+    expect = diverges;
+}
+
+test firing_takes_two_commits {
+    ..timers_delivery_drive;
+    args = ["delivered_timers", "firing_takes_two_commits"];
+    expect = diverges;
+}
+
+test any_alarm_fires_every_timer {
+    ..timers_drive;
+    seeds = 512;
+    args = ["driven_timers", "any_alarm_fires_every_timer"];
+    expect = diverges;
+}
+
+test a_timer_goes_with_its_orchestrator {
+    ..timers_drive;
+    seeds = 512;
+    args = ["driven_timers", "a_timer_goes_with_its_orchestrator"];
+    expect = diverges;
+}
+
+test a_vacant_role_loses_the_timer {
+    ..timers_delivery_drive;
+    args = ["delivered_timers", "a_vacant_role_loses_the_timer"];
+    expect = diverges;
+}
+
+test cancel_forgets_the_mailbox {
+    ..timers_delivery_drive;
+    args = ["delivered_timers", "cancel_forgets_the_mailbox"];
+    expect = diverges;
+}
+
+test cancel_takes_back_what_is_typed {
+    ..timers_delivery_drive;
+    args = ["delivered_timers", "cancel_takes_back_what_is_typed"];
+    expect = diverges;
+}
+
+test setting_again_adds_a_timer {
+    ..timers_drive;
+    seeds = 512;
+    args = ["driven_timers", "setting_again_adds_a_timer"];
+    expect = diverges;
+}
+
+test an_archived_project_goes_on {
+    ..timers_drive;
+    seeds = 512;
+    args = ["driven_timers", "an_archived_project_goes_on"];
+    expect = diverges;
+}
+
+test a_fired_alarm_asks_for_no_other {
+    ..timers_drive;
+    seeds = 512;
+    args = ["driven_timers", "a_fired_alarm_asks_for_no_other"];
+    expect = diverges;
 }

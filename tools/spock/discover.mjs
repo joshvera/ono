@@ -12,6 +12,7 @@ const find = pattern => globSync(pattern, { cwd: root }).sort();
 const rustDrives = find("crates/*/drive/*.spock");
 export const drives = [
   ...find("tools/spock/drive/*.spock"),
+  "specs/role-timer.spock",
   "specs/supervision-v2.spock",
   "specs/wake-batching.spock",
   ...rustDrives,

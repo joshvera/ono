@@ -7,6 +7,7 @@ test("every broken rule has a control that expects a divergence", () => {
   const drive = new URL("../drive/", import.meta.url);
   const specs = [
     ...readdirSync(drive).filter(name => name.endsWith(".spock")).map(name => new URL(name, drive)),
+    new URL("../../../specs/role-timer.spock", import.meta.url),
     new URL("../../../specs/wake-batching.spock", import.meta.url),
   ].map(path => readFileSync(path, "utf8")).join("\n");
   const controls = [...specs.matchAll(/^test (\w+) \{([^}]*)\}/gm)]
