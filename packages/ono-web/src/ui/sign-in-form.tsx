@@ -10,6 +10,7 @@ const LOOK_AGAIN_MS = 2_000;
 const SIGN_IN_PROBLEMS: Record<Exclude<SignIn["type"], "signed_in">, string | null> = {
   declined: "The browser did not sign you in. Either you cancelled, it took too long, or this browser has no passkey for this page.",
   refused: "The worker did not accept this passkey. Try again.",
+  unsupported: "This browser cannot use passkeys. Open this page in another one.",
   // The offer itself is shown.
   no_offer: null,
 };
@@ -54,8 +55,7 @@ export function SignInForm({ hasEnded, onSignedIn }: Props) {
   const enter = async () => {
     setIsBusy(true);
     setProblem(null);
-    const result = await signIn();
-    setIsBusy(false);
+    const result = await signIn().finally(() => setIsBusy(false));
     if (result.type === "signed_in") {
       storePending(storage, null);
       return onSignedIn(result.session);
@@ -66,8 +66,7 @@ export function SignInForm({ hasEnded, onSignedIn }: Props) {
   const add = async (name: string, known: readonly string[]) => {
     setIsBusy(true);
     setProblem(null);
-    const result = await make(name, known);
-    setIsBusy(false);
+    const result = await make(name, known).finally(() => setIsBusy(false));
     if (result.type === "made") return wait(result.pending);
     if (result.type === "exists") setIsAdding(false);
     setProblem(MAKE_PROBLEMS[result.type]);
@@ -75,10 +74,13 @@ export function SignInForm({ hasEnded, onSignedIn }: Props) {
 
   const ids = offer?.type === "ready" ? offer.ids : null;
   const content = () => {
+    // Also while a passkey waits: allowing it may have been the mistake. It waits on once that is mended.
+    if (offer?.type === "misconfigured") return (
+      <p role="status">Nobody can sign in, because the worker’s list of passkeys has a mistake. The worker’s log says where.</p>
+    );
     if (pending && !ids?.includes(pending.id)) return <Allow command={pending.command} onStartOver={() => wait(null)} />;
-    if (ids === null) return <p role="status">{offer?.type === "misconfigured"
-      ? "Nobody can sign in, because the worker’s list of passkeys has a mistake. The worker’s log says where."
-      : offer ? "Cannot reach the worker. It may be restarting, or the forward to it is closed. Trying again…" : "Looking for the worker…"}</p>;
+    if (ids === null) return <p role="status">{offer
+      ? "Cannot reach the worker. It may be restarting, or the forward to it is closed. Trying again…" : "Looking for the worker…"}</p>;
     if (ids.length === 0 || isAdding) return (
       <NewPasskey isBusy={isBusy} onMake={name => add(name, ids)} onCancel={isAdding ? () => setIsAdding(false) : null} />
     );

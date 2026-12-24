@@ -15,7 +15,9 @@ export function LocalApp() {
   // Another tab signed in or out. The cookie is already the new one here too.
   useEffect(() => {
     const follow = ({ key }: StorageEvent) => {
-      if (key === SESSION_KEY || key === null) setSession(loadSession(storage));
+      if (key !== SESSION_KEY && key !== null) return;
+      setHasEnded(false);
+      setSession(loadSession(storage));
     };
     addEventListener("storage", follow);
     return () => removeEventListener("storage", follow);
@@ -23,6 +25,7 @@ export function LocalApp() {
 
   const enter = (next: LocalSession) => {
     storeSession(storage, next);
+    setHasEnded(false);
     setSession(next);
   };
   const leave = useCallback((left: LocalSession, refusal: Refusal | null) => {
