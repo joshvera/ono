@@ -161,6 +161,7 @@ fn service(state: &State) -> Result<Service, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onod::config::{self as names, HistoryExport};
     use std::fs;
 
     #[test]
@@ -169,11 +170,18 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let state = State(dir.clone());
+        // Both write the file again, and a person's no has to last.
+        fs::write(names::file(&dir), r#"{"history":{"mcp":false}}"#).unwrap();
+        let no_mcp = HistoryExport {
+            viewer: true,
+            mcp: false,
+        };
 
         let (default_path, allow) = resolve_rex(&state, RexSelection::Default).unwrap();
         assert!(allow);
         assert_eq!(default_path, daemon::default_rex(&config::home().unwrap()));
         assert!(state.load().unwrap().allow_default_rex);
+        assert_eq!(HistoryExport::load(&dir), no_mcp);
 
         let custom = dir.join("custom-rex.sock");
         let (custom_path, allow) = resolve_rex(
@@ -186,6 +194,7 @@ mod tests {
         let saved = state.load().unwrap();
         assert_eq!(saved.rex.as_deref(), Some(custom.as_path()));
         assert!(!saved.allow_default_rex);
+        assert_eq!(HistoryExport::load(&dir), no_mcp);
 
         let _ = fs::remove_dir_all(&dir);
     }

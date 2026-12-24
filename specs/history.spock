@@ -1,12 +1,13 @@
 // Phase 4 of RFD 0001: `agents_history` reads one agent's transcript from the machine that has it, when somebody asks.
 // Design and measurements: docs/research/2026-12-23-agents-history.md.
 //
-// There are three parts, each with its own models:
+// There are four parts, each with its own models:
 //
 // `Transcript`: which lines belong to a turn. The turn beside each line is what really happened. `onod` does not see it.
 // `Pages`:      reading a file that grows or is rewritten, for one of several sessions in it, while the session can move to
 //               another file.
 // `Sockets`:    the data socket beside the control socket, with consent, sleep, erasing and late replies.
+// `Setting`:    who may read, by `config.json`: on unless a person says no, across each rewrite by `ono`.
 //
 // Not modeled, so they need tests: time limits, sizes, clipping, redaction, `pending`, a cursor that somebody made up, and
 // `agy`, whose prompt is on disk before its hook, so that the search goes back from the mark. A read is one step in
@@ -370,6 +371,13 @@ model attribution {
     const FLAGS_STAY_WITH_THE_SOCKET = true;
     const WORKER_CHECKS_AFTER_WAITING = true;
     const FRONT_CHECKS_BEFORE_ANSWERING = true;
+    const ONO_WRITES_A_NO = true;
+    const ONO_LEAVES_SILENCE = true;
+    const UNREADABLE_ALLOWS_NOBODY = true;
+    const NO_FILE_ALLOWS_NOBODY = true;
+    const UNNAMED_KEEPS_THE_DEFAULT = true;
+    const OLD_ONO_WRITES = false;
+    const FILE_IS_LOST = false;
     init = Transcript::init;
     next = Transcript::next;
     invariants = [
@@ -1174,4 +1182,250 @@ model an_answer_after_a_reconnect {
     ..data_socket;
     invariants = [Sockets::no_answer_after_a_reconnect];
     expect = invariant(Sockets::no_answer_after_a_reconnect);
+}
+
+// ─── The setting ─────────────────────────────────────────────────────────────
+//
+// `"history": { "viewer": bool, "mcp": bool }` in `config.json`. Both are on by default. A person edits the file, and `ono`
+// writes all of it again for other reasons, such as `ono trust add`.
+
+const ONO_WRITES_A_NO: Bool;
+const ONO_LEAVES_SILENCE: Bool;
+const UNREADABLE_ALLOWS_NOBODY: Bool;
+const NO_FILE_ALLOWS_NOBODY: Bool;
+const UNNAMED_KEEPS_THE_DEFAULT: Bool;
+const OLD_ONO_WRITES: Bool;
+const FILE_IS_LOST: Bool;
+
+type Word =
+    | Unsaid
+    | Yes
+    | No
+
+type OnDisk =
+    | Nothing
+    // Half an edit, an unknown key, or a value of another type.
+    | Broken
+    | Whole
+
+struct Setting {
+    disk: OnDisk,
+    // Whether `history` is there at all, and what it says of each reader.
+    has_key: Bool,
+    says: Map<Reader, Word>,
+    // The person's last word.
+    meant: Map<Reader, Word>,
+    // History: a rewrite by `ono` changed who may read, or wrote a key that nobody asked for.
+    changed: Bool,
+    invented: Bool,
+}
+
+impl Setting {
+    action init() -> Setting {
+        Setting {
+            disk: Nothing,
+            has_key: false,
+            says: {r -> Unsaid for r: Reader},
+            meant: {r -> Unsaid for r: Reader},
+            changed: false,
+            invented: false,
+        }
+    }
+
+    fn allows(self, r: Reader) -> Bool {
+        match self.disk {
+            Nothing => !NO_FILE_ALLOWS_NOBODY,
+            Broken => !UNREADABLE_ALLOWS_NOBODY,
+            Whole => match self.says[r] {
+                Yes => true,
+                No => false,
+                Unsaid => !self.has_key || UNNAMED_KEEPS_THE_DEFAULT,
+            },
+        }
+    }
+
+    // One reader, with or without a word about the other.
+    action person_says(self, r: Reader, word: Word) -> Setting {
+        require self.disk == Whole && word != Unsaid;
+        Self {
+            ..self,
+            has_key: true,
+            says: self.says.update(r, word),
+            meant: self.meant.update(r, word),
+        }
+    }
+
+    action person_takes_the_key_out(self) -> Setting {
+        require self.disk == Whole && self.has_key;
+        Self {
+            ..self,
+            has_key: false,
+            says: {r -> Unsaid for r: Reader},
+            meant: {r -> Unsaid for r: Reader},
+        }
+    }
+
+    action edit_is_half_saved(self) -> Setting {
+        require self.disk == Whole;
+        Self { ..self, disk: Broken }
+    }
+
+    action edit_is_finished(self) -> Setting {
+        require self.disk == Broken;
+        Self { ..self, disk: Whole }
+    }
+
+    // `ono link` writes the first file. A broken one is an error for each command, so it is never written over. A key that is
+    // there is written with both readers.
+    action ono_writes(self) -> Setting {
+        require self.disk != Broken;
+        let all_no = all r: Reader {
+            self.says[r] == No
+        };
+        let drops = self.has_key && all_no && !ONO_WRITES_A_NO;
+        let keeps = (self.has_key || !ONO_LEAVES_SILENCE) && !drops;
+        let full = {r -> if self.says[r] == Unsaid { Yes } else { self.says[r] } for r: Reader};
+        let now = Self {
+            ..self,
+            disk: Whole,
+            has_key: keeps,
+            says: if keeps { full } else { {r -> Unsaid for r: Reader} },
+        };
+        let same = all r: Reader {
+            now.allows(r) == self.allows(r)
+        };
+        Self {
+            ..now,
+            changed: self.changed || (self.disk == Whole && !same),
+            invented: self.invented || (keeps && !self.has_key),
+        }
+    }
+
+    // From before the default was on: whoever is not named is off, and a key with both off is left out.
+    action old_ono_writes(self) -> Setting {
+        require OLD_ONO_WRITES && self.disk == Whole;
+        let any_yes = !(all r: Reader {
+            self.says[r] != Yes
+        });
+        let full = {r -> if self.says[r] == Yes { Yes } else { No } for r: Reader};
+        Self {
+            ..self,
+            has_key: any_yes,
+            says: if any_yes { full } else { {r -> Unsaid for r: Reader} },
+        }
+    }
+
+    action file_is_lost(self) -> Setting {
+        require FILE_IS_LOST && self.disk != Nothing;
+        Self {
+            ..self,
+            disk: Nothing,
+            has_key: false,
+            says: {r -> Unsaid for r: Reader},
+        }
+    }
+
+    action next(self) -> Setting {
+        any {
+            any r: Reader { self.person_says(r, Yes), self.person_says(r, No) },
+            self.person_takes_the_key_out(),
+            self.edit_is_half_saved(),
+            self.edit_is_finished(),
+            self.ono_writes(),
+            self.old_ono_writes(),
+            self.file_is_lost(),
+        }
+    }
+
+    fn a_no_stays_a_no(self) -> Bool {
+        all r: Reader {
+            self.meant[r] != No || !self.allows(r)
+        }
+    }
+
+    fn only_a_whole_file_allows_anybody(self) -> Bool {
+        self.disk == Whole
+            || all r: Reader {
+                !self.allows(r)
+            }
+    }
+
+    // Also for the reader that a key does not name.
+    fn silence_allows(self) -> Bool {
+        self.disk != Whole
+            || all r: Reader {
+                self.meant[r] == No || self.allows(r)
+            }
+    }
+
+    fn a_rewrite_changes_nothing(self) -> Bool {
+        !self.changed
+    }
+
+    // An `onod` from before the key refuses the whole file because of it.
+    fn ono_adds_no_key(self) -> Bool {
+        !self.invented
+    }
+}
+
+model setting {
+    ..attribution;
+    init = Setting::init;
+    next = Setting::next;
+    invariants = [
+        Setting::a_no_stays_a_no,
+        Setting::only_a_whole_file_allows_anybody,
+        Setting::silence_allows,
+        Setting::a_rewrite_changes_nothing,
+        Setting::ono_adds_no_key,
+    ];
+    deadlock = false;
+}
+
+// What `ono` did while the default was off.
+model a_rewrite_drops_a_no {
+    ..setting;
+    const ONO_WRITES_A_NO = false;
+    expect = invariant(Setting::a_no_stays_a_no);
+}
+
+model a_broken_file_gets_the_default {
+    ..setting;
+    const UNREADABLE_ALLOWS_NOBODY = false;
+    expect = invariant(Setting::only_a_whole_file_allows_anybody);
+}
+
+model no_file_gets_the_default {
+    ..setting;
+    const NO_FILE_ALLOWS_NOBODY = false;
+    expect = invariant(Setting::only_a_whole_file_allows_anybody);
+}
+
+model a_no_to_one_is_a_no_to_both {
+    ..setting;
+    const UNNAMED_KEEPS_THE_DEFAULT = false;
+    expect = invariant(Setting::silence_allows);
+}
+
+model a_rewrite_adds_the_key {
+    ..setting;
+    const ONO_LEAVES_SILENCE = false;
+    expect = invariant(Setting::ono_adds_no_key);
+}
+
+// Two limits. An older `ono` leaves out a key without a yes, so also a no to one reader. That can be before an upgrade or
+// after a downgrade.
+model an_older_ono_drops_a_no {
+    ..setting;
+    const OLD_ONO_WRITES = true;
+    invariants = [Setting::a_no_stays_a_no];
+    expect = invariant(Setting::a_no_stays_a_no);
+}
+
+// And a no is only in the file. The next `ono` command writes a new one without it.
+model a_lost_file_takes_its_no_along {
+    ..setting;
+    const FILE_IS_LOST = true;
+    invariants = [Setting::a_no_stays_a_no];
+    expect = invariant(Setting::a_no_stays_a_no);
 }

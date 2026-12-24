@@ -22,7 +22,10 @@ connects nowhere else.
 
   --no-sudo   store the link and print the command that approves it
 
-Agents that the worker opens get the PATH of the shell that this is run in.";
+Agents that the worker opens get the PATH of the shell that this is run in.
+
+Agents' transcripts can be read through the worker unless you turn that off. This
+says who can read them, and how to change it.";
 
 pub fn run(mut args: Args) -> Outcome {
     if args.help(USAGE) {
@@ -65,6 +68,7 @@ pub fn run(mut args: Args) -> Outcome {
     link.save(&state.0)
         .map_err(|e| format!("{}: {e}", state.0.display()))?;
     state.save(&config)?;
+    println!("{}", state.transcripts());
     if no_sudo && !approvals.allow(&link) {
         println!("Stored. onod uses the link once an administrator has run this:\n");
         println!("sudo -k {}", admin::quoted(&approve));

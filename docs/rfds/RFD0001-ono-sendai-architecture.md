@@ -84,8 +84,10 @@ and no implementation yet (section 2, "Multiplexers").
 The Rust event types are the source of truth; `ts-rs` generates the TypeScript ones.
 
 **Control and data are separate planes.** Lifecycle events drive supervision. Transcripts are only
-for reading: `onod` reads a page when a person or an agent asks for it (`agents_history`), on a connection of its own, and only where a person
-has allowed it. If that breaks, supervision must not notice. [The design](../research/2026-12-23-agents-history.md).
+for reading: `onod` reads a page when a person or an agent asks for it (`agents_history`), on a connection of its own, unless a person
+has turned that off on the machine. If that breaks, supervision must not notice. [The design](../research/2026-12-23-agents-history.md).
+
+It is on by default since v0.1.0, for `ono-web` and for MCP. **So any agent with the account's token can read the transcripts of the agents on every linked machine**, and secrets are taken out by their pattern only.
 
 ## 2. `ono` and `onod`: the host
 
@@ -1084,9 +1086,9 @@ with `launchctl bootstrap`. The agents are Rex's children and not `onod`'s, so a
 
 ## 7. What the models check
 
-`node tools/spock/check.mjs` runs 402 models with Spock v0.18.0. Twenty-nine of them belong to
-[RFD 0002](RFD0002-supervision-and-model-selection.md), forty-four to [RFD 0003](RFD0003-tab-adoption-and-rename-sync.md), forty-three to [RFD 0004](RFD0004-wake-batching.md), fifty-three to [RFD 0005](RFD0005-role-timer-and-silence.md)
-and thirty-two to [`agents_history`](../research/2026-12-23-agents-history.md), and are described there. Of the other 201, twenty-six are searched in full and hold:
+`node tools/spock/check.mjs` runs 486 models with Spock v0.18.0. Twenty-nine of them belong to
+[RFD 0002](RFD0002-supervision-and-model-selection.md), forty-four to [RFD 0003](RFD0003-tab-adoption-and-rename-sync.md), forty-three to [RFD 0004](RFD0004-wake-batching.md), fifty-three to [RFD 0005](RFD0005-role-timer-and-silence.md), forty-six to [RFD 0007](RFD0007-stuck-prompts.md), thirty to [RFD 0008](RFD0008-failure-causes.md)
+and forty to [`agents_history`](../research/2026-12-23-agents-history.md), and are described there. Of the other 201, twenty-six are searched in full and hold:
 
 | Model | States | Shows |
 |---|--:|---|

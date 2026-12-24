@@ -38,7 +38,7 @@ want to be able to walk up to any of them and take over the keyboard.
 |---|---|---|
 | `ono`, `onod` | your machine | The CLI and the daemon. Open and follow agents in Rex tabs, and deliver prompts |
 | [`ono-worker`](packages/ono-worker/README.md) | Cloudflare (one Durable Object per account), or plain `workerd` | Projects, the role, supervision and the mailbox. Serves the MCP tools |
-| [`ono-web`](packages/ono-web/README.md) | browser | See every project and agent, answer questions, settle uncertain deliveries, read transcripts if you allow it |
+| [`ono-web`](packages/ono-web/README.md) | browser | See every project and agent, answer questions, settle uncertain deliveries, read transcripts unless you turn that off |
 
 ## Quick start
 
@@ -217,15 +217,18 @@ Agents get these from `ono-worker`. The schemas are in [`packages/ono-mcp/src`](
 
 **Timers belong to the role.** `projects_timer_set` leaves a note for 1 minute to 7 days from now. Whoever holds the role then gets it, once, also after a handover. It waits if the role is vacant.
 
-**Transcripts are off by default.** `agents_history` reads one page (at most 8 KiB) from the agent's own transcript on its machine, for one answer. The worker stores none of it. A person allows it on each machine, in
-`config.json` in `onod`'s state directory:
+**Transcripts can be read by default**, by you in `ono-web` (`viewer`) and by agents over MCP (`mcp`). `agents_history` reads one page (at most 8 KiB) from the agent's own transcript on its machine, for one answer. The worker stores none of it.
+
+- **Any agent with the account's token can read the transcripts of the agents on every linked machine**, not only of its own workers, because all agents share that token.
+- Reasoning and the contents of tool calls are never shown. **Secrets are found by their pattern only**, so one with an unusual shape, or a private sentence, is shown.
+
+To turn a reader off, say so on each machine, in `config.json` in `onod`'s state directory (`~/Library/Application Support/ono` on macOS). `ono link` prints the path. It counts from the next read, without a restart:
 
 ```json
-"history": { "viewer": true, "mcp": true }
+"history": { "viewer": false, "mcp": false }
 ```
 
-`viewer` is for you in `ono-web`. **`mcp` lets every agent of the account read every agent on that machine**, because they share a token. Known shapes of secrets are taken out, and so are reasoning and the contents of tool calls,
-but no such filter finds everything. [Details](packages/ono-worker/README.md#transcripts).
+**Before v0.1.0 this was off by default.** The upgrade turns on each reader that `config.json` does not set to `false`: both if it has no `history`, and the other one if `history` names only one. So `{ "viewer": true }` now lets agents read too, until you add `"mcp": false`. [Details](packages/ono-worker/README.md#transcripts).
 
 ### Pull requests: `pr-watch`, optional
 
@@ -306,7 +309,7 @@ There is no private API in this. `onod` runs the same interactive programs as yo
 - **It fails closed.** When in doubt, `onod` types nothing. The price is that mail can wait for an idle agent, because of a forgotten draft or a layout that it does not know. `ono-web` shows this after a minute. The other choice is
   to paste into your half-written sentence, or into a menu: in a test, a delivery into an open `/model` menu changed the default model.
 - **We type because there is no inbox to use.** We know of no push channel that works in all four interactive programs and outlives a session. Claude Code has some of its own. Starting agents through an API would avoid the terminal, but then they would not be the tabs that you work in.
-- **Transcripts are pulled, not mirrored.** They are large, private and in four formats that change. So nothing is copied ahead of time, the switch is off by default and on your machine, and a turn whose text cannot be identified for certain is refused and not guessed.
+- **Transcripts are pulled, not mirrored.** They are large, private and in four formats that change. So nothing is copied ahead of time, the switch to turn it off is on your machine, and a turn whose text cannot be identified for certain is refused and not guessed.
 - **Rex is required.** Other multiplexers lack something that is needed here ([comparison](docs/rfds/RFD0001-ono-sendai-architecture.md#multiplexers)).
 - **It is not a security boundary.** Agents run as you. The administrator's password keeps them from linking your machine or letting a browser in with the tools that they are given, not from replacing the binary.
 

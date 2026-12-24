@@ -1,6 +1,9 @@
 //! Where onod's state is, and the person's own directories.
 use crate::args::Args;
-use onod::{config::Config, ipc};
+use onod::{
+    config::{self, Config, HistoryExport},
+    ipc,
+};
 use std::path::PathBuf;
 
 /// The directory that onod and `ono` share.
@@ -24,6 +27,28 @@ impl State {
 
     pub fn save(&self, config: &Config) -> Result<(), String> {
         config.save(&self.0)
+    }
+
+    /// Who can read transcripts once this machine is linked, and how a person changes it.
+    pub fn transcripts(&self) -> String {
+        let HistoryExport { viewer, mcp } = HistoryExport::load(&self.0);
+        let word = |is_on| if is_on { "on " } else { "off" };
+        format!(
+            "\
+Agents' transcripts on this machine can be read through the worker by:
+
+  viewer: {}  you, in ono-web
+  mcp:    {}  every agent with the account's token, wherever it runs
+
+What looks like a secret is taken out, but only by its pattern. To turn a reader
+off, set it to false in {}:
+
+  \"history\": {{ \"viewer\": false, \"mcp\": false }}
+",
+            word(viewer),
+            word(mcp),
+            config::file(&self.0).display()
+        )
     }
 }
 
