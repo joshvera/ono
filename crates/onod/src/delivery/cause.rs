@@ -70,6 +70,9 @@ impl Session {
     }
     fn explain(&mut self, cause: FailureCause) -> io::Result<()> {
         match self.unexplained.take() {
+            // Nobody hears of its events or acknowledges them, and an onod from before this
+            // one does not start while it is on file.
+            Some(_) if self.adoption() == Some(Adoption::Found) => Ok(()),
             Some(Question { turn, .. }) => self.emit(Lifecycle::FailureExplained { turn, cause }),
             None => Ok(()),
         }
@@ -89,6 +92,11 @@ impl Log {
             Some(turn) => turn.native = Some(native.to_owned()),
             None => s.native = Some(native.to_owned()),
         })
+    }
+    /// The next turn is not that of the last prompt with an ID, such as one that a
+    /// background job starts. It gets no cause.
+    pub fn unprompted(&mut self, id: &str) -> io::Result<()> {
+        self.remember(id, |s| s.native = None)
     }
     /// A hook says that a run begins. The hooks of agy and Pi name no turn, so what was
     /// known or asked before is about another one.

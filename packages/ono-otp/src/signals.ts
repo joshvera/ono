@@ -54,7 +54,9 @@ export function failure(id: string, worker: string, request?: string, cause?: Fa
 /** What one signal says about all the failures that it stands for. */
 export function repeated({ repeats, outcome, turns: [first, last], causes = [] }: Run): string {
   const reasons = causes.map(cause => why(cause, "is")).filter(reason => reason !== null);
-  return reasons.length ? `${repeats} turns failed, from ${first} to ${last}: ${reasons.join("; ")}`
+  // It counts as told, and can be what ended the hold.
+  const rest = causes.some(({ type }) => type === "other") ? ["another error"] : [];
+  return reasons.length ? `${repeats} turns failed, from ${first} to ${last}: ${[...reasons, ...rest].join("; ")}`
     : `${repeats} turns ${FAILED[outcome].many}, from ${first} to ${last}`;
 }
 

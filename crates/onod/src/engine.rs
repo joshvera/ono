@@ -1759,8 +1759,10 @@ impl Engine {
     ) -> io::Result<bool> {
         let (moment, prompt) = (parsed.moment.clone(), parsed.prompt.as_deref());
         self.log.see(id, sighting)?;
-        if let (Moment::Prompt | Moment::Start, Some(native)) = (&moment, parsed.hook.native()) {
-            self.log.prompted(id, native)?;
+        match (&moment, parsed.hook.native()) {
+            (Moment::Prompt | Moment::Start, Some(native)) => self.log.prompted(id, native)?,
+            (Moment::Prompt, None) | (Moment::AgentPrompt, _) => self.log.unprompted(id)?,
+            _ => {}
         }
         let begins = matches!(moment, Moment::Prompt | Moment::Start | Moment::AgentPrompt);
         if begins {
@@ -2396,7 +2398,12 @@ mod tests {
             .find(|v| v["case"] == "usage limit")
             .unwrap()["payload"]
             .clone();
-        for harness in [Harness::Claude, Harness::Agy] {
+        // A turn that a background job begins after a prompt that led to none.
+        for (harness, by_itself) in [
+            (Harness::Claude, false),
+            (Harness::Claude, true),
+            (Harness::Agy, false),
+        ] {
             let (mut engine, _server, state) = connected();
             let report = |status| format!("printf '\\033]7501;state={status}\\007'\n");
             let wait = |file| {
@@ -2442,12 +2449,23 @@ mod tests {
             } else {
                 ("Stop", agy.clone())
             };
+            if by_itself {
+                let mut next = payload.clone();
+                next["prompt"] = "<task-notification>done</task-notification>".into();
+                next["prompt_id"] = "p2".into();
+                for payload in [&payload, &next] {
+                    let payload = serde_json::to_vec(payload).unwrap();
+                    engine.hook(caller, harness, event, &payload).unwrap();
+                }
+            }
             std::fs::write(state.join("work"), "").unwrap();
             until(&mut engine, "the turn", |e| {
                 e.log.session("s").unwrap().turn().is_some()
             });
-            let payload = serde_json::to_vec(&payload).unwrap();
-            engine.hook(caller, harness, event, &payload).unwrap();
+            if !by_itself {
+                let payload = serde_json::to_vec(&payload).unwrap();
+                engine.hook(caller, harness, event, &payload).unwrap();
+            }
             std::fs::write(state.join("fail"), "").unwrap();
             let cause = |e: &Engine| {
                 let session = e.log.session("s").unwrap();
@@ -2457,8 +2475,8 @@ mod tests {
                 })
             };
             until(&mut engine, "the failure", |e| cause(e).is_some());
-            let expected = FailureCause::UsageLimit { resets_at: None };
-            assert_eq!(cause(&engine), Some(Some(expected)), "{harness:?}");
+            let expected = (!by_itself).then_some(FailureCause::UsageLimit { resets_at: None });
+            assert_eq!(cause(&engine), Some(expected), "{harness:?}, {by_itself}");
         }
     }
 

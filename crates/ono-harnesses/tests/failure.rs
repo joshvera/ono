@@ -335,6 +335,15 @@ fn codex_gives_the_time_of_the_window_that_is_used_up() {
         exceeded(),
     ];
     assert_eq!(codex(&lines), Some(limit(Some(soon))));
+    // One that says nothing of limits takes back none.
+    let silent = event(json!({"type": "token_count", "rate_limits": null}));
+    let lines = [
+        started("t1"),
+        limits(window(100.0, soon), json!(null)),
+        silent,
+        exceeded(),
+    ];
+    assert_eq!(codex(&lines), Some(limit(Some(soon))));
 }
 
 #[test]

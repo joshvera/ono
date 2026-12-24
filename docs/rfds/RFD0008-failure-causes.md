@@ -1,6 +1,6 @@
 # RFD 0008: why a turn failed
 
-- Status: Implemented. Two checks are open: the first real usage limit, and the order of the deploys
+- Status: Implemented. One check is open: the first real usage limit
 - Date: 2026-12-24
 - Checklist: [RFD0008-implementation-checklist.md](RFD0008-implementation-checklist.md)
 - Model: [`specs/failure-causes.spock`](../../specs/failure-causes.spock)
@@ -67,7 +67,7 @@ Program status alone ends a turn, as today.
 | The next turn begins, the session ends, `onod` restarts or loses sight of the tab | The question is closed. The cause stays unknown |
 
 - **At `error`, `onod` reads the end of the transcript once**, as it does today for the model. The read is local and limited in size, and it waits for nothing. If it finds no evidence, it tries again after 50 ms, 200 ms, 1 s and 5 s, and then gives up. The latest line that was measured came after 0.3 s.
-- **Evidence has to name its turn.** Codex: `turn_id`. Claude Code: the error line follows the prompt with this turn's `promptId`, with no other prompt between them, and is not a subagent's. `agy` and Pi: the turn that is open when the hook comes, or else the one whose question is open. Their next prompt hook closes that question and drops what was noted, and a hook that comes while the tab is out of sight counts for no turn.
+- **Evidence has to name its turn.** The prompt ID of a hook is for the turn that is open or the next one. It is dropped when a turn ends that nobody saw begin, at an adoption, and when a background job begins the next turn. Codex: `turn_id`. Claude Code: the error line follows the prompt with this turn's `promptId`, with no other prompt between them, and is not a subagent's. `agy` and Pi: the turn that is open when the hook comes, or else the one whose question is open. Their next prompt hook closes that question and drops what was noted, and a hook that comes while the tab is out of sight counts for no turn.
 - **`onod` keeps the harness's ID for every turn.** Before, it stored `native` (`prompt_id`, `turn_id`) only in `located`, for turns that it links to a prompt of its own. A turn that a person starts in the tab, or that begins with the launch prompt, would never get a cause. So the ID is taken from `UserPromptSubmit` itself: for the open turn, or the next one if none is open. If a turn takes several prompts, the latest counts. A turn without such a hook, such as one that a background job starts, gets no cause.
 - **An attempt that was tried again is forgotten.** Transcript lines and `agy`'s hook come only for the end of the turn. Pi's events come for each attempt, so its extension needs the rules below.
 - **Claude Code's `StopFailure` hook is not installed.** It comes before the transcript line, but cannot tell a usage limit from a rate limit. With both, a turn would have two causes that contradict each other.
@@ -137,6 +137,7 @@ The text of a wake is fixed once it may have been typed (RFD 0004). If a cause w
 | For a request | `turn 4 failed for req-7: usage limit` |
 | Late | `turn 4 failed for req-7 because of a usage limit, resets 2026-12-24T18:56Z` |
 | Repeated | `3 turns failed, from turn 4 to turn 6: usage limit, resets 2026-12-24T18:56Z; no connection to the provider` |
+| Repeated, some of them `other` | `2 turns failed, from turn 5 to turn 6: no connection to the provider; another error` |
 
 All words are ono-sendai's. The time is in UTC and rounded up to the minute, so that nobody who goes by it is early.
 
@@ -159,7 +160,7 @@ In `isHeld`, for the window of this reader, worker and run:
 
 - **`isLate`** is needed because `repeats > 0` is how the first failure of a run is recognized today. A late signal has `repeats: 0` and must be holdable all the same.
 - **All kinds have to be told, not only the last.** Turn 5 `connection` (told), turn 6 `usage_limit` (new) and turn 7 `connection` are folded into one signal. It has news and is not held.
-- An unknown cause adds nothing to `causes`. A signal with none is held, as today.
+- An unknown cause adds nothing to `causes`. A signal with none is held, as today. `other` is in `causes` and can end a hold, so a folded signal names it: "another error".
 - When a wake is confirmed, the kinds of each of its signals are added to `told`, and `other` for a signal without any.
 - **Only the kind is compared.** Reset times can differ by a second from one failure to the next, and each would wake.
 - **`told` has every kind since the window first opened, not only the last.** Otherwise a worker that alternates between `connection` and `overloaded` wakes its reader each time, which is what RFD 0004 stopped. With `told` there are at most five wakes in a window that goes on, one for each kind. The rare second try of a wake that was given up on comes on top.
@@ -185,7 +186,9 @@ ono-sendai sets no timer, sends no prompt and types no "continue" at `resetsAt`.
 - `cause` in `turn_ended` can be missing, and so can `causes` and `isLate` in a stored run, `unexplained` in a stored session and `told` in a stored window.
 - **A window without `told` counts as `{ other }`.** Each wake from before the change said "failed with an error", which is what `other` says. So `other` does not wake again right after the update, and each of the four other kinds does, once.
 - **A kind that `ono-worker` does not know becomes `other`.** `protocol.ts` must not answer `Malformed`, because that closes the connection of the whole host. The same goes for a `resets_at` that is not a number: it is left out. So a later `onod` can add a kind, such as `billing`.
-- `ono-worker` is deployed before `onod`, as for earlier events. An older worker refuses `failure_explained` as `Malformed`, because it does not know the type.
+- **An older `ono-worker`, or one that was rolled back, gets no `failure_explained`.** It would refuse the type as `Malformed` and close the connection of the host, again and again, since the event stays on file until it is acknowledged. So `ono-worker` names `causes` in its `hello`, and without that `onod` sends an `unblocked` for a record that nobody knows in its place, as it does for a `gap`. Nothing behind it is sent before the `hello`. That worker never hears the cause. It ignores `cause` in `turn_ended`. The order of the deploys only decides from when on causes are told.
+- **An older `onod` does not start while a `failure_explained` is on file**, for any of its agents: it cannot read that session and stops with "unknown variant `failure_explained`". Tried with the `onod` before this one. The same goes for `gap` and an `onod` from before that. The event is gone once a worker has acknowledged it, so let `onod` connect before going back. If it is too late, start the newer one again and let it connect. A `cause` in `turn_ended` does no harm. For an agent that a person started and nobody has adopted, no `failure_explained` is stored, because nobody would acknowledge it.
+- **Pi's extension has to be installed again** with `ono hooks install --harness pi`. Until then failures in Pi have no cause.
 - An older `onod` sends neither, and everything is as today.
 - `failure_explained` is an event in the session's order and is acknowledged like any other. It is not the beginning or end of a turn, and changes neither the clock of `silent` nor whether the session is ready.
 
@@ -250,6 +253,8 @@ One difference is allowed for. If a folded signal stands for a failure with a kn
 
 - The formats were captured with made-up answers of a provider, and the transcripts are not a documented interface. If one changes, the cause goes missing and the failure is told as today.
 - A cause that is found after the next turn has begun is dropped.
+- Pi has no ID for a run. Its extension stops a report after 1 s, before the next run, but cannot take back one that `onod` has received and not handled yet. If `onod` is stuck for that long just then, the next turn can get the cause.
+- To look for a cause, `onod` reads the transcript that the hook names, wherever it is. Reading transcripts for others (`agents_history`) also asks that it is in the harness's directory. Here only one of five kinds and a time come out of it.
 - A second usage limit with a much later reset, say weekly after five-hour, is held like a repeat, for 15 minutes at most.
 - A late cause that is held is told when its window ends, though its failure was told before. This is one wake too many, not one too few.
 - Failures that repeat for hours are still told every 15 minutes, also if the reset is known to be later.

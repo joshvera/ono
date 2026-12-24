@@ -15,6 +15,9 @@ export type Placement =
 // adopt: it tells which agents a person has started, and can hand one over.
 // recovery: `seen` in a delivery and `state` in a clear, which one from before that refuses.
 export type HostFeature = "effort" | "names" | "recovery" | "adopt";
+// What ono-otp says that it knows. onod keeps the rest back, or an older ono-worker would close the connection.
+// causes: `failure_explained`.
+export type OwnFeature = HostFeature | "causes";
 export type Host = { id: string; online: boolean; features?: readonly HostFeature[] };
 export type Project = {
   id: string;
@@ -402,7 +405,7 @@ export type Input =
 export type Effect =
   // First on a connection, and only to an onod that names `names` or `adopt`. adopted are all the live
   // agents on it that a person started. onod follows it, and says nothing of its own before.
-  | { type: "hello"; host: string; features: readonly HostFeature[]; adopted: readonly { session: string; pending: boolean }[] }
+  | { type: "hello"; host: string; features: readonly OwnFeature[]; adopted: readonly { session: string; pending: boolean }[] }
   | { type: "assign"; session: string; assignment: Assignment }
   // What the agent is called now, as the label of its tab. onod ignores one that is older than its last rename.
   | { type: "name"; session: string; label: string | null; taken: number }

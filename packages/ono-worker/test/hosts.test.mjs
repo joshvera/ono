@@ -327,6 +327,9 @@ test("a cause of a failure is read whatever a newer onod says, since a refusal w
   assert.deepEqual(read(ended), ended);
   for (const [cause, expected = cause] of [
     [{ type: "usage_limit", resets_at: 1_798_138_528 }],
+    // The last minute with four digits for the year. A later time would be rounded up to the year 10000.
+    [{ type: "usage_limit", resets_at: 253_402_300_740 }],
+    [{ type: "usage_limit", resets_at: 253_402_300_741 }, { type: "usage_limit" }],
     [{ type: "usage_limit" }],
     [{ type: "auth" }],
     [{ type: "overloaded" }],

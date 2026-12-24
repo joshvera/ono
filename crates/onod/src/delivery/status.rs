@@ -144,6 +144,7 @@ impl Session {
         self.adoption = Adoption::Adopted;
         self.names = names;
         self.sequence = 0;
+        self.native = None;
         self.events.clear();
         self.owed.clear();
         self.links.clear();
@@ -272,6 +273,7 @@ impl Session {
         self.stop_looking();
         self.turn = None;
         self.unexplained = None;
+        self.native = None;
         self.slot = Slot::Free;
         self.refused = false;
         self.hold = None;
@@ -449,6 +451,8 @@ impl Session {
                 if *outcome == Outcome::Errored {
                     *cause = self.cause_of(turn, old.as_ref(), clock);
                 }
+                // If nobody saw this turn begin, the prompt that waits for one was its own.
+                self.native = None;
             }
             match event {
                 Lifecycle::Working => {

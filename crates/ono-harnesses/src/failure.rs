@@ -167,7 +167,9 @@ fn in_codex<'a>(lines: impl Iterator<Item = &'a [u8]>, native: &str, now: u64) -
                     limits = Value::Null;
                 }
             }
-            Some("token_count") if is_in_turn => limits = payload.rate_limits,
+            Some("token_count") if is_in_turn && !payload.rate_limits.is_null() => {
+                limits = payload.rate_limits;
+            }
             Some("task_complete") => {
                 if is_own && !payload.error.is_null() {
                     let info = &payload.error["codex_error_info"];

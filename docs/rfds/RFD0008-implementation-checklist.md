@@ -60,6 +60,6 @@ Design: [RFD0008-failure-causes.md](RFD0008-failure-causes.md).
 - [x] `ORCHESTRATOR_CONTRACT` in `context.rs` says that `resets` is only information, and names the timer and another harness. It still fits the limit of the hook's context.
 - [x] RFD 0004: the hold and the first point of "Limits" refer here.
 - [x] README: the causes, and a row for this RFD.
-- [ ] `ono-worker` is deployed before `onod`.
+- [x] An older `ono-worker` gets an event without a meaning for `failure_explained`, and nothing behind it before its `hello`. Test: one without `causes`, one without `recovery` and one that says no `hello`.
 - [x] With real agents and a local model: a connection that is cut, in each harness (`why_a_turn_failed`). Also a rate limit in all but `agy`, which tries that again for over two minutes, and a usage limit in all but Claude Code, which tells one apart only with a subscription.
 - [ ] The first real usage limit is compared with the measurements.

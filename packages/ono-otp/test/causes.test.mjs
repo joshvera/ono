@@ -198,6 +198,19 @@ test("a failure that waits for a vacant role gets its cause in place, and no sec
     [["turn 4 failed: the provider rejected the login"]]);
 });
 
+test("a failure that waits for the vacant role after its supervisor has ended gets no second signal", () => {
+  const a = team();
+  const named = watch(a);
+  a.command({ name: "agents_unsupervise", args: { worker: a.worker, supervisor: a.orchestrator } });
+  a.command({ name: "projects_move", args: { sessions: [a.orchestrator], projectId: null } });
+  a.fails(4);
+  a.tell(named, { type: "ended", reason: "normal", stranded: false, evidence: null });
+  assert.deepEqual(failures(a).map(({ target }) => target), [{ orchestratorOf: a.projectId }]);
+  a.explains(4, auth);
+  assert.deepEqual(failures(a).map(({ source }) => source.lines.map(({ detail }) => detail)),
+    [["turn 4 failed: the provider rejected the login"]]);
+});
+
 test("a late cause uses up no superviseOnce", () => {
   const a = team();
   const named = watch(a, { once: true });
@@ -348,6 +361,27 @@ test("a late cause is held like a repeat, is not counted, and is told when the w
   a.clock += 16 * MINUTE;
   a.must({ type: "alarm" });
   assert.deepEqual(told(a), ["turn 5 failed because of a usage limit", "2 turns failed, from turn 6 to turn 7: usage limit"]);
+});
+
+test("failures without a known kind are named if others have one, also when that ended the hold", () => {
+  for (const isLate of [false, true]) {
+    const a = toldOf(connection);
+    a.fails(2, connection);
+    assert.equal(wake(a), null);
+    a.fails(3, isLate ? undefined : other);
+    if (isLate) {
+      assert.equal(wake(a), null);
+      a.explains(3, other);
+    }
+    assert.deepEqual(told(a), ["2 turns failed, from turn 2 to turn 3: no connection to the provider; another error"]);
+    a.fails(4, other);
+    assert.equal(wake(a), null);
+  }
+  const a = toldOf(connection);
+  a.fails(2, other);
+  a.fails(3, connection);
+  a.fails(4, auth);
+  assert.deepEqual(told(a), ["3 turns failed, from turn 2 to turn 4: no connection to the provider; the provider rejected the login; another error"]);
 });
 
 test("a successor in the role is told every kind", () => {

@@ -3,7 +3,7 @@ mod common;
 use common::*;
 use ono_harnesses::{Moment, event::*};
 use ono_rex::*;
-use onod::delivery::Conversation;
+use onod::{delivery::Conversation, names::Names, process::ProcessIdentity};
 use serde_json::{Value, json};
 use std::{fs, io::Write, path::PathBuf};
 
@@ -13,20 +13,25 @@ const RESET: u64 = NOW + 7_980;
 
 fn host(harness: Harness) -> Host {
     let mut h = Host::new(harness);
+    converse(&mut h);
+    h.report(Status::Idle);
+    h
+}
+
+fn converse(h: &mut Host) {
     h.time.0 = NOW * 1000;
+    let transcript = transcript(h);
     h.log
         .converse(
             "s",
             Conversation {
                 id: "c".into(),
-                transcript: Some(transcript(&h)),
+                transcript: Some(transcript),
             },
             &Moment::Start,
             false,
         )
         .unwrap();
-    h.report(Status::Idle);
-    h
 }
 
 fn transcript(h: &Host) -> PathBuf {
@@ -257,6 +262,64 @@ fn the_prompt_hook_names_the_turn_whoever_wrote_the_prompt() {
     h.queue(RecordId::Main, Status::Error);
     h.read();
     assert_eq!(told(&h), [(Some(Outcome::Errored), Some(limit()))]);
+}
+
+/// Nobody saw the turn of the first prompt begin. The next one has no prompt with an ID,
+/// as when a background job starts it.
+#[test]
+fn a_turn_without_a_prompt_does_not_get_the_cause_of_the_one_before() {
+    let mut h = host(Harness::Claude);
+    prompt(&mut h, "p1");
+    write_limit(&h);
+    h.log.gap("s").unwrap();
+    h.queue(RecordId::Main, Status::Idle);
+    h.read();
+    assert_eq!(told(&h), [(Some(Outcome::Unknown), None)]);
+    h.report(Status::Working);
+    h.report(Status::Error);
+    wait(&mut h);
+    assert_eq!(told(&h), [(Some(Outcome::Unknown), None), FAILED]);
+}
+
+/// Nobody acknowledges its events, so this one would stay on file, and an onod from before
+/// it does not start with one there.
+#[test]
+fn a_late_cause_of_an_agent_that_nobody_adopted_is_not_kept() {
+    for is_adopted in [false, true] {
+        let agent = ProcessIdentity::of(std::process::id()).unwrap();
+        let mut h = Host::with_agent(Harness::Pi, Some(agent));
+        h.tab.reporter = Some(agent.pid);
+        h.report(Status::Idle);
+        if is_adopted {
+            h.log.adopt("s", Names::adopted(None, None)).unwrap();
+        }
+        h.report(Status::Working);
+        h.report(Status::Error);
+        h.log.stopped("s", Some(limit())).unwrap();
+        let late = (None, Some(limit()));
+        let expected = if is_adopted {
+            vec![FAILED, late]
+        } else {
+            vec![FAILED]
+        };
+        assert_eq!(told(&h), expected);
+    }
+}
+
+#[test]
+fn an_adopted_agent_does_not_bring_along_an_earlier_prompt() {
+    let agent = ProcessIdentity::of(std::process::id()).unwrap();
+    let mut h = Host::with_agent(Harness::Claude, Some(agent));
+    h.tab.reporter = Some(agent.pid);
+    converse(&mut h);
+    h.report(Status::Idle);
+    prompt(&mut h, "p1");
+    write_limit(&h);
+    h.log.adopt("s", Names::adopted(None, None)).unwrap();
+    h.report(Status::Working);
+    h.report(Status::Error);
+    wait(&mut h);
+    assert_eq!(told(&h), [FAILED]);
 }
 
 #[test]

@@ -103,9 +103,9 @@ const hostResult: Parse<HostResult> = (value, at) => {
   return kind === "ok" ? { type: kind } : { type: kind, reason: text(reason, `${at}.reason`) };
 };
 
-/** Up to the end of the year 9999. ono-otp writes it with four digits for the year. */
+/** Up to the last minute of the year 9999. ono-otp rounds up to the minute, and writes four digits for the year. */
 const isTime = (value: unknown): value is number =>
-  typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value < 253_402_300_800;
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 253_402_300_740;
 
 /**
  * A newer onod can know more kinds. Malformed would close the connection of the whole host, so a kind that is not known
