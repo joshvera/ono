@@ -177,12 +177,12 @@ fn context_after_a_lost_start_hook(harness: Harness) {
         compact(&rig, &id);
         std::thread::sleep(Duration::from_secs(5));
     });
-    let lacking = (0..9)
+    let lacking = (0..50)
         .take_while(|n| give(&rig, &id, &format!("c{n}"), &assignment) == 0)
         .count();
     // The others tell of it again with the next prompt. With "b", Claude Code has had
-    // nine without the assignment.
-    let expected = if harness == Harness::Claude { 8 } else { 0 };
+    // fifty without the assignment.
+    let expected = if harness == Harness::Claude { 49 } else { 0 };
     assert_eq!(lacking, expected);
 }
 
@@ -319,7 +319,24 @@ fn context_after_a_missed_compaction(harness: Harness) {
     std::thread::sleep(Duration::from_secs(1));
     rig.start_daemon();
     ask(&rig, &id, "Prompt three.");
-    assert!(rig.in_request_of("Prompt three.", &assignment) >= 1);
+    let has_it = rig.in_request_of("Prompt three.", &assignment) >= 1;
+    // The others tell of it again with the next prompt. For Claude Code only the count
+    // of prompts makes up for it, as after a lost start hook.
+    assert_eq!(has_it, harness != Harness::Claude);
+}
+
+fn context_after_a_restart(harness: Harness) {
+    let mut rig = Rig::start(harness);
+    let id = rig.open();
+    rig.until_ready(&id);
+    let first = rig.assign(&id, 1);
+    let once = give(&rig, &id, "a", &first);
+    assert!(once >= 1, "at the start");
+    rig.stop_daemon();
+    rig.start_daemon();
+    assert_eq!(give(&rig, &id, "b", &first), once, "not repeated");
+    let second = rig.assign(&id, 2);
+    assert_eq!(give(&rig, &id, "c", &second), 1, "revised");
 }
 
 /// Rex keeps the tab for a minute, and no turn can end well after that.
@@ -725,4 +742,4 @@ macro_rules! for_each_harness {
         }
     )*};
 }
-for_each_harness! { context context_of_deliveries context_after_a_lost_start_hook context_after_a_resume context_after_a_missed_compaction long_deliveries ends closed_and_brought_back why_a_turn_failed }
+for_each_harness! { context context_of_deliveries context_after_a_lost_start_hook context_after_a_resume context_after_a_missed_compaction context_after_a_restart long_deliveries ends closed_and_brought_back why_a_turn_failed }

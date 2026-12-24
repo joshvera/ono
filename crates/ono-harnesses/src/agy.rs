@@ -24,8 +24,8 @@ use std::{
 ///
 /// Keep one adapter, or clones of it, for `resume` and for the hooks: no hook
 /// says that a conversation was resumed, so the adapter remembers it. If `onod`
-/// restarts in between, it has forgotten the injected revision as well, and the
-/// next prompt gets the assignment anyway.
+/// restarts in between, the next prompt gets the assignment anyway: a resume opens
+/// a new session, and no revision counts as injected there yet.
 #[derive(Debug, Clone)]
 pub struct Agy {
     program: OsString,
