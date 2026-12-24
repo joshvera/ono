@@ -470,12 +470,12 @@ fn a_supervised_agy_reports_its_turns_and_takes_a_prompt_after_a_cancel() {
 }
 
 impl Team {
-    /// A person allows it for this machine, or takes that back.
-    fn export_history(&self, on: bool) {
+    /// A person turns it off for this machine.
+    fn stop_exporting_history(&self) {
         let file = self.rig.settings().state.join("config.json");
         let text = fs::read_to_string(&file).unwrap();
         let mut config: Value = serde_json::from_str(&text).unwrap();
-        config["history"] = json!({"viewer": on, "mcp": false});
+        config["history"] = json!({"viewer": false, "mcp": false});
         fs::write(file, config.to_string()).unwrap();
     }
     /// The turn that took this prompt, as a supervision message names it.
@@ -518,11 +518,7 @@ fn said(page: &Value) -> Vec<(&str, &str)> {
 fn a_turn_is_read_over_mcp(team: &Team) {
     let agent = team.create("reader", &json!({}));
     team.until_rested(&agent);
-    let error = team
-        .cloud
-        .refused("agents_history", &json!({"agentId": agent}));
-    assert_eq!(error["code"], "agentUnavailable", "{error}");
-    team.export_history(true);
+    // Nobody has said anything about transcripts on this machine, so they can be read.
     until("the connection for transcripts", PATIENCE, || {
         let page = team
             .cloud
@@ -574,7 +570,7 @@ fn a_turn_is_read_over_mcp(team: &Team) {
     let args = json!({"agentId": agent, "turnId": "no-such-turn"});
     let error = team.cloud.refused("agents_history", &args);
     assert_eq!(error["code"], "turnUnmapped", "{error}");
-    team.export_history(false);
+    team.stop_exporting_history();
     let error = team
         .cloud
         .refused("agents_history", &json!({"agentId": agent}));
@@ -615,7 +611,6 @@ fn a_transcript_of_pi_is_read() {
 #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
 fn a_transcript_of_an_adopted_agent_begins_with_the_adoption() {
     let team = Team::new();
-    team.export_history(true);
     let pane = team.rig.shell();
     let id = team.rig.start_in(&pane, "");
     team.rig.say(&id, "my private words");

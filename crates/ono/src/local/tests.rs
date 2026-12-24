@@ -422,6 +422,9 @@ fn init_changes_nothing_unless_a_person_with_a_password_agrees() {
     }
 
     init(place, &computer, computer.options()).unwrap();
+    // It links the machine, so it says what `ono link` does.
+    let state = State(place.state.clone());
+    assert!(computer.said.borrow().contains(&state.transcripts()));
     computer.has_password.set(false);
     let line = &lines(computer.port.number())[0];
     assert!(allow(place, &computer, computer.passkey("laptop", line)).is_err());

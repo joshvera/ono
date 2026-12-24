@@ -1,9 +1,9 @@
 //! `config.json` beside onod's state: the Rex server, and each harness's
 //! configuration directory. `ono` writes it, except for `history`, which only a person
-//! adds. onod reads it for the tabs that the worker opens and for each transcript that
-//! somebody asks for.
+//! adds or changes. onod reads it for the tabs that the worker opens and for each
+//! transcript that somebody asks for.
 use ono_harnesses::{event::Harness, history::HistoryReader};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
@@ -55,26 +55,56 @@ pub struct Config {
     /// the linked worktrees of repositories in them, wherever those are.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trusted_roots: Vec<PathBuf>,
-    /// Who may read the transcripts of this machine's agents through the worker. No
-    /// command changes it, since an agent can run one. `ono` only keeps it.
-    #[serde(default, skip_serializing_if = "HistoryExport::is_off")]
-    pub history: HistoryExport,
+    /// Who may read the transcripts of this machine's agents through the worker, if the
+    /// person has said so. No command changes it, since an agent can run one. `ono` keeps
+    /// it as it is, and adds none: an onod from before the key refuses a file with it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "said"
+    )]
+    pub history: Option<HistoryExport>,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Not `null`, which could be meant as a no.
+fn said<'de, D: Deserializer<'de>>(value: D) -> Result<Option<HistoryExport>, D::Error> {
+    HistoryExport::deserialize(value).map(Some)
+}
+
+/// It has no `Default`, so that no error can turn into one that allows something.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HistoryExport {
     /// The person, in the viewer.
-    #[serde(default)]
+    #[serde(default = "on")]
     pub viewer: bool,
     /// Every agent of the account: its token does not tell a supervisor from the others.
-    #[serde(default)]
+    #[serde(default = "on")]
     pub mcp: bool,
 }
+
+/// For a reader of whom the file says nothing.
+fn on() -> bool {
+    true
+}
+
 impl HistoryExport {
-    /// As the file says now. One that cannot be read allows nothing.
+    const UNSAID: Self = Self {
+        viewer: true,
+        mcp: true,
+    };
+    const OFF: Self = Self {
+        viewer: false,
+        mcp: false,
+    };
+
+    /// As the file says now. One that cannot be read allows nothing. Nor does one that is
+    /// missing: `ono link` writes it, so it was lost, perhaps with a no in it.
     pub fn load(state: &Path) -> Self {
-        Config::load(state).map_or(Self::default(), |config| config.history)
+        match Config::read(state) {
+            Ok(Some(config)) => config.history.unwrap_or(Self::UNSAID),
+            Ok(None) | Err(_) => Self::OFF,
+        }
     }
     pub fn is_off(&self) -> bool {
         !self.viewer && !self.mcp
@@ -98,12 +128,17 @@ pub struct HarnessConfig {
 
 impl Config {
     pub fn load(state: &Path) -> Result<Self, String> {
+        Self::read(state).map(Option::unwrap_or_default)
+    }
+
+    /// Nothing if there is no file.
+    fn read(state: &Path) -> Result<Option<Self>, String> {
         let file = file(state);
         match fs::read(&file) {
-            Ok(bytes) => {
-                serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", file.display()))
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|e| format!("{}: {e}", file.display())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(format!("{}: {e}", file.display())),
         }
     }
@@ -122,7 +157,7 @@ impl Config {
     }
 }
 
-fn file(state: &Path) -> PathBuf {
+pub fn file(state: &Path) -> PathBuf {
     state.join("config.json")
 }
 
@@ -155,31 +190,76 @@ mod tests {
         assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), config);
     }
 
-    #[test]
-    fn nobody_may_read_transcripts_unless_the_file_says_so_and_ono_keeps_what_it_says() {
-        let none = HistoryExport::default();
-        let parse = |text: &str| serde_json::from_str::<Config>(text);
-        assert_eq!(parse("{}").unwrap().history, none);
-        let config = parse(r#"{"history":{"mcp":true}}"#).unwrap();
-        assert!(config.history.allows(HistoryReader::Mcp));
-        assert!(!config.history.allows(HistoryReader::Viewer));
-
-        let state = std::env::temp_dir().join(format!("onod-export-{}", std::process::id()));
-        assert_eq!(HistoryExport::load(&state), none, "there is no file");
-        // As `ono hooks` and `ono trust` do it.
-        config.save(&state).unwrap();
-        let mut kept = Config::load(&state).unwrap();
-        kept.trusted_roots = vec!["/repository".into()];
-        kept.save(&state).unwrap();
-        assert_eq!(HistoryExport::load(&state), config.history);
-        for broken in [
-            "{",
-            r#"{"history":{"everybody":true}}"#,
-            r#"{"history":true}"#,
-        ] {
-            fs::write(file(&state), broken).unwrap();
-            assert_eq!(HistoryExport::load(&state), none, "{broken}");
+    /// A state directory of its own, with this `config.json` in it.
+    fn state(name: &str, config: Option<&str>) -> PathBuf {
+        let state = std::env::temp_dir().join(format!("onod-{name}-{}", std::process::id()));
+        fs::create_dir_all(&state).unwrap();
+        if let Some(text) = config {
+            fs::write(file(&state), text).unwrap();
         }
-        fs::remove_dir_all(state).unwrap();
+        state
+    }
+    fn readers(state: &Path) -> (bool, bool) {
+        let export = HistoryExport::load(state);
+        let allows = |reader| export.allows(reader);
+        (allows(HistoryReader::Viewer), allows(HistoryReader::Mcp))
+    }
+
+    #[test]
+    fn everybody_may_read_transcripts_unless_the_file_says_no_and_ono_keeps_what_it_says() {
+        for (text, expected) in [
+            ("{}", (true, true)),
+            (r#"{"harnesses":{},"path":"/bin"}"#, (true, true)),
+            (r#"{"history":{}}"#, (true, true)),
+            // The other one keeps the default.
+            (r#"{"history":{"mcp":false}}"#, (true, false)),
+            (r#"{"history":{"viewer":false}}"#, (false, true)),
+            (r#"{"history":{"mcp":true}}"#, (true, true)),
+            (r#"{"history":{"viewer":true,"mcp":false}}"#, (true, false)),
+            (
+                r#"{"history":{"viewer":false,"mcp":false}}"#,
+                (false, false),
+            ),
+        ] {
+            let state = state("export", Some(text));
+            assert_eq!(readers(&state), expected, "{text}");
+            // As `ono hooks` and `ono trust` do it, more than once.
+            for root in ["/one", "/two"] {
+                let mut config = Config::load(&state).unwrap();
+                config.trusted_roots.push(root.into());
+                config.save(&state).unwrap();
+                assert_eq!(readers(&state), expected, "{text}, written again");
+            }
+            // An onod from before the key refuses a file with it, so nobody gets it unasked.
+            let written = fs::read_to_string(file(&state)).unwrap();
+            let had_key = text.contains("history");
+            assert_eq!(written.contains("history"), had_key, "{text}: {written}");
+            fs::remove_dir_all(state).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_read_lets_nobody_read_transcripts() {
+        let missing = state("no-config", None);
+        assert_eq!(readers(&missing), (false, false), "there is no file");
+        fs::create_dir(file(&missing)).unwrap();
+        assert_eq!(readers(&missing), (false, false), "it is a directory");
+        fs::remove_dir_all(missing).unwrap();
+        for broken in [
+            "",
+            "{",
+            "null",
+            r#"{"history":null}"#,
+            r#"{"history":true}"#,
+            r#"{"history":{"mcp":null}}"#,
+            r#"{"history":{"mcp":"false"}}"#,
+            r#"{"history":{"everybody":false}}"#,
+            r#"{"History":{"mcp":false}}"#,
+            r#"{"history":{"mcp":false},"history":{}}"#,
+        ] {
+            let state = state("broken-config", Some(broken));
+            assert_eq!(readers(&state), (false, false), "{broken}");
+            fs::remove_dir_all(state).unwrap();
+        }
     }
 }

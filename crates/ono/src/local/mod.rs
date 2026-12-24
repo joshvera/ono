@@ -398,6 +398,7 @@ fn init(place: &Place, machine: &impl Machine, options: Init) -> Result<(), Stri
     link.save(&place.state)
         .map_err(|e| format!("{}: {e}", place.state.display()))?;
     state.save(&config)?;
+    machine.say(&state.transcripts());
 
     if was_running {
         machine.stop()?;

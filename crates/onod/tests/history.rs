@@ -775,6 +775,37 @@ fn only_those_may_read_whom_the_person_lets() {
 }
 
 #[test]
+fn a_config_that_says_nothing_of_transcripts_lets_both_read() {
+    let mut agent = Agent::new(Harness::Claude);
+    agent.turn("a", "one");
+    let mut machine = Machine::new(Some(agent.host));
+    // As `ono link` wrote it before the default was on.
+    fs::create_dir_all(machine.state()).unwrap();
+    let config = machine.state().join("config.json");
+    fs::write(&config, r#"{"harnesses":{},"path":"/bin"}"#).unwrap();
+    let link = machine.link(TOKEN);
+    machine.approve(&link);
+    link.save(&machine.state()).unwrap();
+    machine.start();
+    let (_control, mut reader) = machine.both();
+    let hello = HistoryReply::Hello {
+        viewer: true,
+        mcp: true,
+    };
+    assert_eq!(reader.hear(), hello);
+    for who in [HistoryReader::Viewer, HistoryReader::Mcp] {
+        let read = HistoryRead {
+            reader: who,
+            ..whole()
+        };
+        assert_eq!(reader.read(read).unwrap().items.len(), 2, "{who:?}");
+    }
+    // Without the file nobody knows whether the person had said no.
+    fs::remove_file(config).unwrap();
+    assert!(matches!(reader.0.read(), Ok(Message::Close(_))));
+}
+
+#[test]
 fn without_an_export_there_is_only_the_first_connection() {
     let machine = Machine::exporting(Agent::new(Harness::Claude), false, false);
     let (_control, path) = machine.accept();

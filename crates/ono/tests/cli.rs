@@ -1,6 +1,9 @@
 //! What `ono` does without a daemon.
+use onod::config::HistoryExport;
+use serde_json::{Value, json};
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::atomic::{AtomicU32, Ordering},
@@ -46,6 +49,30 @@ impl TempEnv {
             .stdin(Stdio::null())
             .output()
             .unwrap()
+    }
+
+    /// Without an administrator, so the link is stored and not used.
+    fn link(&self) -> String {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ono"))
+            .args(["link", "--worker", "https://ono.test", "--host", "mac"])
+            .arg("--no-sudo")
+            .env("HOME", &self.home)
+            .env("ONO_STATE", &self.state)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let token = "t".repeat(43);
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(token.as_bytes()).unwrap();
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn config(&self) -> PathBuf {
+        self.state.join("config.json")
     }
 
     fn default_rex_socket(&self) -> PathBuf {
@@ -208,4 +235,68 @@ fn hooks_install_default_and_remove_round_trip() {
         "remove failed: {}",
         String::from_utf8_lossy(&remove.stderr)
     );
+}
+
+#[test]
+fn a_no_to_a_reader_of_transcripts_outlives_each_command_that_writes_the_config() {
+    for (said, viewer, mcp) in [
+        (json!({"viewer": false, "mcp": false}), false, false),
+        (json!({"mcp": false}), true, false),
+        (json!({"viewer": false}), false, true),
+    ] {
+        let env = TempEnv::new();
+        fs::write(env.config(), json!({ "history": said }).to_string()).unwrap();
+        let home = env.home.to_str().unwrap();
+        let check = |after: &str| {
+            let text = fs::read_to_string(env.config()).unwrap();
+            let config: Value = serde_json::from_str(&text).unwrap();
+            let expected = json!({"viewer": viewer, "mcp": mcp});
+            assert_eq!(config["history"], expected, "{said} after {after}");
+            let export = HistoryExport::load(&env.state);
+            assert_eq!(export, HistoryExport { viewer, mcp }, "{said}");
+        };
+        for command in [
+            &["hooks", "install", "--harness", "claude", "--default"][..],
+            &["trust", "add", home],
+            &["trust", "remove", home],
+            &["hooks", "remove", "--harness", "claude"],
+        ] {
+            let output = env.run(command);
+            assert!(output.status.success(), "{command:?}: {output:?}");
+            check(&command.join(" "));
+        }
+        env.link();
+        check("link");
+    }
+}
+
+#[test]
+fn link_says_who_can_read_transcripts_and_how_to_turn_each_reader_off() {
+    let env = TempEnv::new();
+    let line = |said: &str, reader: &str| {
+        let found = said.lines().find(|line| line.trim().starts_with(reader));
+        found
+            .unwrap_or_else(|| panic!("{reader}: {said}"))
+            .to_owned()
+    };
+    let said = env.link();
+    assert!(line(&said, "viewer:").contains(" on "), "{said}");
+    let mcp = line(&said, "mcp:");
+    assert!(
+        mcp.contains(" on ") && mcp.contains("every agent"),
+        "{said}"
+    );
+    assert!(said.contains(env.config().to_str().unwrap()), "{said}");
+    // What it says to write does what it says.
+    let key = line(&said, "\"history\"");
+    fs::write(env.config(), format!("{{{key}}}")).unwrap();
+    let off = HistoryExport {
+        viewer: false,
+        mcp: false,
+    };
+    assert_eq!(HistoryExport::load(&env.state), off);
+    let said = env.link();
+    for reader in ["viewer:", "mcp:"] {
+        assert!(line(&said, reader).contains(" off "), "{said}");
+    }
 }
