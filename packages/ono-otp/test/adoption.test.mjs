@@ -167,7 +167,8 @@ test("a second adoption is compared with what is true now, one argument at a tim
   }
   account.run("agents_supervise", { worker: "s", supervisor: worker, once: true });
   again({ supervisor: worker, superviseOnce: true }, true);
-  again({ supervisor: worker, superviseOn: ["completed", "blocked", "failed"] }, true);
+  again({ supervisor: worker, superviseOn: ["completed", "blocked", "failed", "silent"] }, true);
+  again({ supervisor: worker, superviseOn: ["completed", "blocked", "failed"] }, false);
   again({ supervisor: worker, superviseOnce: false }, false);
   account.promote(projectId, "s");
   again({ projectId, orchestrator: true }, true);

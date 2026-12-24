@@ -1,5 +1,5 @@
 import type { Effort, Harness, Project, Session, Submission } from "ono-otp/contract";
-import { sessionStatus } from "ono-otp/queries";
+import { sessionStatus, SILENT_AFTER_MINUTES } from "ono-otp/queries";
 
 export const HARNESSES = ["claude-code", "codex", "agy", "pi"] as const;
 export type WireHarness = (typeof HARNESSES)[number];
@@ -49,6 +49,9 @@ export function wireRef(session: Session) {
   return { id: address(session.host, session.id), host: session.host, hostId: session.host, sessionId: session.id };
 }
 
+/** null is never. A project that nobody has set it for has ono-otp's own limit. */
+const silentAfter = ({ silentAfterMinutes: own }: Project) => own === undefined ? SILENT_AFTER_MINUTES : own;
+
 // members must include the orchestrator, which always belongs to its project.
 export function wireProject(project: Project, members: readonly Session[]) {
   const { orchestrator } = project;
@@ -60,6 +63,7 @@ export function wireProject(project: Project, members: readonly Session[]) {
     instructions: project.instructions,
     pinned: project.pinned,
     archived: project.archived,
+    silentAfterMinutes: silentAfter(project),
     orchestrator: holder ? wireRef(holder) : "vacant",
     sessions: members.map(wireRef),
   };

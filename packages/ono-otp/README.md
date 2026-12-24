@@ -47,12 +47,18 @@ source is a list of event IDs, so nothing has to be put back if it fails.
 `past` keeps the wakes that are over while some of their signals wait. It is how a late prompt still counts, how a returning orchestrator is
 not told twice, and how a second try is known.
 
+## Silence, timers and the alarm
+
+RFD 0005. `alarm.ts` asks for one alarm for everything that is due later. What an alarm handles must not be due afterwards, or it comes again at once,
+for ever. `silence.ts` has the clock of a worker's turn and says which supervisions are due a report. `timers.ts` has the messages to the
+orchestrator role that are due later.
+
 ## Drive models
 
 From the repository root:
 
 ```sh
-"$(node tools/spock/ensure-spock.mjs)" test packages/ono-otp/drive/*.spock specs/supervision-v2.spock specs/wake-batching.spock
+"$(node tools/spock/ensure-spock.mjs)" test packages/ono-otp/drive/*.spock specs/supervision-v2.spock specs/wake-batching.spock specs/role-timer.spock
 ```
 
 Spock picks steps, `drive/fixtures.ts` turns them into inputs, and every field is read back from the state or the effects.
@@ -67,6 +73,7 @@ fails if it no longer occurs exactly once.
 | `holds` | `specs/holds.spock` | When onod reports. Adds a second host and the attempts beside a hold. |
 | `blocks` | none | Several records in one tab. `mailbox` replaces blocks by worker, like the design. Every wake is given up on. |
 | `specs/wake-batching.spock` | itself, through `drive/wakes.mjs` | Texts and their length, prompts for the reader, and time |
+| `specs/role-timer.spock` | itself, through `drive/role-timer.mjs` | The runtime's alarm and what `ono-worker` stores about it, handovers during an attempt, a silence that is given up on |
 | `placement` | `specs/placement.spock` | A person dragging a tab: ono-otp never hears of it |
 
 Each model is a bounded projection, and none covers what crosses two of them:

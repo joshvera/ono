@@ -102,7 +102,7 @@ function agrees(draft: Draft, session: Session, args: Args): boolean {
   return hasOptions(supervision, args);
 }
 
-const SIGNALS = ["completed", "failed", "blocked"] as const;
+const SIGNALS = ["completed", "failed", "blocked", "silent"] as const;
 
 function hasOptions(supervision: Supervision | undefined, args: Args): boolean {
   const { superviseOn: on, superviseOnce: once, superviseDelivery: delivery } = args;

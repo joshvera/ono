@@ -31,7 +31,7 @@ function undecided(a) {
   return second;
 }
 const later = (a, seconds) => {
-  a.inputs += seconds;
+  a.clock += seconds * 1000;
   a.must({ type: "alarm" });
 };
 const eventsIn = a => a.state.mailbox.flatMap(({ source }) => source.lines?.map(({ eventId }) => eventId) ?? [source.eventId]);

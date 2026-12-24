@@ -28,8 +28,28 @@ export function promote(draft: Draft, project: string, session: string): void {
     draft.assign(old.session, { role: "worker" });
     superviseByRole(draft, old.session, project);
   }
+  untell(draft, project, session, old === "vacant" ? null : old.session);
   releaseMisdirected(draft);
   dropOwnMail(draft);
+}
+
+/**
+ * A waiting report of the new holder's silence is dropped with its other mail. Nobody has read it, so it does not count:
+ * whoever gets the role next hears of it, and so does the old holder if that one message was for both its supervisions.
+ */
+function untell(draft: Draft, project: string, worker: string, old: string | null): void {
+  const reports = draft.next.mailbox.filter(({ source }) =>
+    source.type === "signal" && source.kind === "silent" && source.worker === worker);
+  const waits = (target: Target) => reports.some(mail => sameTarget(mail.target, target));
+  const role = { orchestratorOf: project };
+  if (!waits(role)) return;
+  const named = old === null || waits({ session: old }) ? null : { session: old };
+  draft.next.supervisions = new Map([...draft.next.supervisions].map(([id, supervision]) => {
+    const { toldSilence: _told, ...rest } = supervision;
+    const isUntold = supervision.worker === worker
+      && (sameTarget(supervision.target, role) || (named !== null && sameTarget(supervision.target, named)));
+    return [id, isUntold ? rest : supervision];
+  }));
 }
 
 // ─── Supervision ─────────────────────────────────────────────────────────────
@@ -40,7 +60,10 @@ export function supervise(
   const old = [...draft.next.supervisions.values()]
     .find(other => other.worker === worker && sameTarget(other.target, target));
   const id = old?.id ?? draft.id("supervision");
-  const supervision = { ...options, id, worker, target, createdAt: old?.createdAt ?? draft.now, updatedAt: draft.now };
+  const supervision: Supervision = {
+    ...options, id, worker, target, createdAt: old?.createdAt ?? draft.now, updatedAt: draft.now,
+    ...(old?.toldSilence !== undefined && { toldSilence: old.toldSilence }),
+  };
   draft.next.supervisions = new Map(draft.next.supervisions).set(id, supervision);
   return { supervision, created: !old };
 }
@@ -69,15 +92,20 @@ type Heard = {
   counts: boolean;
 };
 
-/** Store one event's signal for everyone who asked for it, once per reader. */
+/** Store one event's signal for everyone who asked for it. */
 export function signal(draft: Draft, worker: Session, heard: Heard): void {
+  const { kind } = heard;
+  store(draft, worker, heard, [...draft.next.supervisions.values()]
+    .filter(({ worker: id, on }) => id === worker.id && (on ?? [kind]).includes(kind)));
+}
+
+/** Once per reader, for the role if there is a choice. */
+export function store(draft: Draft, worker: Session, heard: Heard, interested: readonly Supervision[]): void {
   const { eventId, kind, detail, record, plainTurn, run, counts } = heard;
   const about = aboutOf(worker);
   const readers = new Set<string>();
-  const interested = [...draft.next.supervisions.values()]
-    .filter(({ worker: id, on }) => id === worker.id && (on ?? [kind]).includes(kind))
-    .sort((a, b) => Number("session" in a.target) - Number("session" in b.target));
-  for (const { id, target, delivery, once } of interested) {
+  const roleFirst = [...interested].sort((a, b) => Number("session" in a.target) - Number("session" in b.target));
+  for (const { id, target, delivery, once } of roleFirst) {
     const reader = recipient(draft.next, target);
     const base = { type: "signal" as const, worker: worker.id, eventId, about };
     const mail: Mail = {
@@ -86,7 +114,7 @@ export function signal(draft: Draft, worker: Session, heard: Heard): void {
       target,
       text: format(kind, about, worker.id, detail),
       createdAt: draft.now,
-      source: kind === "blocked" ? { ...base, kind, record } : { ...base, kind, supervision: id, lines: [{ eventId, detail, plainTurn }], ...(run && { run }) },
+      source: kind === "blocked" ? { ...base, kind, record } : kind === "silent" ? { ...base, kind } : { ...base, kind, supervision: id, lines: [{ eventId, detail, plainTurn }], ...(run && { run }) },
     };
     // One stored signal answers all of its reader's supervisions. One nobody got uses up none.
     if (!(reader !== null && readers.has(reader)) && !place(draft, mail, true)) continue;
@@ -118,7 +146,8 @@ export function end(draft: Draft, id: string, ended: Extract<Lifecycle, { type: 
 
   unsupervise(draft, other => other.worker === id);
   const role = project ? { orchestratorOf: project } : null;
-  for (const { id: supervision, target, worker, ...options } of draft.next.supervisions.values()) {
+  // The role has not been told of a silence that this session was told of.
+  for (const { id: supervision, target, worker, toldSilence: _told, ...options } of draft.next.supervisions.values()) {
     if (!role || !("session" in target) || target.session !== id) continue;
     draft.next.supervisions = without(draft.next.supervisions, supervision);
     if (!isSupervised(draft, worker, role)) supervise(draft, worker, role, options);

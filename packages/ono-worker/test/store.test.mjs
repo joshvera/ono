@@ -45,6 +45,8 @@ const same = (actual, expected) => {
   assert.equal(shown(actual), shown(expected));
 };
 const NO_ALARM = { fired: false, asked: [] };
+/** For tests whose alarms are small numbers. */
+const stopClock = (t, now = 0) => t.mock.timers.enable({ apis: ["Date"], now });
 
 /** Commits every state and reads all of it back with a new Store. */
 function persisted(account) {
@@ -151,6 +153,8 @@ test("every field of a busy account is read back as it was, after every input", 
   account.ready(boss);
   account.answer(account.delivery().key, { type: "delivered" });
 
+  account.run("projects_timer_set", { projectId, name: "ci", minutes: 1, note: "look" });
+
   // Agents that a person started, one of them adopted.
   account.must({ type: "connection", host: { id: "h", online: true, features: ["effort", "names", "adopt"] } });
   account.must({ type: "found", host: "h", agents: ["s", "t"].map(session => ({ session, harness: "pi", workspace: null, label: null })) });
@@ -200,7 +204,8 @@ test("a map entry that is removed and added again in one step moves to the end",
   same(new Store(storage).load(), after);
 });
 
-test("a write that fails half way changes nothing, the alarm included", () => {
+test("a write that fails half way changes nothing, the alarm included", t => {
+  stopClock(t);
   const account = Account.team();
   const storage = persisted(account);
   const store = new Store(storage);
@@ -219,7 +224,25 @@ test("a write that fails half way changes nothing, the alarm included", () => {
   assert.equal(storage.alarm, 100);
 });
 
-test("the earliest alarm is kept, also by a new Store, until it fires", () => {
+test("an alarm that is overdue is set again, since the runtime may have given up on it", t => {
+  stopClock(t);
+  const storage = new Storage();
+  const store = new Store(storage);
+  store.commit(empty, empty, { fired: false, asked: [300] });
+  storage.alarm = null;
+  t.mock.timers.setTime(299);
+  store.commit(empty, empty, NO_ALARM);
+  assert.equal(storage.alarm, null, "it is not due, so it is taken to be there");
+  t.mock.timers.setTime(400);
+  store.commit(empty, empty, { fired: false, asked: [5_000] });
+  assert.equal(storage.alarm, 400, "a time that has passed is not asked for");
+  storage.alarm = null;
+  new Store(storage).commit(empty, empty, NO_ALARM);
+  assert.equal(storage.alarm, 400, "also by a new Store");
+});
+
+test("the earliest alarm is kept, also by a new Store, until it fires", t => {
+  stopClock(t);
   const storage = new Storage();
   const commit = (store, alarm) => {
     store.commit(empty, empty, alarm);

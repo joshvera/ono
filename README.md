@@ -16,19 +16,25 @@ Run coding agents in terminal tabs you own, and let them supervise each other.
 A tab is a session: close the tab and the session ends. A project's mail belongs to its orchestrator
 *role*, so closing the orchestrator's tab loses nothing; the next orchestrator gets it.
 
+An orchestrator hears when a worker is done, blocked, failed or has been silent for 30 minutes (`silentAfterMinutes` of the project). With
+`projects_timer_set` it leaves a message to its role for later, which the next orchestrator gets if the role has changed hands. `projects_timer_cancel`
+takes it back.
+
 ## Read
 
 - [RFD 0001: architecture](docs/rfds/RFD0001-ono-sendai-architecture.md), with the `Axo.app` triage
 - [Implementation checklist](docs/rfds/RFD0001-implementation-checklist.md): what moves from Axo, in what order
 - [RFD 0002: quieter supervision, and choosing a model](docs/rfds/RFD0002-supervision-and-model-selection.md), with its [checklist](docs/rfds/RFD0002-implementation-checklist.md)
 - [RFD 0003: adopting a tab, and one name for an agent and its tab](docs/rfds/RFD0003-tab-adoption-and-rename-sync.md), with its [checklist](docs/rfds/RFD0003-implementation-checklist.md)
+- [RFD 0004: one wake for many workers](docs/rfds/RFD0004-wake-batching.md)
+- [RFD 0005: silent workers, and a timer for the orchestrator role](docs/rfds/RFD0005-role-timer-and-silence.md), with its [checklist](docs/rfds/RFD0005-implementation-checklist.md)
 - [`specs/ono-otp.spock`](specs/ono-otp.spock), [`specs/delivery.spock`](specs/delivery.spock),
   [`specs/stop.spock`](specs/stop.spock), [`specs/composer.spock`](specs/composer.spock),
   [`specs/subagents.spock`](specs/subagents.spock), [`specs/closing.spock`](specs/closing.spock),
   [`specs/cancel.spock`](specs/cancel.spock), [`specs/holds.spock`](specs/holds.spock), [`specs/open.spock`](specs/open.spock),
   [`specs/placement.spock`](specs/placement.spock), [`specs/assignment.spock`](specs/assignment.spock),
-  [`specs/supervision-v2.spock`](specs/supervision-v2.spock), [`specs/adoption-and-rename.spock`](specs/adoption-and-rename.spock)
-  and [`specs/history.spock`](specs/history.spock)
+  [`specs/supervision-v2.spock`](specs/supervision-v2.spock), [`specs/adoption-and-rename.spock`](specs/adoption-and-rename.spock),
+  [`specs/wake-batching.spock`](specs/wake-batching.spock), [`specs/role-timer.spock`](specs/role-timer.spock) and [`specs/history.spock`](specs/history.spock)
 
 ## Try `ono` beside Axo
 

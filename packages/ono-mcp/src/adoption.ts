@@ -5,7 +5,7 @@ import { supervisionOf } from "#src/agents";
 import { invalid, ToolFailure, toToolError } from "#src/errors";
 import { projectId } from "#src/projects";
 import { agentId, boolean, describe, nullable, object, string } from "#src/schema";
-import { signalDelivery, signals } from "#src/supervision";
+import { signalDelivery, signals, SIGNALS_NOTE } from "#src/supervision";
 import { define } from "#src/tool";
 import { address, fromHarness, parseAddress, wireAgent } from "#src/wire";
 
@@ -60,9 +60,9 @@ export const adoptionTools = [
       orchestrator: describe(boolean, "Give it the orchestrator role of projectId, if that is vacant. projects_orchestrate can hand over a role that is taken."),
       supervisor: describe(nullable(agentId),
         "Optional supervisor agent ID (<host>:<sessionId>). Defaults to the project's orchestrator role when projectId is set; pass null to opt out."),
-      superviseOn: describe(signals, 'Optional events for the supervisor (default: ["completed", "blocked", "failed"]).'),
+      superviseOn: describe(signals, `Optional events for the supervisor ${SIGNALS_NOTE}`),
       superviseDelivery: describe(signalDelivery, 'Optional delivery mode for supervision signals (default: "followUp").'),
-      superviseOnce: describe(boolean, "Remove after the first plain completion known not to be quiet. Blocks, failures and rests keep it."),
+      superviseOnce: describe(boolean, "Remove after the first plain completion known not to be quiet. Blocks, failures, rests and silence keep it."),
     }),
     async run(account, { agentId: raw, supervisor, ...rest }) {
       const { projectId: project, orchestrator = false } = rest;

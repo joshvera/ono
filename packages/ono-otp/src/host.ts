@@ -8,6 +8,7 @@ import { abandoned, busy, forget, receive, resolve, taken } from "#otp/mailbox";
 import { linkedOutcome } from "#otp/outcomes";
 import { end } from "#otp/roles";
 import { settleDoubt } from "#otp/runs";
+import * as silence from "#otp/silence";
 
 // ─── Answers to deliveries ───────────────────────────────────────────────────
 
@@ -96,7 +97,9 @@ export function clear(draft: Draft, asked: Clear): Refusal {
 // ─── Reports ─────────────────────────────────────────────────────────────────
 
 function gate(draft: Draft, session: string, open: boolean): void {
-  if (!draft.next.sessions.get(session)?.ended) draft.session(session, { ready: open });
+  if (draft.next.sessions.get(session)?.ended) return;
+  draft.session(session, { ready: open });
+  if (open) silence.over(draft, session);
 }
 
 const dirty = ({ session, attempt }: Unresolved): ActiveHold => ({ state: "dirty", key: { session, attempt } });
@@ -279,12 +282,17 @@ function hostResult(draft: Draft, input: Extract<HostReport, { type: "host_resul
       }
       return undefined;
     case "agents_adopt":
-      if (result.type === "ok") draft.session(session, { adoption: "done" });
-      else neverThere(draft, session);
+      if (result.type === "ok") {
+        draft.session(session, { adoption: "done" });
+        // What it did before this answer came did not count.
+        silence.begin(draft, session);
+      } else neverThere(draft, session);
       return undefined;
     case "agents_delete":
-      if (result.type === "failed") draft.session(session, { archived: false });
-      else if (command.args.mode === "erase") {
+      if (result.type === "failed") {
+        draft.session(session, { archived: false });
+        silence.begin(draft, session);
+      } else if (command.args.mode === "erase") {
         const target = draft.next.sessions.get(session);
         if (!target) return undefined;
         if (target.ended) erase(draft, session);
@@ -357,8 +365,10 @@ export function connect(draft: Draft, host: Host): Refusal {
       .map(({ id, adoption }) => ({ session: id, pending: adoption === "pending" }));
     draft.effects.push({ type: "hello", host: host.id, features: KNOWN, adopted });
   }
-  for (const { id, assignment, ended } of draft.next.sessions.values()) {
+  for (const session of draft.next.sessions.values()) {
+    const { id, assignment, ended } = session;
     if (!here(id) || ended) continue;
+    silence.reconnect(draft, session);
     draft.effects.push({ type: "assign", session: id, assignment });
     draft.name(id);
     draft.retries.add(id);
@@ -379,12 +389,5 @@ export function connect(draft: Draft, host: Host): Refusal {
   for (const { stop, result } of draft.next.stops) {
     if (result === null && here(stop.session)) draft.effects.push({ type: "stop", stop });
   }
-  return undefined;
-}
-
-export function wake(draft: Draft): Refusal {
-  draft.next.records = new Map([...draft.next.records].filter(([, r]) => r.expiresAt > draft.now));
-  draft.next.retained = draft.next.retained.filter(({ expiresAt }) => expiresAt > draft.now);
-  for (const { key } of draft.next.inFlight) draft.retries.add(key.session);
   return undefined;
 }

@@ -1,6 +1,6 @@
 // What ono-web shows. Every snapshot is complete, so a viewer replaces what it had.
 import type {
-  Clear, EndReason, Harness, Host, Mail, Placement, Role, Sent, Session, State, StopResult, Unresolved,
+  Clear, EndReason, Harness, Host, Mail, Placement, Role, Sent, Session, Signal, State, StopResult, Unresolved,
 } from "ono-otp/contract";
 import { readLabel } from "ono-otp/label";
 import { adoptable, sessionStatus, waitsFor } from "ono-otp/queries";
@@ -133,7 +133,9 @@ export type MailView = {
   message: string;
   text: string;
   createdAt: number;
-  from: { type: "prompt" } | { type: "signal"; worker: string; kind: "completed" | "failed" | "blocked" }
+  from: { type: "prompt" } | { type: "signal"; worker: string; kind: Signal }
+    /** A timer of the project that was due. */
+    | { type: "timer"; name: string }
     /** One message with the signals of several workers. */
     | { type: "wake"; workers: readonly string[] };
 };
@@ -147,7 +149,7 @@ export function view(state: State, questions: readonly Question[]): View {
   return {
     revision: state.revision,
     hosts: [...state.hosts.values()].map(({ id, online }) => ({ id, online })),
-    projects: [...state.projects.values()].map(({ orchestrator, ...project }) => ({
+    projects: [...state.projects.values()].map(({ orchestrator, silentAfterMinutes: _limit, ...project }) => ({
       ...project,
       orchestrator: orchestrator === "vacant" ? null : orchestrator.session,
       waiting: state.mailbox.filter(({ target }) => "orchestratorOf" in target && target.orchestratorOf === project.id).length,
@@ -184,6 +186,7 @@ function mailView({ message, text, createdAt, source }: Mail | Sent): MailView {
 function fromView(source: (Mail | Sent)["source"]): MailView["from"] {
   switch (source.type) {
     case "prompt": return { type: source.type };
+    case "timer": return { type: source.type, name: source.name };
     case "signal": return { type: source.type, worker: source.worker, kind: source.kind };
     case "wake": return { type: source.type, workers: source.workers };
   }

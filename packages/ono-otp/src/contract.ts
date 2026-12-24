@@ -27,10 +27,15 @@ export type Project = {
   icon: string;
   orchestrator: "vacant" | { session: string };
   vacancyReason: EndReason | "moved" | null;
+  // After how many minutes without an event a worker counts as silent, or null for never. Without it, 30.
+  silentAfterMinutes?: number | null;
 };
 
 export type ProjectMembers = { project: Project; members: readonly Session[] };
-export type ProjectSnapshot = ProjectMembers & { revision: number };
+/** Waiting: its message is in the mailbox. Unconfirmed: somebody may have it, so it can no longer be taken back. */
+export type TimerState = "running" | "waiting" | "unconfirmed";
+export type TimerEntry = { name: string; note: string; dueAt: number };
+export type ProjectSnapshot = ProjectMembers & { revision: number; timers: readonly (TimerEntry & { state: TimerState })[] };
 
 // What was asked for, not what runs: the agent can fall back, and a person can switch in the tab.
 // null leaves it to the agent's own configuration.
@@ -67,14 +72,21 @@ export type Session = {
   awaitingSubagents: ReadonlyMap<string, number>;
   // null is the main record. Retain the event ID to reject superseded releases.
   blocks: ReadonlyMap<string | null, { on: string; eventId: string }>;
+  // Since when an open turn has given no event, and until when a report about that has to wait. null once it is over.
+  // Older states do not have it. Only then a reconnect fills it in.
+  silence?: { since: number; notBefore: number } | null;
   ended: Extract<Lifecycle, { type: "ended" }> | null;
   archived: boolean;
 };
 
 type Target = { session: string } | { orchestratorOf: string };
-type Signal = "completed" | "failed" | "blocked";
+export type Signal = "completed" | "failed" | "blocked" | "silent";
 export type MonitorOptions = { on?: readonly Signal[]; once?: boolean; delivery?: "followUp" | "steer" };
-export type Supervision = MonitorOptions & { id: string; worker: string; target: Target; createdAt: number; updatedAt: number };
+export type Supervision = MonitorOptions & {
+  id: string; worker: string; target: Target; createdAt: number; updatedAt: number;
+  // Which silence of the worker it has been told of, by when that began.
+  toldSilence?: number;
+};
 
 export type DeliveryMode = "turn" | "followUp" | "steer" | "interrupt";
 
@@ -94,12 +106,14 @@ type Prompt = { type: "prompt"; quiet?: boolean; agentId: string; requestId: str
 // Signals from before a wake told several do not have about.
 type Reported = { type: "signal"; worker: string; eventId: string; about?: About };
 type Outcomes = Reported & {
-  kind: Exclude<Signal, "blocked">; supervision?: string;
+  kind: Exclude<Signal, "blocked" | "silent">; supervision?: string;
   // Of repeated failures only the first and the last.
   lines?: readonly SignalLine[];
   run?: Run;
 };
 type Wake = { type: "wake"; events: readonly string[]; workers: readonly string[] };
+/** One that was due. The message has the ID of the timer. */
+type Timer = TimerEntry & { type: "timer"; projectId: string };
 
 type Letter = {
   // Resolve omitted mode to followUp before dispatch. Steer queues like followUp.
@@ -112,9 +126,12 @@ type Letter = {
   // Every later attempt in that session has it, so that onod asks again if a turn has come since.
   seen?: { session: string; sequence: number };
 };
-export type Mail = Letter & { source: Prompt | Outcomes | (Reported & { kind: "blocked"; record: string | null }) };
-// What is typed: a prompt, or a wake. A wake only names signals. They wait in the mailbox until it is confirmed.
-export type Sent = Letter & { source: Prompt | Wake };
+export type Mail = Letter & {
+  source: Prompt | Timer | Outcomes | (Reported & ({ kind: "blocked"; record: string | null } | { kind: "silent" }));
+};
+// What is typed: a prompt, a timer's message, or a wake. A wake only names signals. They wait in the mailbox until it
+// is confirmed.
+export type Sent = Letter & { source: Prompt | Timer | Wake };
 
 type Pending = {
   mail: Sent; key: Unresolved; startedAt: number; turn: string | null; outcome: TurnOutcome | null;
@@ -152,6 +169,8 @@ export type State = {
   readonly projects: ReadonlyMap<string, Project>;
   readonly sessions: ReadonlyMap<string, Session>;
   readonly supervisions: ReadonlyMap<string, Supervision>;
+  // Those that are not due yet. After that a timer is a message to the role, under the same ID.
+  readonly timers: ReadonlyMap<string, TimerEntry & { id: string; projectId: string; setAt: number }>;
   readonly seenEvents: ReadonlySet<string>;
   readonly submissions: ReadonlyMap<string, Submission & { digest: string }>;
   readonly unplaced: ReadonlyMap<string, Origin>;
@@ -207,6 +226,7 @@ export type ContractError =
   // The agent as it is, since one of the arguments says otherwise.
   | { code: "already_managed"; session: Session }
   | { code: "mailbox_full"; target: Target }
+  | { code: "too_many_timers"; limit: number }
   | { code: "revision_conflict"; current: number }
   | { code: "sequence_gap"; session: string; expected: number }
   | { code: "stale_attempt"; key: AttemptKey }
@@ -231,7 +251,7 @@ export type HistoryEntry = { id: string; turnId: string | null; submissionId: st
 export type HistoryPage = List<HistoryEntry> & { partial: boolean };
 type MonitorFilter = { supervisor?: string; worker?: string };
 type Revision = { revision?: number };
-type ProjectFields = Partial<Pick<Project, "name" | "instructions" | "placement" | "harness" | "icon" | "pinned">>;
+type ProjectFields = Partial<Pick<Project, "name" | "instructions" | "placement" | "harness" | "icon" | "pinned" | "silentAfterMinutes">>;
 type AgentFields = Partial<Pick<Session, "name" | "emoji">>;
 type Supervised = {
   supervisor?: string | null;
@@ -262,6 +282,10 @@ export type Commands = {
   projects_update: Operation<Revision & ProjectId & ProjectFields & { archived?: boolean }, Project>;
   projects_move: Operation<Revision & { sessions: readonly string[]; projectId: string | null }, readonly Session[]>;
   projects_orchestrate: Operation<Revision & ProjectId & { session: string; mode?: "assign" | "promote" }, Project>;
+  // For whoever holds the role when it is due. The name is the key: setting it again replaces the timer.
+  projects_timer_set: Operation<ProjectId & { name: string; minutes: number; note: string }, { timer: TimerEntry; replaced: boolean }>;
+  // Unconfirmed: somebody may get it, or has it.
+  projects_timer_cancel: Operation<ProjectId & { name: string }, { status: "cancelled" | "unconfirmed" | "not_found" }>;
   agents_create: Operation<AgentFields & Supervised & {
     digest: string;
     idempotencyKey: string;
@@ -369,7 +393,7 @@ export type Effect =
   | { type: "alarm"; at: number };
 
 // Time in Unix milliseconds. Allocate IDs deterministically from the supplied input ID.
-export type CommandResponse = Commands["agents_create" | "agents_adopt" | "agents_prompt" | "agents_supervise" | "agents_unsupervise"]["value"];
+export type CommandResponse = Commands["projects_timer_set" | "projects_timer_cancel" | "agents_create" | "agents_adopt" | "agents_prompt" | "agents_supervise" | "agents_unsupervise"]["value"];
 export type Transition = (
   state: State, input: Input, context: { now: number; inputId: string; mailboxLimit: number },
 ) => Result<{ state: State; effects: readonly Effect[]; response?: CommandResponse }>;

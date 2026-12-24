@@ -3,7 +3,7 @@ import type { Run, State, Unresolved } from "./contract";
 import { compose, type Item } from "#otp/compose";
 import { recipient, sameTarget, type Draft, type Pending, type Queued, type Sent } from "#otp/draft";
 import { isHeld, openWindow } from "#otp/runs";
-import { strike, unitsOf, waiting, withLines, type Unit } from "#otp/units";
+import { isOutcome, strike, unitsOf, waiting, withLines, type Unit } from "#otp/units";
 
 export type WakePending = Pending & { mail: Sent & { source: { type: "wake" } } };
 
@@ -70,10 +70,10 @@ export function strikeTurn(draft: Draft, session: string, worker: string, turn: 
  */
 export function merge(draft: Draft, mail: Queued): boolean {
   const { source } = mail;
-  if (source.type !== "signal" || source.kind === "blocked" || !source.lines || !source.supervision) return false;
+  if (!isOutcome(source) || !source.lines || !source.supervision) return false;
   const last = draft.next.mailbox.findLast(other => other.source.type === "signal"
     && other.source.worker === source.worker && sameTarget(other.target, mail.target));
-  if (!last || last.source.type !== "signal" || last.source.kind === "blocked" || last.source.kind !== source.kind
+  if (!last || !isOutcome(last.source) || last.source.kind !== source.kind
     || last.source.supervision !== source.supervision || !last.source.lines) return false;
   const named = new Set([...shown(draft.next), ...draft.next.past.flatMap(({ events }) => events)]);
   if (last.source.lines.some(({ eventId }) => named.has(eventId))) return false;
@@ -86,14 +86,14 @@ export function merge(draft: Draft, mail: Queued): boolean {
 type Lines = NonNullable<Extract<Queued["source"], { kind: "completed" | "failed" }>["lines"]>;
 
 function join(last: Queued, lines: Lines): Queued | null {
-  if (last.source.type !== "signal" || last.source.kind === "blocked" || !last.source.lines) return null;
+  if (!isOutcome(last.source) || !last.source.lines) return null;
   const all = [...last.source.lines, ...lines];
   return all.length > 20 ? null : withLines(last, all);
 }
 
 function fold(last: Queued, lines: Lines, run: Run | undefined): Queued | null {
   const { source } = last;
-  if (source.type !== "signal" || source.kind === "blocked" || !source.run || !run) return null;
+  if (!isOutcome(source) || !source.run || !run) return null;
   if (source.run.id !== run.id || source.run.repeats === 0 || run.repeats === 0) return null;
   const both = { ...run, repeats: source.run.repeats + run.repeats, turns: [source.run.turns[0], run.turns[1]] as const };
   return withLines({ ...last, source: { ...source, run: both } }, [...source.lines?.slice(0, 1) ?? [], ...lines.slice(-1)]);

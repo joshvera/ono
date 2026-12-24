@@ -209,7 +209,10 @@ The ping is as above. Nothing that happens on this connection changes whether th
   sends, and the platform holds every message until the write is on disk.
 - **Sending is allowed to fail.** The state keeps each request until its answer arrives, and every connection starts by sending them again.
 - **State is stored by entry**, not as one value, because a value may have at most 2 MB and `seenEvents` only grows. The fields come from
-  `ono-otp`'s `empty`, so a new one needs no change here. A new field of a session does: `src/store.ts` fills in what older ones lack.
+  `ono-otp`'s `empty`, so a new one needs no change here. A new field of a session does: `src/store.ts` fills in what older ones lack,
+  except `silence`, which `ono-otp` fills in when the session's host connects.
+- **An alarm that is overdue is set again** by the next input, and `alarm()` asks for another one a minute later if it fails. The runtime gives up on an alarm after
+  seven failures and tells nobody ([measurements](../../docs/research/2026-12-23-durable-object-alarms.md)).
 - **After a crash or a deploy every host is offline** until it connects again. After hibernation the connections are still there.
 - **A tool call waits for the host**: 30 seconds for an open, a delete or a new configuration, 15 for a `turn`, 10 for a stop. After that it answers with what is
   known: the session as `starting`, the submission as queued, the stop as `uncertain`. The request itself stays in force.

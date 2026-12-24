@@ -4,8 +4,13 @@ import { repeated } from "#otp/signals";
 
 type Reported = Extract<Queued["source"], { type: "signal" }>;
 export type Kind = Reported["kind"];
+type Outcomes = Extract<Reported, { kind: "completed" | "failed" }>;
 
-/** What is told as a whole: a block, one outcome, or repeated failures. A message can have several completions. */
+/** Only outcomes have lines, and are put together. A block or a silence is taken back once it is over. */
+export const isOutcome = (source: Queued["source"]): source is Outcomes =>
+  source.type === "signal" && (source.kind === "completed" || source.kind === "failed");
+
+/** What is told as a whole: a block, a silence, one outcome, or repeated failures. A message can have several completions. */
 export type Unit = {
   mail: Queued;
   worker: string;
@@ -23,7 +28,7 @@ export function unitsOf(mail: Queued): readonly Unit[] {
   const { source } = mail;
   if (source.type !== "signal") return [];
   const { worker, kind } = source;
-  if (source.kind === "blocked" || !source.lines?.length) {
+  if (!isOutcome(source) || !source.lines?.length) {
     return [{ mail, worker, kind, events: [source.eventId], detail: wordsOf(mail), plainTurn: null }];
   }
   const { lines, run } = source;
@@ -37,7 +42,7 @@ export function unitsOf(mail: Queued): readonly Unit[] {
 export function withLines(mail: Queued, lines: readonly SignalLine[]): Queued {
   const { source } = mail;
   const first = lines[0];
-  if (!first || source.type !== "signal" || source.kind === "blocked") return mail;
+  if (!first || !isOutcome(source)) return mail;
   const details = source.run && source.run.repeats > 1 ? [repeated(source.run)] : lines.map(({ detail }) => detail);
   const text = [mail.text.split("\n", 1)[0], ...details].join("\n");
   return { ...mail, text, source: { ...source, eventId: first.eventId, lines } };
@@ -52,7 +57,7 @@ export function strike(draft: Draft, isGone: (unit: Unit) => boolean): void {
     if (!gone.size) return [mail];
     hasChanged = true;
     const { source } = mail;
-    if (source.type !== "signal" || source.kind === "blocked" || units.every(({ events }) => events.every(id => gone.has(id)))) return [];
+    if (!isOutcome(source) || units.every(({ events }) => events.every(id => gone.has(id)))) return [];
     return [withLines(mail, (source.lines ?? []).filter(({ eventId }) => !gone.has(eventId)))];
   });
   if (hasChanged) draft.next.mailbox = mailbox;

@@ -57,6 +57,7 @@ function retain(draft: Draft, mail: Mail): void {
 /**
  * Put mail where its target can take it: the mailbox, or for 7 days on the shelf.
  * False if nobody should get it: an orchestrator does not supervise itself, or each of its turns would prompt the next.
+ * An archived project wakes nobody with a timer, also with one that comes back.
  */
 export function place(draft: Draft, mail: Mail, fresh = false): boolean {
   let { target } = mail;
@@ -70,6 +71,7 @@ export function place(draft: Draft, mail: Mail, fresh = false): boolean {
   }
   let queued: Queued = { ...mail, target, delivery: mail.delivery === "turn" ? "followUp" : mail.delivery };
   if (isAboutItsReader(draft.next, queued)) return false;
+  if (mail.source.type === "timer" && draft.next.projects.get(mail.source.projectId)?.archived) return false;
   const { source } = queued;
   if (source.type === "signal") {
     const seen = new Set(draft.next.mailbox.filter(other => sameTarget(other.target, target))
@@ -223,9 +225,10 @@ export function busy(draft: Draft, key: Unresolved, stillTyping: boolean): Pendi
 
 const expired = (draft: Draft, { startedAt }: Pending) => startedAt + DAY <= draft.now;
 
+/** What is typed as it is: a prompt, or the message of a timer. A signal is only named, by a wake. */
 export function promptOf(mail: Mail | Sent): (Mail & Sent) | null {
   const { source } = mail;
-  return source.type === "prompt" ? { ...mail, source } : null;
+  return source.type === "prompt" || source.type === "timer" ? { ...mail, source } : null;
 }
 
 /** Deliver once. Without a final answer the same attempt is repeated. */
@@ -255,12 +258,12 @@ const interruptsFirst = (a: Pick<Mail, "delivery">, b: Pick<Mail, "delivery">) =
   Number(b.delivery === "interrupt") - Number(a.delivery === "interrupt");
 
 /**
- * The oldest prompt, or before that a wake for the signals that are older. Those that are not worth one stay, and do
+ * The oldest prompt or timer, or before that a wake for the signals that are older. Those that are not worth one stay, and do
  * not hold up the prompt.
  */
 function nextFor(draft: Draft, session: string): Sent | null {
   const mine = draft.next.mailbox.filter(mail => recipient(draft.next, mail.target) === session);
-  const [first] = mine.filter(({ source }) => source.type === "prompt").sort(interruptsFirst);
+  const [first] = mine.filter(({ source }) => source.type !== "signal").sort(interruptsFirst);
   const prompt = first ? promptOf(first) : null;
   if (prompt?.delivery === "interrupt") return prompt;
   const older = first ? mine.slice(0, mine.indexOf(first)) : mine;
@@ -295,22 +298,4 @@ export function dispatch(draft: Draft): void {
     .filter(({ key }) => !draft.next.unresolved.some(other => other.key.message === key.message))
     .sort((a, b) => interruptsFirst(a.mail, b.mail));
   for (const { mail, key } of unanswered) deliver(draft, mail, key.session);
-}
-
-function deadline(state: State): number | null {
-  const times = [
-    ...state.inFlight.filter(pending => isCurrent(state, pending)).map(({ startedAt }) => startedAt + DAY),
-    ...Array.from(state.records.values(), r => r.expiresAt),
-    ...state.retained.map(({ expiresAt }) => expiresAt),
-    ...Array.from(state.windows.values(), ({ until }) => until),
-  ];
-  return times.length ? times.reduce((a, b) => Math.min(a, b)) : null;
-}
-
-/** The caller keeps the earliest alarm asked for. Each alarm asks for the next one. */
-export function schedule(draft: Draft, woken: boolean): void {
-  const due = deadline(draft.next);
-  const isNews = woken || due !== deadline(draft.before);
-  const times = [isNews ? due : null, draft.wakeAt].filter(at => at !== null);
-  if (times.length) draft.effects.push({ type: "alarm", at: Math.min(...times) });
 }

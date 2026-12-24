@@ -1,15 +1,14 @@
 import type { Commands, Project, State } from "./contract";
-import { invalid, notFound, sameTarget, type Draft, type Refusal } from "#otp/draft";
+import { invalid, nameKey, notFound, sameTarget, type Draft, type Refusal } from "#otp/draft";
 import { releaseMisdirected } from "#otp/mailbox";
 import { isOrchestrator, promote, superviseByRole, unsupervise, vacate } from "#otp/roles";
+import * as timers from "#otp/timers";
 
 type Args<K extends keyof Commands> = Commands[K]["args"];
 
 // Claude Code takes at most 10,000 characters of hook context. The rest is for the framing
 // and the orchestrator's contract, which onod adds.
 export const ASSIGNMENT_LIMIT = 8_000;
-
-const nameKey = (name: string) => name.normalize("NFC").toLowerCase();
 
 function checkRevision(draft: Draft, revision: number | undefined): Refusal {
   const current = draft.next.revision;
@@ -48,6 +47,7 @@ export function update(draft: Draft, args: Args<"projects_update">): Refusal {
   if (refusal) return refusal;
   draft.project(projectId, project);
   draft.next.revision += 1;
+  if (project.archived) timers.archive(draft, projectId);
   if (project.name === old.name && project.instructions === old.instructions) return undefined;
   for (const session of draft.next.sessions.values()) {
     if (session.assignment.projectId !== projectId) continue;

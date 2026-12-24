@@ -24,7 +24,7 @@ export function prepare(input: RawInput): Input {
 
 export const HOST = "h";
 
-/** The shipped transition with a counter for a clock. Everything observed is read from its state or effects. */
+/** The shipped transition with a clock that only inputs move. Everything observed is read from its state or effects. */
 export class World {
   state: State = empty;
   effects: readonly Effect[] = [];
@@ -32,10 +32,14 @@ export class World {
   refused: string | null = null;
   response: CommandResponse | undefined;
   private inputs = 0;
+  /** In milliseconds, and how far each input moves it. */
+  clock = 0;
+  tick = 1000;
 
   send(input: RawInput): boolean {
     const n = ++this.inputs;
-    const result = transition(this.state, prepare(input), { now: n * 1000, inputId: `i${n}`, mailboxLimit: 50 });
+    this.clock += this.tick;
+    const result = transition(this.state, prepare(input), { now: this.clock, inputId: `i${n}`, mailboxLimit: 50 });
     this.response = result.ok ? result.value.response : undefined;
     this.refused = result.ok ? null : result.error.code;
     this.effects = result.ok ? result.value.effects : [];

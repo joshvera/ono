@@ -21,6 +21,9 @@ export const notFound = (
 export const invalid = (field: string, reason: string): ContractError =>
   ({ code: "invalid_argument", field, reason });
 
+/** Names that differ only in case or Unicode form are the same. */
+export const nameKey = (name: string) => name.normalize("NFC").toLowerCase();
+
 export const submissionKey = (agentId: string, requestId: string) =>
   `prompt.${JSON.stringify([agentId, requestId])}`;
 
@@ -74,7 +77,7 @@ export class Draft {
   }
 
   /** Same input ID, same IDs, so replaying an input after a crash allocates nothing new. */
-  id(kind: "session" | "project" | "supervision" | "attempt" | "request" | "wake"): string {
+  id(kind: "session" | "project" | "supervision" | "attempt" | "request" | "wake" | "timer"): string {
     return `${this.inputId}.${kind}.${this.ids++}`;
   }
 

@@ -6,6 +6,7 @@ import { eraseEnded } from "#otp/host";
 import { replaceBlocks } from "#otp/mailbox";
 import { end, signal } from "#otp/roles";
 import { describe } from "#otp/signals";
+import * as silence from "#otp/silence";
 
 /** One session's events in order, each once. The acknowledgement lets onod forget it. */
 export function ingest(draft: Draft, event: Event): Refusal {
@@ -34,21 +35,29 @@ function apply(draft: Draft, session: Session, { id, sequence, event }: Event): 
   switch (event.type) {
     case "ready":
       draft.session(worker, { ready: true });
+      silence.over(draft, worker);
       draft.retries.add(worker);
       break;
     case "working":
       if (session.activeTurn !== null && session.activeTurn !== id) finish(draft, worker, session.activeTurn, "unknown");
       draft.session(worker, { ready: false, activeTurn: id, activeSince: sequence });
+      silence.begin(draft, worker);
       break;
     case "blocked":
       replaceBlocks(draft, worker, event.record);
       draft.session(worker, {
         ready: false, blocks: new Map(session.blocks).set(event.record, { on: event.on, eventId: id }),
       });
+      silence.over(draft, worker);
       break;
     case "unblocked":
       replaceBlocks(draft, worker, event.record);
       draft.session(worker, { blocks: without(session.blocks, event.record) });
+      // The turn goes on. An older onod's gap arrives as one for a block that nobody knows, and says nothing.
+      if (session.blocks.size === 1 && session.blocks.has(event.record)) silence.begin(draft, worker);
+      break;
+    case "resting":
+      silence.begin(draft, worker);
       break;
     case "turn_ended":
       finish(draft, worker, event.turn, event.outcome);
@@ -66,12 +75,14 @@ function apply(draft: Draft, session: Session, { id, sequence, event }: Event): 
           ? new Map(session.awaitingSubagents).set(event.turn, event.subagents) : session.awaitingSubagents,
       });
       draft.next.stops = turnIsOver(draft.next, worker, event.turn, draft.now);
+      silence.over(draft, worker);
       break;
     case "subagents_ended":
       draft.session(worker, { awaitingSubagents: without(session.awaitingSubagents, event.turn) });
       break;
     case "ended":
       replaceBlocks(draft, worker, undefined);
+      silence.over(draft, worker);
       break;
   }
   const turn = "turn" in event ? event.turn : session.activeTurn;

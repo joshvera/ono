@@ -1,16 +1,18 @@
 import type { Command, Input, State, Transition } from "./contract";
 import { adopt } from "#otp/adoption";
 import * as agents from "#otp/agents";
+import { schedule, wake } from "#otp/alarm";
 import { Draft, notFound, type Refusal } from "#otp/draft";
 import { ingest } from "#otp/events";
 import * as host from "#otp/host";
-import { dispatch, schedule } from "#otp/mailbox";
+import { dispatch } from "#otp/mailbox";
 import { pruneTurns } from "#otp/outcomes";
 import { submission } from "#otp/queries";
 import * as projects from "#otp/projects";
+import * as timers from "#otp/timers";
 
 export const empty: State = {
-  revision: 0, hosts: new Map(), found: new Map(), projects: new Map(), sessions: new Map(), supervisions: new Map(),
+  revision: 0, hosts: new Map(), found: new Map(), projects: new Map(), sessions: new Map(), supervisions: new Map(), timers: new Map(),
   unplaced: new Map(), origins: new Map(), records: new Map(), endedTurns: new Map(), seenEvents: new Set(), submissions: new Map(), creations: new Map(), mailbox: [], inFlight: [],
   unresolved: [], uncleared: [], stops: [], pendingHostCommands: new Map(), pendingSettles: [],
   pendingClears: [], failedClears: new Map(), refusals: new Map(), pendingConfirmations: [], retained: [],
@@ -43,7 +45,9 @@ function apply(draft: Draft, input: Input): Refusal {
     case "unresolved": return host.unresolved(draft, input.key);
     case "settle": return host.settle(draft, input.settle);
     case "clear": return host.clear(draft, input.clear);
-    case "alarm": return host.wake(draft);
+    case "alarm":
+      wake(draft);
+      return undefined;
     default: return host.report(draft, input);
   }
 }
@@ -54,6 +58,8 @@ function run(draft: Draft, command: Command): Refusal {
     case "projects_update": return projects.update(draft, command.args);
     case "projects_move": return projects.move(draft, command.args);
     case "projects_orchestrate": return projects.orchestrate(draft, command.args);
+    case "projects_timer_set": return timers.set(draft, command.args);
+    case "projects_timer_cancel": return timers.cancel(draft, command.args);
     case "agents_create": return agents.create(draft, command);
     case "agents_adopt": return adopt(draft, command.args);
     case "agents_update": return agents.update(draft, command.args);

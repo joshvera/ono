@@ -1,7 +1,7 @@
 import type { About, Lifecycle, Outcome, Run, Session } from "./contract";
 import type { Signal } from "./draft";
 
-const inline = (text: string) => text.replace(/\s+/g, " ").trim();
+export const inline = (text: string) => text.replace(/\s+/g, " ").trim();
 
 const REASONS = {
   normal: "session closed",
@@ -74,6 +74,10 @@ export function describe(
       return null;
   }
 }
+
+/** It says what is known: how long nothing was heard, and not why. */
+export const silent = (turn: string, worker: string, minutes: number, request?: string) =>
+  `nothing heard for ${minutes} minutes in ${turnName(turn, worker)}${request === undefined ? "" : ` for ${request}`} (a long job or a hang)`;
 
 export const aboutOf = ({ host, emoji, name }: Session): About => ({ host, label: inline(`${emoji} ${name}`) });
 
