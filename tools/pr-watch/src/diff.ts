@@ -28,7 +28,7 @@ const NOTE = "Notice from pr-watch — verify live state with `gh` before acting
 const MERGEABLE_TEXT: Record<Mergeable, string> = { MERGEABLE: "yes", CONFLICTING: "no, conflicts", UNKNOWN: "unknown" };
 
 const unseen = (headSha: string): Snapshot => ({
-  state: "OPEN", headSha, checksState: "pending", mergeable: "UNKNOWN", reviewState: "NONE", trusted: 0, outsiders: 0, announced: [],
+  state: "OPEN", headSha, checksState: "pending", mergeable: "MERGEABLE", reviewState: "NONE", trusted: 0, outsiders: 0, announced: [],
 });
 
 const counted = (count: number) => count === 1 ? "1 new comment or review" : `${count} new comments or reviews`;
@@ -53,7 +53,8 @@ export function diff(repo: string, last: Snapshot | null, pr: Pr): { snapshot: S
   const { checks, activity, reviewState } = pr;
   // GitHub says UNKNOWN while it works it out, also after every push to the base.
   const mergeable = pr.mergeable === "UNKNOWN" ? before.mergeable : pr.mergeable;
-  const conflicts = mergeable === "CONFLICTING" && before.mergeable !== "CONFLICTING";
+  // After a baseline that did not know it, the first answer is no news either.
+  const conflicts = mergeable === "CONFLICTING" && before.mergeable === "MERGEABLE";
   // By the total, so that a change of trustedActors is no news.
   const grew = activity.trusted + activity.outsiders > before.trusted + before.outsiders;
   const snapshot: Snapshot = {
@@ -71,7 +72,7 @@ export function diff(repo: string, last: Snapshot | null, pr: Pr): { snapshot: S
     const facts = checks.state === "pass"
       ? `checks passed (${checks.passed}/${checks.passed} passed).`
       : `checks failed (${checks.failed} failed, ${checks.passed} passed${running}).`;
-    wakes.push(wake(result, `${facts} Mergeable: ${MERGEABLE_TEXT[mergeable]}.`, { announced: [...snapshot.announced, result] }));
+    wakes.push(wake(result, `${facts} Mergeable: ${MERGEABLE_TEXT[pr.mergeable]}.`, { announced: [...snapshot.announced, result] }));
   }
   if (conflicts) wakes.push(wake("conflicting", "conflicts with its base branch.", { mergeable }));
   if (grew) {
@@ -97,6 +98,13 @@ function resultOf(checks: Checks, announced: readonly string[]): string | null {
       return failure === undefined ? "checks-pass" : failure.replace("checks-fail-", "checks-pass-after-");
     }
   }
+}
+
+/** How things are, with nothing to tell. */
+export function baseline(repo: string, pr: Pr): Snapshot {
+  const { snapshot, wakes } = diff(repo, null, pr);
+  const settled = settle(snapshot, wakes);
+  return pr.state === "OPEN" ? { ...settled, mergeable: pr.mergeable } : settled;
 }
 
 export const settle = (snapshot: Snapshot, wakes: readonly Wake[]): Snapshot =>

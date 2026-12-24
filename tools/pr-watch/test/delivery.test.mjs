@@ -106,6 +106,18 @@ test("a worker that refuses or fails is tried again at the next poll", async t =
   await eventually(() => boss.texts.length === 1);
 });
 
+test("the token does not follow a redirect", async t => {
+  const seen = [];
+  const server = createServer(({ url }, response) => {
+    seen.push(url);
+    response.writeHead(307, { location: "/elsewhere" }).end();
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  await assert.rejects(connect(new URL(`http://127.0.0.1:${server.address().port}/mcp`), TOKEN).orchestrator("p1"));
+  assert.deepEqual(seen, ["/mcp"]);
+});
+
 test("a project that does not exist is trouble, not a vacancy", async t => {
   const { worker } = await team(t);
   await assert.rejects(connect(MCP, TOKEN, through(worker)).orchestrator("none"), /projects_get was refused: not_found/);

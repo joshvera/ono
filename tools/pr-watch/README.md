@@ -56,7 +56,9 @@ All open pull requests of a repository are watched, and those that were merged o
 - **Agents that share your GitHub login count as you**, so their comments wake the orchestrator too. The hourly cap limits what that can cost.
 - Inline comments count as the one review that they belong to. A single answer in a thread is a review of its own for GitHub.
 - Runs of one workflow and job name on the same commit count as one, the latest. If a push and a pull request both start it, look with `gh`.
-- `gh` lists the first 100 comments and reviews, and pr-watch the newest 200 open pull requests.
+- **The same news about the same commit is told once.** If a check fails, passes and fails again, or a conflict goes away and comes back, the second time is silent until
+  the next push.
+- Only the newest 200 open pull requests of a repository are watched.
 
 A notice is one line:
 

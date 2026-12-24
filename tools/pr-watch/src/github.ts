@@ -64,7 +64,7 @@ const check: Parse<Check> = (value, at) => {
 const QUIET_MS = 30_000;
 
 export function summarize(rollup: unknown, at: string, now: number): Checks {
-  // Of two runs with one name, the later one counts, as in `gh pr checks`.
+  // Of two runs with one name, the later one counts. `gh pr checks` also tells apart what started them, but its JSON for a list does not say.
   const latest = new Map<string, Check>();
   for (const one of list(check)(rollup, at)) {
     const other = latest.get(one.name);
@@ -103,6 +103,8 @@ const COMMON = ["number", "state", "headRefOid", "createdAt"];
 const OPEN = [...COMMON, "mergeable", "reviewDecision", "comments", "reviews", "statusCheckRollup"];
 const MOST_OPEN = 200;
 const RECENTLY_ENDED = 30;
+/** `gh pr list` cuts the checks, comments and reviews of each pull request here. `gh pr view` has all. */
+const LONGEST_LIST = 100;
 
 const common = (value: Record<string, unknown>, at: string): Common => ({
   number: integer(1)(value.number, `${at}.number`),
@@ -134,7 +136,13 @@ const open = ({ trustedActors, now }: Query): Parse<OpenPr> => (value, at) => {
 export async function readPrs(run: Gh, query: Query, wasOpen: readonly number[]): Promise<Pr[]> {
   const ask = async (args: string[], keys: string[]) =>
     json(await run([...args, "--repo", query.repo, "--json", keys.join(",")]), `${query.repo}: the answer of gh`);
-  const opened = list(open(query))(await ask(["pr", "list", "--state", "open", "--limit", String(MOST_OPEN)], OPEN), "open");
+  const listed = list(fields)(await ask(["pr", "list", "--state", "open", "--limit", String(MOST_OPEN)], OPEN), "open");
+  const opened: OpenPr[] = [];
+  for (const [index, one] of listed.entries()) {
+    const pr = open(query)(one, `open[${index}]`);
+    const isCut = [one.statusCheckRollup, one.comments, one.reviews].some(part => Array.isArray(part) && part.length >= LONGEST_LIST);
+    opened.push(isCut ? open(query)(await ask(["pr", "view", String(pr.number)], OPEN), `pr ${pr.number}`) : pr);
+  }
   // "closed" has the merged ones too, newest first. So whatever was opened and merged since the last poll is among them.
   const over = list(ended)(await ask(["pr", "list", "--state", "closed", "--limit", String(RECENTLY_ENDED)], COMMON), "closed");
   const found = new Map<number, Pr>(opened.map(pr => [pr.number, pr]));

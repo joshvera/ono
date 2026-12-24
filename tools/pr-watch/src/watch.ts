@@ -1,6 +1,6 @@
 import type { Config, Repo } from "#pr-watch/config";
-import { diff, settle } from "#pr-watch/diff";
-import type { Snapshot, Wake } from "#pr-watch/diff";
+import { baseline, diff, settle } from "#pr-watch/diff";
+import type { Wake } from "#pr-watch/diff";
 import { readPrs } from "#pr-watch/github";
 import type { Gh, Pr } from "#pr-watch/github";
 import type { Ono, Receipt } from "#pr-watch/ono";
@@ -90,7 +90,7 @@ export function watcher(config: Pick<Config, "repos" | "maxWakesPerHour">, state
     }
     if (known === undefined) {
       const open = prs.filter(pr => pr.state === "OPEN");
-      state.repos.set(name, { baselinedAt: now, prs: new Map(open.map(pr => [pr.number, silently(name, null, pr)])) });
+      state.repos.set(name, { baselinedAt: now, prs: new Map(open.map(pr => [pr.number, baseline(name, pr)])) });
       await deps.save(state);
       deps.say(`${name}: baseline of ${open.length} open pull requests, nobody is woken`);
       return true;
@@ -100,7 +100,7 @@ export function watcher(config: Pick<Config, "repos" | "maxWakesPerHour">, state
       const last = known.prs.get(pr.number) ?? null;
       if (last === null && pr.createdAt < known.baselinedAt) {
         // It had ended before the baseline. If it is open now, somebody reopened it.
-        if (pr.state === "OPEN") known.prs.set(pr.number, silently(name, null, pr));
+        if (pr.state === "OPEN") known.prs.set(pr.number, baseline(name, pr));
         continue;
       }
       const { snapshot, wakes } = diff(name, last, pr);
@@ -123,9 +123,4 @@ export function watcher(config: Pick<Config, "repos" | "maxWakesPerHour">, state
       return isFine;
     },
   };
-}
-
-function silently(repo: string, last: Snapshot | null, pr: Pr): Snapshot {
-  const { snapshot, wakes } = diff(repo, last, pr);
-  return settle(snapshot, wakes);
 }

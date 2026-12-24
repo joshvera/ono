@@ -32,6 +32,21 @@ test("the first look is a baseline: nobody is woken, also after a restart", asyn
   assert.deepEqual(kinds(await it.poll()), ["1 checks-pass-after"], "what changes after it is news");
 });
 
+test("a conflict that GitHub had not worked out at the baseline is no news, and one of a new pull request is", async () => {
+  const it = setup();
+  it.hub.open(1, { mergeable: "UNKNOWN" });
+  it.hub.open(2, { mergeable: "UNKNOWN" });
+  await it.poll();
+  it.hub.open(3, { mergeable: "UNKNOWN" });
+  assert.deepEqual(await it.poll(), []);
+  it.hub.change(1, { mergeable: "CONFLICTING" });
+  it.hub.change(2, { mergeable: "MERGEABLE" });
+  it.hub.change(3, { mergeable: "CONFLICTING" });
+  assert.deepEqual(await it.poll(), ["3 conflicting"]);
+  it.hub.change(2, { mergeable: "CONFLICTING" });
+  assert.deepEqual(await it.poll(), ["2 conflicting"], "it began after the baseline");
+});
+
 test("a repository that is added later gets a baseline of its own", async () => {
   const it = setup();
   it.hub.open(1, { mergeable: "CONFLICTING" });
@@ -87,6 +102,18 @@ test("a failure is news once for each set of failed checks, and passing after it
   it.hub.checks(7, { a: "SUCCESS", b: "SUCCESS", c: "SUCCESS" });
   assert.deepEqual(kinds(await it.poll()), ["7 checks-pass-after"]);
   assert.equal(new Set(it.ono.prompts.map(({ requestId }) => requestId)).size, 3);
+});
+
+test("a failure behind the first 100 checks counts, and so does a comment behind the first 100", async () => {
+  const it = await watching();
+  const many = Object.fromEntries(Array.from({ length: 100 }, (_, n) => [`job${n}`, "SUCCESS"]));
+  it.hub.checks(7, { ...many, last: "FAILURE" });
+  assert.deepEqual(kinds(await it.poll()), ["7 checks-fail"]);
+  assert.match(it.ono.prompts[0].text, /1 failed, 100 passed/);
+  for (let n = 0; n < 100; n++) it.hub.comment(7, "joshvera");
+  assert.deepEqual(kinds(await it.poll()), ["7 activity"]);
+  it.hub.comment(7, "joshvera");
+  assert.deepEqual(kinds(await it.poll()), ["7 activity"]);
 });
 
 test("of two runs with one name the later one counts, and commit statuses count too", async () => {
@@ -221,6 +248,27 @@ test("while gh fails nothing changes, and what happened meanwhile is told afterw
   it.hub.error = null;
   assert.deepEqual(await it.poll(), ["7 merged"]);
   assert.equal(it.fine, true);
+});
+
+test("news of every kind waits until it is delivered", async () => {
+  const it = await watching();
+  it.hub.open(8);
+  await it.poll();
+  const { orchestrator } = it.ono;
+  it.hub.checks(7, { a: "SUCCESS" });
+  it.hub.change(7, { mergeable: "CONFLICTING" });
+  it.hub.comment(7, "stranger");
+  it.hub.comment(7, "joshvera");
+  it.hub.change(8, { state: "MERGED" });
+  it.ono.orchestrator = async () => null;
+  assert.deepEqual(await it.poll(), [], "vacant");
+  it.restart();
+  it.ono.orchestrator = async () => { throw new Error("no network"); };
+  assert.deepEqual(await it.poll(), [], "failed");
+  it.ono.orchestrator = orchestrator;
+  assert.deepEqual(kinds(await it.poll()), ["7 checks-pass", "7 conflicting", "7 activity", "8 merged"]);
+  assert.match(it.ono.prompts[2].text, /1 new comment or review from trusted actors\. 1 new comment or review from outsiders/);
+  assert.deepEqual(await it.poll(), []);
 });
 
 test("at the hourly cap news waits, and is then told as it is by then", async () => {

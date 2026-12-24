@@ -49,6 +49,9 @@ export class Hub {
     }));
     if (args[1] === "view") return JSON.stringify(show(this.#prs.get(Number(args[2]))));
     const found = [...this.#prs.values()].filter(({ state }) => (state === "OPEN") === (option("--state") === "open"));
-    return JSON.stringify(found.sort((a, b) => b.number - a.number).slice(0, Number(option("--limit"))).map(show));
+    return JSON.stringify(found.sort((a, b) => b.number - a.number).slice(0, Number(option("--limit"))).map(pr => show({
+      // Only `view` has more.
+      ...pr, comments: pr.comments.slice(0, 100), reviews: pr.reviews.slice(0, 100), statusCheckRollup: pr.statusCheckRollup.slice(0, 100),
+    })));
   };
 }

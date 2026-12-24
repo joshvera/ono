@@ -41,8 +41,13 @@ test("the token comes from ono's file or a variable, and never appears in an err
   }
 });
 
-test("no state is a new start, but a broken one is refused", async () => {
-  assert.equal((await loadState("/nowhere/state.json")).repos.size, 0);
+test("no state is a new start, but a broken one is refused", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "pr-watch-"));
+  t.after(() => rm(directory, { recursive: true }));
+  const file = join(directory, "state.json");
+  assert.equal((await loadState(file)).repos.size, 0);
+  await writeFile(file, '{"version":1,"repos":');
+  await assert.rejects(loadState(file), /state\.json is not JSON/);
   for (const broken of ["", "{}", '{"version":2,"repos":{},"wakes":{}}', '{"version":1,"repos":{"o/r":{"baselinedAt":1,"prs":{"7":{}}}},"wakes":{}}']) {
     assert.throws(() => parseState(broken, "state.json"), /state\.json/);
   }
