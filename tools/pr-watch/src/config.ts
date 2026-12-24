@@ -4,7 +4,12 @@ import { join } from "node:path";
 import process from "node:process";
 import { fields, integer, json, list, Malformed, map, matching, text } from "#pr-watch/parse";
 
-export type Repo = { projectId: string; trustedActors: ReadonlySet<string> };
+export type Repo = {
+  projectId: string;
+  trustedActors: ReadonlySet<string>;
+  /** Whether a failure on the default branch is news too. */
+  defaultBranch: boolean;
+};
 export type Config = {
   workerUrl: URL;
   token: { env: string } | { file: string };
@@ -33,10 +38,12 @@ function workerUrl(value: unknown): URL {
 }
 
 function repo(value: unknown, at: string): Repo {
-  const { projectId, trustedActors = [], ...rest } = fields(value, at);
+  const { projectId, trustedActors = [], defaultBranch = false, ...rest } = fields(value, at);
   const unknown = Object.keys(rest)[0];
   if (unknown !== undefined) throw new Malformed(`${at}.${unknown} is not known`);
+  if (typeof defaultBranch !== "boolean") throw new Malformed(`${at}.defaultBranch must be true or false`);
   return {
+    defaultBranch,
     projectId: matching(/^[A-Za-z0-9_.:-]{1,128}$/)(projectId, `${at}.projectId`),
     // GitHub does not tell logins apart by case.
     trustedActors: new Set(list(text)(trustedActors, `${at}.trustedActors`).map(login => login.toLowerCase())),

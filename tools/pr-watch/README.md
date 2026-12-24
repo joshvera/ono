@@ -1,6 +1,7 @@
 # pr-watch
 
-Tells a project's orchestrator when one of its pull requests has news, so that nobody has to keep a timer for CI.
+Tells a project's orchestrator when one of its pull requests has news, or, if you [ask for it](#the-default-branch), when the
+default branch breaks, so that nobody has to keep a timer for CI.
 
 It is a small program on your own machine. It asks GitHub through `gh`, and prompts the orchestrator through the public MCP
 endpoint of `ono-worker` (`projects_get` and `agents_prompt`). `ono-sendai` itself knows nothing about it or about GitHub.
@@ -16,7 +17,7 @@ Write `~/.config/ono-pr-watch/config.json`:
 {
   "workerUrl": "https://ono-worker.example.workers.dev",
   "repos": {
-    "joshvera/ono-sendai": { "projectId": "<from projects_list>", "trustedActors": ["joshvera"] }
+    "joshvera/ono-sendai": { "projectId": "<from projects_list>", "trustedActors": ["joshvera"], "defaultBranch": true }
   }
 }
 ```
@@ -30,6 +31,7 @@ Write `~/.config/ono-pr-watch/config.json`:
 | `maxWakesPerHour` | 30 | For each project, over all its repositories |
 | `repos.*.projectId` | | Whose orchestrator to tell. Several repositories can share one |
 | `repos.*.trustedActors` | nobody | GitHub logins. Everybody else is an outsider, bots too |
+| `repos.*.defaultBranch` | `false` | Whether a failed check on [the default branch](#the-default-branch) is news too |
 
 Then try it, from the root of this repository:
 
@@ -60,18 +62,35 @@ All open pull requests of a repository are watched, and those that were merged o
   the next push.
 - Only the newest 200 open pull requests of a repository are watched.
 
-A notice is one line:
+A notice about a pull request is one line:
 
 > joshvera/ono-sendai#47 at 1a2b3c4: checks passed (15/15 passed). Mergeable: yes. Notice from pr-watch — verify live state with `gh` before acting.
 
 **It has nothing in it that a stranger can write**: no titles, branches, names of checks, logins or comments. An orchestrator reads a prompt as your
 words, and it can start other agents. What it then reads with `gh` is still a stranger's text.
 
+## The default branch
+
+With `"defaultBranch": true`, a commit of the default branch that has a failed job or commit status, required or not, is news.
+It is told once, at the first failure, without waiting for the other checks, and whatever fails after that is not told again.
+
+> vrai-lang/vrai default branch at 7639bc1: checks failed (2 failed, 9 passed). The branch has newer commits. Notice from pr-watch — verify live state with `gh` before acting.
+
+- **An older commit counts too**, if its checks fail after a newer push. The last sentence before the notice line says so.
+- The commits are those of the branch's own line (first parents), among the last 100 of its history. What a merge brought in had
+  the checks of its pull request. A run that ends after its commit has left those 100 is missed.
+- **A cancelled run is not a failure**, because a newer push can cancel one. A job that sums up the others, such as `check` here, fails
+  when they are cancelled, and that is told.
+- A commit that failed and passed on a rerun, both between two looks, is not told.
+- The first look after you turn it on is a baseline of its own: what has failed by then is not told, what fails later is, also on a
+  commit that was already there. Turning it off and on again starts over.
+
 ## Delivery
 
 - The orchestrator is looked up right before each prompt. While the role is vacant, at the cap, or if anything fails, the news waits
   for the next look, and is then told **as it is by then**. So a week of vacancy is not a week of messages.
-- The request ID is `pr-watch:<owner>:<repo>:<number>:<short SHA>:<event>`. `ono-worker` takes no `/` or `#` in it. A second try with the same ID
+- The request ID is `pr-watch:<owner>:<repo>:<number>:<short SHA>:<event>`, and for the default branch
+  `pr-watch:<owner>:<repo>:default:<short SHA>:checks-fail`. `ono-worker` takes no `/` or `#` in it. A second try with the same ID
   is not a second prompt.
 - That holds for one orchestrator. If an answer is lost and the role changes hands before the next look, both can be told. If it changes hands between
   lookup and prompt, the old one is told. Only `ono-sendai` could prevent that, by taking a prompt for the role itself.

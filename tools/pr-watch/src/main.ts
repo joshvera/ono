@@ -13,7 +13,8 @@ import { watcher } from "#pr-watch/watch";
 
 const USAGE = `usage: node tools/pr-watch/src/main.ts [--config FILE] [--once] [--dry-run]
 
-Wakes a project's orchestrator when a pull request of its repositories has news.
+Wakes a project's orchestrator when a pull request of its repositories has news, or, where asked, when the default
+branch has a failed check.
 
   --config FILE  default: ~/.config/ono-pr-watch/config.json. state.json and wakes.jsonl are beside it
   --once         look once, then exit. Exits with 1 if anything went wrong

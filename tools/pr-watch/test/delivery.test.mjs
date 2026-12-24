@@ -41,6 +41,19 @@ test("the orchestrator gets the notice as one prompt", async t => {
   }]);
 });
 
+test("a notice about the default branch is taken by ono-worker", async t => {
+  const it = await team(t);
+  const watch = setup({ ono: connect(MCP, TOKEN, through(it.worker)), projectId: it.project.id, defaultBranch: true });
+  const { hub } = watch;
+  hub.land(1);
+  await watch.poll();
+  hub.land(2);
+  hub.commitChecks(2, { a: "FAILURE" });
+  await watch.poll();
+  await eventually(() => it.boss.texts.length === 1);
+  assert.match(it.boss.texts[0], /default branch at 2222222: checks failed/);
+});
+
 test("while the role is vacant nothing is sent. Its next holder is told how things are by then", async t => {
   const { boss, crew: [next], hub, watch, results, promote, vacancy } = await watching(t);
   boss.end();
