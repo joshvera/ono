@@ -1048,14 +1048,16 @@ a CLI.
   The `mcp` token gets no new tool or route, and neither it nor the `host` token can use `/api/settle`. The `host` token can send `decide` over its connection, for its own sessions
   only. Whoever takes that token from `onod`'s files needs no approval. They could already report a prompt as taken. It works the same with `ono local` and on Cloudflare, since `onod` speaks the
   same protocol to both. `onod` sends these messages only to a worker whose `hello` has `settle`, so either side can be updated first.
-  Where `sudo` asks for no password, `ono settle` refuses and points to `ono-web`.
+  Where `sudo` asks for no password, `ono settle` refuses and points to `ono-web`, also if there is an approval already. `onod` does not check this, so it is a warning to the person and no protection (see below).
 
 **What this does not stop.** `onod`, its plist and its files belong to the user, and so does every
 agent. An agent that sets out to replace the binary, edit the plist or fake its status can. So
 could any program the user runs. These rules stop an agent from approving its own request or
-re-linking the machine through the tools it is given. They are not a sandbox, and on a machine where
-`sudo` asks for no password, the link step protects nothing. A signed app would be stronger here,
-which is the real price of not having one.
+re-linking the machine through the tools it is given. They are not a sandbox. On a machine where
+`sudo` asks for no password, `ono link`, `ono local` and `ono settle` protect nothing: an agent can use `sudo`
+itself to write any of these files, and `onod` cannot tell who did. The same is true if `sudo` has such a rule only for
+a program that can write files. `ono local` and `ono settle` refuse if it is the shell that they use, and cannot
+know of others. A signed app would be stronger here, which is the real price of not having one.
 
 For everything else, `onod` trusts process ancestry from the tab's
 root process, never `REX_BLOCK` or another environment variable.

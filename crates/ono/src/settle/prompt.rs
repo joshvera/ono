@@ -47,17 +47,18 @@ pub fn settle(
     println!("{}\n", describe(prompt, now, columns));
     println!("{}: {}\n", flag(action), meaning(action, &prompt.from));
 
-    let decision = Decision::new(prompt, action);
-    // An administrator may have approved it in another terminal.
-    if pass_on(state, &decision.settle())? {
-        return Ok(settled(action));
-    }
+    // Before an approval is used too, since an agent could have written that one.
     if !admin::sudo_asks()? {
         return Err(
             "sudo asks for no password here, so any agent could decide this for you. \
              Settle it in ono-web"
                 .into(),
         );
+    }
+    let decision = Decision::new(prompt, action);
+    // An administrator may have approved it in another terminal.
+    if pass_on(state, &decision.settle())? {
+        return Ok(settled(action));
     }
     let approve = approval(&decision, Decisions::of_this_machine().file())?;
     if no_sudo {
@@ -182,10 +183,12 @@ fn describe(prompt: &Undecided, now: Duration, columns: usize) -> String {
         Source::Unknown => "a message".into(),
     };
     let sent = ago(now.saturating_sub(Duration::from_millis(prompt.started_at)));
+    // An agent chose a part of it. The other two ids are the worker's, and stay whole to be copied.
+    let message = rows(&printable(&prompt.key.message), columns.saturating_sub(11));
     let mut lines = vec![
         format!("  session  {}", printable(&prompt.key.session)),
         format!("  attempt  {}", printable(&prompt.key.attempt)),
-        format!("  message  {}", printable(&prompt.key.message)),
+        format!("  message  {}", message.join("\n           ")),
         format!(
             "  kind     {}",
             first_row(&from, columns.saturating_sub(11))
@@ -427,6 +430,30 @@ mod tests {
         let long = preview(&"x\n".repeat(5_000), 80);
         assert_eq!(long.len(), 13);
         assert!(long[12].contains("10000 characters in all"));
+    }
+
+    /// An agent chooses the id of its request, up to 128 of these characters.
+    #[test]
+    fn a_long_request_id_stays_beside_the_label_of_its_message() {
+        let session = "c2843abd-1a71-46e3-8d19-ca5c33efc066.session.0";
+        let request = format!("{:.<100}{:.>28}", "x", "kind:the-agent-has-it");
+        assert_eq!(request.len(), 128);
+        let message = format!(r#"prompt.["{session}","{request}"]"#);
+        for columns in [80, 40] {
+            let mut prompt = prompt("a", "go");
+            prompt.key.message.clone_from(&message);
+            let shown = describe(&prompt, NOW, columns);
+            let mut whole = String::new();
+            for line in shown.lines().take_while(|line| !line.is_empty()) {
+                assert!(taken(line) <= columns, "{columns}: {shown}");
+                let (label, value) = line.split_at(11);
+                match label.trim() {
+                    "message" | "" => whole.push_str(value),
+                    label => assert!(["session", "attempt", "kind", "sent"].contains(&label)),
+                }
+            }
+            assert_eq!(whole, message, "nothing of it is lost");
+        }
     }
 
     #[test]
