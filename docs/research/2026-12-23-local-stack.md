@@ -123,7 +123,7 @@ memory levelled off between 113 and 133 MB. **Not checked:** days of running, sl
 ```sh
 ono local install                 # LaunchAgent, tokens, and the link of this machine's onod. One sudo prompt
 ono local status
-ono local allow <name> <passkey>  # lets a passkey in: the page shows this line. sudo
+ono local allow <name> <passkey>  # lets a passkey in: <port>:<alg>:<id>:<public key>. The page shows this line. sudo
 ono local token mcp <name>        # another token for agents, shown once. sudo
 ono local list | revoke <name>    # revoke: sudo
 ono local run | restart | upgrade | remove
@@ -151,8 +151,8 @@ passkey there is nothing to read. The private key stays with the person's device
 
 **Once for each browser:**
 
-1. `ono-web` makes a passkey on `http://localhost:<port>` and shows one line to copy: `ono local allow <name> <passkey>`. It has the page's
-   origin, the passkey's ID and its public key. None of it is secret.
+1. `ono-web` makes a passkey on `http://localhost:<port>` and shows one line to copy: `ono local allow <name> <port>:<alg>:<id>:<public key>`. The port stands for the
+   page's origin, which is always on `localhost`. None of it is secret. The page keeps the line over a reload, since a browser gives the public key only once.
 2. The person runs it in a tab on the work computer and enters the administrator's password. The server restarts with the new list.
 3. The page asks `/api/signin/options` until its passkey is on the list.
 
@@ -267,9 +267,9 @@ One PR each:
 
 1. **Server** (built). `src/local.ts`, `src/passkeys.ts`, `src/sessions.ts`, the fixed `config.capnp`, and `build:local` with `workerd` pinned. Tests run
    what it makes.
-2. **`ono-web`'s local mode.** No Cloudflare Access, making a passkey (with a random `user.id`, or another app on `localhost` could replace it), the line to
-   copy, waiting to be let in, signing in, and the session's key in its storage. Its README's rule about a refused token gets a second case: a session that ended. Tests: not yet
-   allowed, allowed, ended by a restart, revoked. By hand: Touch ID in Chrome and Safari.
+2. **`ono-web`'s local mode** (built). A start page of its own, which only `build:local` bundles. It makes a passkey (with a random `user.id`, or another app on
+   `localhost` could replace it), shows the line to copy, waits, signs in and out, and keeps the session's key in `localStorage`, which all tabs share like the cookie.
+   By hand, still to do: Touch ID in Chrome and Safari.
 3. **`ono local`.** All commands above. It shares the LaunchAgent code of `daemon.rs`, with `ExitTimeOut`, and the root-owned file of `link.rs`.
    `ono doctor` learns about it. Tests: the real `onod` against it, like `crates/ono/tests/cloud.rs`, a list that is not root's, an existing link,
    a port in use on `127.0.0.1` or `::1`, `sudo` without a password, an upgrade and the way back. Needs a security review, since it decides who counts as the person.
