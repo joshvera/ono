@@ -69,7 +69,7 @@ test("a host says who may read, for each kind of reader, also after the worker h
   const { worker: cloud, crew: [{ agentId }] } = await team(t);
   assert.equal(await read(cloud, { agentId }), "agentUnavailable", "no connection for it");
   const host = await Transcripts.open(cloud, null, { readers: null });
-  assert.equal(await read(cloud, { agentId }), "forbidden", "it has said nothing yet");
+  assert.equal(await read(cloud, { agentId }), "agentUnavailable", "it has said nothing yet");
   for (const allowed of ["viewer", "mcp"]) {
     host.hello({ viewer: allowed === "viewer", mcp: allowed === "mcp" });
     for (const role of ["viewer", "mcp"]) {
@@ -103,8 +103,14 @@ test("a machine that is away, one without the connection and one with transcript
   await eventually(async () => /turned off/.test((await why())[1]), "the hello");
   assert.equal((await why())[0], "forbidden");
 
+  // The connection goes during a read, and the machine stays.
+  host.hello({ viewer: true, mcp: true });
+  await heard(args => read(cloud, { agentId, ...args }), "staleCursor");
+  const cut = why();
+  await host.request(host.asked.length);
   host.close();
-  await eventually(async () => /no connection/.test((await why())[1]), "the connection to go");
+  assert.match((await cut)[1], /is online, but has no connection/);
+  assert.match((await why())[1], /is online, but has no connection/);
   await cloud.disconnect(onod);
   assert.deepEqual(await why(), ["agentUnavailable", "The agent's machine is offline."]);
 });

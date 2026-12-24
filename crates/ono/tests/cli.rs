@@ -381,7 +381,7 @@ fn doctor_flags_a_harness_with_hooks_and_no_ono_mcp_server() {
     configure();
     let output = doctor(&env);
     for (name, _) in &config_dirs {
-        let line = format!("FAIL {name}: has ono's hooks but no ono MCP server");
+        let line = format!("FAIL {name}: has no ono MCP server");
         assert!(output.contains(&line), "{output}");
     }
 

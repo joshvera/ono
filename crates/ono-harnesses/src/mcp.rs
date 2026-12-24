@@ -108,13 +108,17 @@ fn json_servers(file: &Path, text: Option<&str>) -> Result<BTreeMap<String, Serv
 fn toml_servers(text: &str) -> BTreeMap<String, Server> {
     let mut servers = BTreeMap::<String, Server>::new();
     let mut table = Vec::new();
+    // What a list over several lines is the value of.
+    let mut assigned = Vec::new();
     for line in text.trim_start_matches('\u{feff}').lines() {
-        let line = line.trim();
-        if let Some(header) = line.strip_prefix('[')
-            && let Some((key, rest)) = dotted_key(header)
-            && rest.starts_with(']')
-        {
-            table = key;
+        let line = code(line).trim();
+        // A table, or one of a list of tables, which is nobody's server.
+        if line.starts_with('[') && line.ends_with(']') {
+            table = match dotted_key(&line[1..]) {
+                Some((key, "]")) => key,
+                _ => Vec::new(),
+            };
+            assigned.clear();
             if let [root, name, ..] = &table[..]
                 && root == "mcp_servers"
             {
@@ -122,14 +126,17 @@ fn toml_servers(text: &str) -> BTreeMap<String, Server> {
             }
             continue;
         }
-        let assigned = dotted_key(line)
+        let assignment = dotted_key(line)
             .and_then(|(key, rest)| Some((key, rest.strip_prefix('=')?.trim_start())));
-        let (key, value) = match assigned {
-            Some((key, value)) => ([table.clone(), key].concat(), value),
-            // A later line of a list.
-            None => (table.clone(), line),
+        let is_first_line = assignment.is_some();
+        let value = match assignment {
+            Some((key, value)) => {
+                assigned = [table.clone(), key].concat();
+                value
+            }
+            None => line,
         };
-        let [root, name, rest @ ..] = &key[..] else {
+        let [root, name, rest @ ..] = &assigned[..] else {
             continue;
         };
         if root != "mcp_servers" {
@@ -139,27 +146,41 @@ fn toml_servers(text: &str) -> BTreeMap<String, Server> {
         let compact: String = value.chars().filter(|c| !c.is_whitespace()).collect();
         match rest.first().map(String::as_str) {
             // An inline table.
-            None => {
+            None if is_first_line => {
                 server.addresses.extend(quoted(value));
                 server.is_off |= compact.contains("enabled=false");
             }
             Some("url" | "args") => server.addresses.extend(quoted(value)),
             Some("enabled") => server.is_off |= compact.starts_with("false"),
-            Some(_) => {}
+            None | Some(_) => {}
         }
     }
     servers
 }
 
-/// The strings on a line, up to a comment.
+/// The line without its comment.
+fn code(line: &str) -> &str {
+    let mut open = None;
+    let mut escaped = false;
+    for (at, c) in line.char_indices() {
+        match open {
+            None if c == '#' => return &line[..at],
+            None if matches!(c, '"' | '\'') => open = Some(c),
+            Some(quote) if c == quote && !escaped => open = None,
+            _ => {}
+        }
+        escaped = open == Some('"') && c == '\\' && !escaped;
+    }
+    line
+}
+
+/// The strings on a line without a comment.
 fn quoted(text: &str) -> Vec<String> {
     let mut strings = Vec::new();
     let mut chars = text.chars();
     while let Some(c) = chars.next() {
-        match c {
-            '#' => break,
-            '"' | '\'' => strings.push(chars.by_ref().take_while(|next| *next != c).collect()),
-            _ => {}
+        if matches!(c, '"' | '\'') {
+            strings.push(chars.by_ref().take_while(|next| *next != c).collect());
         }
     }
     strings
@@ -260,6 +281,28 @@ mod tests {
             (
                 "[mcp_servers.ono]\nurl = \"https://ono.test/mcp\"\nenabled = false\n",
                 Disabled,
+            ),
+            // A comment turns nothing off.
+            (
+                "[mcp_servers.ono]\n#enabled=false\nurl = \"https://ono.test/mcp\" # enabled = false\n# enabled = false\n",
+                Present,
+            ),
+            (
+                "[mcp_servers]\nono = { url = \"https://ono.test/mcp\" } # enabled = false\n",
+                Present,
+            ),
+            // Nor does another list of tables, and its address is not the server's.
+            (
+                "[mcp_servers.ono]\nurl = \"https://ono.test/mcp\"\n[[skills.config]]\nenabled = false\n",
+                Present,
+            ),
+            (
+                "[mcp_servers.ono]\nurl = \"https://old.test/mcp\"\n[[x]]\nurl = \"https://ono.test/mcp\"\n",
+                Elsewhere,
+            ),
+            (
+                "mcp_servers.ono.args = [\n  \"https://ono.test/mcp\",\n]\n",
+                Present,
             ),
             // Another table's address is not the server's.
             (

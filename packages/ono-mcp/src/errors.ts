@@ -66,7 +66,7 @@ const HISTORY: Record<HistoryProblem, ToolError> = {
   offline: { code: "agentUnavailable", retry: "safe", message: "The agent's machine is offline." },
   unconnected: {
     code: "agentUnavailable", retry: "safe",
-    message: "The agent's machine is online, but has no connection for transcripts. It is still connecting, or its onod is older and has them turned off.",
+    message: "The agent's machine is online, but has no connection for transcripts. It is still connecting, its onod cannot read its config.json, or its onod is older and has them turned off.",
   },
   timeout: { code: "agentUnavailable", retry: "safe", message: "The agent's machine did not answer in time." },
   busy: { code: "busy", retry: "afterBackoff", message: "The agent's machine is busy with other transcripts." },

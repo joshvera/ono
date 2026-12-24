@@ -53,9 +53,9 @@ fn check(harness: Harness, config_dir: &Path, home: &Path, endpoint: &str) -> (S
         McpServer::Elsewhere => {
             format!("the MCP server `ono` in {file} is not at {endpoint}")
         }
-        McpServer::Absent => format!(
-            "has ono's hooks but no ono MCP server: add {endpoint} with a token for agents to {file}"
-        ),
+        McpServer::Absent => {
+            format!("has no ono MCP server: add {endpoint} with a token for agents to {file}")
+        }
     };
     (format!("{name}: {problem}"), false)
 }
