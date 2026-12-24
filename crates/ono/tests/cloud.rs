@@ -470,12 +470,12 @@ fn a_supervised_agy_reports_its_turns_and_takes_a_prompt_after_a_cancel() {
 }
 
 impl Team {
-    /// A person turns it off for this machine.
-    fn stop_exporting_history(&self) {
+    /// A person says who may read transcripts on this machine.
+    fn export_history(&self, to: &Value) {
         let file = self.rig.settings().state.join("config.json");
         let text = fs::read_to_string(&file).unwrap();
         let mut config: Value = serde_json::from_str(&text).unwrap();
-        config["history"] = json!({"viewer": false, "mcp": false});
+        config["history"] = to.clone();
         fs::write(file, config.to_string()).unwrap();
     }
     /// The turn that took this prompt, as a supervision message names it.
@@ -570,12 +570,24 @@ fn a_turn_is_read_over_mcp(team: &Team) {
     let args = json!({"agentId": agent, "turnId": "no-such-turn"});
     let error = team.cloud.refused("agents_history", &args);
     assert_eq!(error["code"], "turnUnmapped", "{error}");
-    team.stop_exporting_history();
-    let error = team
-        .cloud
-        .refused("agents_history", &json!({"agentId": agent}));
-    let code = error["code"].as_str().unwrap();
-    assert!(["forbidden", "agentUnavailable"].contains(&code), "{error}");
+
+    // An agent reads the same, until a person turns that off. Then the person still can.
+    let args = json!({"agentId": agent, "limit": 200});
+    let as_agent = || team.cloud.attempt_as_agent("agents_history", &args);
+    let page = as_agent();
+    assert_eq!(page["structuredContent"]["items"], whole["items"], "{page}");
+    let is_refused = |answer: &Value| {
+        let code = answer["structuredContent"]["error"]["code"].as_str();
+        code.is_some_and(|code| ["forbidden", "agentUnavailable"].contains(&code))
+    };
+    team.export_history(&json!({"mcp": false}));
+    let answer = as_agent();
+    assert!(is_refused(&answer), "{answer}");
+    assert_eq!(team.cloud.tool("agents_history", &args), whole);
+    team.export_history(&json!({"viewer": false, "mcp": false}));
+    for answer in [as_agent(), team.cloud.attempt("agents_history", &args)] {
+        assert!(is_refused(&answer), "{answer}");
+    }
     team.prompt(&agent, "third", "Go on.");
     team.until_state(&agent, "third", "completed");
 }

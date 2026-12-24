@@ -49,7 +49,10 @@ new build to upgrade: tokens, passkeys and data stay.
 
 init, allow, token and revoke ask for an administrator's password, since an agent
 could run them too. They also restart the server if it runs. Questions of agents that
-nobody has answered by then are lost.";
+nobody has answered by then are lost.
+
+Agents' transcripts can be read through the worker unless you turn that off. `init`
+says who can read them, and how to change it.";
 
 const RESTARTS: &str = "\
 This restarts the server. Questions of agents that nobody has answered are lost.";

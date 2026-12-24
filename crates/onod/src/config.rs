@@ -214,7 +214,9 @@ mod tests {
             // The other one keeps the default.
             (r#"{"history":{"mcp":false}}"#, (true, false)),
             (r#"{"history":{"viewer":false}}"#, (false, true)),
+            // Also if it was written when the default was off.
             (r#"{"history":{"mcp":true}}"#, (true, true)),
+            (r#"{"history":{"viewer":true}}"#, (true, true)),
             (r#"{"history":{"viewer":true,"mcp":false}}"#, (true, false)),
             (
                 r#"{"history":{"viewer":false,"mcp":false}}"#,
@@ -251,6 +253,7 @@ mod tests {
             "null",
             r#"{"history":null}"#,
             r#"{"history":true}"#,
+            r#"{"history":false}"#,
             r#"{"history":{"mcp":null}}"#,
             r#"{"history":{"mcp":"false"}}"#,
             r#"{"history":{"everybody":false}}"#,

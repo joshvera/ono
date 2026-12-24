@@ -20,9 +20,11 @@ use std::{
 /// The SHA-256 of each is in `ACCESS`.
 const HOST_TOKEN: &str = "a-token-for-the-host-mac-0123456789";
 const VIEWER_TOKEN: &str = "a-token-for-the-viewer-0123456789";
+const AGENTS_TOKEN: &str = "a-token-for-the-agents-0123456789";
 const ACCESS: &str = r#"[
 {"account":"vera","role":"host","host":"mac","sha256":"HOST"},
-{"account":"vera","role":"viewer","sha256":"VIEWER"}
+{"account":"vera","role":"viewer","sha256":"VIEWER"},
+{"account":"vera","role":"mcp","sha256":"AGENTS"}
 ]"#;
 
 /// Between onod and the worker. It can be cut, or lose what onod says.
@@ -130,7 +132,8 @@ impl Cloud {
     fn start(&mut self) {
         let access = ACCESS
             .replace("HOST", &sha256(HOST_TOKEN))
-            .replace("VIEWER", &sha256(VIEWER_TOKEN));
+            .replace("VIEWER", &sha256(VIEWER_TOKEN))
+            .replace("AGENTS", &sha256(AGENTS_TOKEN));
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/cloud.mjs");
         let mut child = Command::new("node")
             .arg(script)
@@ -189,10 +192,10 @@ impl Cloud {
     }
 
     /// The status and the JSON of a request.
-    fn request(&self, path: &str, body: Option<&Value>) -> (u16, Value) {
+    fn request(&self, token: &str, path: &str, body: Option<&Value>) -> (u16, Value) {
         let mut curl = Command::new("curl");
         curl.args(["-sS", "--max-time", "60", "-w", "\n%{http_code}", "-H"])
-            .arg(format!("authorization: Bearer {VIEWER_TOKEN}"));
+            .arg(format!("authorization: Bearer {token}"));
         if let Some(body) = body {
             curl.args(["-H", "content-type: application/json"])
                 .args(["--data-binary", &body.to_string()]);
@@ -207,39 +210,43 @@ impl Cloud {
         (status.parse().unwrap(), serde_json::from_str(json).unwrap())
     }
 
-    fn call(&self, tool: &str, args: &Value) -> Value {
+    fn call(&self, token: &str, tool: &str, args: &Value) -> Value {
         let id = self.calls.fetch_add(1, Ordering::Relaxed);
         let params = json!({"name": tool, "arguments": args});
         let body = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params});
-        let (status, answer) = self.request("/mcp", Some(&body));
+        let (status, answer) = self.request(token, "/mcp", Some(&body));
         assert_eq!(status, 200, "{tool}: {answer}");
         answer["result"].clone()
     }
     /// A tool call that may go either way.
     pub fn attempt(&self, tool: &str, args: &Value) -> Value {
-        self.call(tool, args)
+        self.call(VIEWER_TOKEN, tool, args)
+    }
+    /// The same from an agent, which has another token than the person.
+    pub fn attempt_as_agent(&self, tool: &str, args: &Value) -> Value {
+        self.call(AGENTS_TOKEN, tool, args)
     }
     /// A tool call that has to work.
     pub fn tool(&self, tool: &str, args: &Value) -> Value {
-        let result = self.call(tool, args);
+        let result = self.attempt(tool, args);
         assert!(result["isError"].is_null(), "{tool}: {result}");
         result["structuredContent"].clone()
     }
     /// The error of a tool call that must not work.
     pub fn refused(&self, tool: &str, args: &Value) -> Value {
-        let result = self.call(tool, args);
+        let result = self.attempt(tool, args);
         assert_eq!(result["isError"], true, "{tool}: {result}");
         result["structuredContent"]["error"].clone()
     }
 
     pub fn view(&self) -> Value {
-        let (status, view) = self.request("/api/view", None);
+        let (status, view) = self.request(VIEWER_TOKEN, "/api/view", None);
         assert_eq!(status, 200, "{view}");
         view
     }
     /// A person's decision in ono-web.
     pub fn decide(&self, path: &str, body: &Value) {
-        let (status, answer) = self.request(path, Some(body));
+        let (status, answer) = self.request(VIEWER_TOKEN, path, Some(body));
         assert_eq!(status, 200, "{path}: {answer}");
     }
 }

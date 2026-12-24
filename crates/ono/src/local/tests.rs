@@ -5,7 +5,7 @@ use super::{
     grants::tests::{lines, name},
     *,
 };
-use onod::{daemon::Daemon, engine::Settings, worker::WorkerStatus};
+use onod::{config::HistoryExport, daemon::Daemon, engine::Settings, worker::WorkerStatus};
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
@@ -341,9 +341,19 @@ fn an_upgrade_keeps_everything_and_a_copy_of_the_data_for_the_way_back() {
     };
 
     // The same version again. Nobody has to approve anything, since nothing changes for anyone.
+    // That includes a person's no to the readers of transcripts.
+    let state = State(place.state.clone());
+    let no = Some(HistoryExport {
+        viewer: false,
+        mcp: false,
+    });
+    let mut config = state.load().unwrap();
+    config.history = no;
+    state.save(&config).unwrap();
     computer.approves.set(false);
     init(place, &computer, computer.options()).unwrap();
     assert_eq!((computer.projects(&token), copies().len()), (1, 0));
+    assert_eq!(state.load().unwrap().history, no);
 
     let next = computer.root.join("next");
     fs::create_dir(&next).unwrap();
