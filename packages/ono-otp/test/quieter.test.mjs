@@ -21,7 +21,7 @@ function requested(a) {
   const link = start(a, "next", false);
   a.must(link);
   a.tell(a.worker, completed(link.turn));
-  assert.match(a.state.mailbox.at(-1).text, /for request next/);
+  assert.match(a.state.mailbox.at(-1).text, /for next$/m);
   assert.ok(![...a.state.supervisions.values()].some(s => s.worker === a.worker));
 }
 
@@ -44,7 +44,7 @@ for (const action of ["read", "resend", "release", "late", "linked"]) {
     if (action === "linked") a.must(link);
     a.tell(a.worker, completed(link.turn));
     if (action === "late") a.must(link);
-    assert.equal(a.state.mailbox.some(m => m.text.includes("Turn " + link.turn)), action !== "linked");
+    assert.equal(a.state.mailbox.some(m => m.text.includes("turn " + link.turn)), action !== "linked");
     if (action !== "read") {
       a.ready(a.worker);
       const retry = a.delivery().key;
@@ -94,7 +94,7 @@ for (const fields of [{ outcome: "errored" }, { asked: true }, { subagents: "unk
     const link = start(a, "first");
     a.must(link);
     a.tell(a.worker, { ...completed(link.turn), ...fields });
-    assert.match(a.state.mailbox[0].text, /for request first/);
+    assert.match(a.state.mailbox[0].text, /for first/);
     requested(a);
   });
 }
@@ -189,11 +189,15 @@ test("released groups retain all events and disappear on own promotion", () => {
   a.tell(a.worker, completed("one"));
   a.tell(a.worker, completed("two"));
   a.ready(a.orchestrator);
-  const { key, text } = a.delivery();
-  a.must({ type: "unresolved", key });
+  const first = a.delivery();
+  a.must({ type: "unresolved", key: first.key });
   a.tell(a.worker, completed("three"));
+  a.ready(a.orchestrator);
+  const { key, text } = a.delivery();
+  assert.equal(text, first.text.replace("\n", " (again)\n") + "\n+1 more signal of this agent in the next wake.");
+  a.must({ type: "unresolved", key });
   a.must({ type: "settle", settle: { ...key, action: "release" } });
-  assert.equal(a.state.mailbox[0].text, text);
+  assert.deepEqual(a.state.mailbox.map(mail => mail.source.lines.length), [2, 1]);
   a.promote(a.projectId, a.worker);
   assert.deepEqual(a.state.mailbox, []);
 });

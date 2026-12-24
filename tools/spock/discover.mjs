@@ -13,6 +13,7 @@ const rustDrives = find("crates/*/drive/*.spock");
 export const drives = [
   ...find("tools/spock/drive/*.spock"),
   "specs/supervision-v2.spock",
+  "specs/wake-batching.spock",
   ...rustDrives,
   ...find("packages/*/drive/*.spock"),
 ];

@@ -139,7 +139,7 @@ which turn a line belongs to, is not in it. Its mapping notes are worth reading 
 ```ts
 agents_history(args: {
   agentId: string            // <host>:<session>
-  turnId?: string            // as in the supervision message
+  turnId?: string            // the number in a supervision message, or the turnId of an item
   from?: "start" | "end"     // default "end"
   cursor?: string
   limit?: number             // 1 to 200, default 50
@@ -286,10 +286,10 @@ What the model leaves out:
 - A read after the Durable Object has slept, in `workerd`.
 - A cut in the middle of a character of several bytes, from both ends.
 
-## Before or with the code
+## Done with the code
 
-- **The supervision message names the agent wrongly for MCP.** The footer in `packages/ono-otp/src/signals.ts` has `worker.id`, and the tools want `<host>:<session>`. It also has to keep each turn id when messages are merged. This comes first, or nobody can call the tool from a wakeup.
-- RFD 0001 still draws a continuous "transcript tail". It becomes a read on request. The checklist's "Transcript sync, on its own connection" stays, with the new wording. Both change once this is accepted.
+- **A supervision message leads to the turn.** It names the agent as `<host>:<session>` and each turn by its number (RFD 0004). `agents_history` takes that number as `turnId`, and the orchestrator's contract names the tool.
+- RFD 0001 no longer draws a continuous "transcript tail" but a read on request.
 
 ## Decided in review
 

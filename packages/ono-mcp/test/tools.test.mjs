@@ -301,6 +301,9 @@ test("agents_history names what is proven, and each problem has its code", async
     ], nextCursor: "older", partial: true,
   });
   assert.deepEqual(last(otp, "agents_history"), { from: "end", limit: 50, agentId: "w1", turnId: "t" });
+  // As a supervision message has it.
+  await ok(otp, "agents_history", { agentId: "mac:w1", turnId: "21" });
+  assert.equal(last(otp, "agents_history").turnId, "w1:21");
   otp.history = { cursor: null, partial: false, items: [] };
   assert.deepEqual(await ok(otp, "agents_history", { agentId: "mac:w1" }), { items: [] });
   const codes = {

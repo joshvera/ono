@@ -31,12 +31,28 @@ context)` is pure: it returns the next state and the effects, or an error and no
 - **A clear is sent with only the parts on show.** onod's answer repeats the whole key, also for an attempt it did not free.
 - `seenEvents` only grows. Resent events of an erased session need it.
 
+## Signals and wakes
+
+RFD 0004. A signal waits in `mailbox` until a session that is its reader has confirmed a wake that names it. A wake is an attempt whose
+source is a list of event IDs, so nothing has to be put back if it fails.
+
+| File | |
+|---|---|
+| `units.ts` | What a stored signal says, and taking it out of the mailbox |
+| `compose.ts` | Which signals fit in a wake, and its text. No state. |
+| `wakes.ts` | Which signals may be told, and what an answer, a person or a handover does to them |
+| `runs.ts` | Failures that repeat each other, and for how long they wake nobody |
+| `upgrade.ts` | State stored before there were wakes. Call it on what is loaded. |
+
+`past` keeps the wakes that are over while some of their signals wait. It is how a late prompt still counts, how a returning orchestrator is
+not told twice, and how a second try is known.
+
 ## Drive models
 
 From the repository root:
 
 ```sh
-"$(node tools/spock/ensure-spock.mjs)" test packages/ono-otp/drive/*.spock
+"$(node tools/spock/ensure-spock.mjs)" test packages/ono-otp/drive/*.spock specs/supervision-v2.spock specs/wake-batching.spock
 ```
 
 Spock picks steps, `drive/fixtures.ts` turns them into inputs, and every field is read back from the state or the effects.
@@ -49,7 +65,8 @@ fails if it no longer occurs exactly once.
 | `delivery` | `specs/delivery.spock`, from `choose_attempt` to `role_returns` | The composer, hooks, Enter and receipts |
 | `cancel` | `specs/cancel.spock`, `specs/stop.spock` | How onod finds the link, and the key itself |
 | `holds` | `specs/holds.spock` | When onod reports. Adds a second host and the attempts beside a hold. |
-| `blocks` | none | Several records in one tab. `mailbox` replaces blocks by worker, like the design. |
+| `blocks` | none | Several records in one tab. `mailbox` replaces blocks by worker, like the design. Every wake is given up on. |
+| `specs/wake-batching.spock` | itself, through `drive/wakes.mjs` | Texts and their length, prompts for the reader, and time |
 | `placement` | `specs/placement.spock` | A person dragging a tab: ono-otp never hears of it |
 
 Each model is a bounded projection, and none covers what crosses two of them:
@@ -58,8 +75,9 @@ Each model is a bounded projection, and none covers what crosses two of them:
 - `cancel` has one session, so no handover comes between a link and its answer.
 - `holds` starts each reconnect without attempts, so no settle or clear is open across it.
 - No model erases a session or gives one reader two supervisions.
+- `mailbox` has no wake that is given up on, and in `wake-batching` every event arrives once and in order.
 
-`test/races.test.mjs` covers those orders. `disabled_every` samples steps the host could not have sent, and
+`test/races.test.mjs` and `test/wakes.test.mjs` cover those orders. `disabled_every` samples steps the host could not have sent, and
 `test/refusals.test.mjs` tries each refusal by ono-otp itself.
 
 Controls keep the name of the design's control where it breaks the same rule. These differ, because the effect does:

@@ -1,3 +1,4 @@
+import { Fragment } from "react";
 import type { UnresolvedView } from "ono-worker/view";
 import type { SettleAction } from "ono-otp/contract";
 import { Decision } from "#ui/decision";
@@ -65,7 +66,13 @@ export function Unresolved({ entry }: { entry: UnresolvedView }) {
 
 function From({ from }: { from: UnresolvedView["from"] }) {
   const { view } = useLive();
-  if (from.type === "prompt") return <span>a prompt</span>;
-  const worker = view.sessions.find(({ id }) => id === from.worker);
-  return <span>a signal: {worker ? <SessionLink agentId={worker.agentId} /> : <code>{from.worker}</code>} {SIGNAL[from.kind]}</span>;
+  const nameOf = (session: string) => {
+    const worker = view.sessions.find(({ id }) => id === session);
+    return worker ? <SessionLink agentId={worker.agentId} /> : <code>{session}</code>;
+  };
+  switch (from.type) {
+    case "prompt": return <span>a prompt</span>;
+    case "signal": return <span>a signal: {nameOf(from.worker)} {SIGNAL[from.kind]}</span>;
+    case "wake": return <span>signals of {from.workers.map((worker, at) => <Fragment key={worker}>{at > 0 && ", "}{nameOf(worker)}</Fragment>)}</span>;
+  }
 }

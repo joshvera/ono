@@ -1,9 +1,10 @@
-import type { ContractError, Effect, HostFeature, Project, Session, State, SubmissionStatus, CommandResponse, Unresolved } from "./contract";
+import type { ContractError, Effect, HostFeature, Project, Session, SettleAction, State, SubmissionStatus, CommandResponse, Unresolved } from "./contract";
 import { labelOf } from "#otp/label";
 
 export type Pending = State["inFlight"][number];
-export type Mail = Pending["mail"];
+export type Sent = Pending["mail"];
 export type Queued = State["mailbox"][number];
+export type Mail = State["retained"][number]["mail"];
 export type Target = Mail["target"];
 export type Signal = Extract<Mail["source"], { type: "signal" }>["kind"];
 // A refused input changes nothing. transition discards the draft.
@@ -73,7 +74,7 @@ export class Draft {
   }
 
   /** Same input ID, same IDs, so replaying an input after a crash allocates nothing new. */
-  id(kind: "session" | "project" | "supervision" | "attempt" | "request"): string {
+  id(kind: "session" | "project" | "supervision" | "attempt" | "request" | "wake"): string {
     return `${this.inputId}.${kind}.${this.ids++}`;
   }
 
@@ -90,7 +91,7 @@ export class Draft {
     if (old) this.next.projects = new Map(this.next.projects).set(id, { ...old, ...patch });
   }
 
-  submission(mail: Mail, status: SubmissionStatus): void {
+  submission(mail: Mail | Sent, status: SubmissionStatus): void {
     if (mail.source.type !== "prompt") return;
     const { agentId, requestId, digest } = mail.source;
     const delivery = this.next.submissions.get(mail.message)?.delivery ?? mail.delivery;
@@ -113,6 +114,13 @@ export class Draft {
   /** Dropped while the host is offline. Reconnecting sends everything still pending. */
   send(session: string, effect: Effect): void {
     if (this.online(session)) this.effects.push(effect);
+  }
+
+  /** Repeated until onod has answered. */
+  settle(key: Unresolved, action: SettleAction): void {
+    const settle = { ...key, action };
+    this.next.pendingSettles = [...this.next.pendingSettles.filter(other => !sameKey(other, key)), settle];
+    this.send(key.session, { type: "settle", settle });
   }
 
   /** Tells onod what its tab is to be called. An older onod would not know what to do with it. */

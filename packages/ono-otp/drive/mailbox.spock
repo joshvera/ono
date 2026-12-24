@@ -40,8 +40,10 @@ struct Otp {
     mailbox: Seq<Signal>,
     // Signals and endings, whether or not anyone had to hear of them.
     seen: Set<Signal>,
-    // The message each session has an unanswered attempt at.
-    out: Map<Session, Option<Signal>>,
+    // What the unanswered wake of each session tells that still waits. {} if it has none.
+    out: Map<Session, Set<Signal>>,
+    // What a session took after it had lost the role. It is settled if the role returns.
+    had: Map<Session, Set<Signal>>,
     answer: Answer,
 }
 
@@ -54,7 +56,8 @@ impl Otp {
             deleting: {},
             mailbox: [],
             seen: {},
-            out: {s -> None for s: Session},
+            out: {s -> {} for s: Session},
+            had: {s -> {} for s: Session},
             answer: Accepted,
         }
     }
@@ -88,13 +91,8 @@ impl Otp {
         Otp {
             ..self,
             mailbox: Otp::removing(self.mailbox, gone),
-            out:
-                {
-                    s -> match self.out[s] {
-                        Some(m) => if m in gone { None } else { Some(m) },
-                        None => None,
-                    } for s: Session
-                },
+            out: {s -> self.out[s] - gone for s: Session},
+            had: {s -> self.had[s] - gone for s: Session},
         }
     }
 
@@ -119,19 +117,42 @@ impl Otp {
         }
     }
 
-    // A ready orchestrator gets the oldest message at once, and is not ready until its tab says so.
-    fn dispatch(self) -> Otp {
-        match self.orchestrator {
-            Some(c) => if c in self.ready && self.mailbox.len() > 0 {
-                Otp {
-                    ..self,
-                    ready: self.ready - {c},
-                    out: self.out.update(c, Some(self.mailbox.head())),
+    // The completions of a worker that was deleted go once it has ended, unless a wake without an answer has them.
+    fn tidy(self) -> Otp {
+        self.forget(
+            {
+                m for m in Otp::members(self.mailbox) if m.kind == Completed
+                && m.worker in self.deleting
+                && self.phase[m.worker] == Ended
+                && all s: Session {
+                    !(m in self.out[s])
                 }
-            } else {
-                self
+            }
+        )
+    }
+
+    // A ready orchestrator gets all that waits in one wake, and is not ready until its tab says so. If it has one without
+    // an answer, it gets the same again.
+    fn dispatch(self) -> Otp {
+        let now = self.tidy();
+        match now.orchestrator {
+            Some(c) => {
+                let news = {
+                    m for m in Otp::members(now.mailbox) if m.kind != Completed
+                    || !(m.worker in now.deleting)
+                };
+                let wake = if now.out[c] == {} { news } else { now.out[c] };
+                if c in now.ready && wake != {} {
+                    Otp {
+                        ..now,
+                        ready: now.ready - {c},
+                        out: now.out.update(c, wake),
+                    }
+                } else {
+                    now
+                }
             },
-            None => self,
+            None => now,
         }
     }
 
@@ -193,7 +214,8 @@ impl Otp {
         let over = Otp {
             ..heard.is(s, Ended),
             orchestrator: if self.orchestrator == Some(s) { None } else { self.orchestrator },
-            out: heard.out.update(s, None),
+            out: heard.out.update(s, {}),
+            had: heard.had.update(s, {}),
         };
         over.dispatch()
     }
@@ -229,7 +251,7 @@ impl Otp {
         require self.orchestrator != Some(s) && self.phase[s] != Ended && !(s in self.deleting);
         let own = {m for m in Otp::members(self.mailbox) if m.worker == s};
         let now = Otp {
-            ..self.forget(own),
+            ..self.forget(own | self.had[s]),
             orchestrator: Some(s),
             answer: Accepted,
         };
@@ -252,18 +274,27 @@ impl Otp {
         }
     }
 
-    // Only the orchestrator settles. An answer from one that was replaced changes nothing.
+    // Only the orchestrator settles. What one that was replaced has taken still waits for the next.
     action answer_delivered(self, s: Session) -> Otp {
-        require let Some(m) = self.out[s];
+        let told = self.out[s];
+        require told != {};
         let now = Otp {
             ..self,
+            out: self.out.update(s, {}),
             answer: Accepted,
         };
-        if self.orchestrator == Some(s) { now.forget({m}).dispatch() } else { now }
+        if self.orchestrator == Some(s) {
+            now.forget(told).dispatch()
+        } else {
+            Otp {
+                ..now,
+                had: self.had.update(s, self.had[s] | told),
+            }.dispatch()
+        }
     }
 
     action answer_busy(self, s: Session) -> Otp {
-        require self.out[s] != None;
+        require self.out[s] != {};
         Self {
             ..self,
             ready: self.ready - {s},
@@ -328,13 +359,14 @@ impl Otp {
         }
     }
 
-    // An outcome leaves the mailbox only when its reader took it, or its worker got the role.
+    // An outcome leaves the mailbox only when its reader took it, or its worker got the role or was deleted.
     fn no_outcome_is_lost(self, next: Otp) -> Bool {
         all m in Otp::members(self.mailbox) - Otp::members(next.mailbox) {
             m.kind == NeedsPerson
             || next.orchestrator == Some(m.worker)
-            || match self.orchestrator {
-                Some(c) => self.out[c] == Some(m),
+            || m.kind == Completed && m.worker in next.deleting && next.phase[m.worker] == Ended
+            || match next.orchestrator {
+                Some(c) => m in self.out[c] || m in self.had[c],
                 None => false,
             }
         }
@@ -458,12 +490,6 @@ test orchestrator_succession_drive {
     ..mailbox_drive;
     model = orchestrator_succession;
     seeds = 128;
-}
-
-test receipt_ignores_the_session {
-    ..orchestrator_succession_drive;
-    args = ["mailbox", "receipt_ignores_the_session"];
-    expect = diverges;
 }
 
 test old_orchestrator_settles {

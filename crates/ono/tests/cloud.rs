@@ -548,6 +548,9 @@ fn a_turn_is_read_over_mcp(team: &Team) {
         for item in page["items"].as_array().unwrap() {
             assert_eq!(item["turnId"], **turn, "{page}");
         }
+        // A supervision message has only the number.
+        let (_, number) = turn.rsplit_once(':').unwrap();
+        assert_eq!(team.history(&agent, &json!({"turnId": number})), page);
     }
 
     // Page by page from the end it is the same text.

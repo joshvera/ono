@@ -170,12 +170,14 @@ export const agentTools = [
     family: "agents",
     effect: "read",
     input: object({ agentId }, {
-      turnId: describe(string({ min: 1, max: 200 }), "A turn from a supervision message. Omit to read the whole session."),
+      turnId: describe(string({ min: 1, max: 200 }), "A turn's number from a supervision message, such as 21, or the turnId of an item. Omit to read the whole session."),
       from: describe(oneOf(["start", "end"]), "end (default) gives the newest page first."), cursor, limit: integer(1, 200), format: oneOf(["messages"]),
     }),
     async run(account, args) {
       const session = await account.session(args.agentId);
-      const page = await account.query("agents_history", { from: "end", limit: 50, ...args, agentId: session.id });
+      // A supervision message has the number alone, since it names the agent already.
+      const turn = args.turnId !== undefined && /^\d+$/.test(args.turnId) ? { turnId: `${session.id}:${args.turnId}` } : {};
+      const page = await account.query("agents_history", { from: "end", limit: 50, ...args, ...turn, agentId: session.id });
       return {
         items: page.items.map(item => wireItem(session.host, item)),
         ...(page.cursor === null ? {} : { nextCursor: page.cursor }), ...(page.partial ? { partial: true } : {}),

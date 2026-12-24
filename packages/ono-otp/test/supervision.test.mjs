@@ -7,19 +7,19 @@ import { Account, completed, DAY } from "./helpers.mjs";
 const turnEnded = fields => ({ ...completed("t1"), ...fields });
 
 for (const [name, event, kind, words] of [
-  ["a completed turn", turnEnded({}), "completed", /Turn t1 completed\./],
-  ["a turn with subagents left", turnEnded({ subagents: 2 }), "completed", /2 of its subagents still running/],
-  ["a turn with unknown subagents", turnEnded({ subagents: "unknown" }), "completed", /unknown whether its subagents/],
-  ["a turn that asked", turnEnded({ asked: true }), "completed", /question tool/],
-  ["an errored turn", turnEnded({ outcome: "errored" }), "failed", /turn t1 ended with an error/],
-  ["an interrupted turn", turnEnded({ outcome: "interrupted" }), "failed", /turn t1 was interrupted/],
-  ["an unseen outcome", turnEnded({ outcome: "unknown" }), "failed", /turn t1 was not seen\. Read the session/],
-  ["finished subagents", { type: "subagents_ended", turn: "t1", outcome: "finished" }, "completed", /subagents of turn t1 have finished/],
-  ["lost subagents", { type: "subagents_ended", turn: "t1", outcome: "unknown" }, "failed", /lost track of the subagents of turn t1/],
-  ["a block", { type: "blocked", on: "permission\nprompt", record: null }, "blocked", /Waiting for a person: permission prompt\./],
-  ["a crash at rest", { type: "ended", reason: "crashed", stranded: false, evidence: { exit_code: 7 } }, "failed", /crashed \(exit code 7\)/],
-  ["a close during a turn", { type: "ended", reason: "normal", stranded: true, evidence: null }, "failed", /was closed, possibly during a turn/],
-  ["a reboot", { type: "ended", reason: "host_rebooted", stranded: true, evidence: null }, "failed", /rebooted/],
+  ["a completed turn", turnEnded({}), "completed", /^turn t1 completed$/m],
+  ["a turn with subagents left", turnEnded({ subagents: 2 }), "completed", /^turn t1 completed \(subagents: 2 running\)$/m],
+  ["a turn with unknown subagents", turnEnded({ subagents: "unknown" }), "completed", /^turn t1 completed \(subagents: unknown\)$/m],
+  ["a turn that asked", turnEnded({ asked: true }), "completed", /^turn t1 completed \(asked a question\)$/m],
+  ["an errored turn", turnEnded({ outcome: "errored" }), "failed", /^turn t1 failed with an error$/m],
+  ["an interrupted turn", turnEnded({ outcome: "interrupted" }), "failed", /^turn t1 was interrupted$/m],
+  ["an unseen outcome", turnEnded({ outcome: "unknown" }), "failed", /^turn t1 ended, outcome not seen$/m],
+  ["finished subagents", { type: "subagents_ended", turn: "t1", outcome: "finished" }, "completed", /^turn t1: counted subagents finished$/m],
+  ["lost subagents", { type: "subagents_ended", turn: "t1", outcome: "unknown" }, "failed", /^turn t1: lost track of its subagents$/m],
+  ["a block", { type: "blocked", on: "permission\nprompt", record: null }, "blocked", /^waiting for a person: permission prompt$/m],
+  ["a crash at rest", { type: "ended", reason: "crashed", stranded: false, evidence: { exit_code: 7 } }, "failed", /^session crashed \(exit code 7\)$/m],
+  ["a close during a turn", { type: "ended", reason: "normal", stranded: true, evidence: null }, "failed", /^session closed, possibly during a turn$/m],
+  ["a reboot", { type: "ended", reason: "host_rebooted", stranded: true, evidence: null }, "failed", /^machine rebooted, possibly during a turn$/m],
 ]) {
   test(`${name} signals ${kind}`, () => {
     const account = Account.team();
@@ -30,17 +30,43 @@ for (const [name, event, kind, words] of [
   });
 }
 
-test("a signal names the agent and each of its turns as the tools want them, also when signals are merged", () => {
+test("a wake names the qualified agent once and shortens the turn", () => {
   const account = Account.team();
-  const { worker } = account;
-  account.tell(worker, turnEnded({ turn: "t1" }));
-  account.tell(worker, turnEnded({ turn: "t2" }));
-  const [{ text }, ...others] = account.state.mailbox;
-  assert.deepEqual(others, []);
-  assert.match(text, /Turn t1 completed\.[^]*Turn t2 completed\./);
-  const lines = text.split("\n");
-  assert.ok(lines[0].includes(`(h:${worker})`), lines[0]);
-  assert.equal(lines.at(-1), `Use agents_get(agentId: "h:${worker}") or agents_history(agentId: "h:${worker}") to inspect.`);
+  const { orchestrator, worker } = account;
+  account.run("agents_update", { agentId: worker, name: "docs", emoji: "📝" });
+  account.ready(worker);
+  account.prompt(worker, "docs-1");
+  const { key } = account.delivery();
+  const turn = worker + ":21";
+  account.must({ type: "turn_linked", key, turn });
+  account.tell(worker, { ...completed(turn), subagents: "unknown" });
+  account.tell(worker, { type: "resting", turn: worker + ":22" });
+  account.ready(orchestrator);
+  assert.equal(account.delivery().text, [
+    `[Supervision: completed] 📝 docs (h:${worker})`,
+    "turn 21 completed for docs-1 (subagents: unknown)",
+    "turn 22 stopped (background jobs still running)",
+  ].join("\n"));
+});
+
+test("a worker without a name is shown by its address alone", () => {
+  const account = Account.team();
+  account.run("agents_update", { agentId: account.worker, name: "", emoji: "" });
+  account.tell(account.worker, turnEnded({}));
+  assert.equal(account.state.mailbox[0].text, `[Supervision: completed] h:${account.worker}\nturn t1 completed`);
+});
+
+test("a completion joins a message that was stored in the old format", () => {
+  const account = Account.team();
+  account.tell(account.worker, turnEnded({}));
+  const [mail] = account.state.mailbox;
+  const old = { ...mail,
+    text: "[Supervision: completed] worker (id), supervision s\nTurn t1 completed.\nUse agents_get(…) to inspect.",
+    source: { ...mail.source, lines: mail.source.lines.map(line => ({ ...line, detail: "Turn t1 completed." })) } };
+  account.state = { ...account.state, mailbox: [old] };
+  account.tell(account.worker, completed("t2"));
+  assert.equal(account.state.mailbox[0].text,
+    "[Supervision: completed] worker (id), supervision s\nTurn t1 completed.\nturn t2 completed");
 });
 
 test("a normal end between turns is silent, and so are ready, working and unblocked", () => {

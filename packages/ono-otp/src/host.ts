@@ -7,6 +7,7 @@ import { readLabel } from "#otp/label";
 import { abandoned, busy, forget, receive, resolve, taken } from "#otp/mailbox";
 import { linkedOutcome } from "#otp/outcomes";
 import { end } from "#otp/roles";
+import { settleDoubt } from "#otp/runs";
 
 // ─── Answers to deliveries ───────────────────────────────────────────────────
 
@@ -196,6 +197,7 @@ export function report(draft: Draft, input: HostReport): Refusal {
       return undefined;
     case "turn_linked": {
       const { key, turn } = input;
+      settleDoubt(draft, key.attempt);
       const origin = draft.next.unplaced.get(key.attempt);
       if (origin && sameKey(origin.key, key)) {
         draft.next.unplaced = without(draft.next.unplaced, key.attempt);

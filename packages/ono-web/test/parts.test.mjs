@@ -31,6 +31,9 @@ const full = view({
   unresolved: [{
     message: "m", text: "t", createdAt: 1, from: { type: "signal", worker: "s", kind: "failed" }, agentId: "mac:s", startedAt: 2,
     key: { message: "m", session: "s", attempt: "a" }, seen: 7, hasTurnSince: true,
+  }, {
+    message: "w", text: "t", createdAt: 1, from: { type: "wake", workers: ["s", "gone"] }, agentId: "mac:s", startedAt: 2,
+    key: { message: "w", session: "s", attempt: "b" }, seen: 7, hasTurnSince: false,
   }],
   uncleared: [submitted("a"), submitted("b", { states: ["held"], clear: { session: "s", hold: "h" } }),
     submitted("c", { states: ["dirty", "held"], clear: { session: "s", attempt: "c", state: "dirty", hold: "h" }, failed: true })],
