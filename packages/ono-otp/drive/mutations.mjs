@@ -5,8 +5,7 @@ import { registerHooks } from "node:module";
 export const mutations = {
   // mailbox.spock
   settled_when_busy: ["host", 'const pending = busy(draft, key, state === "typing");', "taken(draft, key, null); const pending = undefined;"],
-  receipt_ignores_the_session: ["mailbox", "key.message === mail.message && key.session === session", "key.message === mail.message"],
-  old_orchestrator_settles: ["mailbox", "if (!isCurrent(draft.next, pending)) {\n    // The link", "if (false) {\n    // The link"],
+  old_orchestrator_settles: ["wakes", "recipient(draft.next, unit.mail.target) === session && unit.events.every", "unit.events.every"],
   blocked_is_not_reported: ["events", "if (heard) {", 'if (heard && heard.kind !== "blocked") {'],
   blocked_arrives_after_the_outcome: ["events", "if (event.sequence !== expected)", "if (false)"],
   orchestrator_supervises_itself: ["mailbox", "&& recipient(state, target) === source.worker", "&& false"],
@@ -26,13 +25,13 @@ export const mutations = {
   any_clear_is_sent: ["host", "if (!first) return { code: \"stale_clear\", key: asked };\n  const key: Clear = second ? { ...first, ...second } : first;", "const key = asked;"],
   any_clear_frees_the_tab: ["host", ": clear.attempt === key.attempt && (clear.state === undefined || clear.state === state)", ": true"],
   unconfirmed_is_sent_again: ["mailbox", "draft.next.unresolved = [...draft.next.unresolved, pending];", "place(draft, pending.mail); return;"],
-  handover_leaves_unresolved_behind: ["roles", "dropOwnMail(draft);\n  releaseMisdirected(draft);", "dropOwnMail(draft);"],
+  handover_leaves_unresolved_behind: ["roles", "releaseMisdirected(draft);\n  dropOwnMail(draft);", "dropOwnMail(draft);"],
   settle_is_not_repeated: ["host", "for (const settle of draft.next.pendingSettles)", "for (const settle of [])"],
-  read_message_comes_back: ["mailbox", 'if (action === "read")', "if (false)"],
+  read_message_comes_back: ["mailbox", 'action === "read" || !mail', "!mail"],
   late_prompt_is_ignored: ["mailbox", "takenLate(draft, key, turn);\n    return;", "return;"],
   late_prompt_counts_after_a_handover: ["mailbox", "if (!mail || recipient(draft.next, mail.target) !== key.session) return;", "if (!mail) return;"],
-  overtaken_attempt_stays_with_a_person: ["mailbox", 'if (asked && !sameKey(asked.key, key)) sendSettle(draft, asked.key, "release");', ""],
-  late_prompt_is_not_confirmed: ["mailbox", "  confirm(draft, key);\n  const pending", "  if (draft.next.inFlight.some(other => sameKey(other.key, key))) confirm(draft, key);\n  const pending"],
+  overtaken_attempt_stays_with_a_person: ["mailbox", 'if (asked && !sameKey(asked.key, key)) draft.settle(asked.key, "release");', ""],
+  late_prompt_is_not_confirmed: ["mailbox", "  confirm(draft, key);\n  const events", "  if (draft.next.inFlight.some(other => sameKey(other.key, key))) confirm(draft, key);\n  const events"],
   seen_is_not_sent: ["mailbox", "text: mail.text, ...seen", "text: mail.text"],
   closed_gate_is_taken_for_our_text: ["host", "&& !clearing && !isTold", "&& !clearing"],
   failed_clear_goes_on: ["host", "filter(other => !sameClear(other, key));", "filter(() => true);"],
@@ -64,18 +63,53 @@ export const mutations = {
   turn_end_leaves_the_main_block: ["events", "replaceBlocks(draft, worker, null);", ""],
   turn_end_clears_every_block: ["events", "blocks: without(session.blocks, null),", "blocks: new Map(),"],
   ended_session_leaves_blocks: ["events", "replaceBlocks(draft, worker, undefined);", ""],
-  released_block_is_not_checked: ["mailbox", "if (isReplaced(draft.next, queued) || ", "if ("],
+  first_give_up_asks_a_person: ["wakes", "if (mine.some(id => tried.has(id)))", "if (true)"],
+  told_again_with_what_is_new: ["wakes", "=> events.some(id => tried.has(id));", "=> false;"],
+  released_signals_stay_told: ["wakes", "again: other.again.filter(id => !events.includes(id))", "again: other.again"],
+  // specs/wake-batching.spock
+  workers_are_told_one_by_one: ["compose", "of entries.slice(0, WORKERS))", "of entries.slice(0, 1))"],
+  completions_crowd_out_a_failure: ["compose", ".sort((a, b) => a.rank - b.rank)", ""],
+  being_counted_is_being_told: ["compose", "events: shown.flatMap(entry => entry.items.flatMap(({ events }) => events)),", "events: items.flatMap(({ events }) => events),"],
+  an_answer_settles_one_worker: ["wakes", "const named = new Set(events);\n  strike", "const named = new Set(events.slice(0, 1));\n  strike"],
+  a_retry_has_a_new_text: ["mailbox", "if (!open) return wakes", "return wakes"],
+  news_joins_an_open_wake: ["wakes", "if (last.source.lines.some(({ eventId }) => named.has(eventId))) return false;", ""],
+  a_given_up_wake_is_forgotten: ["wakes", "else draft.settle(key, \"release\");", "else {\n    draft.settle(key, \"release\");\n    strike(draft, ({ events }) => events.some(id => mine.includes(id)));\n  }"],
+  a_lost_hook_wakes_without_end: ["wakes", "if (mine.some(id => tried.has(id)))", "if (false)"],
+  a_moved_role_holds_up_the_rest: ["wakes", "recipient(draft.next, unit.mail.target) === session && unit.events.every", "waiting(draft.next, events).every(({ reader }) => reader === session) && unit.events.every"],
+  a_wake_is_forgotten_with_its_reader: ["mailbox", "if (pending && isWake(pending)) {", "if (pending && isWake(pending) && isCurrent(draft.next, pending)) {"],
+  a_late_wake_is_ignored: ["wakes", "?? state.past.find(isFor(key))?.events;", ";"],
+  a_returning_holder_is_told_again: ["wakes", "for (const { session, events } of next.past.filter(({ taken }) => taken)) settle(draft, session, events);", ""],
+  a_deleted_worker_has_completed: ["wakes", "if (isMoot(next, unit) || ", "if ("],
+  deleting_hides_a_failure: ["wakes", "return plainTurn !== null && (", "return ("],
+  a_failed_delete_loses_a_completion: ["wakes", "&& next.sessions.get(unit.worker)?.ended !== null ", ""],
+  deleting_empties_an_open_wake: ["wakes", "?.ended !== null && !unit.events.some(id => typed.has(id)));", "?.ended !== null);"],
+  every_failure_wakes: ["runs", "source.run.repeats > 0", "false"],
+  repeats_are_dropped: ["wakes", ": fold(last, source.lines, source.run);", ": fold(last, source.lines, source.run) && last;"],
+  a_clean_turn_changes_nothing: ["runs", "if (runs.has(worker)) draft.next.runs = without(runs, worker);", ""],
+  a_requested_failure_is_held: ["runs", "last?.outcome === outcome && !mayBePrompted", "last?.outcome === outcome"],
+  a_refused_prompt_ends_a_run: ["mailbox", "if (!stillTyping) settleDoubt(draft, key.attempt);", ""],
+  a_doubt_that_never_ends: ["runs", "if ([...doubts.values()].some(isOver)) {", "if (false) {"],
+  a_window_opens_before_it_is_told: ["runs", "\n    && state.windows.has(windowKey(reader, source.worker, source.run.id))", ""],
+  a_successor_is_not_told: ["runs", "JSON.stringify([reader, worker, run])", "JSON.stringify([worker, run])"],
+  a_window_outlasts_its_run: ["runs", "JSON.stringify([reader, worker, run])", "JSON.stringify([reader, worker])"],
+  held_failures_wait_for_other_news: ["runs", "if ([...windows.values()].some(({ until }) => until <= draft.now)) {", "if (false) {"],
   // placement.spock
   refiling_moves_the_tab: ["projects", "const watchers =", "draft.session(id, { placement: project?.placement ?? { group: project?.name } });\n    const watchers ="],
   project_default_is_ignored: ["agents", "asked ?? project?.placement ??", "asked ??"],
   project_default_overrides_request: ["agents", "asked ?? project?.placement ??", "project?.placement ?? asked ??"],
 };
 
-/** Patch the shipped source as it loads. Nothing on disk changes, and a stale mutation is an error. */
 export function breakRule(name) {
   const mutation = mutations[name];
   if (!mutation) throw new Error(`unknown mutation ${name}`);
-  const [file, before, after] = mutation;
+  patch(name, mutation);
+}
+
+/** The spec's wakes have room for one worker or two, and a mailbox of eight would take too many steps to fill. */
+export const limitWorkers = room => patch("room", ["compose", "const WORKERS = 8;", `const WORKERS = ${room};`]);
+
+/** Patch the shipped source as it loads. Nothing on disk changes, and a stale mutation is an error. */
+function patch(name, [file, before, after]) {
   registerHooks({
     load(url, context, nextLoad) {
       const loaded = nextLoad(url, context);

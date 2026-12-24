@@ -61,6 +61,8 @@ export type Session = {
   activeTurn: string | null;
   // The sequence number of the last event that can stand for a turn. Older states do not have it.
   lastTurn?: number;
+  // The sequence number of the event that opened activeTurn. Older states do not have it.
+  activeSince?: number;
   // A later turn may start before the earlier turn's subagents end.
   awaitingSubagents: ReadonlyMap<string, number>;
   // null is the main record. Retain the event ID to reject superseded releases.
@@ -79,7 +81,27 @@ export type DeliveryMode = "turn" | "followUp" | "steer" | "interrupt";
 export type SignalLine = { eventId: string; detail: string; plainTurn: string | null };
 export type Origin = { key: Unresolved; quiet: boolean; requestId: string };
 
-export type Mail = {
+/** The worker as it was called when its signal was stored. It can be renamed or erased before that is told. */
+export type About = { host: string; label: string };
+
+/**
+ * Turns of one session that failed alike, one after the other. id is the event of the first. repeats is 0 for that
+ * one, and otherwise how many later ones a signal stands for. turns are its first and last, as a wake names them.
+ */
+export type Run = { id: string; outcome: Exclude<Outcome, "completed">; repeats: number; turns: readonly [string, string] };
+
+type Prompt = { type: "prompt"; quiet?: boolean; agentId: string; requestId: string; digest: string };
+// Signals from before a wake told several do not have about.
+type Reported = { type: "signal"; worker: string; eventId: string; about?: About };
+type Outcomes = Reported & {
+  kind: Exclude<Signal, "blocked">; supervision?: string;
+  // Of repeated failures only the first and the last.
+  lines?: readonly SignalLine[];
+  run?: Run;
+};
+type Wake = { type: "wake"; events: readonly string[]; workers: readonly string[] };
+
+type Letter = {
   // Resolve omitted mode to followUp before dispatch. Steer queues like followUp.
   delivery: DeliveryMode;
   message: string;
@@ -89,14 +111,13 @@ export type Mail = {
   // The last event of that session that a person was shown when they decided about this message.
   // Every later attempt in that session has it, so that onod asks again if a turn has come since.
   seen?: { session: string; sequence: number };
-  source:
-    | { type: "prompt"; quiet?: boolean; agentId: string; requestId: string; digest: string }
-    | { type: "signal"; worker: string; eventId: string; kind: Exclude<Signal, "blocked">; supervision?: string; lines?: readonly SignalLine[] }
-    | { type: "signal"; worker: string; eventId: string; kind: "blocked"; record: string | null };
 };
+export type Mail = Letter & { source: Prompt | Outcomes | (Reported & { kind: "blocked"; record: string | null }) };
+// What is typed: a prompt, or a wake. A wake only names signals. They wait in the mailbox until it is confirmed.
+export type Sent = Letter & { source: Prompt | Wake };
 
 type Pending = {
-  mail: Mail; key: Unresolved; startedAt: number; turn: string | null; outcome: TurnOutcome | null;
+  mail: Sent; key: Unresolved; startedAt: number; turn: string | null; outcome: TurnOutcome | null;
   // The session's last event when nothing of this attempt was typed yet. Older states do not have it.
   sequence?: number;
   // Since when onod has answered nothing but Busy(typing). It waits as long as the agent works or asks.
@@ -139,7 +160,7 @@ export type State = {
   readonly endedTurns: ReadonlyMap<string, ReadonlyMap<string, TurnOutcome>>;
   readonly creations: ReadonlyMap<string, { session: string; digest: string }>;
   // Oldest first except interrupt, which goes ahead of that session's mail.
-  // Queued mail stays counted while in flight until the final answer.
+  // Queued mail stays counted while in flight until the final answer, and a signal also while a person decides.
   // Immediate turns never queue. Busy refuses one without typing. A pasted
   // but unconfirmed attempt still requires a person's decision.
   // Resend of an unconfirmed turn queues a fresh followUp for the same
@@ -166,6 +187,17 @@ export type State = {
   readonly refusals: ReadonlyMap<string, number>;
   readonly pendingConfirmations: readonly Unresolved[];
   readonly retained: readonly { mail: Mail; expiresAt: number }[];
+  // Wakes that are over while some of their signals still wait. taken: the session has it, and those are for others.
+  // Otherwise it was given up on, and its prompt can still come. again: which of them a second try has to tell.
+  readonly past: readonly {
+    message: string; session: string; events: readonly string[]; again: readonly string[]; taken: boolean;
+  }[];
+  // By worker. The failures it is in.
+  readonly runs: ReadonlyMap<string, { id: string; outcome: Outcome }>;
+  // By attempt. Prompts that a turn may have taken, and the session's last event when each was sent.
+  readonly doubts: ReadonlyMap<string, { session: string; sequence: number }>;
+  // While one is open, its reader is not woken for more failures of this run.
+  readonly windows: ReadonlyMap<string, { reader: string; worker: string; run: string; until: number }>;
 };
 
 export type ContractError =

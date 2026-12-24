@@ -1,8 +1,9 @@
-import type { EndReason, Lifecycle, MonitorOptions, Session, Supervision } from "./contract";
+import type { EndReason, Lifecycle, MonitorOptions, Run, Session, Supervision } from "./contract";
 import { recipient, sameTarget, without, type Draft, type Mail, type Signal, type Target } from "#otp/draft";
-import { dropOwnMail, forget, place, releaseMisdirected } from "#otp/mailbox";
+import { dropOwnMail, forget, place, promptOf, releaseMisdirected } from "#otp/mailbox";
 import { finish } from "#otp/outcomes";
-import { format } from "#otp/signals";
+import { endRuns } from "#otp/runs";
+import { aboutOf, format } from "#otp/signals";
 
 // ─── The orchestrator is a role ───────────────────────────────────────────────
 
@@ -27,8 +28,8 @@ export function promote(draft: Draft, project: string, session: string): void {
     draft.assign(old.session, { role: "worker" });
     superviseByRole(draft, old.session, project);
   }
-  dropOwnMail(draft);
   releaseMisdirected(draft);
+  dropOwnMail(draft);
 }
 
 // ─── Supervision ─────────────────────────────────────────────────────────────
@@ -56,24 +57,36 @@ export function unsupervise(draft: Draft, matches: (supervision: Supervision) =>
   draft.next.supervisions = new Map([...draft.next.supervisions].filter(([, other]) => !matches(other)));
 }
 
+type Heard = {
+  eventId: string; kind: Signal; detail: string;
+  /** Of a block. Null is the agent itself. */
+  record: string | null;
+  /** The turn, if that has just completed and nothing else is to be said. */
+  plainTurn: string | null;
+  /** Of a turn that failed. */
+  run: Run | null;
+  /** Whether it uses up a supervision that was for one completion. */
+  counts: boolean;
+};
+
 /** Store one event's signal for everyone who asked for it, once per reader. */
-export function signal(
-  draft: Draft, worker: Session, eventId: string, kind: Signal, detail: string, record: string | null, plainTurn: string | null, counts: boolean,
-): void {
+export function signal(draft: Draft, worker: Session, heard: Heard): void {
+  const { eventId, kind, detail, record, plainTurn, run, counts } = heard;
+  const about = aboutOf(worker);
   const readers = new Set<string>();
   const interested = [...draft.next.supervisions.values()]
     .filter(({ worker: id, on }) => id === worker.id && (on ?? [kind]).includes(kind))
     .sort((a, b) => Number("session" in a.target) - Number("session" in b.target));
   for (const { id, target, delivery, once } of interested) {
     const reader = recipient(draft.next, target);
-    const base = { type: "signal" as const, worker: worker.id, eventId };
+    const base = { type: "signal" as const, worker: worker.id, eventId, about };
     const mail: Mail = {
       delivery: delivery ?? "followUp",
       message: `${eventId}.${id}`,
       target,
-      text: format(kind, worker, detail, id),
+      text: format(kind, about, worker.id, detail),
       createdAt: draft.now,
-      source: kind === "blocked" ? { ...base, kind, record } : { ...base, kind, supervision: id, lines: [{ eventId, detail, plainTurn }] },
+      source: kind === "blocked" ? { ...base, kind, record } : { ...base, kind, supervision: id, lines: [{ eventId, detail, plainTurn }], ...(run && { run }) },
     };
     // One stored signal answers all of its reader's supervisions. One nobody got uses up none.
     if (!(reader !== null && readers.has(reader)) && !place(draft, mail, true)) continue;
@@ -89,6 +102,7 @@ export function end(draft: Draft, id: string, ended: Extract<Lifecycle, { type: 
   const session = draft.next.sessions.get(id);
   if (!session) return;
   finish(draft, id, null, "unknown");
+  endRuns(draft, id);
   draft.next.unplaced = new Map([...draft.next.unplaced].filter(([, o]) => o.key.session !== id));
   draft.next.origins = new Map([...draft.next.origins].filter(([, o]) => o.key.session !== id));
   const project = session.assignment.projectId;
@@ -121,7 +135,7 @@ export function end(draft: Draft, id: string, ended: Extract<Lifecycle, { type: 
     .map(({ key }) => [key.message, key]));
   const own = [
     ...draft.next.mailbox,
-    ...draft.next.inFlight.map(({ mail }) => mail).filter(({ delivery }) => delivery === "turn"),
+    ...draft.next.inFlight.flatMap(({ mail }) => promptOf(mail) ?? []).filter(({ delivery }) => delivery === "turn"),
   ].filter(({ target }) => "session" in target && target.session === id);
   for (const mail of own) {
     const key = attempted.get(mail.message);

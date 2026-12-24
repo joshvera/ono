@@ -1,6 +1,6 @@
 // What ono-web shows. Every snapshot is complete, so a viewer replaces what it had.
 import type {
-  Clear, EndReason, Harness, Host, Mail, Placement, Role, Session, State, StopResult, Unresolved,
+  Clear, EndReason, Harness, Host, Mail, Placement, Role, Sent, Session, State, StopResult, Unresolved,
 } from "ono-otp/contract";
 import { readLabel } from "ono-otp/label";
 import { adoptable, sessionStatus, waitsFor } from "ono-otp/queries";
@@ -133,7 +133,9 @@ export type MailView = {
   message: string;
   text: string;
   createdAt: number;
-  from: { type: "prompt" } | { type: "signal"; worker: string; kind: "completed" | "failed" | "blocked" };
+  from: { type: "prompt" } | { type: "signal"; worker: string; kind: "completed" | "failed" | "blocked" }
+    /** One message with the signals of several workers. */
+    | { type: "wake"; workers: readonly string[] };
 };
 
 export function view(state: State, questions: readonly Question[]): View {
@@ -175,9 +177,16 @@ export function view(state: State, questions: readonly Question[]): View {
   };
 }
 
-function mailView({ message, text, createdAt, source }: Mail): MailView {
-  return { message, text, createdAt, from: source.type === "prompt" ? { type: "prompt" }
-    : { type: "signal", worker: source.worker, kind: source.kind } };
+function mailView({ message, text, createdAt, source }: Mail | Sent): MailView {
+  return { message, text, createdAt, from: fromView(source) };
+}
+
+function fromView(source: (Mail | Sent)["source"]): MailView["from"] {
+  switch (source.type) {
+    case "prompt": return { type: source.type };
+    case "signal": return { type: source.type, worker: source.worker, kind: source.kind };
+    case "wake": return { type: source.type, workers: source.workers };
+  }
 }
 
 function unresolvedView(
