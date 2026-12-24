@@ -4,11 +4,12 @@
 //! includes. Keys go over a second one, so that a slow reply to a key does not
 //! hold up the read with which a hook confirms the prompt.
 use crate::delivery::{Clock, Tab};
+use crate::names::Write;
 use crate::process::ProcessIdentity;
 use ono_harnesses::event::Harness;
 use ono_rex::{
-    Change, Exit, Launch, MuxDriver, MuxEvent, OpenError, Records, Removal, Reporters, RexDriver,
-    TabId, TabRead,
+    Change, Exit, LabelError, Launch, MuxDriver, MuxEvent, OpenError, Records, Removal, Reporters,
+    RexDriver, TabId, TabRead, WindowChange, WindowLabel,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -146,6 +147,50 @@ impl Lane {
     }
 }
 
+/// What to ask Rex about a window's label.
+pub enum Ask {
+    Read(TabId),
+    Write(Write),
+}
+pub enum Said {
+    Read(io::Result<Option<WindowLabel>>),
+    Written(Result<u64, LabelError<io::Error>>),
+}
+
+/// Asks about labels, one after another. Nobody waits for an answer.
+struct Labels {
+    asks: mpsc::Sender<(String, Ask)>,
+    answers: mpsc::Receiver<(String, Said)>,
+    /// The sessions with an answer to come, and whether their tab has moved since.
+    asked: BTreeMap<String, bool>,
+}
+impl Labels {
+    fn new(driver: Arc<RexDriver>) -> Self {
+        let (asks, queue) = mpsc::channel::<(String, Ask)>();
+        let (done, answers) = mpsc::channel();
+        thread::spawn(move || {
+            for (session, ask) in queue {
+                let said = match ask {
+                    Ask::Read(tab) => Said::Read(driver.window(&tab)),
+                    Ask::Write(Write {
+                        session,
+                        window,
+                        label,
+                    }) => Said::Written(driver.label(&session, &window, label.as_deref())),
+                };
+                if done.send((session, said)).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            asks,
+            answers,
+            asked: BTreeMap::new(),
+        }
+    }
+}
+
 struct Item {
     seq: u64,
     tab: TabId,
@@ -158,10 +203,13 @@ pub struct Link {
     instance: String,
     reads: Lane,
     keys: Lane,
+    labels: Labels,
     queue: Arc<Queue>,
     closed: Arc<AtomicBool>,
     /// Changes taken off the queue and not handled yet.
     items: VecDeque<Item>,
+    /// The same of windows.
+    windows: VecDeque<WindowChange>,
     /// The last event taken off the queue.
     taken: u64,
     /// What a read after a gap already included, by block. Older events only repeat it.
@@ -206,12 +254,14 @@ impl Link {
         let input = subscribe(false)?;
         Ok(Self {
             reads: Lane::new(Arc::clone(&driver)),
-            keys: Lane::new(input),
+            keys: Lane::new(Arc::clone(&input)),
+            labels: Labels::new(input),
             driver,
             instance,
             queue,
             closed,
             items: VecDeque::new(),
+            windows: VecDeque::new(),
             taken: 0,
             included: BTreeMap::new(),
             opened: BTreeMap::new(),
@@ -270,6 +320,7 @@ impl Link {
         match self.queue.pop(wait) {
             Some(Ok(event)) => {
                 self.taken = event.seq;
+                self.windows.extend(event.windows);
                 for (tab, change) in event.changes {
                     let first = self.opened.get(tab.block());
                     if !first.is_some_and(|first| first.supersedes(event.seq, &change)) {
@@ -306,6 +357,45 @@ impl Link {
             .get(item.tab.block())
             .is_some_and(|at| item.seq <= *at);
         Some((item.tab.block().into(), item.change, held))
+    }
+
+    /// The next change of a window, of all events that `next` has seen.
+    pub fn next_window(&mut self) -> Option<WindowChange> {
+        self.windows.pop_front()
+    }
+
+    /// Asks about the label of a session's window. One question at a time each.
+    pub fn ask(&mut self, session: &str, ask: Ask) {
+        // The thread ends with this link only.
+        if self.labels.asks.send((session.into(), ask)).is_ok() {
+            self.labels.asked.insert(session.into(), false);
+        }
+    }
+
+    pub fn asks(&self, session: &str) -> bool {
+        self.labels.asked.contains_key(session)
+    }
+
+    pub fn asks_any(&self) -> bool {
+        !self.labels.asked.is_empty()
+    }
+
+    /// A read that is on its way can tell of the old window.
+    pub fn moved(&mut self, session: &str) {
+        if let Some(moved) = self.labels.asked.get_mut(session) {
+            *moved = true;
+        }
+    }
+
+    /// The next answer. A read from before a move does not count.
+    pub fn said(&mut self) -> Option<(String, Said)> {
+        loop {
+            let (session, said) = self.labels.answers.try_recv().ok()?;
+            let moved = self.labels.asked.remove(&session).unwrap_or_default();
+            if !moved || matches!(said, Said::Written(_)) {
+                return Some((session, said));
+            }
+        }
     }
 
     fn next_exit(&mut self, leave: impl Fn(&str) -> bool) -> Option<(String, Change, bool)> {
@@ -372,7 +462,11 @@ impl Link {
 
 /// Where a new tab goes.
 pub enum Target {
-    Group(String),
+    /// In a window of its own, with this label.
+    Group {
+        group: String,
+        label: Option<String>,
+    },
     Beside(TabId),
 }
 
@@ -472,7 +566,7 @@ pub fn open(
     launch: &Launch,
 ) -> Result<Opened, OpenError<io::Error>> {
     let tab = match target {
-        Target::Group(group) => driver.open(group, launch)?,
+        Target::Group { group, label } => driver.open(group, label.as_deref(), launch)?,
         Target::Beside(tab) => driver.split(tab, launch)?,
     };
     // The tab is there, so it has to be followed even if the read fails.
@@ -666,7 +760,15 @@ mod tests {
             env_remove: Default::default(),
             key: "test".into(),
         };
-        let first = open(&driver, &Target::Group("tests".into()), &launch).unwrap();
+        let first = open(
+            &driver,
+            &Target::Group {
+                group: "tests".into(),
+                label: None,
+            },
+            &launch,
+        )
+        .unwrap();
         let second = open(&driver, &Target::Beside(first.tab.clone()), &launch).unwrap();
         let ours = [first.tab.block(), second.tab.block()];
         // The events can be there before the tab is known to be ours.
@@ -805,7 +907,15 @@ mod tests {
             env_remove: Default::default(),
             key: "test".into(),
         };
-        let opened = open(link.driver(), &Target::Group("tests".into()), &launch).unwrap();
+        let opened = open(
+            link.driver(),
+            &Target::Group {
+                group: "tests".into(),
+                label: None,
+            },
+            &launch,
+        )
+        .unwrap();
         let clock = crate::clock::SystemClock;
         let mut read = |purpose, deadline| {
             let mut view = View {

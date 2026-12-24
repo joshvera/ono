@@ -34,6 +34,13 @@ shrunk trace. Build errors and missing coverage do not satisfy `diverges`.
 | holds | Claude holds during paste, at restart and between turns, plus live changes and replacement snapshots from holds.spock |
 | closing | Live hide, reconnect, Undo, moves between two Rex sessions, late arrivals and exits, the ten seconds after `block_closed` read by read, and the two-minute wait from closing.spock |
 | open | An open without an answer from `specs/open.spock`: late requests, a key asked for again, placeholders, Undo, moves, the two-minute wait, a person settling, and restarts of onod and Rex |
+| names | One name for an agent and its tab, from `Tab` in `specs/adoption-and-rename.spock`: renames on both sides, writes without an answer, moved panes and windows, two agents in one window, restarts, and files of an older onod |
+
+`names` has an adapter of its own too, `examples/names.rs`, with Rex, the person and
+`ono-worker` simulated. Narrow models of it lose a write, have one refused and move a pane, which
+random walks through every action seldom do in the right order. The engine reads a
+tab as soon as it may, so a read that a move overtakes is not in it. That, the reads
+and writes of `link`, and labels on the wire are tested with a real Rex.
 
 `open` has an adapter of its own, `examples/open.rs`. Rex, the person and the
 clocks are simulated there. The stored request, the placeholder's file and

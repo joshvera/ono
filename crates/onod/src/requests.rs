@@ -21,6 +21,8 @@ pub struct Plan {
     pub cwd: PathBuf,
     pub config_dir: PathBuf,
     pub resumed_from: Option<String>,
+    /// What the agent was called then.
+    pub label: Option<String>,
     // The rest tells what became of the open if Rex does not answer.
     /// Rex's `idempotency_key`.
     pub key: String,
@@ -147,6 +149,7 @@ mod tests {
             cwd: state.clone(),
             config_dir: state.clone(),
             resumed_from: Some("other".into()),
+            label: Some("Fix login".into()),
             key: "key".into(),
             opened_as: OpenedAs::Split,
             sent_ms: 1,

@@ -50,7 +50,7 @@ const REPLACED: u16 = 4409;
 
 /// What this onod knows that an older one would ignore without a word. It is in the
 /// handshake, since the worker repeats its commands before onod has said anything.
-const FEATURES: (&str, &str) = ("ono-features", "effort");
+const FEATURES: (&str, &str) = ("ono-features", "effort,names");
 
 type Tls = MaybeTlsStream<TcpStream>;
 pub(super) struct Socket {
@@ -158,6 +158,17 @@ impl Connection {
     /// An error stops the daemon, see `change`.
     fn obey(self: &Arc<Self>, state: &Path, message: WorkerMessage) -> io::Result<()> {
         match message {
+            WorkerMessage::Hello { features } => change(&self.shared, |engine| {
+                if features.iter().any(|feature| feature == "names") {
+                    self.outgoing().tell_renames(engine);
+                }
+                Ok(())
+            }),
+            WorkerMessage::Name {
+                session,
+                label,
+                taken,
+            } => change(&self.shared, |e| e.name(&session, label, taken)),
             WorkerMessage::Assign {
                 session,
                 assignment,

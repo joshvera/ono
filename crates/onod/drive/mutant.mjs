@@ -10,6 +10,7 @@ const files = {
   status: "crates/onod/src/delivery/status.rs",
   log: "crates/onod/src/log/mod.rs",
   opens: "crates/onod/src/opens.rs",
+  names: "crates/onod/src/names.rs",
   // The status table that onod asks about turns and the gate.
   table: "crates/ono-harnesses/src/status.rs",
 };
@@ -89,6 +90,24 @@ const rules = {
   gap_does_not_restart_the_wait: ["opens", "for waiting in self.waiting.values_mut() {\n            waiting.absence = None;", "for waiting in self.waiting.values_mut() {"],
   old_reply_ends_the_wait: ["opens", "asked_ms.saturating_sub(absence.since_ms)", "now.awake_ms.saturating_sub(absence.since_ms)"],
   person_settles_too_early: ["opens", "plan.can_be_trusted(now_ms, instance)\n            .then_some(", "false.then_some("],
+  own_event_is_a_rename: ["names", "at.revision > self.seen", "true"],
+  events_do_not_wait_for_the_answer: ["names", "let is_settled = self.stored.stage == Stage::Known && self.stored.writing.is_none();", "let is_settled = self.stored.stage == Stage::Known;"],
+  lost_write_is_a_rename: ["names", "self.stored.lost_labels.iter().any(|l| l.label == label)", "false"],
+  lost_write_is_ours_forever: ["names", "&& now.awake_ms < lost.until_ms", ""],
+  lost_write_reaches_another_rex: ["names", "lost.era == *now.era &&", ""],
+  name_wins_after_a_gap: ["names", "self.look(at.label);\n            return;", "self.stored.agreed = at.label;\n            return;"],
+  crossed_name_undoes_a_rename: ["names", "if taken < self.stored.renames {", "if false {"],
+  move_is_a_rename: ["names", "if is_same && was_guest == taken {", "if true {"],
+  revisions_are_the_same_everywhere: ["names", "self.waits = false;\n        self.seen = at.revision;", "self.waits = false;\n        self.seen = self.seen.max(at.revision);"],
+  refused_write_is_repeated: ["names", "Err(_) => self.waits = true,", "Err(_) => {}"],
+  older_file_counts_from_zero: ["names", "impl From<Stored> for Names {\n    fn from(stored: Stored) -> Self {", "impl From<Stored> for Names {\n    fn from(mut stored: Stored) -> Self {\n        if stored.stage == Stage::Nothing { stored.stage = Stage::Known; }"],
+  named_tab_loses_its_name: ["names", "if is_named_by_tab &&", "if false && is_named_by_tab &&"],
+  rename_before_the_first_name_is_missed: ["names", "Stage::Read => {\n                self.stored.stage = Stage::ToldAfterRead;\n                self.sight = Sight::Unread;\n            }", "Stage::Read => self.stored.stage = Stage::Known,"],
+  guest_renames_the_window: ["names", "if ours || self.is_guest() {", "if ours {"],
+  untaken_rename_is_written_over: ["names", "&& !self.stored.untaken\n            && !self.waits", "&& !self.waits"],
+  repeated_rename_has_the_label_of_now: ["names", "then_some((*renames, wanted))", "then_some((*renames, &self.stored.agreed))"],
+  label_of_an_open_is_not_known: ["names", "agreed: sent,", "agreed: None,"],
+  write_is_not_stored: ["names", "era: era.clone(),\n        });\n        Some(Write {", "era: era.clone(),\n        });\n        if true { self.stored.writing = None; }\n        Some(Write {"],
 };
 
 process.chdir(resolve(import.meta.dirname, "../../.."));
@@ -134,7 +153,7 @@ if (moduleName === "table") {
 }
 put("crates/onod/Cargo.toml", manifest + '\n[lib]\nname = "onod"\n');
 tree("crates/onod/src").forEach(path => copy(path));
-copy("crates/onod/examples/" + (model === "open" ? "open" : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
+copy("crates/onod/examples/" + (["open", "names"].includes(model) ? model : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
 copy("crates/onod/tests/common/mod.rs");
 const build = spawnSync("cargo", ["run", "-q", "--offline", "--manifest-path", root + "/Cargo.toml",
   "--target-dir", resolve("target/onod-drive/build"), "-p", pkg, "--example", example, "--", model],

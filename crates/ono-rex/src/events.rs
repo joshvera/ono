@@ -1,5 +1,5 @@
 use crate::{
-    Change, MuxEvent, Removal, TabId,
+    Change, MuxEvent, Removal, TabId, WindowChange, WindowLabel,
     control::{Reply, Result, invalid},
     driver::{Connection, Known},
     wire::{self, field, tab},
@@ -18,6 +18,8 @@ impl Connection {
                 self.visibility(field(&p["session"], "session_id")?, None, "session_created")?
             }
             "session_destroyed" => {
+                // Its windows are gone, or tell of their arrival in another session.
+                self.labeled.remove(field(p, "session_id")?);
                 self.visibility(field(p, "session_id")?, None, "session_destroyed")?
             }
             "session_event" => self.session_event(field(p, "session_id")?, &p["event"])?,
@@ -26,6 +28,7 @@ impl Connection {
         Ok(MuxEvent {
             seq: message.seq,
             changes,
+            windows: std::mem::take(&mut self.windows),
         })
     }
 
@@ -36,7 +39,24 @@ impl Connection {
             kind @ ("window_closed" | "window_created") => {
                 self.visibility(session, Some(field(p, "window_id")?), kind)
             }
-            "session_view_changed" => self.visibility(session, None, "session_view_changed"),
+            "window_label_changed" => {
+                self.labeled(session, field(p, "window_id")?, field(p, "label")?)?;
+                Ok(vec![])
+            }
+            "session_view_changed" => {
+                if let Some((window, label)) = self.labeled.remove(session) {
+                    let revision = p["revision"]
+                        .as_u64()
+                        .ok_or_else(|| invalid("missing Rex revision"))?;
+                    self.windows.push(WindowChange::Labeled(WindowLabel {
+                        session: session.into(),
+                        label: wire::label(&window, label),
+                        window,
+                        revision,
+                    }));
+                }
+                self.visibility(session, None, "session_view_changed")
+            }
             "block_closed" => {
                 let id = target()?;
                 // A view may have shown it in its next session already.
@@ -53,6 +73,7 @@ impl Connection {
                     session: session.into(),
                     window: None,
                     shown: false,
+                    new: true,
                 };
                 self.known.insert(id.block().into(), known);
                 Ok(vec![(id, Change::Returned)])
@@ -65,6 +86,30 @@ impl Connection {
             }
             _ => Ok(vec![]),
         }
+    }
+
+    /// The event of a new label has no revision. Rex sends it right after, with the
+    /// next change of that session's view.
+    fn labeled(&mut self, session: &str, window: &str, label: &str) -> Result<()> {
+        let label = (window.to_owned(), label.to_owned());
+        let Some((earlier, _)) = self.labeled.insert(session.into(), label) else {
+            return Ok(());
+        };
+        // Two in a row, so it is open which revision is whose. A view has both labels.
+        self.labeled.remove(session);
+        let locations = match self.view(session) {
+            Ok((_, locations)) => locations,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let mut found: Vec<_> = locations
+            .into_values()
+            .filter(|at| at.window == earlier || at.window == window)
+            .collect();
+        found.dedup();
+        self.windows
+            .extend(found.into_iter().map(WindowChange::Labeled));
+        Ok(())
     }
 
     fn visibility(&mut self, session: &str, window: Option<&str>, kind: &str) -> Result<Changes> {

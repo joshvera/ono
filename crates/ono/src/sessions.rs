@@ -85,10 +85,12 @@ pub fn open(mut args: Args) -> Outcome {
         model,
         effort: None,
         resumed_from,
+        label: None,
         program: Some(program),
         env,
     };
     let request = new_id().map_err(|e| e.to_string())?;
+    let open = Box::new(open);
     match Client::connect(&state)?.ask(&Request::Open { request, open })? {
         Response::Opened {
             session,

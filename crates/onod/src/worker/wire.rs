@@ -46,6 +46,16 @@ impl From<Own> for HostMessage {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum WorkerMessage {
+    /// The first message, if this worker knows any of onod's features.
+    Hello {
+        features: Vec<String>,
+    },
+    /// What an agent is called, and how many renames of its tab the worker has taken.
+    Name {
+        session: String,
+        label: Option<String>,
+        taken: u32,
+    },
     Assign {
         session: String,
         assignment: Assignment,
@@ -118,6 +128,8 @@ struct Open {
     placement: Option<Where>,
     #[serde(rename = "resumedFrom")]
     resumed_from: Option<String>,
+    /// An older worker has none.
+    label: Option<String>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(tag = "name", content = "args", rename_all = "snake_case")]
@@ -224,6 +236,7 @@ impl Open {
             model,
             effort,
             resumed_from: self.resumed_from,
+            label: self.label,
             program: Some(program),
             env: BTreeMap::from([("PATH".into(), path.clone())]),
         })
@@ -290,6 +303,14 @@ mod tests {
             assert_eq!(tab.prompt.as_deref(), Some("hello"));
             assert_eq!(tab.model.as_deref(), Some("m"));
             assert_eq!(tab.effort, Some(Effort::Xhigh));
+            assert_eq!(tab.label, None, "an older worker sends none");
+        }
+        for (label, expected) in [("null", None), (r#""🔥 Fix""#, Some("🔥 Fix"))] {
+            let message = open(create, "null").replacen('{', &format!(r#"{{"label":{label},"#), 1);
+            let Action::Open(tab) = action(&message, configured()) else {
+                panic!("no open for {label}");
+            };
+            assert_eq!(tab.label.as_deref(), expected);
         }
         for (args, model, effort) in [
             // From a worker that does not know the two yet.
