@@ -94,7 +94,7 @@ for (const fields of [{ outcome: "errored" }, { asked: true }, { subagents: "unk
     const link = start(a, "first");
     a.must(link);
     a.tell(a.worker, { ...completed(link.turn), ...fields });
-    assert.match(a.state.mailbox[0].text, /(for|request) first/);
+    assert.match(a.state.mailbox[0].text, /for first/);
     requested(a);
   });
 }
