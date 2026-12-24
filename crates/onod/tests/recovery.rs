@@ -520,10 +520,9 @@ fn context_goes_to_each_conversation_once_per_revision() {
         .unwrap();
     assert_eq!(due(&h, Moment::Prompt), Some(1), "another conversation");
     answered(&mut h);
-    // onod may have missed a clear or a compaction.
     let mut h = h.reopen();
     h.read();
-    assert_eq!(due(&h, Moment::Prompt), Some(1));
+    assert_eq!(due(&h, Moment::Prompt), None, "a restart loses nothing");
     // During our own turn the hooks repeat what was pasted with it.
     h.send("a");
     h.log.assign("s", assigned(2)).unwrap();

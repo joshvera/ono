@@ -251,8 +251,17 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
             let answer = change(shared, |engine| {
                 engine.hook(caller, harness, &event, payload.as_bytes())
             })?;
-            let output = answer.output.clone();
-            ipc::send(stream, &Response::Hook { output })?;
+            let response = if answer.is_early {
+                // Pi takes an empty answer for a sign that onod has heard of a compaction.
+                Response::Error {
+                    message: "onod does not know this tab yet".into(),
+                }
+            } else {
+                Response::Hook {
+                    output: answer.output.clone(),
+                }
+            };
+            ipc::send(stream, &response)?;
             change(shared, |engine| engine.answered(&answer))
         }
         Request::Open { request, open } => {

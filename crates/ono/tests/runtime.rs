@@ -186,11 +186,37 @@ fn a_delivery_has_the_assignment_only_if_the_conversation_may_lack_it() {
     assert!(!rig.out_of_reach(|| says("/clear")));
     assert_eq!(delivered(), added);
     assert!(!rig.out_of_reach(|| says("/compact")));
-    for _ in count.get()..10 {
+    for _ in count.get()..51 {
         assert_eq!(delivered(), bare);
     }
-    assert_eq!(delivered(), full, "after nine without it");
+    assert_eq!(delivered(), full, "after fifty without it");
     assert_eq!(delivered(), bare);
+}
+
+/// Pi tells of a compaction until a hook succeeds.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_hook_of_pi_fails_as_long_as_onod_may_not_know_its_tab_yet() {
+    let mut rig = Rig::scripted();
+    let id = rig.open();
+    rig.until_ready(&id);
+    let succeeds = |rig: &Rig, harness: &str| {
+        let mut hook = rig.command(&["hook", "--harness", harness, "--event", "a_hook"]);
+        let output = hook.stdin(Stdio::null()).output().unwrap();
+        assert_eq!(output.stdout, b"");
+        output.status.success()
+    };
+    assert!(succeeds(&rig, "pi"), "it is in no tab of a session");
+
+    rig.stop_daemon();
+    rig.signal_rex("STOP");
+    rig.launch_daemon();
+    let results = ["pi", "claude"].map(|harness| succeeds(&rig, harness));
+    rig.signal_rex("CONT");
+    assert_eq!(results, [false, true]);
+    rig.wait(&id, "the tab to be known", || {
+        succeeds(&rig, "pi").then_some(())
+    });
 }
 
 #[test]
