@@ -227,7 +227,7 @@ To turn a reader off, say so on each machine, in `config.json` in `onod`'s state
 "history": { "viewer": false, "mcp": false }
 ```
 
-**Before v0.1.0 this was off by default.** A machine whose `config.json` has no `history` turns it on with the upgrade. [Details](packages/ono-worker/README.md#transcripts).
+**Before v0.1.0 this was off by default.** The upgrade turns on each reader that `config.json` does not set to `false`: both if it has no `history`, and the other one if `history` names only one. So `{ "viewer": true }` now lets agents read too, until you add `"mcp": false`. [Details](packages/ono-worker/README.md#transcripts).
 
 ### Pull requests: `pr-watch`, optional
 

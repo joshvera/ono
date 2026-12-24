@@ -237,7 +237,7 @@ The worker sees plain text, and an MCP reader can put it into a model request.
 
 1. **On by default**, for the viewer and for MCP. This was off until the user decided otherwise on 2026-12-24, for v0.1.0. It also counts for machines that were linked before, once they are upgraded.
    The host decides, separately for the two: `"history": { "viewer": false, "mcp": false }` in `onod`'s `config.json` turns both off. A person edits the file. `ono` gets no command for it, since an agent can run a CLI. `ono link` and `ono local init` say who can read, and how to change it.
-   - A reader that the key does not name keeps the default, so `{ "mcp": false }` leaves the viewer on.
+   - A reader that the key does not name keeps the default, so `{ "mcp": false }` leaves the viewer on. That also counts for a key from before v0.1.0, when the default was off: the upgrade makes `{ "viewer": true }` let MCP read too, until `"mcp": false` is added.
    - **A file that cannot be read means off**, also one with an unknown key, or with `null` or text for a value. So does a missing one: `ono link` writes the file, so it was lost, perhaps with a no in it.
    - `ono` writes the key back when it writes the file, also when both are off. It adds none: `Config` refuses unknown keys, so an `onod` from before this one can no longer open agents for the worker when it finds it. The key has to go before a downgrade to that.
    - Three limits. An `ono` from before v0.1.0 leaves the key out if no reader is `true` in it, so a no from then, or from after a downgrade, can be lost (`an_older_ono_drops_a_no`).
