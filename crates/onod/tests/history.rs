@@ -251,12 +251,13 @@ fn the_length_at_the_end_of_a_turn_is_kept_only_if_onod_saw_that_end() {
 #[test]
 fn a_turn_may_miss_its_end_for_five_seconds_unless_somebody_stopped_it() {
     let mut agent = Agent::new(Harness::Codex);
+    let done = agent.turn("a", "one");
+    // After the turn, which can take more than a second on a busy machine.
     let now = Instant::now();
     let ending = |agent: &Agent, turn: &str, after| {
         let source = agent.source_at(turn, now + Duration::from_secs(after));
         source.unwrap().turn.unwrap().1
     };
-    let done = agent.turn("a", "one");
     assert_eq!(ending(&agent, &done, 4), Ending::Fresh);
     assert_eq!(ending(&agent, &done, 6), Ending::Over);
     agent.takes("b");
