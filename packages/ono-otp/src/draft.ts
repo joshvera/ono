@@ -6,7 +6,6 @@ export type Sent = Pending["mail"];
 export type Queued = State["mailbox"][number];
 export type Mail = State["retained"][number]["mail"];
 export type Target = Mail["target"];
-export type Signal = Extract<Mail["source"], { type: "signal" }>["kind"];
 // A refused input changes nothing. transition discards the draft.
 export type Refusal = ContractError | undefined;
 

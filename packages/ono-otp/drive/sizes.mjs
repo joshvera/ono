@@ -34,3 +34,15 @@ export const alarms = {
   delivered_timers: { ...silence, sets: 2, hasWorker: false, hasSecond: true, hasOther: true, givesUp: 1 },
   delivered_supervisions: { ...silence, horizon: 2, limit: 1, hasNamed: true, hasTrouble: false },
 };
+
+const stuck = { horizon: 4, limit: 2, hasTrouble: true, hasRoles: false, hasOther: false, givesUp: 0 };
+const roles = { ...stuck, horizon: 3, limit: 1, hasRoles: true };
+
+/** The same for the driven models of specs/stuck-prompt.spock. */
+export const prompts = {
+  driven_prompt: stuck,
+  driven_roles: roles,
+  driven_alarm: { ...stuck, horizon: 3, hasOther: true, givesUp: 1 },
+  reported_prompt: stuck,
+  reported_to_roles: roles,
+};

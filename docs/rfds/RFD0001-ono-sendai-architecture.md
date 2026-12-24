@@ -898,7 +898,7 @@ closing a worker's tab mid-turn leaves the orchestrator waiting for a result tha
 This extends the original brief and was confirmed on 2026-12-22.
 
 [RFD 0002](RFD0002-supervision-and-model-selection.md) adds a signal for an agent that rests while its background jobs run on, and says which
-completed turns do not signal. [RFD 0005](RFD0005-role-timer-and-silence.md) adds one for a worker that has been silent for 30 minutes.
+completed turns do not signal. [RFD 0005](RFD0005-role-timer-and-silence.md) adds one for a worker that has been silent for 30 minutes, and [RFD 0007](RFD0007-stuck-prompts.md) one for a prompt that waits for somebody and not for a turn.
 
 A signal is stored before the session is shown as ended, so nobody sees a dead worker with no
 explanation.

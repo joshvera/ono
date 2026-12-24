@@ -276,7 +276,8 @@ A small gap between look and paste remains. Rex cannot yet check and write in on
 - **One wake for many workers** ([RFD 0004](docs/rfds/RFD0004-wake-batching.md)). A busy orchestrator gets one message for what has gathered, blocks and failures first, with at most 8 workers and about 1,500 characters. The rest is counted and comes in the next one.
 - **A crash loop does not become a wake loop.** Repeated unprompted failures of one worker are held for 15 minutes and folded into one line. The first is always told at once.
 - **Silence is reported** ([RFD 0005](docs/rfds/RFD0005-role-timer-and-silence.md)). A worker that gives no event for 30 minutes in a turn is reported once. That is a fact and not a verdict: a long build looks like a hang. `silentAfterMinutes` changes the limit for a project.
-- **Timers and silence use the Durable Object's alarm**, so they do not depend on any agent's session being alive.
+- **A stuck prompt is reported** ([RFD 0007](docs/rfds/RFD0007-stuck-prompts.md)). If a prompt has waited for 5 minutes for a person's draft, an offline host or a decision about an unconfirmed delivery, the orchestrator hears of it once for each of these. Waiting for a worker's turn is normal and is not reported.
+- **Timers, silence and stuck prompts use the Durable Object's alarm**, so they do not depend on any agent's session being alive.
 
 ## How the harness integration works
 
@@ -363,6 +364,7 @@ The status is that of the code on `main`. The headers of RFDs 0001 to 0003 still
 | [0004](docs/rfds/RFD0004-wake-batching.md) | One wake for many workers | **Built** |
 | [0005](docs/rfds/RFD0005-role-timer-and-silence.md) | Silent workers, and a timer for the orchestrator role | **Built.** One check with real agents is open ([checklist](docs/rfds/RFD0005-implementation-checklist.md)) |
 | [0006](docs/rfds/RFD0006-role-notices.md) | Notices for the orchestrator role, from outside | **Draft, deferred.** Nothing is built |
+| [0007](docs/rfds/RFD0007-stuck-prompts.md) | The orchestrator hears of a stuck prompt | **Built.** One check with real agents is open ([checklist](docs/rfds/RFD0007-implementation-checklist.md)) |
 
 Research worth reading first. The rest is in [`docs/research/`](docs/research):
 

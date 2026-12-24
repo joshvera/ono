@@ -82,6 +82,64 @@ test("a worker whose host has died is not reported as silent", async t => {
   assert.deepEqual(boss.texts, []);
 });
 
+const alerts = async cloud => (await cloud.stored("mailbox")).filter(({ source }) => source.kind === "stuck");
+
+test("a prompt behind a person's draft is reported once, and goes in when the draft is gone", async t => {
+  const all = await fast(t);
+  const { worker: cloud, boss, crew: [worker], prompt } = all;
+  worker.hasDraft = true;
+  await prompt(worker, "fix it");
+  await got(boss, "stuck");
+  assert.match(boss.texts[0], /\nprompt request-1 has been stuck for \d+ minutes: a person has to look at the tab, which takes no prompt$/);
+  await eventually(() => boss.turn !== null, "the turn that took it");
+  boss.finish();
+  await cloud.hibernate();
+  await minutes(12);
+  assert.deepEqual(signals(boss), ["stuck"]);
+  worker.deleteDraft();
+  await eventually(() => worker.pasted.length === 1, "the prompt");
+  assert.deepEqual(await cloud.stored("stuck"), []);
+});
+
+test("a prompt to a worker that is in a turn is never reported as stuck", async t => {
+  const { worker: cloud, boss, crew: [worker], works, prompt } = await fast(t);
+  await works(worker);
+  await prompt(worker, "next");
+  await minutes(15);
+  assert.equal((await cloud.stored("stuck")).length, 1);
+  assert.deepEqual([await alerts(cloud), boss.texts], [[], []]);
+});
+
+test("a host that dies without a word after a prompt was sent is noticed by the alarm alone", async t => {
+  const { worker: cloud, onod, crew: [worker], prompt } = await fast(t);
+  // As when a laptop is shut: the socket stays open, and what is sent is lost.
+  onod.hear = () => {};
+  await prompt(worker, "lost");
+  await cloud.stopPings();
+  // Asking for the view would look for dead connections too, so only the storage is read.
+  await eventually(async () => (await alerts(cloud)).length === 1, "the alert");
+  const [{ text, target }] = await alerts(cloud);
+  assert.match(text, /\nprompt request-1 has been stuck for \d+ minutes: its host is offline$/);
+  assert.ok("orchestratorOf" in target);
+  assert.deepEqual(worker.pasted, []);
+});
+
+test("the clock of a stuck prompt goes on while the process is dead", async t => {
+  const { worker: cloud, onod, boss, crew: [worker], prompt } = await fast(t);
+  worker.hasDraft = true;
+  await prompt(worker, "fix it");
+  await eventually(() => worker.isRefusing, "the refusal");
+  await eventually(async () => (await cloud.stored("stuck"))[0]?.cause === "composer", "the clock");
+  const [{ since }] = await cloud.stored("stuck");
+  await cloud.restart();
+  await minutes(6);
+  await cloud.connect(onod);
+  await got(boss, "stuck");
+  const [entry] = await cloud.stored("stuck");
+  assert.equal(entry.since, since);
+  assert.match(boss.texts[0], /a person has to look at the tab/);
+});
+
 test("an alarm that fails comes again without another input", async t => {
   const all = await fast(t);
   const { worker: cloud, boss } = all;

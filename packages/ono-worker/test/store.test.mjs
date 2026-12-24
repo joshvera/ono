@@ -175,6 +175,38 @@ test("a session stored before it had a request, a count of renames or an adoptio
   same([...loaded.sessions.keys()], [...account.state.sessions.keys()]);
 });
 
+test("a prompt that was stuck before there was a clock for it is reported after a deploy, and its clock survives the next", () => {
+  const account = Account.team();
+  const { worker, orchestrator } = account;
+  const storage = persisted(account);
+  account.must({ type: "composer_refusal", session: worker, refused: true });
+  account.prompt(worker, "old");
+  account.pass(4);
+  // As the version before this one has left it.
+  storage.db.exec("DELETE FROM entries WHERE field = 'stuck'");
+  account.state = new Store(storage).load();
+  assert.deepEqual([account.state.stuck.size, account.state.mailbox.length], [0, 1]);
+  // Every deploy closes the connections.
+  account.offline();
+  account.online();
+  const since = account.clock;
+  const restarted = () => { account.state = new Store(storage).load(); };
+  const clock = () => [...account.state.stuck.values()].map(entry => [entry.cause, entry.since]);
+  account.pass(2);
+  assert.deepEqual(account.state.mailbox.map(({ source }) => source.type), ["prompt"], "nothing is told at once");
+  restarted();
+  assert.equal(clock()[0][0], "composer");
+  assert.ok(clock()[0][1] <= since && clock()[0][1] >= since - 1000);
+  account.pass(3);
+  restarted();
+  account.ready(orchestrator);
+  assert.match(account.given.at(-1), /prompt old has been stuck for 5 minutes/);
+  account.answer(account.delivery().key, { type: "delivered" });
+  restarted();
+  account.pass(100);
+  assert.deepEqual(account.state.mailbox.map(({ source }) => source.type), ["prompt"], "it is told once");
+});
+
 test("the copy that the rename to orchestrator kept is dropped, and nothing else", () => {
   const account = Account.team();
   const storage = persisted(account);

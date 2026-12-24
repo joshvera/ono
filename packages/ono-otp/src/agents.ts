@@ -1,8 +1,8 @@
 import type {
-  Command, Commands, HostCommand, MonitorOptions, Opening, Placement, Project, Requested, Session,
+  Command, Commands, HostCommand, MonitorOptions, Opening, Placement, Project, Requested, Session, Signal,
 } from "./contract";
 import { labelOf } from "#otp/label";
-import { submissionKey, invalid, notFound, recipient, type Draft, type Mail, type Refusal, type Sent, type Signal, type Target } from "#otp/draft";
+import { submissionKey, invalid, notFound, recipient, type Draft, type Mail, type Refusal, type Sent, type Target } from "#otp/draft";
 import { erase, requestStop, understands } from "#otp/host";
 import { deliver, forget, isFull, place } from "#otp/mailbox";
 import { isOrchestrator, supervise, superviseByRole, unsupervise } from "#otp/roles";

@@ -1,6 +1,6 @@
 // What ono-web shows. Every snapshot is complete, so a viewer replaces what it had.
 import type {
-  Clear, EndReason, Harness, Host, Mail, Placement, Role, Sent, Session, Signal, State, StopResult, Unresolved,
+  Clear, EndReason, Harness, Host, Mail, Placement, Role, Sent, Session, SignalKind, State, StopResult, Unresolved,
 } from "ono-otp/contract";
 import { readLabel } from "ono-otp/label";
 import { adoptable, sessionStatus, waitsFor } from "ono-otp/queries";
@@ -133,7 +133,7 @@ export type MailView = {
   message: string;
   text: string;
   createdAt: number;
-  from: { type: "prompt" } | { type: "signal"; worker: string; kind: Signal }
+  from: { type: "prompt" } | { type: "signal"; worker: string; kind: SignalKind }
     /** A timer of the project that was due. */
     | { type: "timer"; name: string }
     /** One message with the signals of several workers. */

@@ -9,8 +9,8 @@ const ROOM = 1_500;
 const REASON = 200;
 
 // The most urgent first. A failure that is held is worth no wake, so its worker comes after all others.
-const RANK: Record<Kind, number> = { blocked: 0, failed: 1, silent: 2, completed: 3 };
-const HELD = 4;
+const RANK: Record<Kind, number> = { blocked: 0, failed: 1, stuck: 2, silent: 3, completed: 4 };
+const HELD = 5;
 
 export type Item = Unit & { isHeld: boolean };
 type Entry = { worker: string; items: readonly Item[]; rank: number };
@@ -66,7 +66,7 @@ function choose(entries: readonly Entry[], fits: (shown: readonly Entry[]) => bo
 // ─── Words ───────────────────────────────────────────────────────────────────
 
 const plural = (count: number, one: string) => `${count} more ${one}${count === 1 ? "" : "s"}`;
-const KINDS: readonly Kind[] = ["blocked", "failed", "silent", "completed"];
+const KINDS: readonly Kind[] = ["blocked", "failed", "stuck", "silent", "completed"];
 const kindsOf = (items: readonly Unit[]) => KINDS.filter(kind => items.some(item => item.kind === kind));
 
 const words = ({ kind, detail }: Unit) => kind === "blocked" ? clip(detail, REASON) : detail;

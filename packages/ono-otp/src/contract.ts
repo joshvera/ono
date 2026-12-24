@@ -80,7 +80,12 @@ export type Session = {
 };
 
 type Target = { session: string } | { orchestratorOf: string };
+/** What a supervision can ask for. */
 export type Signal = "completed" | "failed" | "blocked" | "silent";
+/** What a wake can tell. */
+export type SignalKind = Signal | "stuck";
+/** unconfirmed: a person has to say whether the agent got it. composer: the tab takes no prompt until a person has looked. */
+export type StuckCause = "unconfirmed" | "offline" | "composer";
 export type MonitorOptions = { on?: readonly Signal[]; once?: boolean; delivery?: "followUp" | "steer" };
 export type Supervision = MonitorOptions & {
   id: string; worker: string; target: Target; createdAt: number; updatedAt: number;
@@ -127,7 +132,10 @@ type Letter = {
   seen?: { session: string; sequence: number };
 };
 export type Mail = Letter & {
-  source: Prompt | Timer | Outcomes | (Reported & ({ kind: "blocked"; record: string | null } | { kind: "silent" }));
+  source: Prompt | Timer | Outcomes | (Reported & (
+    { kind: "blocked"; record: string | null } | { kind: "silent" }
+    // About a prompt, by its message. It goes to the role, whatever the supervisions say.
+    | { kind: "stuck"; prompt: string; cause: StuckCause }));
 };
 // What is typed: a prompt, a timer's message, or a wake. A wake only names signals. They wait in the mailbox until it
 // is confirmed.
@@ -217,6 +225,12 @@ export type State = {
   readonly doubts: ReadonlyMap<string, { session: string; sequence: number }>;
   // While one is open, its reader is not woken for more failures of this run.
   readonly windows: ReadonlyMap<string, { reader: string; worker: string; run: string; until: number }>;
+  // By message. Prompts to a worker that nobody has taken. cause: why one is stuck, or null while it only waits for its
+  // turn. since: when it became stuck, whichever the cause, or without one when somebody last looked. It is null if there
+  // is no cause and nobody has to look. An alert waits until notBefore. told: the causes that its project has heard of.
+  readonly stuck: ReadonlyMap<string, {
+    worker: string; project: string | null; cause: StuckCause | null; since: number | null; notBefore: number; told: readonly StuckCause[];
+  }>;
 };
 
 export type ContractError =

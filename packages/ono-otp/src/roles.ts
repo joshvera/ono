@@ -1,9 +1,10 @@
-import type { EndReason, Lifecycle, MonitorOptions, Run, Session, Supervision } from "./contract";
-import { recipient, sameTarget, without, type Draft, type Mail, type Signal, type Target } from "#otp/draft";
+import type { EndReason, Lifecycle, MonitorOptions, Run, Session, Signal, Supervision } from "./contract";
+import { recipient, sameTarget, without, type Draft, type Mail, type Target } from "#otp/draft";
 import { dropOwnMail, forget, place, promptOf, releaseMisdirected } from "#otp/mailbox";
 import { finish } from "#otp/outcomes";
 import { endRuns } from "#otp/runs";
 import { aboutOf, format } from "#otp/signals";
+import * as stuck from "#otp/stuck";
 
 // ─── The orchestrator is a role ───────────────────────────────────────────────
 
@@ -29,6 +30,7 @@ export function promote(draft: Draft, project: string, session: string): void {
     superviseByRole(draft, old.session, project);
   }
   untell(draft, project, session, old === "vacant" ? null : old.session);
+  stuck.untell(draft, project, session);
   releaseMisdirected(draft);
   dropOwnMail(draft);
 }

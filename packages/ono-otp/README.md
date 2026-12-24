@@ -53,12 +53,15 @@ RFD 0005. `alarm.ts` asks for one alarm for everything that is due later. What a
 for ever. `silence.ts` has the clock of a worker's turn and says which supervisions are due a report. `timers.ts` has the messages to the
 orchestrator role that are due later.
 
+`stuck.ts` (RFD 0007) has an entry for every prompt to a worker that nobody has taken. It is compared with the state after each input, so no other file has to start or
+stop its clock. Two have to help: `connect()` lets a report wait after a reconnect, and `promote()` takes back an alert before it drops the mail.
+
 ## Drive models
 
 From the repository root:
 
 ```sh
-"$(node tools/spock/ensure-spock.mjs)" test packages/ono-otp/drive/*.spock specs/supervision-v2.spock specs/wake-batching.spock specs/role-timer.spock
+"$(node tools/spock/ensure-spock.mjs)" test packages/ono-otp/drive/*.spock specs/supervision-v2.spock specs/wake-batching.spock specs/role-timer.spock specs/stuck-prompt.spock
 ```
 
 Spock picks steps, `drive/fixtures.ts` turns them into inputs, and every field is read back from the state or the effects.
