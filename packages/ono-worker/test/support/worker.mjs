@@ -112,6 +112,12 @@ export class Worker {
     return rows.map(({ value }) => JSON.parse(value));
   }
 
+  /** Every row that is stored. */
+  async everything(account = "vera") {
+    const storage = await this.#flare.unsafeGetDurableObjectStorage("ono", "Account", { name: account });
+    return storage.exec("SELECT * FROM entries");
+  }
+
   fetch(path, { token, headers, ...init } = {}) {
     return this.#flare.dispatchFetch(URL_BASE + path, {
       ...init, headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...headers },
@@ -219,7 +225,7 @@ export async function team(t, workers = 1) {
 }
 
 const heads = tab => tab.texts.map(text => text.split("\n")[0]);
-export const signals = tab => heads(tab).map(text => /^\[Supervision: (\w+)\]/.exec(text)?.[1] ?? text);
+export const signals = tab => heads(tab).map(text => /^\[Supervision: ([^\]]+)\]/.exec(text)?.[1] ?? text);
 export const got = (tab, ...expected) => eventually(
   () => tab.pasted.length >= expected.length, `${expected.length} prompts, got ${JSON.stringify(signals(tab))}`,
 ).then(() => assert.deepEqual(signals(tab), expected));

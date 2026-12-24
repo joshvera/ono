@@ -1,6 +1,7 @@
 // The shipped bundle against the shipped worker: what a person sees and decides, end to end.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { said, Transcripts } from "../../ono-worker/test/support/transcripts.mjs";
 import { acknowledged, eventually, got, quiet, team, tokenOf, Worker } from "../../ono-worker/test/support/worker.mjs";
 import { parseView } from "../src/wire.ts";
 import { ENDPOINT, files, html, Page, script, VIEWER } from "./support/page.mjs";
@@ -105,7 +106,7 @@ test("a vacancy is announced with its reason, and a promotion from here fills it
   assert.deepEqual([body.params.arguments.projectId, body.params.arguments.mode], [project.id, "assign"]);
 });
 
-test("each session shows its derived status and holds, and its page says where the transcript is", async t => {
+test("each session shows its derived status and holds, and its page works without a transcript", async t => {
   const { worker: cloud, onod, boss, crew: [first, second] } = await team(t, 2);
   const page = await Page.open(t, cloud, { path: "/sessions" });
   const row = name => page.row(name)?.textContent ?? "";
@@ -121,11 +122,87 @@ test("each session shows its derived status and holds, and its page says where t
   await cloud.disconnect(onod);
   await eventually(() => /machine offline/.test(row("worker2")), "an offline machine");
   page.row("worker1").click();
-  await page.shows("Transcripts do not reach this viewer yet.");
+  await page.shows("No transcripts come from the agent's machine now.");
   assert.equal(page.dom.window.location.pathname, `/sessions/${encodeURIComponent(first.agentId)}`);
   assert.match(page.document.querySelector("article").textContent, /Run rm\?/);
   page.dom.window.history.back();
   await page.shows("Choose a session");
+});
+
+test("a transcript is read when its session is opened, on refresh, and page by page into the past", async t => {
+  const { worker: cloud, crew: [first, second] } = await team(t, 2);
+  const host = await Transcripts.open(cloud, first.agentId);
+  const page = await Page.open(t, cloud, { path: "/sessions" });
+  await eventually(() => page.row("worker1"));
+  await quiet();
+  assert.deepEqual(host.asked, [], "the list reads nothing");
+  page.row("worker1").click();
+  const items = () => [...page.document.querySelectorAll(".transcript li")].map(({ textContent }) => textContent);
+  const opened = await host.request();
+  assert.deepEqual([opened.reader, opened.session, opened.cursor, opened.from], ["viewer", first.session, null, "end"]);
+  host.page(opened, [
+    said("3", "user", "<b>Fix it</b>"), { id: "4", turn: null, message: null, kind: "tool", name: "Bash", status: "error" }, said("5", "assistant", "Fixed"),
+  ], { cursor: "older" });
+  await page.shows("Fixed");
+  assert.deepEqual(items(), ["Prompt<b>Fix it</b>", "Tool Bash failed", "AgentFixed"]);
+
+  await page.press("Load older");
+  const older = await host.request(1);
+  assert.equal(older.cursor, "older");
+  host.page(older, [said("1", "user", "Hello"), said("2", "assistant", "the end of it", { truncated: true })], { partial: true });
+  await page.shows("Hello");
+  assert.deepEqual(items().map(text => text.slice(0, 11)), ["PromptHello", "Agentthe en", "Prompt<b>Fi", "Tool Bash f", "AgentFixed"]);
+  await page.shows("This is only a part of the text.");
+  await page.shows("Something is missing here.");
+  assert.equal(page.find("Load older"), null);
+
+  await page.press("Refresh");
+  host.page(await host.request(2), [said("6", "assistant", "Newest")]);
+  await page.shows("Newest");
+  assert.deepEqual(items(), ["AgentNewest"]);
+  assert.ok(!page.text.includes("Something is missing"));
+
+  // An answer for a session that is no longer open is shown nowhere.
+  await page.press("Refresh");
+  const late = await host.request(3);
+  page.row("worker2").click();
+  const next = await host.request(4);
+  assert.equal(next.session, second.session);
+  host.page(late, [said("7", "assistant", "Too late")]);
+  await quiet();
+  host.page(next, []);
+  await page.shows("Nothing has been said yet.");
+  assert.ok(!page.text.includes("Too late"));
+  assert.ok(!page.logged.join().includes("Newest"));
+  assert.ok(!Object.values(page.dom.window.sessionStorage).join().includes("Newest"));
+});
+
+test("a person can still decide while a transcript hangs, and after it has failed", async t => {
+  const { worker: cloud, crew: [worker] } = await team(t);
+  const host = await Transcripts.open(cloud, worker.agentId);
+  const page = await Page.open(t, cloud, { path: `/sessions/${encodeURIComponent(worker.agentId)}` });
+  const first = await host.request();
+  await page.shows("Reading…");
+  const ask = message => cloud.tool("elicitation_create", { message, sessionId: worker.agentId });
+  const answer = async message => {
+    const answered = ask(message);
+    await page.shows(message);
+    await page.press("Decline", () => page.row(message));
+    assert.equal((await answered).action, "decline");
+    await page.hides(message);
+  };
+  await answer("While it hangs?");
+  host.page(first, [said("1", "assistant", "Shown before")], { cursor: "c" });
+  await page.shows("Shown before");
+  await page.press("Load older");
+  host.refuse(await host.request(1), "stale_cursor");
+  await page.shows("The transcript has changed");
+  assert.ok(page.text.includes("Shown before"), "what was read stays");
+  await answer("After it has failed?");
+  await page.press("Refresh");
+  host.page(await host.request(2), [said("2", "assistant", "Works again")]);
+  await page.shows("Works again");
+  assert.ok(!page.text.includes("The transcript has changed"));
 });
 
 test("an unresolved delivery is settled with read, resend or release, each after saying what it does", async t => {
@@ -337,7 +414,7 @@ test("a promotion being confirmed does not follow its session into another proje
   assert.doesNotMatch(page.text, /becomes the orchestrator of/);
   await page.press("Promote worker1");
   await page.shows("becomes the orchestrator of Second");
-  assert.ok(page.requests.every(({ path }) => path !== "/mcp"));
+  assert.ok(page.requests.every(({ body }) => body?.params.name !== "projects_orchestrate"));
 });
 
 test("with storage blocked it still connects, and only forgets the token on a reload", async t => {
@@ -468,4 +545,57 @@ test("the sessions list shows the group or split each tab opened in", async t =>
   assert.ok(heading("beside").includes(`Split with ${boss.session}`));
   page.row("custom").click();
   await eventually(() => page.document.querySelector("article")?.textContent.includes("Group Builds"));
+});
+
+test("an agent started by hand is adopted from its row, with another name, a project and the vacant role", async t => {
+  const { worker: cloud, onod, project, boss } = await team(t, 0);
+  const page = await Page.open(t, cloud, { path: "/sessions" });
+  await page.shows("boss");
+  assert.equal(page.document.querySelector("[aria-label='Started by hand']"), null);
+  const tab = onod.start("s1", "🔥 Fix login");
+  await page.shows("Started by hand");
+  await page.shows(/🔥 Fix login.*Claude Code on mac, \/w/);
+  const form = () => page.document.querySelector("form");
+  const field = name => form().querySelector(`[name=${name}]`);
+  await page.press("Adopt");
+  await eventually(form);
+  assert.equal(field("name").value, "Fix login");
+  page.type(field("project"), project.id);
+  assert.equal(field("orchestrator"), null, "the project has an orchestrator");
+  boss.end();
+  await eventually(() => field("orchestrator"), "the vacant role to be offered");
+  field("orchestrator").click();
+  page.type(field("name"), "Lead");
+  assert.equal(page.requests.some(({ path }) => path === "/mcp"), false, "nothing is sent before confirming");
+  await page.press("Adopt", form);
+  await page.hides("Started by hand");
+  // The tab gets its name a moment after the page has its next view.
+  await eventually(() => tab.label === "🔥 Lead", "the tab's new name");
+  const { projects: [{ orchestrator }], sessions } = await cloud.view();
+  assert.deepEqual([orchestrator, sessions.find(({ id }) => id === "s1").name], ["s1", "Lead"]);
+  const { body } = page.requests.find(({ path }) => path === "/mcp");
+  assert.deepEqual(body.params, { name: "agents_adopt",
+    arguments: { agentId: "mac:s1", name: "Lead", projectId: project.id, orchestrator: true } });
+});
+
+test("an adoption that was refused or lost says so and can be sent again, without a name that nobody touched", async t => {
+  const { worker: cloud, onod } = await team(t, 0);
+  onod.start("s1", "Fix login");
+  const page = await Page.open(t, cloud, { path: "/sessions" });
+  const form = () => page.document.querySelector("form");
+  const name = () => form().querySelector("[name=name]");
+  await page.press("Adopt");
+  await eventually(form);
+  page.type(name(), "x".repeat(81));
+  await page.press("Adopt", form);
+  await page.shows(/name .*80/);
+  page.isOffline = true;
+  await page.press("Adopt", form);
+  await page.shows("No answer from the worker");
+  page.isOffline = false;
+  page.type(name(), "Fix login");
+  await page.press("Adopt", form);
+  await page.hides("Started by hand");
+  const { body } = page.requests.findLast(({ path }) => path === "/mcp");
+  assert.deepEqual(body.params.arguments, { agentId: "mac:s1" });
 });

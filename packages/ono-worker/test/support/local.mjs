@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildLocal } from "../../scripts/build-local.mjs";
 import { Onod } from "./onod.ts";
+import { Transcripts } from "./transcripts.mjs";
 
 export const TOKENS = { host: "token-host", mcp: "token-mcp" };
 const sha256 = text => createHash("sha256").update(text).digest("hex");
@@ -144,6 +145,13 @@ export class Local {
     const { result } = answer.json();
     assert.equal(result.isError, undefined, answer.text);
     return result.structuredContent;
+  }
+
+  /** The host's connection for transcripts. */
+  async transcripts() {
+    const socket = new WebSocket(`ws://127.0.0.1:${this.port}/api/hosts/mac/history`, { headers: { authorization: `Bearer ${TOKENS.host}` } });
+    await once(socket, "open");
+    return new Transcripts(socket, { viewer: true, mcp: true });
   }
 
   async connect(onod = new Onod("mac")) {

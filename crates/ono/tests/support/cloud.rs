@@ -215,6 +215,10 @@ impl Cloud {
         assert_eq!(status, 200, "{tool}: {answer}");
         answer["result"].clone()
     }
+    /// A tool call that may go either way.
+    pub fn attempt(&self, tool: &str, args: &Value) -> Value {
+        self.call(tool, args)
+    }
     /// A tool call that has to work.
     pub fn tool(&self, tool: &str, args: &Value) -> Value {
         let result = self.call(tool, args);

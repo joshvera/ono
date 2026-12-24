@@ -1,5 +1,6 @@
-import type { ContractError } from "ono-otp/contract";
+import type { ContractError, HistoryProblem } from "ono-otp/contract";
 import type { Issue } from "#src/schema";
+import { wireAgent } from "#src/wire";
 
 // Axo's tool families spell the same failure differently. Orchestrators match on these codes.
 export type Family = "agents" | "projects" | "extension" | "elicitation";
@@ -61,6 +62,30 @@ const CODES: Record<Family, Codes> = {
   },
 };
 
+const HISTORY: Record<HistoryProblem, ToolError> = {
+  offline: {
+    code: "agentUnavailable", retry: "safe",
+    message: "No transcripts come from the agent's machine now. It is offline, or they are turned off there.",
+  },
+  timeout: { code: "agentUnavailable", retry: "safe", message: "The agent's machine did not answer in time." },
+  busy: { code: "busy", retry: "afterBackoff", message: "The agent's machine is busy with other transcripts." },
+  pending: { code: "historyPending", retry: "afterBackoff", message: "The turn still runs, or its end is not written yet." },
+  turn_unmapped: {
+    code: "turnUnmapped", retry: "never",
+    message: "It is not certain what belongs to this turn. Read the session without turnId.",
+  },
+  stale_cursor: {
+    code: "staleCursor", retry: "never",
+    message: "The transcript has changed, or the cursor is from another read. Start again without a cursor.",
+  },
+  denied: {
+    code: "forbidden", retry: "never",
+    message: "The agent's machine does not show transcripts to this kind of reader. A person can allow it in its config.json.",
+  },
+  unsupported: { code: "unsupported", retry: "never", message: "The agent has no transcript that ono can read." },
+  too_large: { code: "limitExceeded", retry: "never", message: "The transcript is too large to read this from it." },
+};
+
 function contractError(tool: string, family: Family, error: ContractError): ToolError {
   const codes = CODES[family];
   switch (error.code) {
@@ -98,12 +123,25 @@ function contractError(tool: string, family: Family, error: ContractError): Tool
           return { code: codes.invalid, message: "Unknown supervision.", retry: "never" };
       }
     // Every resource above returns.
+    case "already_managed":
+      return {
+        code: error.code, retry: "never", data: { agent: wireAgent(error.session), projectId: error.session.assignment.projectId },
+        message: "ono has this agent already, and not as asked. agents_update, projects_move, projects_orchestrate and agents_supervise change it.",
+      };
     case "orchestrator_protected":
+      if (tool === "agents_adopt") {
+        return {
+          code: codes.forbidden, retry: "never",
+          message: "This project has an orchestrator. Adopt the agent without the role, then hand it over with projects_orchestrate.",
+        };
+      }
       return {
         code: codes.forbidden, retry: "never",
         message: "This session orchestrates a project. Choose another orchestrator with projects_orchestrate first.",
       };
     case "session_ended":
+      // Only an agent that ono opened can be woken.
+      if (tool === "agents_adopt") return { code: codes.unavailable, message: "The agent has ended.", retry: "never" };
       return { code: codes.unavailable, message: "The agent has ended. Reopen it with agents_wake.", retry: "never" };
     case "host_offline":
       // Axo's extensions do not route to an offline machine, so its agents are unknown to them.
@@ -128,6 +166,8 @@ function contractError(tool: string, family: Family, error: ContractError): Tool
       return { code: tool === "agents_wake" ? "unsupported" : codes.unsupported, message: error.reason, retry: "never" };
     case "unavailable":
       return { code: codes.unavailable, message: error.reason, retry: codes.later };
+    case "history":
+      return HISTORY[error.reason];
     // These answer host reports. Reaching a tool call means ono-otp is at fault.
     case "sequence_gap":
     case "stale_attempt":

@@ -1,6 +1,7 @@
 import type { Event, Session, State } from "./contract";
 import { notFound, without, type Draft, type Refusal } from "#otp/draft";
 import { finish } from "#otp/outcomes";
+import { follow } from "#otp/runs";
 import { eraseEnded } from "#otp/host";
 import { replaceBlocks } from "#otp/mailbox";
 import { end, signal } from "#otp/roles";
@@ -27,7 +28,7 @@ export function ingest(draft: Draft, event: Event): Refusal {
   return undefined;
 }
 
-function apply(draft: Draft, session: Session, { id, event }: Event): void {
+function apply(draft: Draft, session: Session, { id, sequence, event }: Event): void {
   const worker = session.id;
   // What a later event replaces goes before the event's own signal is stored.
   switch (event.type) {
@@ -37,7 +38,7 @@ function apply(draft: Draft, session: Session, { id, event }: Event): void {
       break;
     case "working":
       if (session.activeTurn !== null && session.activeTurn !== id) finish(draft, worker, session.activeTurn, "unknown");
-      draft.session(worker, { ready: false, activeTurn: id });
+      draft.session(worker, { ready: false, activeTurn: id, activeSince: sequence });
       break;
     case "blocked":
       replaceBlocks(draft, worker, event.record);
@@ -78,15 +79,15 @@ function apply(draft: Draft, session: Session, { id, event }: Event): void {
   const origin = draft.next.origins.get(key);
   const plain = event.type === "turn_ended" && event.outcome === "completed"
     && event.subagents === 0 && !event.asked;
-  const heard = plain && origin?.quiet ? null : describe(event);
+  // Also for a turn that nobody is told of.
+  const run = event.type !== "turn_ended" ? null : follow(draft, worker, id, event, origin !== undefined,
+    event.turn === session.activeTurn ? session.activeSince : undefined);
+  const heard = plain && origin?.quiet ? null : describe(event, worker, origin?.requestId);
   if (heard) {
     const counts = plain && (origin !== undefined || ![...draft.next.unplaced.values()]
       .some(o => o.key.session === worker && o.quiet));
-    const detail = origin
-      ? heard.detail.replace(/\.$/, "") + ", for request " + origin.requestId + "."
-      : heard.detail;
-    signal(draft, session, id, heard.kind, detail, event.type === "blocked" ? event.record : null,
-      plain ? turn : null, counts);
+    signal(draft, session, { ...heard, eventId: id, record: event.type === "blocked" ? event.record : null,
+      plainTurn: plain ? turn : null, run, counts });
   }
   if (origin && (event.type === "subagents_ended" || (event.type === "turn_ended" && event.subagents === 0))) {
     draft.next.origins = without(draft.next.origins, key);

@@ -27,7 +27,8 @@ A tab is a session: close the tab and the session ends. A project's mail belongs
   [`specs/subagents.spock`](specs/subagents.spock), [`specs/closing.spock`](specs/closing.spock),
   [`specs/cancel.spock`](specs/cancel.spock), [`specs/holds.spock`](specs/holds.spock), [`specs/open.spock`](specs/open.spock),
   [`specs/placement.spock`](specs/placement.spock), [`specs/assignment.spock`](specs/assignment.spock),
-  [`specs/supervision-v2.spock`](specs/supervision-v2.spock) and [`specs/adoption-and-rename.spock`](specs/adoption-and-rename.spock)
+  [`specs/supervision-v2.spock`](specs/supervision-v2.spock), [`specs/adoption-and-rename.spock`](specs/adoption-and-rename.spock)
+  and [`specs/history.spock`](specs/history.spock)
 
 ## Try `ono` beside Axo
 
@@ -75,6 +76,9 @@ target/debug/ono daemon status
 
 `ono link` asks for an administrator's password, because an agent could run it too. With `--no-sudo` it
 prints the command for an administrator instead. `onod` connects only once that has been run.
+
+`ono-web` and `agents_history` show what was said in a session only after a person has
+[allowed it on that machine](packages/ono-worker/README.md#transcripts). It is off by default.
 
 ### Or keep everything on one machine, without Cloudflare
 
@@ -130,9 +134,21 @@ To test all of it on this machine, with the real worker in `workerd`:
 
 ```sh
 pnpm install
-cargo test -p ono --test cloud
+cargo test -p ono --test cloud --test adoption
 cargo test -p ono --bin ono local::     # `ono local`, without sudo and launchd
 ```
+
+## Adopt an agent that you started yourself
+
+`onod` finds agents that you start in a tab of its Rex server, and `ono ls` shows them as `(by hand)`. Adopting one
+puts it under `ono` as it is: the tab stays open, nothing is typed into it, and earlier turns are not reported.
+
+```sh
+target/debug/ono adopt <session> --name "Fix login"   # without a session: the agent in whose tab this runs
+```
+
+File it into a project afterwards, or do both at once with the tool `agents_adopt` or in `ono-web`, under Sessions.
+`ono` cannot close, wake or resume such an agent.
 
 ## Check the models
 

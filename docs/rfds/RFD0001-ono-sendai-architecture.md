@@ -66,10 +66,12 @@ and no implementation yet (section 2, "Multiplexers").
 │                 ▲                  │         │      │      supervision,     │
 │       approvals │                  │◄────────┤      ▼      mailbox          │
 │              ono hook              │ prompts │   Durable Object storage     │
-│ onod: transcript tail ─────────────┼────┐    └──────────────────────────────┘
-└────────────────────────────────────┘    │    ┌──────────────────────────────┐
-                                          └───►│ ono-web / ono-ios            │
-                                    transcripts│   reader, approval inbox     │
+│ onod: transcript, read on request ◄┼────────►│   passes a page on, keeps    │
+└────────────────────────────────────┘  a page │   none of it                 │
+                                               └──────┬───────────────────────┘
+                                               ┌──────▼───────────────────────┐
+                                               │ ono-web / ono-ios            │
+                                               │   reader, approval inbox     │
                                                └──────────────────────────────┘
 ```
 
@@ -86,7 +88,8 @@ and no implementation yet (section 2, "Multiplexers").
 The Rust event types are the source of truth; `ts-rs` generates the TypeScript ones.
 
 **Control and data are separate planes.** Lifecycle events drive supervision. Transcripts are only
-for people to read. If transcript sync breaks, supervision must not notice.
+for reading: `onod` reads a page when a person or an agent asks for it (`agents_history`), on a connection of its own, and only where a person
+has allowed it. If that breaks, supervision must not notice. [The design](../research/2026-12-23-agents-history.md).
 
 ## 2. `ono` and `onod`: the host
 
@@ -396,7 +399,7 @@ set whatever the delivery state is, and closes the gate too ("Text that comes ba
     start. That gap is one call to Rex, with no disk write and nothing else in it.
 - **`onod` looks before every paste.** An agent reports that it rests while a person's draft is in its composer, while a menu such as `/model` is open, and in the `!` mode, where a prompt runs as a shell command. So the last thing before the paste
   is one `format` call with `format: "vt"`, `extra_style` and `extra_cursor`, which gives the screen, its styles and the cursor.
-  - **Only a composer that is clearly empty lets a paste through:** the row with the cursor holds the agent's own sign and nothing else, or that sign and dim text with the cursor at its start ([the rows](../research/2026-12-23-delivery-recovery-and-composer-wipe.md#seeing-that-it-is-empty)). Freeing a tab and `clear` use the same reading.
+  - **Only a composer that is clearly empty lets a paste through:** the row with the cursor holds the agent's own sign and nothing else, or that sign and the agent's own hint with the cursor at its start: dim text, or in `agy` its mode in [a colour of its own](../research/2026-12-23-delivery-recovery-and-composer-wipe.md#the-hint-of-agy) ([the rows](../research/2026-12-23-delivery-recovery-and-composer-wipe.md#seeing-that-it-is-empty)). Freeing a tab and `clear` use the same reading.
   - **The whole composer counts, not just that row**, since a draft of several lines can have the cursor on an empty first one. In Claude Code, `agy` and Pi, the composer is everything between its two rules, and has to be exactly one row. Codex draws no rules, but shows its dim placeholder only while the
     whole composer is empty. So there a bare `›` is never empty, and the row below must be blank. With this, none of 96 such drafts passed, except those of nothing but spaces, which do no harm.
   - **Anything else is `Busy { composer }`**, also a row that `onod` does not recognize. The tab goes back to `free` and the receipt `typed` is taken back, since nothing was typed, and the message stays in the mailbox under the usual rules.
@@ -430,6 +433,9 @@ that `onod` logged for the session while the tab was `typing`, `unconfirmed` or 
 - On every connection `onod` reports each `unconfirmed` attempt as `unresolved { message, session,
   attempt }` until `ono-worker` acknowledges it. Attempts still in `typing` are not reported; a retry
   of one gets `Busy`.
+- **A wake is released the first time**, and its signals are told once more in a new message. Reading a signal twice costs a line, and
+  acting on a prompt twice costs the work. Only if that wake is unconfirmed too does a person decide, as below
+  ([RFD 0004](RFD0004-wake-batching.md)).
 - `ono-worker` keeps unresolved deliveries apart from the mailbox, and the message goes to no one else
   while one is open.
 - `ono-web` lists them and asks about the message. Only if the tab is still held after that, or its turn was never seen, does it also ask about the tab. The person's answer sends
@@ -474,7 +480,7 @@ that `onod` logged for the session while the tab was `typing`, `unconfirmed` or 
   1. The agent must rest, with every event up to the read handled.
   2. `onod` sends Ctrl+K 64 times, Ctrl+U 64 times and Backspace in one call. These only delete. In no agent do they stop a turn, quit or send anything, as Ctrl+C and Esc can
      ([measurements](../research/2026-12-23-delivery-recovery-and-composer-wipe.md#one-recipe-for-all)).
-  3. It reads the composer until it is empty twice in a row, and otherwise starts again, up to 12 times. Dim text that an agent shows in an empty composer, such as Claude Code's suggestions, counts as empty, so the
+  3. It reads the composer until it is empty twice in a row, and otherwise starts again, up to 12 times. A hint that an agent shows in an empty composer, such as Claude Code's suggestions, counts as empty, so the
      reading needs the styles too.
   4. It reads the tab again. If the agent still rests as before, the tab is `free`.
   5. If any step fails, it stays `dirty`, and `ono-web` says so. A person can then empty the composer and send `clear` again.
@@ -710,7 +716,8 @@ A hook belongs to the tab whose root process it descends from. Two kinds of hook
     conversation, for example after it was resumed in a second one, it belongs to neither until a
     marker decides again. The same goes for a marker that two tabs are being sent at once, which takes the same message and attempt for both.
 
-**`onod` finds agents that a person started** by the status they report, and gives each a session of its own ([measurements](../research/2026-12-23-agents-started-by-hand.md)):
+**`onod` finds agents that a person started** by the status they report, and gives each a session of its own ([measurements](../research/2026-12-23-agents-started-by-hand.md)).
+`ono-worker` gets only a list of them, until `agents_adopt` or `ono adopt` takes one over ([RFD 0003](RFD0003-tab-adoption-and-rename-sync.md)). All of this is true before and after that:
 
 - **Such a session is untied**, whatever the harness, until a prompt with the marker of an attempt in progress is confirmed. Until then approvals stay at the
   keyboard and no hook adds context. Its turns and holds are followed like any other's, as far as its hooks descend from the agent itself.
@@ -852,7 +859,9 @@ transactions.
 
 A project has an orchestrator or is `vacant`.
 
-- `agents_delete` refuses the current orchestrator. Promote another session first.
+- `agents_delete` refuses the current orchestrator. Promote another session first. It also refuses an adopted agent that is still
+  open, since closing its tab would close the person's shell ([RFD 0003](RFD0003-tab-adoption-and-rename-sync.md)).
+- `agents_adopt` can fill the role in the same step, if it is vacant.
 - If the orchestrator's tab closes, crashes or is lost to a reboot, the project becomes `vacant`.
   So does one whose orchestrator is moved to another project. Its unresolved deliveries are released, as
   for any session that ends or loses the role (section 2).
@@ -879,7 +888,7 @@ session ends, its mail moves to the role, or if it has no project, is kept reada
 | `subagents_ended { finished }` | `[Supervision: completed]`, naming the turn and saying that its counted subagents have finished |
 | `subagents_ended { unknown }` | `[Supervision: failed]`, naming the turn and saying that `onod` lost track of its subagents |
 | `turn_ended { errored }` or `turn_ended { interrupted }` | `[Supervision: failed]` |
-| `turn_ended { unknown }` | `[Supervision: failed]`, saying the outcome was not seen and to read the session |
+| `turn_ended { unknown }` | `[Supervision: failed]`, saying the outcome was not seen |
 | `blocked` | `[Supervision: blocked]` |
 | `ended`, `crashed` | `[Supervision: failed]` |
 | `ended`, any reason, `stranded` | `[Supervision: failed]`, with the reason |
@@ -905,14 +914,16 @@ when the target is `Busy`, its host is offline or the role is vacant.
 - **Dedup** by event id when a signal arrives. A resent event is acknowledged and not stored again.
 - **Coalesce** only `blocked`, which a later event about the same record replaces: its `unblocked`, a
   new block on it, or, for the main record, the end of the turn. A block on another record stays until
-  the session ends, which replaces all its blocks. An unresolved delivery is not in the mailbox and is
-  never coalesced. `failed` is never dropped or merged away. Waiting `completed` signals of one worker are merged, and
+  the session ends, which replaces all its blocks. An unresolved prompt is not in the mailbox and is
+  never coalesced. `failed` is never dropped. Failures of one worker that repeat each other fold into one line with their number
+  ([RFD 0004](RFD0004-wake-batching.md)). Waiting `completed` signals of one worker are merged, and
   those the reader has read are struck ([RFD 0002](RFD0002-supervision-and-model-selection.md)).
+- **Wake:** a ready orchestrator gets all waiting signals in one message, up to a limit ([RFD 0004](RFD0004-wake-batching.md)).
+  The message only names them. They stay in the mailbox until it is `Delivered`, also while a person decides about it.
 - **Settle** only on `Delivered`. `Busy` leaves the message where it is.
-- **Before a message returns** to the mailbox, by `release` or `resend`, `ono-otp` checks that nothing
-  has replaced it since. A released `blocked` whose record has since been unblocked, or whose session
-  has ended, is dropped.
-- **Retry** on the target's next `ready`, not on a timer. `onod` also sends one when a composer that held a prompt back is empty. When a settle reports the gate open, retry at once. An unconfirmed message waits for `read`, `resend` or `release` (section 2).
+- **A signal that is over is not told again.** A `blocked` whose record has been unblocked, or whose session has ended,
+  leaves the mailbox at once, whatever becomes of a wake that named it.
+- **Retry** on the target's next `ready`, not on a timer. `onod` also sends one when a composer that held a prompt back is empty. When a settle reports the gate open, retry at once. An unconfirmed prompt waits for `read`, `resend` or `release` (section 2), and so does a wake whose signals were told twice.
 - **When full**, refuse new `agents_prompt` messages with an error. Signals are always stored. Only
   messages still in the mailbox count. A delivered or settled one frees its place in the same
   transaction, so there is no second list that can disagree. Axo kept one, and on 2026-12-22 it refused
@@ -936,7 +947,8 @@ session (`axo:packages/axo-api-worker/src/http/managed-agents-mcp.ts:1233`, `:23
 
 `ono-mcp` keeps Axo's names and result shapes for the tools it serves: `hosts_list`, `agents_*`, `projects_*` and
 `elicitation_create`. New: `placement` on `agents_create`, `prompt` on `agents_create`, and `orchestrator: vacant` in
-project results.
+project results. `agents_adoptable` and `agents_adopt` are new too, and `agents_update` also renames the tab
+([RFD 0003](RFD0003-tab-adoption-and-rename-sync.md)).
 
 The role is the exception. Axo calls it the coordinator. Here it is the orchestrator: Axo's `projects_coordinate` with mode
 `coordinate` or `promote` is `projects_orchestrate` with mode `assign` or `promote`, and project results say `orchestrator`. The

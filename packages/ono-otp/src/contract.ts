@@ -1,7 +1,7 @@
 // Account-local domain interface. MCP owns external schemas and result formatting.
 import type {
-  ActiveHold, Assignment, AttemptKey, BusyState, Clear, Delivery, DeliveryResult, Effort, EndReason, Event,
-  Harness, HostReport, Lifecycle, Outcome, Settle, Stop, StopResult, Unresolved,
+  ActiveHold, Assignment, AttemptKey, BusyState, Clear, Delivery, DeliveryResult, Effort, EndReason, Event, FoundAgent,
+  Harness, HistoryContent, HistoryEnd, HistoryRefusal, HostReport, Lifecycle, Outcome, Settle, Stop, StopResult, Unresolved,
 } from "./generated/event";
 
 export type * from "./generated/event";
@@ -12,8 +12,9 @@ export type Placement =
 
 // What an onod says that it knows when it connects. An older one ignores the fields silently.
 // names: it keeps the name of an agent and the label of its tab the same.
+// adopt: it tells which agents a person has started, and can hand one over.
 // recovery: `seen` in a delivery and `state` in a clear, which one from before that refuses.
-export type HostFeature = "effort" | "names" | "recovery";
+export type HostFeature = "effort" | "names" | "recovery" | "adopt";
 export type Host = { id: string; online: boolean; features?: readonly HostFeature[] };
 export type Project = {
   id: string;
@@ -44,6 +45,9 @@ export type Session = {
   // How many renames of its tab have been taken over. onod numbers them and repeats the last one
   // until it is told that it was taken.
   renamesTaken: number;
+  // null for an agent that ono opened itself. A person started any other one. While its adoption is
+  // pending, onod has not said yet whether the agent is still there.
+  adoption: "pending" | "done" | null;
   harness: Harness;
   workspace: string;
   resumedFrom: string | null;
@@ -57,6 +61,8 @@ export type Session = {
   activeTurn: string | null;
   // The sequence number of the last event that can stand for a turn. Older states do not have it.
   lastTurn?: number;
+  // The sequence number of the event that opened activeTurn. Older states do not have it.
+  activeSince?: number;
   // A later turn may start before the earlier turn's subagents end.
   awaitingSubagents: ReadonlyMap<string, number>;
   // null is the main record. Retain the event ID to reject superseded releases.
@@ -75,7 +81,27 @@ export type DeliveryMode = "turn" | "followUp" | "steer" | "interrupt";
 export type SignalLine = { eventId: string; detail: string; plainTurn: string | null };
 export type Origin = { key: Unresolved; quiet: boolean; requestId: string };
 
-export type Mail = {
+/** The worker as it was called when its signal was stored. It can be renamed or erased before that is told. */
+export type About = { host: string; label: string };
+
+/**
+ * Turns of one session that failed alike, one after the other. id is the event of the first. repeats is 0 for that
+ * one, and otherwise how many later ones a signal stands for. turns are its first and last, as a wake names them.
+ */
+export type Run = { id: string; outcome: Exclude<Outcome, "completed">; repeats: number; turns: readonly [string, string] };
+
+type Prompt = { type: "prompt"; quiet?: boolean; agentId: string; requestId: string; digest: string };
+// Signals from before a wake told several do not have about.
+type Reported = { type: "signal"; worker: string; eventId: string; about?: About };
+type Outcomes = Reported & {
+  kind: Exclude<Signal, "blocked">; supervision?: string;
+  // Of repeated failures only the first and the last.
+  lines?: readonly SignalLine[];
+  run?: Run;
+};
+type Wake = { type: "wake"; events: readonly string[]; workers: readonly string[] };
+
+type Letter = {
   // Resolve omitted mode to followUp before dispatch. Steer queues like followUp.
   delivery: DeliveryMode;
   message: string;
@@ -85,14 +111,13 @@ export type Mail = {
   // The last event of that session that a person was shown when they decided about this message.
   // Every later attempt in that session has it, so that onod asks again if a turn has come since.
   seen?: { session: string; sequence: number };
-  source:
-    | { type: "prompt"; quiet?: boolean; agentId: string; requestId: string; digest: string }
-    | { type: "signal"; worker: string; eventId: string; kind: Exclude<Signal, "blocked">; supervision?: string; lines?: readonly SignalLine[] }
-    | { type: "signal"; worker: string; eventId: string; kind: "blocked"; record: string | null };
 };
+export type Mail = Letter & { source: Prompt | Outcomes | (Reported & { kind: "blocked"; record: string | null }) };
+// What is typed: a prompt, or a wake. A wake only names signals. They wait in the mailbox until it is confirmed.
+export type Sent = Letter & { source: Prompt | Wake };
 
 type Pending = {
-  mail: Mail; key: Unresolved; startedAt: number; turn: string | null; outcome: TurnOutcome | null;
+  mail: Sent; key: Unresolved; startedAt: number; turn: string | null; outcome: TurnOutcome | null;
   // The session's last event when nothing of this attempt was typed yet. Older states do not have it.
   sequence?: number;
   // Since when onod has answered nothing but Busy(typing). It waits as long as the agent works or asks.
@@ -121,6 +146,9 @@ export type CancelResult =
 export type State = {
   readonly revision: number;
   readonly hosts: ReadonlyMap<string, Host>;
+  // What each host that is online has last said that can be adopted. Read it with adoptable, which
+  // leaves out what ono has.
+  readonly found: ReadonlyMap<string, readonly FoundAgent[]>;
   readonly projects: ReadonlyMap<string, Project>;
   readonly sessions: ReadonlyMap<string, Session>;
   readonly supervisions: ReadonlyMap<string, Supervision>;
@@ -132,7 +160,7 @@ export type State = {
   readonly endedTurns: ReadonlyMap<string, ReadonlyMap<string, TurnOutcome>>;
   readonly creations: ReadonlyMap<string, { session: string; digest: string }>;
   // Oldest first except interrupt, which goes ahead of that session's mail.
-  // Queued mail stays counted while in flight until the final answer.
+  // Queued mail stays counted while in flight until the final answer, and a signal also while a person decides.
   // Immediate turns never queue. Busy refuses one without typing. A pasted
   // but unconfirmed attempt still requires a person's decision.
   // Resend of an unconfirmed turn queues a fresh followUp for the same
@@ -159,12 +187,25 @@ export type State = {
   readonly refusals: ReadonlyMap<string, number>;
   readonly pendingConfirmations: readonly Unresolved[];
   readonly retained: readonly { mail: Mail; expiresAt: number }[];
+  // Wakes that are over while some of their signals still wait. taken: the session has it, and those are for others.
+  // Otherwise it was given up on, and its prompt can still come. again: which of them a second try has to tell.
+  readonly past: readonly {
+    message: string; session: string; events: readonly string[]; again: readonly string[]; taken: boolean;
+  }[];
+  // By worker. The failures it is in.
+  readonly runs: ReadonlyMap<string, { id: string; outcome: Outcome }>;
+  // By attempt. Prompts that a turn may have taken, and the session's last event when each was sent.
+  readonly doubts: ReadonlyMap<string, { session: string; sequence: number }>;
+  // While one is open, its reader is not woken for more failures of this run.
+  readonly windows: ReadonlyMap<string, { reader: string; worker: string; run: string; until: number }>;
 };
 
 export type ContractError =
   | { code: "already_exists" | "archived" | "not_a_member" | "session_in_other_project" | "forbidden" | "idempotencyConflict" }
   | { code: "not_found"; resource: "host" | "project" | "session" | "submission" | "supervision"; id: string }
   | { code: "orchestrator_protected" | "session_ended" | "host_offline"; session: string }
+  // The agent as it is, since one of the arguments says otherwise.
+  | { code: "already_managed"; session: Session }
   | { code: "mailbox_full"; target: Target }
   | { code: "revision_conflict"; current: number }
   | { code: "sequence_gap"; session: string; expected: number }
@@ -172,7 +213,11 @@ export type ContractError =
   | { code: "stale_clear"; key: Clear }
   | { code: "busy"; state: Exclude<BusyState, "unconfirmed"> }
   | { code: "invalid_argument"; field: string; reason: string }
-  | { code: "unsupported" | "unavailable"; reason: string };
+  | { code: "unsupported" | "unavailable"; reason: string }
+  | { code: "history"; reason: HistoryProblem };
+
+/** Why there is no page. offline: the host has no connection for transcripts, or lost it meanwhile. */
+export type HistoryProblem = HistoryRefusal | "offline" | "timeout";
 
 export type Result<T> = { ok: true; value: T } | { ok: false; error: ContractError };
 
@@ -180,11 +225,23 @@ type Agent = { agentId: string };
 type ProjectId = { projectId: string };
 type Page = { cursor?: string; limit?: number };
 type List<T> = { items: readonly T[]; cursor: string | null };
+/** turnId and submissionId only where it is proven. */
+export type HistoryEntry = { id: string; turnId: string | null; submissionId: string | null } & HistoryContent;
+/** partial: something is missing that no other page brings. */
+export type HistoryPage = List<HistoryEntry> & { partial: boolean };
 type MonitorFilter = { supervisor?: string; worker?: string };
 type Revision = { revision?: number };
 type ProjectFields = Partial<Pick<Project, "name" | "instructions" | "placement" | "harness" | "icon" | "pinned">>;
 type AgentFields = Partial<Pick<Session, "name" | "emoji">>;
+type Supervised = {
+  supervisor?: string | null;
+  superviseOn?: readonly Signal[];
+  superviseOnce?: boolean;
+  superviseDelivery?: "followUp" | "steer";
+};
 type Operation<Args, Value> = { args: Args; value: Value };
+
+export type Adoptable = { host: string; agents: readonly FoundAgent[] };
 
 export type Queries = {
   hosts_list: Operation<void, readonly Host[]>;
@@ -193,10 +250,11 @@ export type Queries = {
   projects_usage: Operation<ProjectId & { sessions?: readonly string[] }, readonly { session: string; tokens: number }[]>;
   agents_list: Operation<Page & { projectId?: string; status?: readonly string[] }, List<Session>>;
   agents_get: Operation<Agent, Session>;
-  agents_history: Operation<Agent & Page & { from?: "start" | "end"; format?: string }, List<unknown>>;
+  agents_history: Operation<Agent & Page & { turnId?: string; from?: HistoryEnd; format?: "messages" }, HistoryPage>;
   agents_models: Operation<{ agentId?: string; harness?: Harness; host?: string }, readonly { id: string; provider: string }[]>;
   agents_submission: Operation<Agent & { submissionId: string; waitMs?: number }, Submission & { record?: string }>;
   agents_supervisions: Operation<MonitorFilter, readonly Supervision[]>;
+  agents_adoptable: Operation<void, readonly Adoptable[]>;
 };
 
 export type Commands = {
@@ -204,7 +262,7 @@ export type Commands = {
   projects_update: Operation<Revision & ProjectId & ProjectFields & { archived?: boolean }, Project>;
   projects_move: Operation<Revision & { sessions: readonly string[]; projectId: string | null }, readonly Session[]>;
   projects_orchestrate: Operation<Revision & ProjectId & { session: string; mode?: "assign" | "promote" }, Project>;
-  agents_create: Operation<AgentFields & {
+  agents_create: Operation<AgentFields & Supervised & {
     digest: string;
     idempotencyKey: string;
     harness?: Harness;
@@ -216,11 +274,12 @@ export type Commands = {
     instructions?: string;
     placement?: Placement;
     prompt?: string;
-    supervisor?: string | null;
-    superviseOn?: readonly Signal[];
-    superviseOnce?: boolean;
-    superviseDelivery?: "followUp" | "steer";
   }, { session: Session; created: boolean }>;
+  // Registers an agent that a person started. The session is its own key: a repeat that agrees with
+  // what is true now answers with adopted false, and any other one changes nothing.
+  agents_adopt: Operation<Agent & AgentFields & Supervised & {
+    host: string; projectId?: string; orchestrator?: boolean;
+  }, { session: Session; adopted: boolean }>;
   agents_update: Operation<Agent & AgentFields, Session>;
   agents_configure: Operation<Agent & { modelId?: string; provider?: string; thinkingLevel?: string }, Session>;
   agents_prompt: Operation<Agent & {
@@ -272,6 +331,8 @@ export type HostCommand = {
       label?: string | null;
     }
   | { command: Extract<Command, { name: "agents_delete" | "agents_configure" }> }
+  // What the tab was called when onod found the agent. A label that differs by now is a rename.
+  | { command: { name: "agents_adopt"; args: Agent }; label: string | null }
 );
 
 // A failed open completes the matching request with an error. Never wait for ready.
@@ -289,7 +350,8 @@ export type Input =
 
 // Persist the next state before dispatching these in order. Assign before delivering.
 export type Effect =
-  // First on a connection, and only to an onod that names `names`. It says nothing of its own before.
+  // First on a connection, and only to an onod that names `names` or `adopt`. adopted are all the live
+  // agents on it that a person started. onod follows it, and says nothing of its own before.
   | { type: "hello"; host: string; features: readonly HostFeature[]; adopted: readonly { session: string; pending: boolean }[] }
   | { type: "assign"; session: string; assignment: Assignment }
   // What the agent is called now, as the label of its tab. onod ignores one that is older than its last rename.
@@ -307,7 +369,7 @@ export type Effect =
   | { type: "alarm"; at: number };
 
 // Time in Unix milliseconds. Allocate IDs deterministically from the supplied input ID.
-export type CommandResponse = Commands["agents_create" | "agents_prompt" | "agents_supervise" | "agents_unsupervise"]["value"];
+export type CommandResponse = Commands["agents_create" | "agents_adopt" | "agents_prompt" | "agents_supervise" | "agents_unsupervise"]["value"];
 export type Transition = (
   state: State, input: Input, context: { now: number; inputId: string; mailboxLimit: number },
 ) => Result<{ state: State; effects: readonly Effect[]; response?: CommandResponse }>;

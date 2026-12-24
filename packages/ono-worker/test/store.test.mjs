@@ -140,18 +140,34 @@ test("every field of a busy account is read back as it was, after every input", 
   account.ready(lost);
   account.prompt(lost, "unconfirmed");
   account.must({ type: "unresolved", key: account.state.inFlight.at(-1).key });
+
+  // A wake that was given up on, and then one that is told of a failure.
+  const boss = account.open(null);
+  const failing = account.open(null);
+  account.run("agents_supervise", { worker: failing, supervisor: boss });
+  account.tell(failing, { ...completed("one"), outcome: "errored" });
+  account.ready(boss);
+  account.must({ type: "unresolved", key: account.delivery().key });
+  account.ready(boss);
+  account.answer(account.delivery().key, { type: "delivered" });
+
+  // Agents that a person started, one of them adopted.
+  account.must({ type: "connection", host: { id: "h", online: true, features: ["effort", "names", "adopt"] } });
+  account.must({ type: "found", host: "h", agents: ["s", "t"].map(session => ({ session, harness: "pi", workspace: null, label: null })) });
+  account.run("agents_adopt", { host: "h", agentId: "s" });
   assert.deepEqual(Object.keys(empty).filter(field => !seen.has(field)), [], "fields this test never filled");
 });
 
-test("a session stored before it had a request or a count of renames reads as one without either", () => {
+test("a session stored before it had a request, a count of renames or an adoption reads as one without", () => {
   const account = Account.team();
   const storage = persisted(account);
   const old = structuredClone(account.state.sessions.get(account.worker));
   delete old.requested;
   delete old.renamesTaken;
+  delete old.adoption;
   storage.db.prepare("UPDATE entries SET value = ? WHERE field = 'sessions' AND key = ?").run(encode(old), account.worker);
   const loaded = new Store(storage).load();
-  assert.deepEqual(loaded.sessions.get(account.worker), { ...old, requested: { model: null, effort: null }, renamesTaken: 0 });
+  assert.deepEqual(loaded.sessions.get(account.worker), { ...old, requested: { model: null, effort: null }, renamesTaken: 0, adoption: null });
   same([...loaded.sessions.keys()], [...account.state.sessions.keys()]);
 });
 
@@ -245,4 +261,20 @@ test("receipt limits count bytes, and the one-day alarm survives restart", () =>
   const after = now => transition(restored, { type: "alarm" }, { now, inputId: "tick", mailboxLimit: 50 });
   assert.equal(after(storage.alarm - 1).value.state.records.size, 1);
   assert.equal(after(storage.alarm).value.state.records.size, 0);
+});
+
+test("an unresolved signal from before there were wakes is stored as one, and only once", () => {
+  const account = Account.team();
+  account.tell(account.worker, completed("one"));
+  const [mail] = account.state.mailbox;
+  const key = { message: mail.message, session: account.orchestrator, attempt: "old" };
+  const old = { ...account.state, mailbox: [], unresolved: [{ mail, key, startedAt: 1, turn: null, outcome: null }] };
+  const storage = new Storage();
+  new Store(storage).commit(empty, old, NO_ALARM);
+  const loaded = new Store(storage).load();
+  assert.deepEqual(loaded.unresolved[0].mail.source, { type: "wake", events: ["ev1"], workers: [account.worker] });
+  assert.deepEqual(loaded.mailbox.map(({ message }) => message), [mail.message]);
+  storage.writes = 0;
+  same(new Store(storage).load(), loaded);
+  assert.equal(storage.writes, 0);
 });

@@ -4,7 +4,10 @@
 //! One thread has the socket and never waits for Rex, so that its pings go out in time.
 //! Another one carries out the messages in their order. Commands that open or close a
 //! tab can take long, so each session has a thread for them while there are any.
+//!
+//! Reading transcripts has a connection of its own, see `history`.
 mod connection;
+pub(crate) mod history;
 pub mod link;
 mod outgoing;
 mod wire;

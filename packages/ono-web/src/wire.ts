@@ -1,7 +1,7 @@
 // A View as it arrives. The types are ono-worker's own.
 import type { Clear, Host, Placement, Unresolved } from "ono-otp/contract";
 import type {
-  ApprovalView, MailView, ProjectView, QuestionView, SessionView, StopView, UnclearedView, UnresolvedView, View, WaitView,
+  AdoptableView, ApprovalView, MailView, ProjectView, QuestionView, SessionView, StopView, UnclearedView, UnresolvedView, View, WaitView,
 } from "ono-worker/view";
 import { END, HARNESS, ROLE, SIGNAL, STATUS, STOP, TAB, VACANCY, WAIT } from "#web/labels";
 import { fields, flag, keyOf, list, Malformed, nullable, number, record, text } from "#web/parse";
@@ -44,6 +44,14 @@ const session: Parse<SessionView> = (value, at) => {
   };
 };
 
+const adoptable: Parse<AdoptableView> = (value, at) => {
+  const get = fields(value, at);
+  return {
+    agentId: get("agentId", text), host: get("host", text), harness: get("harness", keyOf(HARNESS)),
+    workspace: get("workspace", nullable(text)), name: get("name", text), emoji: get("emoji", text),
+  };
+};
+
 const approval: Parse<ApprovalView> = (value, at) => {
   const get = fields(value, at);
   return {
@@ -64,8 +72,12 @@ const question: Parse<QuestionView> = (value, at) => {
 
 const from: Parse<MailView["from"]> = (value, at) => {
   const get = fields(value, at);
-  return get("type", keyOf({ prompt: null, signal: null })) === "prompt" ? { type: "prompt" }
-    : { type: "signal", worker: get("worker", text), kind: get("kind", keyOf(SIGNAL)) };
+  const type = get("type", keyOf({ prompt: null, signal: null, wake: null }));
+  switch (type) {
+    case "prompt": return { type };
+    case "signal": return { type, worker: get("worker", text), kind: get("kind", keyOf(SIGNAL)) };
+    case "wake": return { type, workers: get("workers", list(text)) };
+  }
 };
 
 const mail: Parse<MailView> = (value, at) => {
@@ -129,6 +141,8 @@ export const parseView: Parse<View> = (value, at) => {
     hosts: get("hosts", list(host)),
     projects: get("projects", list(project)),
     sessions: get("sessions", list(session)),
+    // An older worker has none.
+    adoptable: get("adoptable", (value, at) => value === undefined ? [] : list(adoptable)(value, at)),
     approvals: get("approvals", list(approval)),
     questions: get("questions", list(question)),
     unresolved: get("unresolved", list(unresolved)),

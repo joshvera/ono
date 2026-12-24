@@ -1,7 +1,7 @@
 // ono-otp's query and command interface over one account. Commands that a host has to carry out wait
 // for its answer, for a while. The state keeps what was asked, so giving up waiting loses nothing.
 import type {
-  Command, Commands, ContractError, HostResult, Otp, Project, Queries, Result, State, Stop, Submission,
+  Command, Commands, ContractError, HistoryPage, HostResult, Otp, Project, Queries, Result, State, Stop, Submission,
 } from "ono-otp/contract";
 import * as queries from "ono-otp/queries";
 import type { Applied, Machine } from "#worker/machine";
@@ -24,17 +24,21 @@ type Deps = {
   machine: Machine;
   run: (command: Command) => Result<Applied>;
   ask: (command: Extract<Command, { name: "elicitation_create" }>) => Promise<Result<Answer>>;
+  /** For whoever is calling. */
+  history: (args: Queries["agents_history"]["args"]) => Promise<Result<HistoryPage>>;
 };
 
 export class AccountOtp implements Otp {
   readonly #machine: Machine;
   readonly #run: Deps["run"];
   readonly #ask: Deps["ask"];
+  readonly #history: Deps["history"];
 
-  constructor({ machine, run, ask }: Deps) {
+  constructor({ machine, run, ask, history }: Deps) {
     this.#machine = machine;
     this.#run = run;
     this.#ask = ask;
+    this.#history = history;
   }
 
   async query<K extends keyof Queries>(name: K, args: Queries[K]["args"]): Promise<Result<Queries[K]["value"]>> {
@@ -64,8 +68,8 @@ export class AccountOtp implements Otp {
       return record ? ok({ ...s, record }) : result;
     },
     agents_supervisions: args => ok(queries.supervisions(this.#state, args)),
-    // These come from transcripts, which sync on their own connection (RFD 0001, phase 4).
-    agents_history: () => unsupported("transcripts"),
+    agents_adoptable: () => ok(queries.adoptable(this.#state)),
+    agents_history: args => this.#history(args),
     projects_usage: () => unsupported("token usage"),
     agents_models: () => unsupported("a way to ask a host for its models"),
   };
@@ -89,10 +93,20 @@ export class AccountOtp implements Otp {
       const applied = this.#run({ name: "agents_create", args });
       if (!applied.ok) return applied;
       const { response } = applied.value;
-      if (!response || !("session" in response)) return no({ code: "unavailable", reason: "No session was created." });
+      if (!response || !("session" in response) || !("created" in response)) return no({ code: "unavailable", reason: "No session was created." });
       const failed = await this.#hostAnswer(response.session.id, "agents_create");
       if (failed) return failed;
       return ok({ ...response, session: this.#state.sessions.get(response.session.id) ?? response.session });
+    },
+    agents_adopt: async args => {
+      const applied = this.#run({ name: "agents_adopt", args });
+      if (!applied.ok) return applied;
+      const { response } = applied.value;
+      if (!response || !("adopted" in response)) return no({ code: "unavailable", reason: "Nothing was adopted." });
+      const failed = await this.#hostAnswer(args.agentId, "agents_adopt");
+      if (failed) return failed;
+      const session = this.#session(args.agentId);
+      return session.ok ? ok({ ...response, session: session.value }) : session;
     },
     agents_wake: async args => {
       const applied = this.#run({ name: "agents_wake", args });
@@ -179,8 +193,12 @@ export class AccountOtp implements Otp {
     if (!pending) return null;
     const result = await this.#machine.until<HostResult>(
       // ono-otp ignores an answer that names another session, so it must not count here either.
-      input => input.type === "host_result" && input.request === pending.request && input.session === session
-        ? input.result : undefined, HOST_WAIT_MS);
+      input => {
+        if (input.type === "host_result" && input.request === pending.request && input.session === session) return input.result;
+        // Only an adoption is given up without an answer.
+        return this.#state.pendingHostCommands.has(pending.request) ? undefined
+          : { type: "failed", reason: "The machine is connected with an ono that is too old to adopt an agent. Update it there." };
+      }, HOST_WAIT_MS);
     return result?.type === "failed" ? no({ code: "unavailable", reason: result.reason }) : null;
   }
 

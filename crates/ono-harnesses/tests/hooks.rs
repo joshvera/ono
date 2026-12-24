@@ -285,6 +285,44 @@ fn codex_hooks_mean_what_they_did_when_recorded() {
     }
 }
 
+/// The transcript has the same one, see `tests/history.rs`.
+#[test]
+fn a_prompt_hook_gives_the_harnesss_own_id_where_there_is_one() {
+    let natives = |adapter: &dyn Fn(&Recorded) -> Hook, name| {
+        let mut prompts = 0;
+        for recorded in recorded(name) {
+            let hook = adapter(&recorded);
+            let expected = match recorded.event.as_str() {
+                "UserPromptSubmit" if hook_has_prompt(&recorded) => {
+                    prompts += 1;
+                    let id = recorded.payload.get("prompt_id");
+                    id.or(recorded.payload.get("turn_id")).cloned()
+                }
+                _ => None,
+            };
+            assert_eq!(
+                hook.native().map(Value::from),
+                expected,
+                "{}",
+                recorded.case
+            );
+        }
+        prompts
+    };
+    assert!(natives(&|r| parse(&Claude::default(), r), "hooks-claude.jsonl") > 0);
+    assert!(natives(&|r| parse(&Codex::default(), r), "hooks-codex.jsonl") > 0);
+    assert_eq!(
+        natives(&|r| parse(&Agy::default(), r), "hooks-agy.jsonl"),
+        0
+    );
+    assert_eq!(natives(&|r| parse(&Pi::default(), r), "hooks-pi.jsonl"), 0);
+}
+/// One that a person or onod typed, in the main conversation.
+fn hook_has_prompt(recorded: &Recorded) -> bool {
+    let prompt = recorded.payload["prompt"].as_str().unwrap_or_default();
+    recorded.payload.get("agent_id").is_none() && !prompt.starts_with("<task-notification>")
+}
+
 #[test]
 fn a_hook_from_inside_a_subagent_confirms_and_approves_nothing() {
     for (file, name) in [

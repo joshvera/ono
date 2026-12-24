@@ -2,27 +2,27 @@
 //! takeovers, which the real one shows only when something has gone wrong.
 //! `crates/ono/tests/cloud.rs` has the real one.
 mod common;
+#[path = "common/machine.rs"]
+mod machine;
 use common::*;
+use machine::*;
 use ono_harnesses::event::*;
 use ono_rex::{Change, RecordId, Status, WindowLabel};
+use onod::process::ProcessIdentity;
 use onod::{
-    daemon::Daemon,
-    engine::Settings,
+    delivery::Adoption,
+    ipc,
     names::{Era, Names, Now},
-    worker::{
-        WorkerStatus,
-        link::{Approval, Approvals, HostName, Link, Token, WorkerUrl},
-    },
+    worker::{WorkerStatus, link::Link},
 };
 use serde::Deserialize;
 use serde_json::json;
 use std::{
-    fs::{self, Permissions},
+    fs,
     io::Write,
-    net::{TcpListener, TcpStream},
-    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
-    path::PathBuf,
-    sync::atomic::{AtomicU32, Ordering},
+    net::TcpStream,
+    os::unix::net::UnixStream,
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 use tungstenite::{
@@ -30,10 +30,6 @@ use tungstenite::{
     handshake::server::{Request, Response},
     protocol::{CloseFrame, frame::coding::CloseCode},
 };
-
-const TOKEN: &str = "token-of-the-first-link-0123456789";
-const OTHER: &str = "token-of-the-other-link-0123456789";
-const LIMIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, PartialEq, Deserialize)]
 #[serde(untagged)]
@@ -54,111 +50,15 @@ enum Own {
     Unresolved {
         key: Unresolved,
     },
-}
-
-/// A socket's path must be short, so not in the usual temporary directory.
-fn short() -> Directory {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let id = std::process::id();
-    let next = NEXT.fetch_add(1, Ordering::Relaxed);
-    let path = PathBuf::from(format!("/tmp/onod-worker-{id}-{next}"));
-    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
-    Directory(path)
-}
-
-struct Machine {
-    // First, so that the daemon ends before its files do.
-    daemon: Option<Daemon>,
-    worker: TcpListener,
-    dir: Directory,
+    Adopt {
+        request: String,
+        session: String,
+        name: Option<String>,
+        emoji: Option<String>,
+    },
 }
 
 impl Machine {
-    /// With the sessions that `host` has, and no Rex.
-    fn new(host: Option<Host>) -> Self {
-        let dir = short();
-        let sessions = dir.0.join("state/sessions");
-        fs::create_dir_all(&sessions).unwrap();
-        if let Some(host) = host {
-            for entry in fs::read_dir(&host.dir.0).unwrap() {
-                let entry = entry.unwrap();
-                fs::copy(entry.path(), sessions.join(entry.file_name())).unwrap();
-            }
-        }
-        Self {
-            daemon: None,
-            worker: TcpListener::bind("127.0.0.1:0").unwrap(),
-            dir,
-        }
-    }
-
-    fn state(&self) -> PathBuf {
-        self.dir.0.join("state")
-    }
-    fn link(&self, token: &str) -> Link {
-        let port = self.worker.local_addr().unwrap().port();
-        Link {
-            worker: WorkerUrl::try_from(format!("http://127.0.0.1:{port}")).unwrap(),
-            host: HostName::try_from("mac".to_owned()).unwrap(),
-            token: Token::try_from(token.to_owned()).unwrap(),
-        }
-    }
-    fn approve(&self, link: &Link) {
-        let file = self.dir.0.join("approval.json");
-        fs::write(&file, serde_json::to_vec(&Approval::from(link)).unwrap()).unwrap();
-        fs::set_permissions(file, Permissions::from_mode(0o644)).unwrap();
-    }
-    fn start(&mut self) {
-        let settings = Settings {
-            state: self.state(),
-            rex: self.dir.0.join("no-rex.sock"),
-            placeholder: vec!["unused".into()],
-            approvals: Approvals::at(
-                self.dir.0.join("approval.json"),
-                fs::metadata(&self.dir.0).unwrap().uid(),
-            ),
-        };
-        self.daemon = Some(Daemon::start(settings).unwrap());
-    }
-    fn linked(host: Option<Host>) -> Self {
-        let mut machine = Self::new(host);
-        let link = machine.link(TOKEN);
-        machine.approve(&link);
-        link.save(&machine.state()).unwrap();
-        machine.start();
-        machine
-    }
-
-    fn status(&self) -> WorkerStatus {
-        let daemon = self.daemon.as_ref().unwrap();
-        daemon.with(|e| Ok(e.status().worker)).unwrap()
-    }
-    fn until(&self, what: &str, f: impl Fn(&WorkerStatus) -> bool) {
-        let deadline = Instant::now() + LIMIT;
-        while !f(&self.status()) {
-            assert!(Instant::now() < deadline, "no {what}: {:?}", self.status());
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-    fn journal(&self) -> String {
-        fs::read_to_string(self.state().join("onod.log")).unwrap()
-    }
-
-    fn knock(&self) -> TcpStream {
-        self.worker.set_nonblocking(true).unwrap();
-        let deadline = Instant::now() + LIMIT;
-        loop {
-            match self.worker.accept() {
-                Ok((stream, _)) => {
-                    stream.set_nonblocking(false).unwrap();
-                    stream.set_read_timeout(Some(LIMIT)).unwrap();
-                    return stream;
-                }
-                Err(e) => assert!(Instant::now() < deadline, "{e}: {:?}", self.status()),
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
     /// The next connection, which has to bring this token.
     fn accept(&self, token: &str) -> Worker {
         let expected = format!("Bearer {token}");
@@ -167,7 +67,10 @@ impl Machine {
             assert_eq!(request.uri(), "/api/hosts/mac/ws");
             assert_eq!(request.headers()["authorization"], expected);
             // Without it the worker refuses to open an agent with an effort.
-            assert_eq!(request.headers()["ono-features"], "effort,names,recovery");
+            assert_eq!(
+                request.headers()["ono-features"],
+                "effort,names,recovery,adopt"
+            );
             Ok(response)
         };
         Worker(tungstenite::accept_hdr(self.knock(), check).unwrap())
@@ -819,5 +722,314 @@ fn what_onod_cannot_do_is_answered_and_never_stops_it() {
         }
         other => panic!("{other:?}"),
     }
+    worker.nothing_more();
+}
+
+// ─── Adoption (RFD 0003, section 1) ─────────────────────────────────────────
+
+/// As `busy`, but a person has started it. This process stands in for the agent.
+fn busy_by_hand() -> Host {
+    let agent = ProcessIdentity::of(std::process::id()).unwrap();
+    let mut host = Host::with_agent(Harness::Claude, Some(agent));
+    host.tab.reporter = Some(agent.pid);
+    for status in [Status::Idle, Status::Working, Status::Idle] {
+        host.report(status);
+    }
+    assert!(host.s().hold().is_some());
+    host
+}
+fn adopted() -> Host {
+    let mut host = busy_by_hand();
+    host.log.adopt("s", Names::adopted(None, None)).unwrap();
+    host.report(Status::Working);
+    host.report(Status::Done);
+    host
+}
+/// Takes out what an onod from before adoptions does not keep.
+fn forget_the_mark(machine: &Machine) {
+    for entry in fs::read_dir(machine.state().join("sessions")).unwrap() {
+        let file = entry.unwrap().path();
+        if file.extension().is_none_or(|ending| ending != "session") {
+            continue;
+        }
+        let mut image: serde_json::Value =
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        for field in ["adoption", "line"] {
+            assert!(image.as_object_mut().unwrap().remove(field).is_some());
+        }
+        fs::write(&file, serde_json::to_vec(&image).unwrap()).unwrap();
+    }
+}
+fn hello(adopted: &[(&str, bool)]) -> serde_json::Value {
+    let adopted = adopted.iter();
+    let adopted = adopted.map(|(session, pending)| json!({"session": session, "pending": pending}));
+    let adopted: Vec<_> = adopted.collect();
+    json!({"type": "hello", "features": ["effort", "names", "adopt"], "adopted": adopted})
+}
+/// Without Rex every tab is out of sight, so nobody is on it.
+fn empty_list() -> Said {
+    Said::Report(HostReport::Found {
+        host: "mac".into(),
+        agents: vec![],
+    })
+}
+impl Machine {
+    fn start_with(host: Host, mark: bool) -> (Self, usize) {
+        let count = host.s().events().len();
+        let mut machine = Self::new(Some(host));
+        if !mark {
+            forget_the_mark(&machine);
+        }
+        let link = machine.link(TOKEN);
+        machine.approve(&link);
+        link.save(&machine.state()).unwrap();
+        machine.start();
+        (machine, count)
+    }
+    fn adoption(&self) -> Option<Adoption> {
+        let daemon = self.daemon.as_ref().unwrap();
+        daemon
+            .with(|e| Ok(e.log().session("s").ok().and_then(|s| s.adoption())))
+            .unwrap()
+    }
+    /// `ono adopt s`, which waits for its answer.
+    fn ask_to_adopt(&self, name: Option<&str>) -> JoinHandle<ipc::Response> {
+        let stream = UnixStream::connect(ipc::socket(&self.state())).unwrap();
+        stream.set_read_timeout(Some(LIMIT)).unwrap();
+        let request = ipc::Request::Adopt {
+            session: Some("s".into()),
+            name: name.map(str::to_owned),
+            emoji: None,
+        };
+        ipc::send(&stream, &request).unwrap();
+        std::thread::spawn(move || ipc::Receiver::new(&stream).receive().unwrap().unwrap())
+    }
+}
+fn refusal(asked: JoinHandle<ipc::Response>) -> String {
+    match asked.join().unwrap() {
+        ipc::Response::Error { message } => message,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn an_adopted_agent_is_served_at_once_and_one_without_a_mark_after_the_hello() {
+    let (machine, count) = Machine::start_with(adopted(), true);
+    let mut worker = machine.accept(TOKEN);
+    worker.holds();
+    assert_eq!(worker.sequences(count)[0], 1);
+    worker.nothing_more();
+    // Nothing comes twice, and an older worker is told of no list.
+    worker.say(&hello(&[("s", false)]));
+    assert_eq!(worker.hear(), empty_list());
+    worker.nothing_more();
+
+    let (machine, count) = Machine::start_with(adopted(), false);
+    let mut worker = machine.accept(TOKEN);
+    assert_eq!(worker.holds(), []);
+    worker.nothing_more();
+    assert_eq!(machine.adoption(), Some(Adoption::Unsaid));
+    worker.say(&hello(&[("s", false)]));
+    let all: Vec<_> = (1..=u32::try_from(count).unwrap()).collect();
+    assert_eq!(worker.sequences(count), all);
+    let hold = worker.hear();
+    assert!(
+        matches!(hold, Said::Report(HostReport::TabHold { .. })),
+        "{hold:?}"
+    );
+    assert_eq!(worker.hear(), empty_list());
+    worker.nothing_more();
+}
+
+#[test]
+fn an_agent_that_the_worker_does_not_have_is_nobodys_whatever_the_file_says() {
+    for (host, mark, before, after) in [
+        (adopted(), true, Adoption::Adopted, Adoption::LetGo),
+        (adopted(), false, Adoption::Unsaid, Adoption::Found),
+        (busy_by_hand(), true, Adoption::Found, Adoption::Found),
+    ] {
+        let (machine, count) = Machine::start_with(host, mark);
+        let mut worker = machine.accept(TOKEN);
+        worker.holds();
+        if before == Adoption::Adopted {
+            worker.sequences(count);
+        }
+        worker.nothing_more();
+        assert_eq!(machine.adoption(), Some(before));
+        worker.say(&hello(&[]));
+        assert_eq!(worker.hear(), empty_list());
+        worker.nothing_more();
+        assert_eq!(machine.adoption(), Some(after));
+        drop(worker);
+        let mut worker = machine.accept(TOKEN);
+        assert_eq!(worker.holds(), []);
+        worker.nothing_more();
+    }
+}
+
+#[test]
+fn a_hold_comes_after_the_events_of_an_agent_that_the_worker_turns_out_to_have() {
+    let mut host = busy_by_hand();
+    host.log.adopt("s", Names::adopted(None, None)).unwrap();
+    let hold = host.s().hold().unwrap().to_owned();
+    host.report(Status::Working);
+    host.report(Status::Idle);
+    let hold = host.s().hold().map_or(hold, str::to_owned);
+    let (machine, count) = Machine::start_with(host, false);
+    let mut worker = machine.accept(TOKEN);
+    assert_eq!(worker.holds(), []);
+    worker.say(&hello(&[("s", false)]));
+    worker.sequences(count);
+    let key = HoldKey {
+        session: "s".into(),
+        hold,
+    };
+    let change = ClearState::Active(ActiveHold::Held { key });
+    assert_eq!(worker.hear(), Said::Report(HostReport::TabHold { change }));
+    assert_eq!(worker.hear(), empty_list());
+    worker.nothing_more();
+}
+
+#[test]
+fn a_composer_with_text_in_it_is_told_of_an_agent_that_the_worker_turns_out_to_have() {
+    let mut host = adopted();
+    let session = "s".to_owned();
+    if let Some(hold) = host.s().hold().map(str::to_owned) {
+        host.clear(Clear::Hold(HoldKey { session, hold }));
+    }
+    host.tab.menu = true;
+    let composer = BusyState::Composer;
+    assert_eq!(host.send("a"), DeliveryResult::Busy { state: composer });
+    let (machine, count) = Machine::start_with(host, false);
+    let mut worker = machine.accept(TOKEN);
+    worker.holds();
+    worker.nothing_more();
+    let mut hello = hello(&[("s", false)]);
+    hello["features"] = json!(["names", "recovery", "adopt"]);
+    worker.say(&hello);
+    worker.sequences(count);
+    let told = HostReport::ComposerRefusals {
+        host: "mac".into(),
+        sessions: vec!["s".into()],
+    };
+    assert_eq!(worker.hear(), Said::Report(told));
+    assert_eq!(worker.hear(), empty_list());
+    worker.nothing_more();
+}
+
+#[test]
+fn the_file_of_an_adopted_agent_that_has_ended_goes_when_the_worker_does_not_know_it() {
+    let mut host = adopted();
+    host.log.leave("s").unwrap();
+    assert!(host.s().ended());
+    let (machine, count) = Machine::start_with(host, true);
+    let mut worker = machine.accept(TOKEN);
+    worker.holds();
+    let first = worker.event();
+    worker.sequences(count - 1);
+    // It has ended, so it is not on the worker's list, and is not found again either.
+    worker.say(&hello(&[]));
+    assert_eq!(worker.hear(), empty_list());
+    worker.nothing_more();
+    assert_eq!(machine.adoption(), Some(Adoption::Adopted));
+    let unknown = json!({"code": "not_found", "resource": "session", "id": "s"});
+    worker.refuse(&first.id, &unknown);
+    worker.nothing_more();
+    assert_eq!(machine.adoption(), None);
+}
+
+#[test]
+fn ono_adopt_needs_a_worker_that_knows_of_it() {
+    let (machine, _) = Machine::start_with(busy_by_hand(), true);
+    let error = refusal(machine.ask_to_adopt(None));
+    assert!(error.contains("not connected to a worker"), "{error}");
+    // One that is just connecting has a moment to say its hello, and an older one says none.
+    let mut worker = machine.accept(TOKEN);
+    worker.holds();
+    let error = refusal(machine.ask_to_adopt(None));
+    assert!(error.contains("too old"), "{error}");
+    let older = json!({"type": "hello", "features": ["effort", "names"]});
+    worker.say(&older);
+    worker.nothing_more();
+    let error = refusal(machine.ask_to_adopt(None));
+    assert!(error.contains("too old"), "{error}");
+    worker.nothing_more();
+}
+
+/// The request that `ono adopt` makes of the worker.
+fn asked(worker: &mut Worker, expected: Option<&str>) -> String {
+    match worker.hear() {
+        Said::Own(Own::Adopt {
+            request,
+            session,
+            name,
+            emoji,
+        }) => {
+            assert_eq!((&*session, name.as_deref(), emoji), ("s", expected, None));
+            request
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn ono_adopt_says_what_the_worker_answers_and_no_more_than_onod_knows() {
+    let (machine, _) = Machine::start_with(busy_by_hand(), true);
+    let mut worker = machine.accept(TOKEN);
+    worker.holds();
+    worker.say(&hello(&[]));
+    assert_eq!(worker.hear(), empty_list());
+    let call = machine.ask_to_adopt(Some("Lead"));
+    let request = asked(&mut worker, Some("Lead"));
+    let answer = json!({"type": "adopt_result", "request": request, "error": "no such agent"});
+    worker.say(&answer);
+    assert_eq!(refusal(call), "no such agent");
+
+    // Registered. Without Rex there is no line, so it goes on waiting.
+    let call = machine.ask_to_adopt(None);
+    let request = asked(&mut worker, None);
+    worker.say(&json!({"type": "adopt_result", "request": request, "error": null}));
+    worker.say(
+        &json!({"type": "host_command", "request": "r", "host": "mac", "session": "s",
+        "command": {"name": "agents_adopt", "args": {"agentId": "s"}}, "label": "Old"}),
+    );
+    worker.nothing_more();
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(!call.is_finished());
+    drop(worker);
+    let error = refusal(call);
+    assert!(
+        error.contains("not known") && error.contains("ono ls"),
+        "{error}"
+    );
+}
+
+#[test]
+fn ono_adopt_of_an_adopted_agent_waits_for_the_worker_only() {
+    let (machine, count) = Machine::start_with(adopted(), true);
+    let mut worker = machine.accept(TOKEN);
+    worker.holds();
+    worker.sequences(count);
+    worker.say(&hello(&[("s", false)]));
+    assert_eq!(worker.hear(), empty_list());
+    let call = machine.ask_to_adopt(None);
+    let request = asked(&mut worker, None);
+    worker.say(&json!({"type": "adopt_result", "request": request, "error": null}));
+    let answer = call.join().unwrap();
+    assert!(
+        matches!(&answer, ipc::Response::Adopted { session } if session == "s"),
+        "{answer:?}"
+    );
+    // The same command once more, which changes nothing.
+    worker.say(
+        &json!({"type": "host_command", "request": "r", "host": "mac", "session": "s",
+        "command": {"name": "agents_adopt", "args": {"agentId": "s"}}, "label": null}),
+    );
+    let ok = HostReport::HostResult {
+        request: "r".into(),
+        session: "s".into(),
+        result: HostResult::Ok,
+    };
+    assert_eq!(worker.hear(), Said::Report(ok));
     worker.nothing_more();
 }

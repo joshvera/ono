@@ -7,7 +7,7 @@ use crate::{
         WorkerStatus, drain,
         link::Link,
         outgoing::Outgoing,
-        wire::{HostMessage, Own, WorkerMessage},
+        wire::{HostMessage, Own, Refusal, WorkerMessage},
     },
 };
 use ono_harnesses::event::{DeliveryResult, HostReport, Unresolved};
@@ -43,6 +43,8 @@ const PING: Duration = Duration::from_secs(30);
 const PONG: Duration = Duration::from_secs(15);
 /// How often an open connection looks whether it is still wanted.
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
+/// How often a connection for transcripts looks whether it may try again.
+pub(super) const FIRST_LOOK: Duration = Duration::from_millis(250);
 /// How soon a command is repeated that nobody knows the outcome of yet.
 const ASK_AGAIN: Duration = Duration::from_millis(500);
 /// The worker's close code for a host that connected twice.
@@ -50,13 +52,71 @@ const REPLACED: u16 = 4409;
 
 /// What this onod knows that an older one would ignore without a word. It is in the
 /// handshake, since the worker repeats its commands before onod has said anything.
-const FEATURES: (&str, &str) = ("ono-features", "effort,names,recovery");
+const FEATURES: (&str, &str) = ("ono-features", "effort,names,recovery,adopt");
 
 type Tls = MaybeTlsStream<TcpStream>;
 pub(super) struct Socket {
     web: WebSocket<Tls>,
     /// The same connection, to wait on.
     tcp: TcpStream,
+}
+impl Socket {
+    /// Whether the socket is full.
+    pub(super) fn write(&mut self, message: Message) -> Result<bool, String> {
+        written(self.web.write(message))
+    }
+    pub(super) fn flush(&mut self) -> Result<bool, String> {
+        written(self.web.flush())
+    }
+    pub(super) fn close(&mut self) {
+        let _ = self.web.close(None);
+        let _ = self.web.flush();
+    }
+    /// Until there is something to read, room to write if it is `blocked`, or for `limit`.
+    pub(super) fn wait(
+        &self,
+        blocked: bool,
+        woken: &UnixStream,
+        limit: Duration,
+    ) -> io::Result<()> {
+        let mut tcp = readable(&self.tcp);
+        if blocked {
+            tcp.events |= libc::POLLOUT;
+        }
+        poll(&mut [tcp, readable(woken)], limit)
+    }
+    /// Takes in all that has arrived. Whether that was anything.
+    pub(super) fn hear(
+        &mut self,
+        mut take: impl FnMut(&str) -> Result<(), End>,
+    ) -> Result<bool, End> {
+        let mut heard = false;
+        loop {
+            let message = match self.web.read() {
+                Ok(message) => message,
+                Err(Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => return Ok(heard),
+                Err(error) => return Err(End::Lost(error.to_string())),
+            };
+            heard = true;
+            match message {
+                Message::Text(text) => take(text.as_str())?,
+                Message::Close(frame) => {
+                    // Sends the answer to it, as far as that is still possible.
+                    let _ = self.web.flush();
+                    return Err(match frame {
+                        Some(frame) if u16::from(frame.code) == REPLACED => End::Replaced,
+                        // Without its reason, which could repeat the token.
+                        Some(frame) => End::Lost(format!(
+                            "it closed the connection with code {}",
+                            u16::from(frame.code)
+                        )),
+                        None => End::Lost("it closed the connection".into()),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// What the worker has sent, in order.
@@ -77,22 +137,25 @@ pub(super) enum End {
     Lost(String),
 }
 
-/// Nothing that this returns has the token in it.
 pub(super) fn open(link: &Link) -> Result<Socket, String> {
+    connect(link, link.worker.socket(&link.host), Some(FEATURES))
+}
+/// Nothing that this returns has the token in it.
+pub(super) fn connect(
+    link: &Link,
+    address: String,
+    header: Option<(&'static str, &'static str)>,
+) -> Result<Socket, String> {
     let tcp = dial(link).map_err(|e| format!("cannot reach it: {e}"))?;
-    let mut request = link
-        .worker
-        .socket(&link.host)
-        .into_client_request()
-        .map_err(|e| e.to_string())?;
+    let mut request = address.into_client_request().map_err(|e| e.to_string())?;
     let mut token = HeaderValue::from_str(&link.token.authorization())
         .map_err(|_| "the token does not fit in a header")?;
     token.set_sensitive(true);
     request.headers_mut().insert(AUTHORIZATION, token);
-    let (name, features) = FEATURES;
-    request
-        .headers_mut()
-        .insert(name, HeaderValue::from_static(features));
+    if let Some((name, value)) = header {
+        let value = HeaderValue::from_static(value);
+        request.headers_mut().insert(name, value);
+    }
     let waiting = tcp.try_clone().map_err(|e| e.to_string())?;
     let (web, _) = tungstenite::client_tls(request, waiting).map_err(|error| match error {
         HandshakeError::Failure(Error::Http(response)) => match response.status() {
@@ -180,8 +243,16 @@ impl Connection {
 
     fn obey(self: &Arc<Self>, state: &Path, message: WorkerMessage) -> io::Result<()> {
         match message {
-            WorkerMessage::Hello { features } => change(&self.shared, |engine| {
+            WorkerMessage::Hello { features, adopted } => change(&self.shared, |engine| {
+                // First, since it says whose events and renames are to be told.
+                if features.iter().any(|feature| feature == "adopt") {
+                    engine.follow_hello(&adopted)?;
+                }
                 self.outgoing().greeted(engine, &features);
+                Ok(())
+            }),
+            WorkerMessage::AdoptResult { request, error } => change(&self.shared, |engine| {
+                engine.adopt_result(&request, error);
                 Ok(())
             }),
             WorkerMessage::Name {
@@ -229,6 +300,9 @@ impl Connection {
                 if let Some(note) = note {
                     engine.note(&note);
                 }
+                if matches!(error, Refusal::NotFound) {
+                    engine.refused_ended(&session)?;
+                }
                 Ok(())
             }),
             WorkerMessage::HostCommand(command) => {
@@ -241,6 +315,28 @@ impl Connection {
                 Ok(())
             }),
         }
+    }
+
+    /// To the thread that carries it out.
+    fn pass_on(&self, text: &str, orders: &mpsc::Sender<Heard>) -> Result<(), End> {
+        let heard = match text {
+            "pong" => Heard::Pong,
+            text => match serde_json::from_str(text) {
+                Ok(message) => Heard::Message(message),
+                Err(error) => {
+                    // Without its text, which can be somebody's prompt.
+                    let (line, column) = (error.line(), error.column());
+                    let note = format!(
+                        "cannot read a message of the worker (line {line}, column {column})"
+                    );
+                    if let Ok(mut engine) = self.shared.engine() {
+                        engine.note(&note);
+                    }
+                    return Ok(());
+                }
+            },
+        };
+        orders.send(heard).map_err(|_| End::Stopping)
     }
 
     fn waiting(&self) -> MutexGuard<'_, BTreeMap<String, VecDeque<engine::HostCommand>>> {
@@ -298,28 +394,28 @@ impl Connection {
 }
 
 /// When to ping, and when to give up on a connection that says nothing.
-struct Pulse {
+pub(super) struct Pulse {
     /// When the last ping went out, or the connection began.
     pinged: Instant,
     awaiting: bool,
 }
 #[derive(Debug, PartialEq, Eq)]
-enum Beat {
+pub(super) enum Beat {
     Wait(Duration),
     Ping,
     Dead,
 }
 impl Pulse {
-    fn new(now: Instant) -> Self {
+    pub(super) fn new(now: Instant) -> Self {
         Self {
             pinged: now,
             awaiting: false,
         }
     }
-    fn heard(&mut self) {
+    pub(super) fn heard(&mut self) {
         self.awaiting = false;
     }
-    fn beat(&mut self, now: Instant) -> Beat {
+    pub(super) fn beat(&mut self, now: Instant) -> Beat {
         let since = now.saturating_duration_since(self.pinged);
         if self.awaiting && since >= PONG {
             return Beat::Dead;
@@ -376,14 +472,17 @@ pub(super) fn serve(
     let end = talk(&connection, &mut socket, woken, &orders, still_linked);
     connection.open.store(false, Ordering::Release);
     if !matches!(end, End::Lost(_) | End::Replaced) {
-        let _ = socket.web.close(None);
-        let _ = socket.web.flush();
+        socket.close();
     }
     drop((socket, orders));
     // Its messages come before those of the next connection. Nobody has to wait for a
     // daemon that stops, since nothing can be changed any more.
     if !matches!(end, End::Stopping) {
         let _ = hands.join();
+        let _ = change(shared, |engine| {
+            engine.worker_gone();
+            Ok(())
+        });
     }
     end
 }
@@ -414,41 +513,37 @@ fn talk(
             Beat::Dead => return End::Lost("it stopped answering".into()),
             Beat::Wait(wait) => wait.min(LOOK_AGAIN),
             Beat::Ping => {
-                if let Err(error) = written(socket.web.write(Message::text("ping"))) {
+                if let Err(error) = socket.write(Message::text("ping")) {
                     return End::Lost(error);
                 }
                 Duration::ZERO
             }
         };
-        let blocked = match say(connection, &mut socket.web) {
+        let blocked = match say(connection, socket) {
             Ok(blocked) => blocked,
             Err(reason) => return End::Lost(reason),
         };
-        match hear(connection, &mut socket.web, orders) {
+        match socket.hear(|text| connection.pass_on(text, orders)) {
             Ok(true) => pulse.heard(),
             Ok(false) => {}
             Err(end) => return end,
         }
-        let mut tcp = readable(&socket.tcp);
-        if blocked {
-            tcp.events |= libc::POLLOUT;
-        }
-        if let Err(error) = poll(&mut [tcp, readable(woken)], wait) {
+        if let Err(error) = socket.wait(blocked, woken, wait) {
             return End::Lost(error.to_string());
         }
     }
 }
 
 /// Whether something could not be sent yet. It is sent once there is room.
-fn say(connection: &Connection, web: &mut WebSocket<Tls>) -> Result<bool, String> {
+fn say(connection: &Connection, socket: &mut Socket) -> Result<bool, String> {
     loop {
         // Not in the condition: that would keep the lock while the socket is written to.
         let next = connection.outgoing().next();
         let Some(message) = next else { break };
         let text = serde_json::to_string(&message).map_err(|e| e.to_string())?;
-        written(web.write(Message::text(text)))?;
+        socket.write(Message::text(text))?;
     }
-    written(web.flush())
+    socket.flush()
 }
 
 /// Whether the socket is full. The WebSocket keeps what did not fit.
@@ -457,61 +552,6 @@ fn written(result: tungstenite::Result<()>) -> Result<bool, String> {
         Ok(()) => Ok(false),
         Err(Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => Ok(true),
         Err(error) => Err(error.to_string()),
-    }
-}
-
-/// Takes in all that has arrived. Whether that was anything.
-fn hear(
-    connection: &Connection,
-    web: &mut WebSocket<Tls>,
-    orders: &mpsc::Sender<Heard>,
-) -> Result<bool, End> {
-    let mut heard = false;
-    loop {
-        let message = match web.read() {
-            Ok(message) => message,
-            Err(Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => return Ok(heard),
-            Err(error) => return Err(End::Lost(error.to_string())),
-        };
-        heard = true;
-        match message {
-            Message::Text(text) if text.as_str() == "pong" => {
-                if orders.send(Heard::Pong).is_err() {
-                    return Err(End::Stopping);
-                }
-            }
-            Message::Text(text) => match serde_json::from_str(text.as_str()) {
-                Ok(message) => {
-                    if orders.send(Heard::Message(message)).is_err() {
-                        return Err(End::Stopping);
-                    }
-                }
-                Err(error) => {
-                    // Without its text, which can be somebody's prompt.
-                    let (line, column) = (error.line(), error.column());
-                    let note = format!(
-                        "cannot read a message of the worker (line {line}, column {column})"
-                    );
-                    if let Ok(mut engine) = connection.shared.engine() {
-                        engine.note(&note);
-                    }
-                }
-            },
-            Message::Close(frame) => {
-                // Sends the answer to it, as far as that is still possible.
-                let _ = web.flush();
-                return Err(match frame {
-                    Some(frame) if u16::from(frame.code) == REPLACED => End::Replaced,
-                    // Without its reason, which could repeat the token.
-                    Some(frame) => End::Lost(format!(
-                        "it closed the connection with code {}",
-                        u16::from(frame.code)
-                    )),
-                    None => End::Lost("it closed the connection".into()),
-                });
-            }
-            _ => {}
-        }
     }
 }
 
@@ -641,7 +681,8 @@ mod tests {
         };
         let hello = || {
             let features = vec!["recovery".into()];
-            Heard::Message(Box::new(WorkerMessage::Hello { features }))
+            let adopted = vec![];
+            Heard::Message(Box::new(WorkerMessage::Hello { features, adopted }))
         };
         let refusals = |connection: &Connection| {
             let next = connection.outgoing().next();

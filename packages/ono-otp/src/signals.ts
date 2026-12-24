@@ -1,12 +1,12 @@
-import type { Lifecycle, Session } from "./contract";
+import type { About, Lifecycle, Outcome, Run, Session } from "./contract";
 import type { Signal } from "./draft";
 
 const inline = (text: string) => text.replace(/\s+/g, " ").trim();
 
 const REASONS = {
-  normal: "the session was closed",
-  crashed: "the session crashed",
-  host_rebooted: "the machine rebooted",
+  normal: "session closed",
+  crashed: "session crashed",
+  host_rebooted: "machine rebooted",
 };
 
 type Ended = Extract<Lifecycle, { type: "ended" }>;
@@ -18,36 +18,54 @@ function evidence(event: Ended): string {
     : ` (signal ${inline(event.evidence.signal)})`;
 }
 
-/** What a supervisor hears about an event, or null if it hears nothing. */
-export function describe(event: Lifecycle): { kind: Signal; detail: string } | null {
+const FAILED: Record<Exclude<Outcome, "completed">, { one: string; many: string }> = {
+  errored: { one: "failed with an error", many: "failed with an error" },
+  interrupted: { one: "was interrupted", many: "were interrupted" },
+  unknown: { one: "ended, outcome not seen", many: "ended, outcome not seen" },
+};
+
+/** onod names a turn by its session and a number. The first line of a wake has the session already. */
+export const turnName = (id: string, worker: string) =>
+  `turn ${id.startsWith(`${worker}:`) ? id.slice(worker.length + 1) : id}`;
+
+/** What one signal says about all the failures that it stands for. */
+export const repeated = ({ repeats, outcome, turns: [first, last] }: Run) =>
+  `${repeats} turns ${FAILED[outcome].many}, from ${first} to ${last}`;
+
+const listed = (notes: readonly string[]) => notes.length ? ` (${notes.join("; ")})` : "";
+
+/**
+ * What a supervisor hears about one of the worker's events, or null if it hears nothing.
+ * request is the prompt that the turn took, if that is known.
+ */
+export function describe(
+  event: Lifecycle, worker: string, request?: string,
+): { kind: Signal; detail: string } | null {
+  const turn = (id: string) => turnName(id, worker);
+  const forIt = request === undefined ? "" : ` for ${request}`;
   switch (event.type) {
     case "resting":
-      return { kind: "completed", detail: `Turn ${event.turn} stopped but its background jobs still run.` };
+      return { kind: "completed", detail: `${turn(event.turn)} stopped${forIt} (background jobs still running)` };
     case "blocked":
-      return { kind: "blocked", detail: `Waiting for a person: ${inline(event.on)}.` };
+      return { kind: "blocked", detail: `waiting for a person${forIt}: ${inline(event.on)}` };
     case "turn_ended": {
       if (event.outcome !== "completed") {
-        const detail = {
-          errored: "Reason: the turn ended with an error.",
-          interrupted: "Reason: the turn was interrupted.",
-          unknown: "Reason: the outcome of the turn was not seen. Read the session.",
-        }[event.outcome];
-        return { kind: "failed", detail };
+        return { kind: "failed", detail: `${turn(event.turn)} ${FAILED[event.outcome].one}${forIt}` };
       }
-      const notes = [`Turn ${event.turn} completed.`];
-      if (event.subagents === "unknown") notes.push("It is unknown whether its subagents still run.");
-      else if (event.subagents > 0) notes.push(`${event.subagents} of its subagents still running.`);
-      if (event.asked) notes.push("It called the question tool, so it may be waiting for an answer.");
-      return { kind: "completed", detail: notes.join(" ") };
+      const notes: string[] = [];
+      if (event.subagents === "unknown") notes.push("subagents: unknown");
+      else if (event.subagents > 0) notes.push(`subagents: ${event.subagents} running`);
+      if (event.asked) notes.push("asked a question");
+      return { kind: "completed", detail: `${turn(event.turn)} completed${forIt}${listed(notes)}` };
     }
     case "subagents_ended":
       return event.outcome === "finished"
-        ? { kind: "completed", detail: `The counted subagents of turn ${event.turn} have finished.` }
-        : { kind: "failed", detail: `Reason: onod lost track of the subagents of turn ${event.turn}.` };
+        ? { kind: "completed", detail: `${turn(event.turn)}${forIt}: counted subagents finished` }
+        : { kind: "failed", detail: `${turn(event.turn)}${forIt}: lost track of its subagents` };
     case "ended": {
       if (!event.stranded && event.reason !== "crashed") return null;
-      const cut = event.stranded ? ", possibly during a turn" : "";
-      return { kind: "failed", detail: `Reason: ${REASONS[event.reason]}${evidence(event)}${cut}.` };
+      const cut = event.stranded ? `, possibly during a turn${forIt}` : "";
+      return { kind: "failed", detail: `${REASONS[event.reason]}${evidence(event)}${cut}` };
     }
     case "ready":
     case "working":
@@ -57,11 +75,19 @@ export function describe(event: Lifecycle): { kind: Signal; detail: string } | n
   }
 }
 
-export function format(kind: Signal, worker: Session, detail: string, supervision: string): string {
-  const label = inline(`${worker.emoji} ${worker.name}`) || worker.id;
-  return [
-    `[Supervision: ${kind}] ${label} (${worker.id}), supervision ${supervision}`,
-    detail,
-    `Use agents_get(agentId: "${worker.id}") or agents_history(agentId: "${worker.id}") to inspect.`,
-  ].join("\n");
+export const aboutOf = ({ host, emoji, name }: Session): About => ({ host, label: inline(`${emoji} ${name}`) });
+
+/** With the agentId that the agents_* tools take. */
+export function address({ host, label }: About, worker: string): string {
+  const agentId = `${host}:${worker}`;
+  return label ? `${clip(label, 60)} (${agentId})` : agentId;
 }
+
+export function clip(text: string, limit: number): string {
+  const characters = [...text];
+  return characters.length > limit ? `${characters.slice(0, limit - 1).join("")}…` : text;
+}
+
+/** A signal by itself, as it waits and as a person can read it. */
+export const format = (kind: Signal, about: About, worker: string, detail: string) =>
+  `[Supervision: ${kind}] ${address(about, worker)}\n${detail}`;

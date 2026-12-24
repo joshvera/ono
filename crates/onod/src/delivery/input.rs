@@ -124,13 +124,14 @@ impl Session {
         if let Slot::Submitted { key, after: None } = &self.slot {
             let key = key.clone();
             if report.status == Status::Working {
-                if link && let Some(turn) = self.turn() {
-                    self.links.push((key, turn.into()))
+                if link && let Some(turn) = self.turn().map(str::to_owned) {
+                    let spot = self.spot.take();
+                    self.link(key, turn, spot);
                 }
                 self.slot = Slot::Free;
             } else {
                 if link && matches!(report.status, Status::Idle | Status::Done | Status::Error) {
-                    self.expecting = Some(key.clone())
+                    self.expecting = Some((key.clone(), self.spot.take()))
                 }
                 self.slot = Slot::Submitted {
                     key,

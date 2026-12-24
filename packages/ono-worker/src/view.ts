@@ -1,8 +1,9 @@
 // What ono-web shows. Every snapshot is complete, so a viewer replaces what it had.
 import type {
-  Clear, EndReason, Harness, Host, Mail, Placement, Role, Session, State, StopResult, Unresolved,
+  Clear, EndReason, Harness, Host, Mail, Placement, Role, Sent, Session, State, StopResult, Unresolved,
 } from "ono-otp/contract";
-import { sessionStatus, waitsFor } from "ono-otp/queries";
+import { readLabel } from "ono-otp/label";
+import { adoptable, sessionStatus, waitsFor } from "ono-otp/queries";
 import type { SessionStatus } from "ono-otp/queries";
 import type { Question } from "#worker/questions";
 
@@ -13,6 +14,8 @@ export type View = {
   projects: readonly ProjectView[];
   /** Without archived ones. Oldest first. */
   sessions: readonly SessionView[];
+  /** Agents that a person started and nobody has adopted. Take one with the tool agents_adopt. */
+  adoptable: readonly AdoptableView[];
   /** Something in a tab waits for a person. Answer it in that tab. */
   approvals: readonly ApprovalView[];
   /** Questions from elicitation_create. Answer with POST /api/questions/<request>. */
@@ -70,6 +73,18 @@ export type SessionView = {
   waiting: number;
 };
 
+export type AdoptableView = {
+  /** <host>:<id>, as agents_adopt takes it. */
+  agentId: string;
+  host: string;
+  harness: Harness;
+  /** Null if the machine does not know the folder. */
+  workspace: string | null;
+  /** What the tab is called. Empty if nobody named it. */
+  name: string;
+  emoji: string;
+};
+
 export type ApprovalView = { session: string; agentId: string; /** Null is the agent itself. */ record: string | null; on: string; eventId: string };
 
 export type QuestionView = {
@@ -118,7 +133,9 @@ export type MailView = {
   message: string;
   text: string;
   createdAt: number;
-  from: { type: "prompt" } | { type: "signal"; worker: string; kind: "completed" | "failed" | "blocked" };
+  from: { type: "prompt" } | { type: "signal"; worker: string; kind: "completed" | "failed" | "blocked" }
+    /** One message with the signals of several workers. */
+    | { type: "wake"; workers: readonly string[] };
 };
 
 export function view(state: State, questions: readonly Question[]): View {
@@ -144,6 +161,8 @@ export function view(state: State, questions: readonly Question[]): View {
       ended: session.ended && { reason: session.ended.reason, stranded: session.ended.stranded },
       waiting: state.mailbox.filter(({ target }) => "session" in target && target.session === session.id).length,
     })),
+    adoptable: adoptable(state).flatMap(({ host, agents }) => agents.map(({ session, harness, workspace, label }) =>
+      ({ agentId: `${host}:${session}`, host, harness, workspace, ...readLabel(label) }))),
     // Also of archived sessions: one being deleted can still ask.
     approvals: [...state.sessions.values()].flatMap(({ id, blocks }) =>
       [...blocks].map(([record, { on, eventId }]) => ({ session: id, agentId: address(id), record, on, eventId }))),
@@ -158,9 +177,16 @@ export function view(state: State, questions: readonly Question[]): View {
   };
 }
 
-function mailView({ message, text, createdAt, source }: Mail): MailView {
-  return { message, text, createdAt, from: source.type === "prompt" ? { type: "prompt" }
-    : { type: "signal", worker: source.worker, kind: source.kind } };
+function mailView({ message, text, createdAt, source }: Mail | Sent): MailView {
+  return { message, text, createdAt, from: fromView(source) };
+}
+
+function fromView(source: (Mail | Sent)["source"]): MailView["from"] {
+  switch (source.type) {
+    case "prompt": return { type: source.type };
+    case "signal": return { type: source.type, worker: source.worker, kind: source.kind };
+    case "wake": return { type: source.type, workers: source.workers };
+  }
 }
 
 function unresolvedView(

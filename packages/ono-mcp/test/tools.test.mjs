@@ -21,7 +21,7 @@ async function refused(otp, name, args) {
   const { code, retry } = result.structuredContent.error;
   return [code, retry];
 }
-const mutations = (otp) => otp.calls.filter(({ name }) => !/_(list|get|usage|history|models|submission|supervisions)$/.test(name));
+const mutations = (otp) => otp.calls.filter(({ name }) => !/_(adoptable|list|get|usage|history|models|submission|supervisions)$/.test(name));
 const last = (otp, name) => otp.calls.findLast((call) => call.name === name)?.args;
 
 function account() {
@@ -36,7 +36,7 @@ const ref = (id) => ({ id: `mac:${id}`, host: "mac", hostId: "mac", sessionId: i
 
 test("serves exactly the tools the RFD keeps", () => {
   assert.deepEqual(toolDefinitions.map(({ name }) => name).sort(), [
-    "agents_cancel", "agents_configure", "agents_create", "agents_delete", "agents_get", "agents_history", "agents_list",
+    "agents_adopt", "agents_adoptable", "agents_cancel", "agents_configure", "agents_create", "agents_delete", "agents_get", "agents_history", "agents_list",
     "agents_models", "agents_prompt", "agents_submission", "agents_supervise", "agents_supervisions", "agents_unsupervise",
     "agents_update", "agents_wake", "elicitation_create", "hosts_list", "projects_create", "projects_get",
     "projects_list", "projects_move", "projects_orchestrate", "projects_update", "projects_usage",
@@ -287,14 +287,34 @@ test("agents_cancel reports stopped only for removed mail or a confirmed stop", 
   assert.deepEqual(await ok(account(), "agents_cancel", { agentId: "mac:w1" }), { stopped: false, status: "already_over" });
 });
 
-test("agents_history rewrites submission IDs and refuses malformed items", async () => {
+test("agents_history names what is proven, and each problem has its code", async () => {
   const otp = account();
-  otp.history = [{ id: "1", kind: "user", text: "hi", submissionId: "m" }, { id: "2", kind: "assistant", text: "yo" }];
-  assert.deepEqual(await ok(otp, "agents_history", { agentId: "mac:w1" }), {
-    items: [{ id: "1", kind: "user", text: "hi", submissionId: "mac:m" }, { id: "2", kind: "assistant", text: "yo" }], nextCursor: "older",
+  const known = { turnId: null, submissionId: null };
+  otp.history = { cursor: "older", partial: true, items: [
+    { id: "1", turnId: "t", submissionId: "m", kind: "user", text: "hi", truncated: false },
+    { id: "2", ...known, kind: "assistant", text: "yo", truncated: true }, { id: "3", ...known, kind: "tool", name: "Bash", status: "ok" },
+  ] };
+  assert.deepEqual(await ok(otp, "agents_history", { agentId: "mac:w1", turnId: "t" }), {
+    items: [
+      { id: "1", turnId: "t", submissionId: "mac:m", kind: "user", text: "hi" }, { id: "2", kind: "assistant", text: "yo", truncated: true },
+      { id: "3", kind: "tool", name: "Bash", status: "ok" },
+    ], nextCursor: "older", partial: true,
   });
-  otp.history = ["text"];
-  assert.deepEqual(await refused(otp, "agents_history", { agentId: "mac:w1" }), ["internal", "unknown"]);
+  assert.deepEqual(last(otp, "agents_history"), { from: "end", limit: 50, agentId: "w1", turnId: "t" });
+  // As a supervision message has it.
+  await ok(otp, "agents_history", { agentId: "mac:w1", turnId: "21" });
+  assert.equal(last(otp, "agents_history").turnId, "w1:21");
+  otp.history = { cursor: null, partial: false, items: [] };
+  assert.deepEqual(await ok(otp, "agents_history", { agentId: "mac:w1" }), { items: [] });
+  const codes = {
+    offline: ["agentUnavailable", "safe"], timeout: ["agentUnavailable", "safe"], busy: ["busy", "afterBackoff"],
+    pending: ["historyPending", "afterBackoff"], turn_unmapped: ["turnUnmapped", "never"], stale_cursor: ["staleCursor", "never"],
+    denied: ["forbidden", "never"], unsupported: ["unsupported", "never"], too_large: ["limitExceeded", "never"],
+  };
+  for (const [reason, code] of Object.entries(codes)) {
+    otp.intercept = name => name === "agents_history" ? { code: "history", reason } : null;
+    assert.deepEqual(await refused(otp, "agents_history", { agentId: "mac:w1" }), code, reason);
+  }
 });
 
 test("agents_delete protects the orchestrator, then archives or erases others", async () => {
@@ -575,4 +595,54 @@ test("MCP retries use the same digest and addressed agent through the real trans
   assert.equal((await ok(otp, "agents_supervise", pair)).created, false);
   assert.deepEqual(await ok(otp, "agents_unsupervise", pair), { removed: true });
   assert.deepEqual(await ok(otp, "agents_unsupervise", pair), { removed: false });
+});
+
+// ─── Agents that a person started ────────────────────────────────────────────
+
+function found() {
+  const otp = account();
+  otp.found = [
+    { host: "mac", agents: [{ session: "s1", harness: "claude", workspace: "file://mac/work", label: "🔥 Fix login" }] },
+    { host: "linux", agents: [{ session: "s2", harness: "agy", workspace: null, label: null }] },
+  ];
+  return otp;
+}
+
+test("agents_adoptable lists what a person started by machine, named as its tab", async () => {
+  assert.deepEqual(await ok(found(), "agents_adoptable"), { hosts: [
+    { host: "mac", agents: [{ id: "mac:s1", harness: "claude-code", name: "Fix login", emoji: "🔥", workspace: "file://mac/work" }] },
+    { host: "linux", agents: [{ id: "linux:s2", harness: "agy", name: "" }] },
+  ] });
+});
+
+test("agents_adopt passes on the address and what was given, and shows the supervision", async () => {
+  const otp = found();
+  const { adopted, agent, supervision } = await ok(otp, "agents_adopt", {
+    agentId: "mac:s1", name: "lead", projectId: "p1", superviseOn: ["failed"],
+  });
+  assert.deepEqual([adopted, agent.id, agent.name], [true, "mac:s1", "lead"]);
+  assert.ok(supervision);
+  assert.deepEqual(last(otp, "agents_adopt"), { host: "mac", agentId: "s1", name: "lead", projectId: "p1", superviseOn: ["failed"] });
+  await ok(otp, "agents_adopt", { agentId: "linux:s2", supervisor: "mac:boss" });
+  assert.equal(last(otp, "agents_adopt").supervisor, "boss");
+  assert.equal((await ok(otp, "agents_adopt", { agentId: "mac:s1" })).adopted, false);
+});
+
+test("agents_adopt refuses what cannot be meant before anything is sent", async () => {
+  const otp = found();
+  const project = { agentId: "mac:s1", projectId: "p1" };
+  for (const args of [
+    { agentId: "mac:s1", name: " " }, { agentId: "mac:s1", emoji: "" }, { agentId: "mac:s1", supervisor: "mac:s1" },
+    // Nobody would supervise it.
+    { agentId: "mac:s1", superviseOnce: true }, { ...project, supervisor: null, superviseOnce: true },
+    { ...project, orchestrator: true, superviseOnce: true },
+  ]) assert.equal((await refused(otp, "agents_adopt", args))[1], "never");
+  assert.deepEqual(await refused(otp, "agents_adopt", { agentId: "s1" }), ["unknownAgent", "never"]);
+  assert.deepEqual(mutations(otp), []);
+});
+
+test("an agent that ono has already is shown as it is", async () => {
+  const otp = found();
+  const { structuredContent: { error } } = await raw(otp, "agents_adopt", { agentId: "mac:w1", name: "mine" });
+  assert.deepEqual([error.code, error.retry, error.data.agent.id, error.data.projectId], ["already_managed", "never", "mac:w1", "p1"]);
 });

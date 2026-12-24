@@ -31,6 +31,9 @@ const full = view({
   unresolved: [{
     message: "m", text: "t", createdAt: 1, from: { type: "signal", worker: "s", kind: "failed" }, agentId: "mac:s", startedAt: 2,
     key: { message: "m", session: "s", attempt: "a" }, seen: 7, hasTurnSince: true,
+  }, {
+    message: "w", text: "t", createdAt: 1, from: { type: "wake", workers: ["s", "gone"] }, agentId: "mac:s", startedAt: 2,
+    key: { message: "w", session: "s", attempt: "b" }, seen: 7, hasTurnSince: false,
   }],
   uncleared: [submitted("a"), submitted("b", { states: ["held"], clear: { session: "s", hold: "h" } }),
     submitted("c", { states: ["dirty", "held"], clear: { session: "s", attempt: "c", state: "dirty", hold: "h" }, failed: true })],
@@ -46,6 +49,13 @@ test("a view is read whole, and fields from a newer worker are dropped", () => {
 test("sessions from older workers fall back to the project default", () => {
   const { placement, ...legacy } = session("s");
   assert.equal(parseView(view({ sessions: [legacy] }), "view").sessions[0].placement, null);
+});
+
+test("an older worker lists nothing to adopt, and an agent need not have a folder", () => {
+  const { adoptable, ...older } = view();
+  assert.deepEqual(parseView(older, "view").adoptable, []);
+  const agent = { agentId: "mac:s1", host: "mac", harness: "codex", workspace: null, name: "", emoji: "" };
+  assert.deepEqual(parseView(view({ adoptable: [agent] }), "view").adoptable, [agent]);
 });
 
 test("a view that does not fit is refused, with the place", () => {

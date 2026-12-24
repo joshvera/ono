@@ -1,7 +1,7 @@
 // An in-memory ono-otp. It keeps enough state to refuse what the real one refuses.
 import { project, projects } from "ono-otp/queries";
 import type {
-  Commands, ContractError, Host, Otp, Project, Queries, Result, Session, Submission, Supervision,
+  Adoptable, Commands, ContractError, HistoryPage, Host, Otp, Project, Queries, Result, Session, Submission, Supervision,
 } from "ono-otp/contract";
 
 type Handlers<T extends Record<keyof T, { args: unknown; value: unknown }>> = {
@@ -16,7 +16,7 @@ const missing = (resource: Resource, id: string) => no({ code: "not_found", reso
 export function session(fields: Partial<Session> & { id: string }): Session {
   return {
     createdAt: 1, host: "mac", name: fields.id, emoji: "", harness: "claude", workspace: "/work", resumedFrom: null,
-    requested: { model: null, effort: null }, renamesTaken: 0,
+    requested: { model: null, effort: null }, renamesTaken: 0, adoption: null,
     assignment: { role: "worker", projectId: null, projectName: null, instructions: "", revision: 0 },
     placement: null, sequence: 1, ready: true, activeTurn: null, awaitingSubagents: new Map(), blocks: new Map(),
     ended: null, archived: false, ...fields,
@@ -29,7 +29,8 @@ export class Stub implements Otp {
   sessions = new Map<string, Session>();
   supervisions = new Map<string, Supervision>();
   submissions = new Map<string, Submission>();
-  history: unknown[] = [];
+  found: Adoptable[] = [];
+  history: HistoryPage = { items: [], cursor: null, partial: false };
   usage = new Map<string, number>();
   revision = 0;
   mailboxLimit = 32;
@@ -110,7 +111,8 @@ export class Stub implements Otp {
       const found = this.sessions.get(agentId);
       return found ? ok(found) : missing("session", agentId);
     },
-    agents_history: () => ok({ items: this.history, cursor: "older" }),
+    agents_adoptable: () => ok(this.found),
+    agents_history: () => ok(this.history),
     agents_models: () => ok([{ id: "opus", provider: "anthropic" }]),
     agents_submission: ({ agentId, submissionId }) => {
       const found = this.submissions.get(JSON.stringify([agentId, submissionId]));
@@ -161,6 +163,19 @@ export class Stub implements Otp {
         id, name: args.name ?? id, emoji: args.emoji ?? "", harness: args.harness ?? "claude",
         workspace: args.workspace ?? "/home", ready: false, sequence: 0,
         requested: { model: args.model ?? null, effort: args.effort ?? null },
+      }, projectId) });
+    },
+    agents_adopt: ({ agentId, host, name, emoji, projectId, orchestrator, supervisor }) => {
+      const known = this.sessions.get(agentId);
+      if (known) return name === undefined || name === known.name ? ok({ session: known, adopted: false }) : no({ code: "already_managed", session: known });
+      const found = this.found.find((one) => one.host === host)?.agents.find(({ session }) => session === agentId);
+      if (!found) return missing("session", agentId);
+      const target = typeof supervisor === "string" ? { session: supervisor }
+        : supervisor === undefined && projectId !== undefined && !orchestrator ? { orchestratorOf: projectId } : null;
+      if (target) this.supervisions.set(`sup-${agentId}`, { createdAt: 1, updatedAt: 1, id: `sup-${agentId}`, worker: agentId, target });
+      return ok({ adopted: true, session: this.add({
+        id: agentId, host, name: name ?? found.label ?? "", emoji: emoji ?? "", harness: found.harness,
+        workspace: found.workspace ?? `file://${host}/`, sequence: 0, ready: false, adoption: "done",
       }, projectId) });
     },
     agents_update: ({ agentId, ...fields }) => this.#update(agentId, fields),

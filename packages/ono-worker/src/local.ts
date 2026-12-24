@@ -1,6 +1,6 @@
 // The worker on one machine, without Cloudflare: the same Worker as index.ts, with ono-web on the same origin and passkeys for the person.
 // It runs in plain workerd with config.capnp, on 127.0.0.1 and ::1 only. See docs/research/2026-12-23-local-stack.md.
-import { introduce } from "#worker/access";
+import { introduce, recheck } from "#worker/access";
 import worker from "#worker/index";
 import { Malformed } from "#worker/parse";
 import { loadPasskeys } from "#worker/passkeys";
@@ -26,6 +26,8 @@ const LONGEST_BODY = 16_384;
 
 const refuse = (status: number, code: string, headers: Record<string, string> = {}) =>
   Response.json({ error: { code } }, { status, headers: { "cache-control": "no-store", ...headers } });
+
+const unauthorized = () => refuse(401, "unauthorized", { "www-authenticate": "Bearer" });
 
 /** Made at the first request that needs it, since workerd has no random numbers before one. */
 let sessions: Sessions | null = null;
@@ -75,10 +77,11 @@ async function person(request: Request, url: URL, env: Env): Promise<Response> {
       if (principal === null) break;
       const inner = introduce(request, principal);
       inner.headers.delete(KEY_HEADER);
-      return env.ACCOUNTS.getByName(principal.account).fetch(inner);
+      const response = await env.ACCOUNTS.getByName(principal.account).fetch(inner);
+      return recheck(response, principal, async () => await sessions.principalOf(url.origin, request.headers) ?? unauthorized());
     }
   }
-  return refuse(401, "unauthorized", { "www-authenticate": "Bearer" });
+  return unauthorized();
 }
 
 async function signIn(sessions: Sessions, request: Request, origin: string): Promise<Response> {

@@ -1,17 +1,21 @@
 import { linkedOutcome } from "#otp/outcomes";
-import type { SignalLine, SettleAction, State, Unresolved } from "./contract";
+import type { SettleAction, State, Unresolved } from "./contract";
 import {
   DAY, recipient, sameKey, sameTarget,
-  type Draft, type Mail, type Pending, type Queued,
+  type Draft, type Mail, type Pending, type Queued, type Sent,
 } from "#otp/draft";
+import { closeWindows, doubt, settleDoubt } from "#otp/runs";
+import { unitsOf, withLines } from "#otp/units";
+import * as wakes from "#otp/wakes";
+import { isWake } from "#otp/wakes";
 
 const RETAIN = 7 * DAY;
 // onod answers a new paste with Busy(typing) and pushes nothing if it gives up. Unless it has to wait
 // for the agent, it has given up or been confirmed within two such times.
 const TYPING = 11_000;
 
-export const isCurrent = (state: State, pending: Pending) =>
-  recipient(state, pending.mail.target) === pending.key.session;
+export const isCurrent = (state: State, pending: Pending) => isWake(pending) ? wakes.tellsItsReader(state, pending)
+  : recipient(state, pending.mail.target) === pending.key.session;
 
 /** Settle a message for good, with the turn of this attempt if any link named it. */
 function delivered(draft: Draft, pending: Pending, turn: string | null): void {
@@ -36,55 +40,14 @@ export function replaceBlocks(draft: Draft, worker: string, record: string | nul
   }
 }
 
-function isReplaced(state: State, { source }: Mail): boolean {
-  if (source.type !== "signal" || source.kind !== "blocked") return false;
-  return state.sessions.get(source.worker)?.blocks.get(source.record)?.eventId !== source.eventId;
-}
-
 function isAboutItsReader(state: State, { source, target }: Mail): boolean {
   return source.type === "signal" && "orchestratorOf" in target
     && recipient(state, target) === source.worker;
 }
 
-function frozen(state: State, message: string): boolean {
-  return [...state.inFlight, ...state.unresolved].some(p => p.key.message === message);
-}
-
-// Keep the original label and supervision, even if the worker was renamed or erased.
-function withLines(mail: Queued, lines: readonly SignalLine[]): Queued {
-  const { source } = mail;
-  const first = lines[0];
-  if (!first || source.type !== "signal" || source.kind !== "completed") return mail;
-  const text = mail.text.slice(0, mail.text.indexOf("\n") + 1)
-    + lines.map(l => l.detail).join("\n") + mail.text.slice(mail.text.lastIndexOf("\n"));
-  return { ...mail, text, source: { ...source, eventId: first.eventId, lines } };
-}
-
 export function receive(draft: Draft, session: string, record: string): void {
-  const state = draft.next;
-  const issued = state.records.get(record);
-  if (!issued || issued.expiresAt <= draft.now) return;
-  state.mailbox = state.mailbox.flatMap(mail => {
-    const { source } = mail;
-    if (source.type !== "signal" || source.worker !== issued.worker || source.kind !== "completed"
-      || !source.lines || recipient(state, mail.target) !== session || frozen(state, mail.message)) return [mail];
-    const kept = source.lines.filter(l => l.plainTurn !== issued.turn);
-    if (kept.length === source.lines.length) return [mail];
-    return kept.length ? [withLines(mail, kept)] : [];
-  });
-}
-
-function merge(draft: Draft, mail: Queued): boolean {
-  const { source } = mail;
-  if (source.type !== "signal" || source.kind !== "completed" || !source.lines || !source.supervision) return false;
-  const last = draft.next.mailbox.findLast(other => other.source.type === "signal"
-    && other.source.worker === source.worker && sameTarget(other.target, mail.target));
-  if (!last || last.source.type !== "signal" || last.source.kind !== "completed"
-    || last.source.supervision !== source.supervision || !last.source.lines
-    || last.source.lines.length + source.lines.length > 20 || frozen(draft.next, last.message)) return false;
-  const combined = withLines(last, [...last.source.lines, ...source.lines]);
-  draft.next.mailbox = draft.next.mailbox.map(other => other === last ? combined : other);
-  return true;
+  const issued = draft.next.records.get(record);
+  if (issued && issued.expiresAt > draft.now) wakes.strikeTurn(draft, session, issued.worker, issued.turn);
 }
 
 function retain(draft: Draft, mail: Mail): void {
@@ -93,8 +56,7 @@ function retain(draft: Draft, mail: Mail): void {
 
 /**
  * Put mail where its target can take it: the mailbox, or for 7 days on the shelf.
- * False if nobody should get it: an orchestrator does not supervise itself, or each of its turns
- * would prompt the next, and a replaced block is old news.
+ * False if nobody should get it: an orchestrator does not supervise itself, or each of its turns would prompt the next.
  */
 export function place(draft: Draft, mail: Mail, fresh = false): boolean {
   let { target } = mail;
@@ -107,22 +69,16 @@ export function place(draft: Draft, mail: Mail, fresh = false): boolean {
     target = { orchestratorOf: project };
   }
   let queued: Queued = { ...mail, target, delivery: mail.delivery === "turn" ? "followUp" : mail.delivery };
-  if (isReplaced(draft.next, queued) || isAboutItsReader(draft.next, queued)) return false;
+  if (isAboutItsReader(draft.next, queued)) return false;
   const { source } = queued;
   if (source.type === "signal") {
-    const seen = new Set<string>();
-    for (const other of draft.next.mailbox) {
-      const s = other.source;
-      if (s.type !== "signal" || !sameTarget(other.target, target)) continue;
-      if (s.kind === "completed" && s.lines) for (const line of s.lines) seen.add(line.eventId);
-      else seen.add(s.eventId);
-    }
+    const seen = new Set(draft.next.mailbox.filter(other => sameTarget(other.target, target))
+      .flatMap(unitsOf).flatMap(({ events }) => events));
+    if (unitsOf(queued).every(({ events }) => events.every(id => seen.has(id)))) return false;
     if (source.kind === "completed" && source.lines) {
-      const kept = source.lines.filter(l => !seen.has(l.eventId));
-      if (!kept.length) return false;
-      if (kept.length !== source.lines.length && !frozen(draft.next, mail.message)) queued = withLines(queued, kept);
-    } else if (seen.has(source.eventId)) return false;
-    if (fresh && merge(draft, queued)) return true;
+      queued = withLines(queued, source.lines.filter(({ eventId }) => !seen.has(eventId)));
+    }
+    if (fresh && wakes.merge(draft, queued)) return true;
   }
   // A returning message goes back to its place by age. An interrupt goes ahead of its session's mail.
   const later = draft.next.mailbox.findIndex(other => other.delivery !== "interrupt"
@@ -155,6 +111,11 @@ function confirm(draft: Draft, key: Unresolved): void {
 /** The agent took this attempt. turn is null until a link names it. */
 export function taken(draft: Draft, key: Unresolved, turn: string | null): void {
   confirm(draft, key);
+  const events = wakes.eventsOf(draft.next, key);
+  if (events) {
+    wakes.told(draft, key, events);
+    return;
+  }
   const pending = draft.next.inFlight.find(other => sameKey(other.key, key));
   if (!pending) {
     takenLate(draft, key, turn);
@@ -164,7 +125,7 @@ export function taken(draft: Draft, key: Unresolved, turn: string | null): void 
   // returns before anyone else takes the message, onod answers from its receipt.
   if (!isCurrent(draft.next, pending)) {
     // The link waits on its attempt, and counts only if that attempt delivers the message.
-    if (turn !== null && pending.turn === null && pending.mail.source.type === "prompt") {
+    if (turn !== null && pending.turn === null) {
       const linked: Pending = { ...pending, turn, outcome: linkedOutcome(draft.next, key, turn) };
       draft.next.inFlight = draft.next.inFlight.map(other => other === pending ? linked : other);
     }
@@ -183,27 +144,27 @@ function takenLate(draft: Draft, key: Unresolved, turn: string | null): void {
   const { unresolved, inFlight, mailbox } = draft.next;
   const isIt = (pending: Pending) => pending.key.message === key.message;
   const asked = unresolved.find(isIt);
-  const mail = asked?.mail ?? mailbox.find(({ message }) => message === key.message) ?? inFlight.find(isIt)?.mail;
+  const queued = mailbox.find(({ message }) => message === key.message);
+  const mail = asked?.mail ?? (queued && promptOf(queued)) ?? inFlight.find(isIt)?.mail;
   if (!mail || recipient(draft.next, mail.target) !== key.session) return;
   draft.next.unresolved = unresolved.filter(other => other !== asked);
-  if (asked && !sameKey(asked.key, key)) sendSettle(draft, asked.key, "release");
+  if (asked && !sameKey(asked.key, key)) draft.settle(asked.key, "release");
   const known = asked && sameKey(asked.key, key) ? asked : null;
   delivered(draft, { mail, key, startedAt: draft.now, turn: known?.turn ?? null, outcome: known?.outcome ?? null }, turn);
 }
 
-function sendSettle(draft: Draft, key: Unresolved, action: SettleAction): void {
-  const settle = { ...key, action };
-  draft.next.pendingSettles = [...draft.next.pendingSettles.filter(other => !sameKey(other, key)), settle];
-  draft.send(key.session, { type: "settle", settle });
-}
-
-/** onod abandoned this attempt, or it is too old to ask about. Only a person or a handover decides. */
+/** onod abandoned this attempt, or it is too old to ask about. Only a person or a handover decides about a prompt. */
 export function abandoned(draft: Draft, key: Unresolved): void {
   if (draft.next.unresolved.some(other => sameKey(other.key, key))) return;
   const pending = draft.next.inFlight.find(other => sameKey(other.key, key));
   if (pending) draft.next.inFlight = draft.next.inFlight.filter(other => other !== pending);
+  // Also after a handover: the prompt can still come, and the role return.
+  if (pending && isWake(pending)) {
+    wakes.giveUp(draft, pending);
+    return;
+  }
   if (!pending || !isCurrent(draft.next, pending)) {
-    if (!draft.next.pendingSettles.some(other => sameKey(other, key))) sendSettle(draft, key, "release");
+    if (!draft.next.pendingSettles.some(other => sameKey(other, key))) draft.settle(key, "release");
     return;
   }
   draft.next.mailbox = draft.next.mailbox.filter(mail => mail.message !== key.message);
@@ -217,27 +178,38 @@ export function abandoned(draft: Draft, key: Unresolved): void {
  */
 export function resolve(draft: Draft, pending: Pending, action: SettleAction, seen?: number): void {
   const { key } = pending;
-  const mail = seen === undefined ? pending.mail
-    : { ...pending.mail, seen: { session: key.session, sequence: seen } };
   draft.next.unresolved = draft.next.unresolved.filter(other => other !== pending);
-  sendSettle(draft, key, action);
-  if (action === "read") {
+  draft.settle(key, action);
+  if (isWake(pending)) {
+    if (action === "resend") wakes.resend(draft, pending, seen);
+    else wakes[action](draft, pending);
+    return;
+  }
+  const mail = promptOf(pending.mail);
+  if (action === "read" || !mail) {
     delivered(draft, pending, null);
     return;
   }
-  if (!place(draft, mail)) forget(draft, key.message);
+  place(draft, seen === undefined ? mail : { ...mail, seen: { session: key.session, sequence: seen } });
 }
 
 /** A message whose session ended or lost the role goes to whoever is its target now. */
 export function releaseMisdirected(draft: Draft): void {
   for (const pending of draft.next.unresolved) {
-    if (!isCurrent(draft.next, pending)) resolve(draft, pending, "release");
+    if (isWake(pending) ? wakes.moveOn(draft, pending) : !isCurrent(draft.next, pending)) release(draft, pending);
   }
+}
+
+/** Moving a wake on can have replaced its entry. */
+function release(draft: Draft, { key }: Pending): void {
+  const pending = draft.next.unresolved.find(other => sameKey(other.key, key));
+  if (pending) resolve(draft, pending, "release");
 }
 
 export function busy(draft: Draft, key: Unresolved, stillTyping: boolean): Pending | undefined {
   const pending = draft.next.inFlight.find(other => sameKey(other.key, key));
   if (!pending) return undefined;
+  if (!stillTyping) settleDoubt(draft, key.attempt);
   const { typingSince = draft.now, ...rest } = pending;
   // If nothing was typed, the attempt is as good as new.
   const now: Pending = stillTyping ? { ...rest, typingSince }
@@ -251,8 +223,13 @@ export function busy(draft: Draft, key: Unresolved, stillTyping: boolean): Pendi
 
 const expired = (draft: Draft, { startedAt }: Pending) => startedAt + DAY <= draft.now;
 
+export function promptOf(mail: Mail | Sent): (Mail & Sent) | null {
+  const { source } = mail;
+  return source.type === "prompt" ? { ...mail, source } : null;
+}
+
 /** Deliver once. Without a final answer the same attempt is repeated. */
-export function deliver(draft: Draft, mail: Mail, session: string): void {
+export function deliver(draft: Draft, mail: Sent, session: string): void {
   let pending = draft.next.inFlight.find(({ key }) => key.message === mail.message && key.session === session);
   if (!pending) {
     pending = {
@@ -268,24 +245,46 @@ export function deliver(draft: Draft, mail: Mail, session: string): void {
       });
     }
   }
+  if (mail.source.type === "prompt") doubt(draft, pending.key.attempt, session);
   draft.session(session, { ready: false });
   const seen = mail.seen?.session === session && draft.knows(session, "recovery") ? { seen: mail.seen.sequence } : {};
   draft.send(session, { type: "deliver", delivery: { ...pending.key, text: mail.text, ...seen } });
 }
 
-const interruptsFirst = (a: Mail, b: Mail) =>
+const interruptsFirst = (a: Pick<Mail, "delivery">, b: Pick<Mail, "delivery">) =>
   Number(b.delivery === "interrupt") - Number(a.delivery === "interrupt");
+
+/**
+ * The oldest prompt, or before that a wake for the signals that are older. Those that are not worth one stay, and do
+ * not hold up the prompt.
+ */
+function nextFor(draft: Draft, session: string): Sent | null {
+  const mine = draft.next.mailbox.filter(mail => recipient(draft.next, mail.target) === session);
+  const [first] = mine.filter(({ source }) => source.type === "prompt").sort(interruptsFirst);
+  const prompt = first ? promptOf(first) : null;
+  if (prompt?.delivery === "interrupt") return prompt;
+  const older = first ? mine.slice(0, mine.indexOf(first)) : mine;
+  // One wake at a time. Asked again, it has the same text, whatever has come since.
+  const open = draft.next.inFlight.filter(isWake)
+    .find(pending => pending.key.session === session && wakes.tellsItsReader(draft.next, pending));
+  if (!open) return wakes.assemble(draft, session, older) ?? prompt;
+  const isOlder = older.flatMap(unitsOf).some(({ events }) => events.some(id => open.mail.source.events.includes(id)));
+  return isOlder ? open.mail : prompt;
+}
 
 /** Give every ready session its next message, then ask again about attempts without an answer. */
 export function dispatch(draft: Draft): void {
+  closeWindows(draft);
+  wakes.tidy(draft);
   for (const pending of draft.next.inFlight) {
     if (expired(draft, pending) && isCurrent(draft.next, pending)) abandoned(draft, pending.key);
   }
   const waiting = [...draft.next.mailbox].sort(interruptsFirst);
   const sent = new Set<string>();
-  for (const mail of waiting) {
-    const session = recipient(draft.next, mail.target);
+  for (const session of new Set(waiting.map(mail => recipient(draft.next, mail.target)))) {
     if (session === null || !draft.next.sessions.get(session)?.ready || !draft.online(session)) continue;
+    const mail = nextFor(draft, session);
+    if (!mail) continue;
     deliver(draft, mail, session);
     sent.add(mail.message);
   }
@@ -303,6 +302,7 @@ function deadline(state: State): number | null {
     ...state.inFlight.filter(pending => isCurrent(state, pending)).map(({ startedAt }) => startedAt + DAY),
     ...Array.from(state.records.values(), r => r.expiresAt),
     ...state.retained.map(({ expiresAt }) => expiresAt),
+    ...Array.from(state.windows.values(), ({ until }) => until),
   ];
   return times.length ? times.reduce((a, b) => Math.min(a, b)) : null;
 }

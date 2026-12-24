@@ -4,9 +4,11 @@ mod held;
 mod input;
 mod marker;
 mod note;
+mod parts;
 mod status;
 
 pub use note::{Abandoned, Ignored, Note, Unread};
+pub use parts::{FileId, Part, Sighting, Source};
 
 use crate::{log::Log, names::Names, process::ProcessIdentity};
 use ono_harnesses::{Moment, event::*};
@@ -18,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 pub trait Clock {
@@ -100,6 +102,7 @@ struct Entry {
     ack: bool,
     /// False if a turn may have taken an earlier attempt at the message that the person
     /// had not seen when they decided. Then this one was only reported as unresolved.
+    /// Also false once another account has the agent: this one's prompts are not its own.
     #[serde(default = "yes")]
     typed: bool,
     /// The sequence number of the last `working`, `turn_ended` or `gap` while the text
@@ -191,6 +194,23 @@ pub struct Place {
     #[serde(default)]
     pub by_hand: Option<ProcessIdentity>,
 }
+/// Who follows an agent that a person started (RFD 0003, section 1). It says nothing of
+/// one that onod opened.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Adoption {
+    /// The file is from an onod that did not know of adoptions, or lost the mark. The
+    /// worker's next `hello` tells, so until then the events are kept.
+    #[default]
+    Unsaid,
+    /// Nobody. The worker has it on its list at most.
+    Found,
+    Adopted,
+    /// It was adopted, and this worker does not have it. Its log goes on, since the
+    /// account that has it may be linked again.
+    LetGo,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Conversation {
     pub id: String,
@@ -227,6 +247,11 @@ pub struct Session {
     /// Whether an agent that a person started has taken a prompt from onod.
     #[serde(default)]
     marked: bool,
+    #[serde(default)]
+    adoption: Adoption,
+    /// The ID with which the log began, as a number. An adoption starts it over.
+    #[serde(default)]
+    line: u64,
     /// Forget the session once it has ended and its events are acknowledged.
     #[serde(default)]
     erased: bool,
@@ -268,6 +293,15 @@ pub struct Session {
     hold: Option<String>,
     receipts: Vec<Entry>,
     links: Vec<(Unresolved, String)>,
+    /// Where the prompts of these turns are, by turn. An older file does not say.
+    #[serde(default)]
+    located: BTreeMap<String, parts::Located>,
+    /// In the order in which it wrote them. Only the last one can still grow.
+    #[serde(default)]
+    parts: Vec<Part>,
+    /// Of the hook that is being handled.
+    #[serde(skip)]
+    spot: Option<parts::Spot>,
     assignment: Option<Assignment>,
     pasted: Option<Assignment>,
     /// The assignment revision that the conversation is known to hold.
@@ -296,8 +330,9 @@ pub struct Session {
     missing: Option<Missing>,
     #[serde(skip)]
     retry_at: u64,
+    /// Its turn has not begun. Where the prompt is was seen at the hook.
     #[serde(skip)]
-    expecting: Option<Unresolved>,
+    expecting: Option<(Unresolved, Option<parts::Spot>)>,
     #[serde(skip)]
     sent: Option<String>,
     #[serde(skip)]
@@ -320,6 +355,8 @@ impl Session {
             place: None,
             conversation: None,
             marked: false,
+            adoption: Adoption::Unsaid,
+            line: 0,
             erased: false,
             boot: boot.into(),
             sequence: 0,
@@ -345,6 +382,9 @@ impl Session {
             hold: None,
             receipts: vec![],
             links: vec![],
+            located: BTreeMap::new(),
+            parts: vec![],
+            spot: None,
             assignment: None,
             pasted: None,
             injected: None,
@@ -394,13 +434,29 @@ impl Session {
         !self.displaced.is_empty()
     }
     pub(crate) fn placed(mut self, place: Place, names: Names) -> Self {
+        if place.by_hand.is_some() {
+            self.adoption = Adoption::Found;
+        }
         self.place = Some(place);
         self.names = names;
         self
     }
-    /// None for an agent that a person started. The worker has no name for it.
+    /// Whether the worker has it: onod opened it, or somebody adopted it. Nothing of any
+    /// other is sent.
+    pub fn is_managed(&self) -> bool {
+        self.by_hand().is_none() || self.adoption == Adoption::Adopted
+    }
+    /// None if onod opened it.
+    pub fn adoption(&self) -> Option<Adoption> {
+        self.by_hand().map(|_| self.adoption)
+    }
+    /// Another one means that the sequence has started over.
+    pub fn line(&self) -> u64 {
+        self.line
+    }
+    /// None for an agent that the worker has no name for.
     pub fn names(&self) -> Option<&Names> {
-        self.by_hand().is_none().then_some(&self.names)
+        self.is_managed().then_some(&self.names)
     }
     pub(crate) fn names_mut(&mut self) -> &mut Names {
         &mut self.names
@@ -422,6 +478,19 @@ impl Session {
     }
     pub(crate) fn erasable(&self) -> bool {
         self.erased && self.ended && self.events.is_empty()
+    }
+    /// An agent that a person started has ended, and nobody has to hear of it any more.
+    /// One that was let go stays, for the account that may come back.
+    pub(crate) fn is_over(&self) -> bool {
+        let is_told = match self.adoption() {
+            Some(Adoption::Found) => true,
+            Some(Adoption::Adopted) => {
+                let mut untold = self.unresolved().chain(self.taken_late());
+                self.events.is_empty() && untold.next().is_none()
+            }
+            Some(Adoption::Unsaid | Adoption::LetGo) | None => false,
+        };
+        self.ended && is_told
     }
     /// Why nothing can be typed now, or None if the gate is open.
     pub fn waiting_for(&self) -> Option<BusyState> {

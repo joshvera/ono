@@ -1,5 +1,6 @@
 // The tools ono-worker serves over MCP. Transport, sign-in and access checks belong to the worker.
 import type { Otp } from "ono-otp/contract";
+import { adoptionTools } from "#src/adoption";
 import { agentTools, extensionTools } from "#src/agents";
 import { elicitationTools } from "#src/elicitation";
 import type { ToolResult } from "#src/errors";
@@ -9,11 +10,12 @@ import { isRecord } from "#src/schema";
 import { supervisionTools } from "#src/supervision";
 import type { Tool, ToolDefinition } from "#src/tool";
 
+export { adoptionIssue, explainAdoption } from "#src/adoption";
 export type { ToolError, ToolResult } from "#src/errors";
 export type { ToolDefinition } from "#src/tool";
 
 const tools: ReadonlyMap<string, Tool> = new Map(
-  [...hostTools, ...agentTools, ...supervisionTools, ...projectTools, ...elicitationTools, ...extensionTools]
+  [...hostTools, ...agentTools, ...supervisionTools, ...projectTools, ...elicitationTools, ...extensionTools, ...adoptionTools]
     .map((tool) => [tool.definition.name, tool]),
 );
 

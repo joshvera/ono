@@ -31,7 +31,37 @@ export type Assignment = { role: Role, projectId: string | null, projectName: st
 export type Role = "orchestrator" | "worker";
 export type Harness = "claude" | "codex" | "agy" | "pi";
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
-export type HostReport = { "type": "received", session: string, record: string, } | { "type": "settled", key: Unresolved, gateOpen: boolean, } | { "type": "cleared", key: Clear, gateOpen: boolean, } | { "type": "clear_failed", key: Clear, } | { "type": "taken", key: Unresolved, } | { "type": "composer_refusal", session: string, refused: boolean, } | { "type": "composer_refusals", host: string, sessions: Array<string>, } | { "type": "confirmed", key: Unresolved, gateOpen: boolean, } | { "type": "turn_linked", key: Unresolved, turn: string, } | { "type": "stop_result", stop: Stop, result: StopResult, } | { "type": "tab_holds", host: string, holds: Array<ActiveHold>, } | { "type": "tab_hold", } & ({ "state": "freed", key: Clear, } | ActiveHold) | { "type": "host_result", request: string, session: string, result: HostResult, } | { "type": "renamed", session: string, count: number, label: string | null, };
+export type HostReport = { "type": "received", session: string, record: string, } | { "type": "settled", key: Unresolved, gateOpen: boolean, } | { "type": "cleared", key: Clear, gateOpen: boolean, } | { "type": "clear_failed", key: Clear, } | { "type": "taken", key: Unresolved, } | { "type": "composer_refusal", session: string, refused: boolean, } | { "type": "composer_refusals", host: string, sessions: Array<string>, } | { "type": "confirmed", key: Unresolved, gateOpen: boolean, } | { "type": "turn_linked", key: Unresolved, turn: string, } | { "type": "stop_result", stop: Stop, result: StopResult, } | { "type": "tab_holds", host: string, holds: Array<ActiveHold>, } | { "type": "tab_hold", } & ({ "state": "freed", key: Clear, } | ActiveHold) | { "type": "host_result", request: string, session: string, result: HostResult, } | { "type": "renamed", session: string, count: number, label: string | null, } | { "type": "found", host: string, agents: Array<FoundAgent>, };
+export type FoundAgent = { session: string, harness: Harness, 
+/**
+ * `file://<host>/<path>`, or none if Rex does not tell the folder.
+ */
+workspace: string | null, 
+/**
+ * What its tab is called.
+ */
+label: string | null, };
 export type ActiveHold = { "state": "dirty", key: AttemptKey, } | { "state": "submitted", key: AttemptKey, } | { "state": "held", key: HoldKey, };
 export type ClearState = { "state": "freed", key: Clear, } | ActiveHold;
 export type HostResult = { "type": "ok" } | { "type": "failed", reason: string, };
+export type HistoryRequest = { "type": "read" } & HistoryRead;
+export type HistoryRead = { id: string, reader: HistoryReader, session: string, turn: string | null, from: HistoryEnd, cursor: string | null, limit: number, };
+export type HistoryReply = { "type": "hello", viewer: boolean, mcp: boolean, } | { "type": "page", id: string, items: Array<HistoryItem>, cursor: string | null, partial: boolean, } | { "type": "refuse", id: string, reason: HistoryRefusal, };
+export type HistoryReader = "viewer" | "mcp";
+export type HistoryEnd = "start" | "end";
+export type HistoryRefusal = "busy" | "pending" | "turn_unmapped" | "stale_cursor" | "denied" | "unsupported" | "too_large";
+export type HistoryItem = { 
+/**
+ * Stays the same from read to read.
+ */
+id: string, 
+/**
+ * Only if it is proven that the item is of this turn.
+ */
+turn: string | null, 
+/**
+ * The message that onod delivered, on its prompt.
+ */
+message: string | null, } & ({ "kind": "user", text: string, truncated: boolean, } | { "kind": "assistant", text: string, truncated: boolean, } | { "kind": "tool", name: string, status: ToolStatus, });
+export type HistoryContent = { "kind": "user", text: string, truncated: boolean, } | { "kind": "assistant", text: string, truncated: boolean, } | { "kind": "tool", name: string, status: ToolStatus, };
+export type ToolStatus = "ok" | "error" | "unknown";

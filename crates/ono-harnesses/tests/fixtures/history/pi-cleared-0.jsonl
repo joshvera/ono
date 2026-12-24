@@ -1,0 +1,6 @@
+{"type":"session","version":3,"id":"01a2a614-23bc-74d5-b249-298e5685bc4a","timestamp":"2026-12-24T03:24:27.456Z","cwd":"/work"}
+{"type":"model_change","id":"bedad190","parentId":null,"timestamp":"2026-12-24T03:24:28.610Z","provider":"fake","modelId":"fake-1"}
+{"type":"thinking_level_change","id":"f7ff0bf3","parentId":"bedad190","timestamp":"2026-12-24T03:24:28.610Z","thinkingLevel":"off"}
+{"type":"message","id":"b4b856d9","parentId":"f7ff0bf3","timestamp":"2026-12-24T03:24:29.696Z","message":{"role":"system","content":""}}
+{"type":"message","id":"8e859627","parentId":"b4b856d9","timestamp":"2026-12-24T03:24:29.697Z","message":{"role":"user","content":[{"type":"text","text":"[ono [\"message of a6\",\"a6\"]]\nPROBE-a6 please.\nSecond line.\n[/ono [\"message of a6\",\"a6\"]]"}],"timestamp":1798082669693}}
+{"type":"message","id":"030cc073","parentId":"8e859627","timestamp":"2026-12-24T03:24:30.014Z","message":{"role":"assistant","content":[{"type":"text","text":"ANSWER-a6"}],"api":"anthropic-messages","provider":"fake","model":"fake-1","stopReason":"stop","timestamp":1798082669718,"responseId":"msg_1","rawStopReason":"end_turn","durationMs":296,"thinkingLevel":"off"}}

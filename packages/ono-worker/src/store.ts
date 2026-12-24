@@ -3,6 +3,8 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
 import type { Session, State } from "ono-otp/contract";
 import { empty } from "ono-otp/transition";
+import { upgrade } from "ono-otp/upgrade";
+import type { Stored as StoredState } from "ono-otp/upgrade";
 
 // ─── Values ──────────────────────────────────────────────────────────────────
 
@@ -58,12 +60,16 @@ function keepsOrder(before: Rows, next: Rows): boolean {
   return true;
 }
 
-type Later = "requested" | "renamesTaken";
+type Later = "requested" | "renamesTaken" | "adoption";
 type Stored = Omit<Session, Later> & Partial<Pick<Session, Later>>;
 
-/** A session can be from before these were stored. Nobody knows what it was opened with, and no rename was taken. */
+/**
+ * A session can be from before these were stored. Nobody knows what it was opened with, no rename was taken, and ono
+ * opened it itself.
+ */
 const current = (session: Stored): Session => ({
   ...session, requested: session.requested ?? { model: null, effort: null }, renamesTaken: session.renamesTaken ?? 0,
+  adoption: session.adoption ?? null,
 });
 
 // ─── The database ────────────────────────────────────────────────────────────
@@ -98,8 +104,12 @@ export class Store {
     }
     // Only commit writes these rows, from a State. A field added to State later starts at its initial value.
     const state = Object.fromEntries(Object.entries(empty).map(([field, initial]) =>
-      [field, fieldOf(initial, found.get(field) ?? new Map())])) as State;
-    return { ...state, sessions: new Map([...state.sessions].map(([id, session]) => [id, current(session)])) };
+      [field, fieldOf(initial, found.get(field) ?? new Map())])) as StoredState;
+    const stored = { ...state, sessions: new Map([...state.sessions].map(([id, session]) => [id, current(session)])) };
+    const next = upgrade(stored);
+    // commit only writes what differs from the state before, so the rows have to be the ones that this returns.
+    if (next !== stored) this.#storage.transactionSync(() => this.#write(stored, next));
+    return next;
   }
 
   /**
@@ -110,10 +120,7 @@ export class Store {
     const due = Math.min(...alarm.asked, alarm.fired ? Infinity : this.#alarm ?? Infinity);
     const at = due === Infinity ? null : due;
     this.#storage.transactionSync(() => {
-      const old = new Map<string, unknown>(Object.entries(before));
-      for (const [field, value] of Object.entries(next)) {
-        if (value !== old.get(field)) this.#write(field, rowsOf(old.get(field)), rowsOf(value));
-      }
+      this.#write(before, next);
       if (at === this.#alarm && !alarm.fired) return;
       this.#storage.sql.exec("DELETE FROM meta WHERE key = ?", ALARM);
       if (at === null) return;
@@ -123,7 +130,15 @@ export class Store {
     this.#alarm = at;
   }
 
-  #write(field: string, before: Rows, next: Rows): void {
+  /** Within a transaction, so that all of it is written or nothing. */
+  #write(before: StoredState, next: State): void {
+    const old = new Map<string, unknown>(Object.entries(before));
+    for (const [field, value] of Object.entries(next)) {
+      if (value !== old.get(field)) this.#writeField(field, rowsOf(old.get(field)), rowsOf(value));
+    }
+  }
+
+  #writeField(field: string, before: Rows, next: Rows): void {
     const { sql } = this.#storage;
     let known = before;
     if (!keepsOrder(before, next)) {

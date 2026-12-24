@@ -1,0 +1,1177 @@
+// Phase 4 of RFD 0001: `agents_history` reads one agent's transcript from the machine that has it, when somebody asks.
+// Design and measurements: docs/research/2026-12-23-agents-history.md.
+//
+// There are three parts, each with its own models:
+//
+// `Transcript`: which lines belong to a turn. The turn beside each line is what really happened. `onod` does not see it.
+// `Pages`:      reading a file that grows or is rewritten, for one of several sessions in it, while the session can move to
+//               another file.
+// `Sockets`:    the data socket beside the control socket, with consent, sleep, erasing and late replies.
+//
+// Not modeled, so they need tests: time limits, sizes, clipping, redaction, `pending`, a cursor that somebody made up, and
+// `agy`, whose prompt is on disk before its hook, so that the search goes back from the mark. A read is one step in
+// `Transcript`, since later lines do not change the answer.
+
+const TURNS: Int;
+const PLACES: Int;
+const ATTEMPTS: Int;
+const NATIVE_ID: Bool;
+const ONLY_LINKED_TURNS: Bool;
+const SEARCH_FROM_THE_MARK: Bool;
+const REFUSE_ANY_COPY: Bool;
+const STOP_AT_THE_NEXT_PROMPT: Bool;
+const EVERY_PROMPT_IS_RECORDED: Bool;
+const PROMPT_COMES_BEFORE_ITS_ANSWER: Bool;
+const LENGTH_TELLS_OF_A_SECOND_PROMPT: Bool;
+
+type Turn = 0..=TURNS;
+
+type Place = 1..=PLACES;
+
+type Attempt = 1..=ATTEMPTS;
+
+type Text =
+// The markers of an attempt are around the whole prompt. A person can send that text again.
+    | Marked(Attempt)
+    | Quoting(Attempt)
+    | Plain
+
+type Entry =
+    | Empty
+    | Prompt(Text, Turn)
+    | Answer(Turn)
+
+struct Transcript {
+    lines: Map<Place, Entry>,
+    len: 0..=PLACES,
+    turn: Turn,
+    sent: Set<Attempt>,
+    // Saved by `onod` when a hook confirms the prompt: the turn, or 0, and how long the file was then.
+    link: Map<Attempt, Turn>,
+    mark: Map<Attempt, 0..=PLACES>,
+    // The turn as `ono` sees it: the delivery that began it, whether it goes on, and whether `onod` has yet to hear of its end.
+    running: Option<Attempt>,
+    open: Bool,
+    ending: Bool,
+    // How long the file was when `onod` heard of the end.
+    until: Map<Attempt, Option<0..=PLACES>>,
+    // A hook told of a second prompt. Pi has none for it.
+    told: Set<Attempt>,
+    // History: a second prompt really came during the turn.
+    joined: Set<Attempt>,
+}
+
+impl Transcript {
+    action init() -> Transcript {
+        Transcript {
+            lines: {p -> Empty for p: Place},
+            len: 0,
+            turn: 0,
+            sent: {},
+            link: {a -> 0 for a: Attempt},
+            mark: {a -> 0 for a: Attempt},
+            running: None,
+            open: false,
+            ending: false,
+            until: {a -> None for a: Attempt},
+            told: {},
+            joined: {},
+        }
+    }
+
+    // The hook runs before the prompt is on disk, so an interruption could come between the two. With `agy` the prompt is
+    // there first, and the mark is the line before it.
+    action onod_delivers(self, a: Attempt, recorded: Bool, confirmed: Bool) -> Transcript {
+        require !(a in self.sent) && self.turn < TURNS && self.len < PLACES;
+        require !self.open && !self.ending;
+        require recorded || !EVERY_PROMPT_IS_RECORDED;
+        let t = self.turn + 1;
+        Self {
+            ..self,
+            turn: t,
+            sent: self.sent | {a},
+            running: if confirmed { Some(a) } else { None },
+            open: true,
+            link: if confirmed { self.link.update(a, t) } else { self.link },
+            mark: if confirmed { self.mark.update(a, self.len) } else { self.mark },
+            len: if recorded { self.len + 1 } else { self.len },
+            lines:
+                if recorded {
+                    self.lines.update(self.len + 1, Prompt(Marked(a), t))
+                } else {
+                    self.lines
+                },
+        }
+    }
+
+    // During a turn it is a turn of its own for the harness, but not for `ono`.
+    fn person_sends(self, text: Text, hook: Bool) -> Transcript {
+        let mine = {a for a: Attempt if self.open && self.running == Some(a)};
+        Transcript {
+            ..self,
+            turn: self.turn + 1,
+            len: self.len + 1,
+            lines: self.lines.update(self.len + 1, Prompt(text, self.turn + 1)),
+            running: if self.open || self.ending { self.running } else { None },
+            open: true,
+            told: if hook { self.told | mine } else { self.told },
+            joined: self.joined | mine,
+        }
+    }
+
+    // Also with an old text, which is back in the composer after an interruption or a rewind, or with a quote of it.
+    action person_prompts(self, text: Text, hook: Bool) -> Transcript {
+        require self.turn < TURNS && self.len < PLACES;
+        // The end of the turn before is still on its way. `onod` hears of it before anything about this one.
+        require !self.ending || self.running != None;
+        require match text {
+            Marked(a) => a in self.sent,
+            Quoting(a) => a in self.sent,
+            Plain => true,
+        };
+        self.person_sends(text, hook)
+    }
+
+    action turn_ends(self) -> Transcript {
+        require self.open && !self.ending;
+        Self {
+            ..self,
+            open: false,
+            ending: self.running != None,
+        }
+    }
+
+    action onod_hears_the_end(self) -> Transcript {
+        any a: Attempt {
+            require self.ending && self.running == Some(a);
+            Self {
+                ..self,
+                ending: false,
+                running: None,
+                until: self.until.update(a, Some(self.len)),
+            }
+        }
+    }
+
+    action agent_answers(self) -> Transcript {
+        require self.turn > 0 && self.len < PLACES;
+        require !PROMPT_COMES_BEFORE_ITS_ANSWER
+        || exists p: Place,
+        x: Text {
+            self.lines[p] == Prompt(x, self.turn)
+        };
+        Self {
+            ..self,
+            len: self.len + 1,
+            lines: self.lines.update(self.len + 1, Answer(self.turn)),
+        }
+    }
+
+    action next(self) -> Transcript {
+        any {
+            self.agent_answers(),
+            self.turn_ends(),
+            self.onod_hears_the_end(),
+            any x: Text,
+            hook: Bool {
+                self.person_prompts(x, hook)
+            },
+            any a: Attempt {
+                self.onod_delivers(a, true, true),
+                self.onod_delivers(a, true, false),
+                self.onod_delivers(a, false, true),
+            },
+        }
+    }
+
+    // ─── The reader ──────────────────────────────────────────────────────────
+
+    fn is_prompt(self, p: Place) -> Bool {
+        match self.lines[p] {
+            Prompt(_, _) => true,
+            _ => false,
+        }
+    }
+
+    // The native id is of the harness's own turn, from the hook that confirmed the prompt, and stands beside the prompt on disk.
+    fn matches(self, p: Place, a: Attempt) -> Bool {
+        match self.lines[p] {
+            Prompt(x, t) => x == Marked(a) && (!NATIVE_ID || t == self.link[a]),
+            _ => false,
+        }
+    }
+
+    // The first prompt after the mark has to match. Without the mark, the last match in the file would count.
+    fn starts(self, a: Attempt) -> Set<Place> {
+        let hits = {p for p: Place if self.matches(p, a)};
+        if REFUSE_ANY_COPY
+        && exists p in hits,
+        q in hits {
+            p != q
+        } {
+            {}
+        } else if SEARCH_FROM_THE_MARK {
+            {
+                p for p in hits if p > self.mark[a]
+                && all q: Place {
+                    q > self.mark[a] && q < p ==> !self.is_prompt(q)
+                }
+            }
+        } else {
+            {
+                p for p in hits if all q in hits {
+                    q <= p
+                }
+            }
+        }
+    }
+
+    fn tail(self) -> Set<Place> {
+        {
+            p for p: Place if p <= self.len
+            && all q: Place {
+                q > p ==> !self.is_prompt(q)
+            }
+        }
+    }
+
+    // The matching prompt and what follows, up to the next prompt. An empty set stands for `turn_unmapped`.
+    fn shown(self, t: Turn) -> Set<Place> {
+        let linked = {a for a: Attempt if self.link[a] == t};
+        if linked == {} && !ONLY_LINKED_TURNS {
+            self.tail()
+        } else {
+            {
+                p for a in linked,
+                s in self.starts(a),
+                p: Place if p >= s
+                && p <= self.len
+                && (
+                    !STOP_AT_THE_NEXT_PROMPT
+                    || all q: Place {
+                        q > s && q <= p ==> !self.is_prompt(q)
+                    }
+                )
+            }
+        }
+    }
+
+    fn belongs(self, p: Place, t: Turn) -> Bool {
+        match self.lines[p] {
+            Prompt(_, u) => u == t,
+            Answer(u) => u == t,
+            Empty => false,
+        }
+    }
+
+    fn a_turn_shows_only_its_own_text(self) -> Bool {
+        all t: Turn {
+            t == 0
+            || all p in self.shown(t) {
+                self.belongs(p, t)
+            }
+        }
+    }
+
+    // Copies and quotes do not hide a turn either.
+    fn a_linked_prompt_on_disk_is_found(self) -> Bool {
+        all a: Attempt,
+        p: Place {
+            self.link[a] != 0
+            && self.lines[p] == Prompt(Marked(a), self.link[a])
+            ==> p in self.shown(self.link[a])
+        }
+    }
+
+    fn is_before_the_end(self, p: Place, a: Attempt) -> Bool {
+        match self.until[a] {
+            Some(u) => p <= u,
+            None => false,
+        }
+    }
+
+    // `partial`: a prompt that stands after the turn's own, and before the length at its end.
+    fn is_partial(self, a: Attempt) -> Bool {
+        if LENGTH_TELLS_OF_A_SECOND_PROMPT {
+            exists s in self.starts(a),
+            q: Place {
+                q > s && self.is_prompt(q) && self.is_before_the_end(q, a)
+            }
+        } else {
+            a in self.told
+        }
+    }
+
+    // `onod` can hear of the end late and then say `partial` of a whole turn, but never the other way round.
+    fn a_second_prompt_is_not_hidden(self) -> Bool {
+        all a: Attempt {
+            a in self.joined && self.until[a] != None && self.starts(a) != {} ==> self.is_partial(a)
+        }
+    }
+
+    // Witness: a turn with a later turn behind it is not `partial`.
+    fn no_turn_is_whole(self) -> Bool {
+        all a: Attempt {
+            self.until[a] == None
+            || self.starts(a) == {}
+            || self.is_partial(a)
+            || !(
+                exists q: Place {
+                    self.is_prompt(q) && !self.is_before_the_end(q, a)
+                }
+            )
+        }
+    }
+
+    // Witness: the first of several turns is still found.
+    fn no_earlier_answer_is_found(self) -> Bool {
+        all t: Turn {
+            t == 0
+            || t + 1 >= self.turn
+            || !(
+                exists p in self.shown(t) {
+                    self.lines[p] == Answer(t)
+                }
+            )
+        }
+    }
+}
+
+// Claude Code and Codex: the hook and the transcript share an id.
+// Spock needs a value for every constant in the file, so the other two parts build on this model and have theirs here too.
+model attribution {
+    const TURNS = 4;
+    const PLACES = 6;
+    const ATTEMPTS = 2;
+    const NATIVE_ID = true;
+    const ONLY_LINKED_TURNS = true;
+    const SEARCH_FROM_THE_MARK = true;
+    const REFUSE_ANY_COPY = false;
+    const STOP_AT_THE_NEXT_PROMPT = true;
+    const EVERY_PROMPT_IS_RECORDED = false;
+    const PROMPT_COMES_BEFORE_ITS_ANSWER = true;
+    const LENGTH_TELLS_OF_A_SECOND_PROMPT = true;
+    const SIZE = 3;
+    const REWRITES = 1;
+    const CURSOR_NAMES_THE_FILE = true;
+    const CURSOR_STAYS_IN_ITS_FILE = true;
+    const SNAPSHOT_HAS_AN_END = true;
+    const STARTS_AT_ADOPTION = true;
+    const ENDS_WITH_THE_SESSION = true;
+    const BOUNDS_NAME_THE_FILE = true;
+    const SOCKETS = 2;
+    const REQUESTS = 3;
+    const OWN_LOOKUP = true;
+    const DATA_LOSS_IS_NOT_OFFLINE = true;
+    const LOSS_FAILS_THE_REQUEST = true;
+    const REPLY_NAMES_ITS_REQUEST = true;
+    const HOST_CHECKS_AFTER_READING = true;
+    const EACH_READER_HAS_A_SWITCH = true;
+    const FLAGS_STAY_WITH_THE_SOCKET = true;
+    const WORKER_CHECKS_AFTER_WAITING = true;
+    const FRONT_CHECKS_BEFORE_ANSWERING = true;
+    init = Transcript::init;
+    next = Transcript::next;
+    invariants = [
+        Transcript::a_turn_shows_only_its_own_text,
+        Transcript::a_linked_prompt_on_disk_is_found,
+        Transcript::a_second_prompt_is_not_hidden,
+    ];
+    deadlock = false;
+}
+
+// `agy` and Pi: only the markers and the mark.
+model attribution_by_markers {
+    ..attribution;
+    const NATIVE_ID = false;
+    const EVERY_PROMPT_IS_RECORDED = true;
+}
+
+model unlinked_turn_gets_the_tail {
+    ..attribution;
+    const ONLY_LINKED_TURNS = false;
+    expect = invariant(Transcript::a_turn_shows_only_its_own_text);
+}
+
+model the_last_copy_counts {
+    ..attribution_by_markers;
+    const SEARCH_FROM_THE_MARK = false;
+    expect = invariant(Transcript::a_turn_shows_only_its_own_text);
+}
+
+model a_copy_hides_the_turn {
+    ..attribution_by_markers;
+    const REFUSE_ANY_COPY = true;
+    expect = invariant(Transcript::a_linked_prompt_on_disk_is_found);
+}
+
+model a_turn_runs_to_the_end {
+    ..attribution;
+    const STOP_AT_THE_NEXT_PROMPT = false;
+    expect = invariant(Transcript::a_turn_shows_only_its_own_text);
+}
+
+// The limit without a native id: the only copy on disk is the person's.
+model only_the_copy_was_recorded {
+    ..attribution_by_markers;
+    const EVERY_PROMPT_IS_RECORDED = false;
+    expect = invariant(Transcript::a_turn_shows_only_its_own_text);
+}
+
+// Every harness wrote the prompt first in the probe. Otherwise an answer would stand under the prompt before it.
+model an_answer_without_its_prompt {
+    ..attribution;
+    const PROMPT_COMES_BEFORE_ITS_ANSWER = false;
+    expect = invariant(Transcript::a_turn_shows_only_its_own_text);
+}
+
+model only_a_hook_tells_of_a_second_prompt {
+    ..attribution_by_markers;
+    const LENGTH_TELLS_OF_A_SECOND_PROMPT = false;
+    expect = invariant(Transcript::a_second_prompt_is_not_hidden);
+}
+
+model an_ordinary_turn_is_whole {
+    ..attribution_by_markers;
+    invariants = [Transcript::no_turn_is_whole];
+    expect = invariant(Transcript::no_turn_is_whole);
+}
+
+model an_earlier_turn_is_found {
+    ..attribution_by_markers;
+    invariants = [Transcript::no_earlier_answer_is_found];
+    expect = invariant(Transcript::no_earlier_answer_is_found);
+}
+
+// ─── Pages ───────────────────────────────────────────────────────────────────
+
+const SIZE: Int;
+const REWRITES: Int;
+const CURSOR_NAMES_THE_FILE: Bool;
+const CURSOR_STAYS_IN_ITS_FILE: Bool;
+const SNAPSHOT_HAS_AN_END: Bool;
+const STARTS_AT_ADOPTION: Bool;
+const ENDS_WITH_THE_SESSION: Bool;
+const BOUNDS_NAME_THE_FILE: Bool;
+
+type Spot = 1..=SIZE;
+
+// The session's first file, and the one after `/clear` or a rewind in Codex.
+type File = 0..=1;
+
+// Whose lines a file gets. The reader asks for `Ours`.
+type Owner =
+    | Before
+    | Ours
+    | Resumed
+
+struct Line {
+    owner: Owner,
+    // How often the file was rewritten before this line.
+    version: 0..=REWRITES,
+}
+
+// Kept by `onod` for each file of the session: after which line its part begins, and with which it ends.
+struct Part {
+    version: 0..=REWRITES,
+    from: 0..=SIZE,
+    to: Option<0..=SIZE>,
+}
+
+struct Cursor {
+    file: File,
+    version: 0..=REWRITES,
+    // The part at the first page, without what was read since.
+    from: 0..=SIZE,
+    end: 0..=SIZE,
+    back: Bool,
+}
+
+struct Pages {
+    lines: Map<File, Map<Spot, Option<Line>>>,
+    len: Map<File, 0..=SIZE>,
+    version: Map<File, 0..=REWRITES>,
+    now: Owner,
+    file: File,
+    parts: Map<File, Option<Part>>,
+    cursor: Option<Cursor>,
+    // The file as it was at the first page.
+    first: Map<Spot, Option<Line>>,
+    // History.
+    mixed: Bool,
+    strange: Bool,
+    turned: Bool,
+    turned_after_a_move: Bool,
+}
+
+impl Pages {
+    action init() -> Pages {
+        Pages {
+            lines: {f -> {s -> None for s: Spot} for f: File},
+            len: {f -> 0 for f: File},
+            version: {f -> 0 for f: File},
+            now: Before,
+            file: 0,
+            parts: {f -> None for f: File},
+            cursor: None,
+            first: {s -> None for s: Spot},
+            mixed: false,
+            strange: false,
+            turned: false,
+            turned_after_a_move: false,
+        }
+    }
+
+    // A file that the session has left can be resumed by another one, so it grows too.
+    action line_is_written(self, f: File) -> Pages {
+        require self.len[f] < SIZE && f <= self.file;
+        let by = if f == self.file { self.now } else { Resumed };
+        let line = Line { owner: by, version: self.version[f] };
+        Self {
+            ..self,
+            len: self.len.update(f, self.len[f] + 1),
+            lines: self.lines.update(f, self.lines[f].update(self.len[f] + 1, Some(line))),
+        }
+    }
+
+    fn part_from_here(self, f: File) -> Option<Part> {
+        Some(Part {
+            version: self.version[f],
+            from: if STARTS_AT_ADOPTION { self.len[f] } else { 0 },
+            to: None,
+        })
+    }
+
+    fn parts_closed(self, p: Part) -> Map<File, Option<Part>> {
+        if ENDS_WITH_THE_SESSION {
+            self.parts.update(
+                self.file,
+                Some(Part {
+                    ..p,
+                    to: Some(self.len[self.file]),
+                })
+            )
+        } else {
+            self.parts
+        }
+    }
+
+    // `onod` adopts the agent, or opens it on an old conversation.
+    action session_begins(self) -> Pages {
+        require self.now == Before;
+        Self {
+            ..self,
+            now: Ours,
+            parts: self.parts.update(self.file, self.part_from_here(self.file)),
+        }
+    }
+
+    action session_moves_to_another_file(self) -> Pages {
+        require self.now == Ours && self.file == 0;
+        any p: Part {
+            require self.parts[self.file] == Some(p);
+            Self {
+                ..self,
+                file: 1,
+                parts: self.parts_closed(p).update(1, self.part_from_here(1)),
+            }
+        }
+    }
+
+    // Another session resumes the conversation, in the same file.
+    action session_is_followed(self) -> Pages {
+        require self.now == Ours;
+        any p: Part {
+            require self.parts[self.file] == Some(p);
+            Self {
+                ..self,
+                now: Resumed,
+                parts: self.parts_closed(p),
+            }
+        }
+    }
+
+    // A file is replaced or cut. No harness was seen doing it.
+    action file_is_rewritten(self, f: File, kept: 0..=SIZE) -> Pages {
+        require self.version[f] < REWRITES && kept < self.len[f];
+        Self {
+            ..self,
+            version: self.version.update(f, self.version[f] + 1),
+            len: self.len.update(f, kept),
+            lines:
+                self.lines.update(
+                    f,
+                    {s -> if s <= kept { self.lines[f][s] } else { None } for s: Spot}
+                ),
+        }
+    }
+
+    // Always of the session's latest file. Earlier ones are read by `turnId`.
+    action first_page(self, back: Bool) -> Pages {
+        require self.cursor == None;
+        any p: Part {
+            require self.parts[self.file] == Some(p);
+            require p.version == self.version[self.file] || !BOUNDS_NAME_THE_FILE;
+            let len = self.len[self.file];
+            let end = match p.to {
+                Some(t) => if t < len { t } else { len },
+                None => len,
+            };
+            require p.from <= end;
+            Self {
+                ..self,
+                first: self.lines[self.file],
+                cursor:
+                    Some(Cursor {
+                        file: self.file,
+                        version: self.version[self.file],
+                        from: p.from,
+                        end,
+                        back,
+                    }),
+            }
+        }
+    }
+
+    // One line for a page. `stale_cursor` if the file is another one now, but not because the session has moved on.
+    action next_page(self) -> Pages {
+        any c: Cursor {
+            require self.cursor == Some(c);
+            let f = if CURSOR_STAYS_IN_ITS_FILE { c.file } else { self.file };
+            require c.version == self.version[f] || !CURSOR_NAMES_THE_FILE;
+            require c.from < c.end || (!SNAPSHOT_HAS_AN_END && !c.back);
+            let s = if c.back { c.end } else { c.from + 1 };
+            require s <= self.len[f];
+            Self {
+                ..self,
+                cursor:
+                    Some(
+                        if c.back {
+                            Cursor {
+                                ..c,
+                                end: c.end - 1,
+                            }
+                        } else {
+                            Cursor {
+                                ..c,
+                                from: s,
+                            }
+                        }
+                    ),
+                mixed: self.mixed || self.lines[f][s] != self.first[s],
+                strange:
+                    self.strange
+                    || !(
+                        exists v: 0..=REWRITES {
+                            self.lines[f][s] == Some(Line { owner: Ours, version: v })
+                        }
+                    ),
+                turned: self.turned || self.lines[f] != self.first,
+                turned_after_a_move: self.turned_after_a_move || c.file != self.file,
+            }
+        }
+    }
+
+    // At the end, or with `stale_cursor`.
+    action reader_stops(self) -> Pages {
+        require self.cursor != None;
+        Self {
+            ..self,
+            cursor: None,
+            first: {s -> None for s: Spot},
+        }
+    }
+
+    action next(self) -> Pages {
+        any {
+            self.session_begins(),
+            self.session_moves_to_another_file(),
+            self.session_is_followed(),
+            any f: File {
+                self.line_is_written(f),
+                any k: 0..=SIZE {
+                    self.file_is_rewritten(f, k)
+                },
+            },
+            self.first_page(true),
+            self.first_page(false),
+            self.next_page(),
+            self.reader_stops(),
+        }
+    }
+
+    fn pages_are_of_one_snapshot(self) -> Bool {
+        !self.mixed
+    }
+
+    fn only_the_sessions_own_lines(self) -> Bool {
+        !self.strange
+    }
+
+    // Witness: the agent goes on writing while somebody turns the pages.
+    fn no_page_of_a_growing_file(self) -> Bool {
+        !self.turned
+    }
+
+    // Witness: a `/clear` does not end the reading of the file before it.
+    fn no_page_after_a_move(self) -> Bool {
+        !self.turned_after_a_move
+    }
+}
+
+model pages {
+    ..attribution;
+    init = Pages::init;
+    next = Pages::next;
+    invariants = [
+        Pages::pages_are_of_one_snapshot,
+        Pages::only_the_sessions_own_lines,
+    ];
+    deadlock = false;
+}
+
+model cursor_outlives_the_file {
+    ..pages;
+    const CURSOR_NAMES_THE_FILE = false;
+    invariants = [Pages::pages_are_of_one_snapshot];
+    expect = invariant(Pages::pages_are_of_one_snapshot);
+}
+
+model cursor_follows_the_session {
+    ..pages;
+    const CURSOR_STAYS_IN_ITS_FILE = false;
+    invariants = [Pages::pages_are_of_one_snapshot];
+    expect = invariant(Pages::pages_are_of_one_snapshot);
+}
+
+model cursor_reads_new_lines {
+    ..pages;
+    const SNAPSHOT_HAS_AN_END = false;
+    invariants = [Pages::pages_are_of_one_snapshot];
+    expect = invariant(Pages::pages_are_of_one_snapshot);
+}
+
+model text_from_before_the_adoption {
+    ..pages;
+    const STARTS_AT_ADOPTION = false;
+    expect = invariant(Pages::only_the_sessions_own_lines);
+}
+
+model text_of_the_next_session {
+    ..pages;
+    const ENDS_WITH_THE_SESSION = false;
+    expect = invariant(Pages::only_the_sessions_own_lines);
+}
+
+model bounds_of_another_file {
+    ..pages;
+    const BOUNDS_NAME_THE_FILE = false;
+    expect = invariant(Pages::only_the_sessions_own_lines);
+}
+
+model a_growing_file_is_paged {
+    ..pages;
+    invariants = [Pages::no_page_of_a_growing_file];
+    expect = invariant(Pages::no_page_of_a_growing_file);
+}
+
+model an_old_file_is_paged_after_a_move {
+    ..pages;
+    invariants = [Pages::no_page_after_a_move];
+    expect = invariant(Pages::no_page_after_a_move);
+}
+
+// ─── The data socket ─────────────────────────────────────────────────────────
+
+const SOCKETS: Int;
+const REQUESTS: Int;
+const OWN_LOOKUP: Bool;
+const DATA_LOSS_IS_NOT_OFFLINE: Bool;
+const LOSS_FAILS_THE_REQUEST: Bool;
+const REPLY_NAMES_ITS_REQUEST: Bool;
+const HOST_CHECKS_AFTER_READING: Bool;
+const EACH_READER_HAS_A_SWITCH: Bool;
+const FLAGS_STAY_WITH_THE_SOCKET: Bool;
+const WORKER_CHECKS_AFTER_WAITING: Bool;
+const FRONT_CHECKS_BEFORE_ANSWERING: Bool;
+
+type Socket = 0..=SOCKETS;
+
+type Request = 1..=REQUESTS;
+
+type Reader =
+    | Viewer
+    | Mcp
+
+// Of whoever asked. A token that was taken out of the secret looks good to a request that already runs.
+type Pass =
+    | Good
+    | Expired
+    | TakenOut
+
+struct Asked {
+    request: Request,
+    socket: Socket,
+    reader: Reader,
+}
+
+struct Sockets {
+    control: Bool,
+    // What `ono-worker` tells everyone about the host.
+    online: Bool,
+    // The data socket in use, or 0, and how many there were.
+    data: Socket,
+    opened: Socket,
+    asked: 0..=REQUESTS,
+    waiting: Option<Asked>,
+    // `onod` has the file open for it.
+    reading: Option<Asked>,
+    replies: Set<Asked>,
+    // The host's setting, the last `hello` about it on this socket, and what the account still knows of that.
+    exported: Set<Reader>,
+    said: Set<Reader>,
+    known: Set<Reader>,
+    erased: Bool,
+    pass: Pass,
+    // An answer has left the account for the Worker in front.
+    in_front: Bool,
+    // History.
+    control_hit: Bool,
+    crossed: Bool,
+    sent_after_no: Bool,
+    shown_after_erase: Bool,
+    shown_to: Set<Pass>,
+    answered_again: Bool,
+}
+
+impl Sockets {
+    action init() -> Sockets {
+        Sockets {
+            control: true,
+            online: true,
+            data: 0,
+            opened: 0,
+            asked: 0,
+            waiting: None,
+            reading: None,
+            replies: {},
+            exported: {Viewer, Mcp},
+            said: {},
+            known: {},
+            erased: false,
+            pass: Good,
+            in_front: false,
+            control_hit: false,
+            crossed: false,
+            sent_after_no: false,
+            shown_after_erase: false,
+            shown_to: {},
+            answered_again: false,
+        }
+    }
+
+    action control_changes(self) -> Sockets {
+        Self {
+            ..self,
+            control: !self.control,
+            online: !self.control,
+        }
+    }
+
+    // A new data socket retires the old one, and begins with `hello`. Without its own lookup it would retire the control socket.
+    action data_connects(self) -> Sockets {
+        require self.exported != {} && self.opened < SOCKETS;
+        let hit = !OWN_LOOKUP && self.control;
+        Self {
+            ..self,
+            data: self.opened + 1,
+            opened: self.opened + 1,
+            said: self.exported,
+            known: self.exported,
+            waiting: if LOSS_FAILS_THE_REQUEST { None } else { self.waiting },
+            control: self.control && !hit,
+            online: self.online && !hit,
+            control_hit: self.control_hit || hit,
+        }
+    }
+
+    action data_drops(self) -> Sockets {
+        require self.data != 0;
+        Self {
+            ..self,
+            data: 0,
+            said: {},
+            known: {},
+            waiting: if LOSS_FAILS_THE_REQUEST { None } else { self.waiting },
+            online: self.online && DATA_LOSS_IS_NOT_OFFLINE,
+        }
+    }
+
+    // The account's memory goes while its sockets stay open. Not while a request waits.
+    action account_sleeps(self) -> Sockets {
+        require self.waiting == None && !self.in_front;
+        Self {
+            ..self,
+            known: if FLAGS_STAY_WITH_THE_SOCKET { self.known } else { {} },
+        }
+    }
+
+    action worker_asks(self, by: Reader) -> Sockets {
+        require self.data != 0 && self.waiting == None && !self.in_front;
+        require !self.erased && self.pass == Good && self.asked < REQUESTS && by in self.known;
+        Self {
+            ..self,
+            asked: self.asked + 1,
+            waiting: Some(Asked { request: self.asked + 1, socket: self.data, reader: by }),
+        }
+    }
+
+    action worker_gives_up(self) -> Sockets {
+        require self.waiting != None;
+        Self {
+            ..self,
+            waiting: None,
+        }
+    }
+
+    fn may_read(self, r: Asked) -> Bool {
+        r.reader in self.exported || (!EACH_READER_HAS_A_SWITCH && self.exported != {})
+    }
+
+    action onod_reads(self) -> Sockets {
+        any r: Asked {
+            require self.reading == None && self.waiting == Some(r) && self.may_read(r);
+            Self {
+                ..self,
+                reading: Some(r),
+            }
+        }
+    }
+
+    // On the socket that asked. What was sent before it closed can still arrive.
+    action onod_replies(self) -> Sockets {
+        any r: Asked {
+            require self.reading == Some(r);
+            let send = r.socket == self.data && (self.may_read(r) || !HOST_CHECKS_AFTER_READING);
+            Self {
+                ..self,
+                reading: None,
+                replies: if send { self.replies | {r} } else { self.replies },
+                sent_after_no: self.sent_after_no || (send && !(r.reader in self.exported)),
+            }
+        }
+    }
+
+    action reply_arrives(self) -> Sockets {
+        any r in self.replies {
+            let now = Self {
+                ..self,
+                replies: self.replies - {r},
+            };
+            match self.waiting {
+                None => now,
+                Some(w) => if r != w && REPLY_NAMES_ITS_REQUEST {
+                    now
+                } else {
+                    let show = !self.erased || !WORKER_CHECKS_AFTER_WAITING;
+                    Sockets {
+                        ..now,
+                        waiting: None,
+                        in_front: show,
+                        crossed: self.crossed || r != w,
+                        shown_after_erase: self.shown_after_erase || (show && self.erased),
+                        answered_again: self.answered_again || (show && w.socket > 1),
+                    }
+                },
+            }
+        }
+    }
+
+    // The Worker in front has the credential, and looks at it once more.
+    action front_answers(self) -> Sockets {
+        require self.in_front;
+        let show = self.pass != Expired || !FRONT_CHECKS_BEFORE_ANSWERING;
+        Self {
+            ..self,
+            in_front: false,
+            shown_to: if show { self.shown_to | {self.pass} } else { self.shown_to },
+        }
+    }
+
+    action pass_ends(self, how: Pass) -> Sockets {
+        require self.pass == Good && how != Good;
+        Self {
+            ..self,
+            pass: how,
+        }
+    }
+
+    // A person edits the setting. `onod` says so on the socket, a little later.
+    action person_stops_an_export(self, to: Reader) -> Sockets {
+        require to in self.exported;
+        Self {
+            ..self,
+            exported: self.exported - {to},
+        }
+    }
+
+    action onod_says_hello_again(self) -> Sockets {
+        require self.data != 0 && self.said != self.exported;
+        Self {
+            ..self,
+            said: self.exported,
+            known: self.exported,
+        }
+    }
+
+    action person_erases_the_agent(self) -> Sockets {
+        require !self.erased;
+        Self {
+            ..self,
+            erased: true,
+        }
+    }
+
+    action next(self) -> Sockets {
+        any {
+            self.control_changes(),
+            self.data_connects(),
+            self.data_drops(),
+            self.account_sleeps(),
+            any r: Reader { self.worker_asks(r), self.person_stops_an_export(r) },
+            self.worker_gives_up(),
+            self.onod_reads(),
+            self.onod_replies(),
+            self.reply_arrives(),
+            self.front_answers(),
+            self.pass_ends(Expired),
+            self.pass_ends(TakenOut),
+            self.onod_says_hello_again(),
+            self.person_erases_the_agent(),
+        }
+    }
+
+    fn supervision_does_not_notice(self) -> Bool {
+        self.online == self.control && !self.control_hit
+    }
+
+    fn nobody_waits_for_a_lost_socket(self) -> Bool {
+        match self.waiting {
+            Some(w) => w.socket == self.data,
+            None => true,
+        }
+    }
+
+    fn each_answer_is_for_its_question(self) -> Bool {
+        !self.crossed
+    }
+
+    fn nothing_leaves_after_the_export_stops(self) -> Bool {
+        !self.sent_after_no
+    }
+
+    fn an_open_socket_keeps_its_hello(self) -> Bool {
+        self.known == self.said
+    }
+
+    fn nothing_is_shown_after_an_erase(self) -> Bool {
+        !self.shown_after_erase
+    }
+
+    fn nothing_is_shown_after_a_sign_in_ends(self) -> Bool {
+        !(Expired in self.shown_to)
+    }
+
+    // Does not hold. A read that runs when its token is taken out can still be answered.
+    fn nothing_is_shown_to_a_token_taken_out(self) -> Bool {
+        !(TakenOut in self.shown_to)
+    }
+
+    // Witness: reading works again after a reconnect.
+    fn no_answer_after_a_reconnect(self) -> Bool {
+        !self.answered_again
+    }
+}
+
+model data_socket {
+    ..attribution;
+    init = Sockets::init;
+    next = Sockets::next;
+    invariants = [
+        Sockets::supervision_does_not_notice,
+        Sockets::nobody_waits_for_a_lost_socket,
+        Sockets::each_answer_is_for_its_question,
+        Sockets::nothing_leaves_after_the_export_stops,
+        Sockets::an_open_socket_keeps_its_hello,
+        Sockets::nothing_is_shown_after_an_erase,
+        Sockets::nothing_is_shown_after_a_sign_in_ends,
+    ];
+    deadlock = false;
+}
+
+model data_socket_replaces_control {
+    ..data_socket;
+    const OWN_LOOKUP = false;
+    expect = invariant(Sockets::supervision_does_not_notice);
+}
+
+model data_loss_is_offline {
+    ..data_socket;
+    const DATA_LOSS_IS_NOT_OFFLINE = false;
+    expect = invariant(Sockets::supervision_does_not_notice);
+}
+
+model request_outlives_its_socket {
+    ..data_socket;
+    const LOSS_FAILS_THE_REQUEST = false;
+    expect = invariant(Sockets::nobody_waits_for_a_lost_socket);
+}
+
+model late_reply_answers_the_next_question {
+    ..data_socket;
+    const REPLY_NAMES_ITS_REQUEST = false;
+    expect = invariant(Sockets::each_answer_is_for_its_question);
+}
+
+model export_stops_during_a_read {
+    ..data_socket;
+    const HOST_CHECKS_AFTER_READING = false;
+    expect = invariant(Sockets::nothing_leaves_after_the_export_stops);
+}
+
+model one_switch_for_both_readers {
+    ..data_socket;
+    const EACH_READER_HAS_A_SWITCH = false;
+    expect = invariant(Sockets::nothing_leaves_after_the_export_stops);
+}
+
+model the_account_forgets_the_hello {
+    ..data_socket;
+    const FLAGS_STAY_WITH_THE_SOCKET = false;
+    expect = invariant(Sockets::an_open_socket_keeps_its_hello);
+}
+
+model agent_is_erased_during_a_read {
+    ..data_socket;
+    const WORKER_CHECKS_AFTER_WAITING = false;
+    expect = invariant(Sockets::nothing_is_shown_after_an_erase);
+}
+
+model sign_in_ends_during_a_read {
+    ..data_socket;
+    const FRONT_CHECKS_BEFORE_ANSWERING = false;
+    expect = invariant(Sockets::nothing_is_shown_after_a_sign_in_ends);
+}
+
+// The limit, if a running request keeps its old secrets. Cloudflare does not say, so this is the worse case.
+model token_is_taken_out_during_a_read {
+    ..data_socket;
+    invariants = [Sockets::nothing_is_shown_to_a_token_taken_out];
+    expect = invariant(Sockets::nothing_is_shown_to_a_token_taken_out);
+}
+
+model an_answer_after_a_reconnect {
+    ..data_socket;
+    invariants = [Sockets::no_answer_after_a_reconnect];
+    expect = invariant(Sockets::no_answer_after_a_reconnect);
+}

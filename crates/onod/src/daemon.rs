@@ -129,8 +129,14 @@ impl Daemon {
             let shared = Arc::clone(&shared);
             thread::spawn(move || accept(&shared, &listener))
         }];
-        // Nobody waits for this one. It can be in the middle of a handshake, and once
-        // onod stops it can change nothing.
+        // Nobody waits for these two. They can be in the middle of a handshake, and once
+        // onod stops they can change nothing.
+        {
+            let (shared, settings) = (Arc::clone(&shared), settings.clone());
+            thread::spawn(move || {
+                worker::history::run(&shared, &settings.state, &settings.approvals);
+            });
+        }
         {
             let shared = Arc::clone(&shared);
             thread::spawn(move || {
@@ -307,6 +313,25 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
             };
             ipc::send(stream, &response)
         }
+        Request::Adopt {
+            session,
+            name,
+            emoji,
+        } => {
+            let session = match session {
+                Some(session) => Ok(session),
+                None => shared.engine()?.agent_of(caller),
+            };
+            let adopted = match session {
+                Ok(session) => adopt(shared, stream, &session, name, emoji)?.map(|()| session),
+                Err(message) => Err(message),
+            };
+            let response = match adopted {
+                Ok(session) => Response::Adopted { session },
+                Err(message) => Response::Error { message },
+            };
+            ipc::send(stream, &response)
+        }
         Request::List => {
             let sessions = shared.engine()?.sessions();
             ipc::send(stream, &Response::Sessions { sessions })
@@ -317,6 +342,38 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
         }
         Request::Watch { session, all } => watch(shared, stream, session.as_deref(), all),
     }
+}
+
+/// Until the worker has registered the agent and onod has drawn the line, or one of the
+/// two is not going to happen.
+fn adopt(
+    shared: &Shared,
+    stream: &UnixStream,
+    session: &str,
+    name: Option<String>,
+    emoji: Option<String>,
+) -> io::Result<Result<(), String>> {
+    while shared.engine()?.awaits_hello() {
+        shared.wait_for_change(Duration::from_millis(100))?;
+    }
+    let asked = change(shared, |engine| engine.ask_to_adopt(session, name, emoji))?;
+    let request = match asked {
+        Ok(request) => request,
+        Err(message) => return Ok(Err(message)),
+    };
+    stream.set_nonblocking(true)?;
+    let result = loop {
+        if let Some(result) = shared.engine()?.asked(&request) {
+            break result;
+        }
+        if gone(stream) {
+            shared.engine()?.forget_ask(&request);
+            break Err("nobody waits for it".into());
+        }
+        shared.wait_for_change(Duration::from_millis(200))?;
+    };
+    stream.set_nonblocking(false)?;
+    Ok(result)
 }
 
 /// Rex may take seconds to answer, so the engine's lock is not held meanwhile.
@@ -362,14 +419,19 @@ pub(crate) fn change<T>(
 }
 
 fn watch(shared: &Shared, stream: &UnixStream, only: Option<&str>, all: bool) -> io::Result<()> {
-    let mut seen: BTreeMap<String, u32> = BTreeMap::new();
-    let fresh = |engine: &Engine, seen: &mut BTreeMap<String, u32>| -> Vec<Event> {
+    // By session, where its log began and the last event of it.
+    type Seen = BTreeMap<String, (u64, u32)>;
+    let mut seen = Seen::new();
+    let fresh = |engine: &Engine, seen: &mut Seen| -> Vec<Event> {
         let mut events = Vec::new();
         for session in engine.log().sessions() {
             if only.is_some_and(|id| id != session.id()) {
                 continue;
             }
-            let last = seen.entry(session.id().to_owned()).or_default();
+            let (line, last) = seen.entry(session.id().to_owned()).or_default();
+            if *line != session.line() {
+                (*line, *last) = (session.line(), 0);
+            }
             for event in session.events().iter().filter(|e| e.sequence > *last) {
                 events.push(event.clone());
             }

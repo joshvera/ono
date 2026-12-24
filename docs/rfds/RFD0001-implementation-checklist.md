@@ -394,7 +394,7 @@ it runs long, ship Claude Code and Codex and let the other two follow.
 
 ## Phase 4: viewers
 
-- [ ] Transcript sync, on its own connection. Supervision still works with it switched off.
+- [x] Transcripts, read on request over their own connection ([design](../research/2026-12-23-agents-history.md)). Supervision still works with it switched off.
 - [ ] `ono-web`: session list, reader, approval inbox, unresolved deliveries with read, resend and
   release, stuck and uncleared tabs with clear, vacancy notice, push notifications.
 - [ ] `ono-ios`, or the web app on the phone until it earns its own.
