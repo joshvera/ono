@@ -3,6 +3,7 @@ use crate::{
     clock::SystemClock,
     config::Config,
     daemon::{Shared, carry_out, change},
+    delivery::Source,
     engine::{self, Engine, Told},
     history::last_written,
     worker::{
@@ -14,7 +15,7 @@ use crate::{
         wire::{HostMessage, Own, Refusal, WorkerMessage},
     },
 };
-use ono_harnesses::event::{DeliveryResult, HostReport, Unresolved};
+use ono_harnesses::event::{DeliveryResult, HostReport, Unresolved, Written};
 use std::{
     collections::{BTreeMap, VecDeque, btree_map::Entry},
     io,
@@ -533,11 +534,8 @@ fn talk(
         };
         drop(engine);
         // Without the engine's lock: every hook waits for that, and a disk can be slow.
-        if let Some(at_work) = at_work
-            && let Ok(config) = Config::load(state)
-        {
-            let written = |source: &_| last_written(source, &config);
-            let news = activity.news(at_work, SystemTime::now(), written);
+        let news = at_work.map(|at_work| look(&mut activity, at_work, state));
+        if let Some(news) = news.filter(|news| !news.is_empty()) {
             let Ok(_engine) = connection.shared.engine() else {
                 return End::Stopping;
             };
@@ -572,6 +570,18 @@ fn talk(
             return End::Lost(error.to_string());
         }
     }
+}
+
+/// Which of them have written to their transcripts since they were last told.
+fn look(activity: &mut Activity, at_work: Vec<(String, Source)>, state: &Path) -> Vec<Written> {
+    // Without a config that can be read, the usual directories are left.
+    let config = if at_work.is_empty() {
+        Config::default()
+    } else {
+        Config::load(state).unwrap_or_default()
+    };
+    let written = |source: &Source| last_written(source, &config);
+    activity.news(at_work, SystemTime::now, written)
 }
 
 /// Whether something could not be sent yet. It is sent once there is room.

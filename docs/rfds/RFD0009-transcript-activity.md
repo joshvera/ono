@@ -41,6 +41,8 @@ This is a `HostReport`, beside `renamed` and `found`. It has no sequence number,
 - **Any other time counts as a write, not only a later one.** A clock that was set back would otherwise hide all writes until it has caught up. A time more than 2 seconds ahead says nothing, since nobody knows how long ago that was.
 - **Why the `hello`.** `ono-worker` closes the connection of the whole host over a message that it does not know.
 
+**One report can be too many after a reconnect.** The `hello` comes before `ono-worker` has answered the events that are sent again. If it then refuses them, the old turn that it has is put off once, by the limit at most.
+
 What is kept is the path and one time for each session, in the memory of the connection. A new connection says it again, which changes nothing.
 
 ## 2. When a worker is reported
@@ -53,10 +55,10 @@ due = max(notBefore, min(max(since, written) + limit, since + max(limit, 3 h)))
 
 - **`since` stays**, and so do the signal's ID and `toldSilence`, which are made of it. So a supervision hears of a silence once, whatever is written afterwards.
 - **An event ends or begins the silence as before**, and removes `written`.
-- **With a limit of `null` nothing is reported**, also not after 3 hours. With one of more than 3 hours, activity changes nothing.
+- **With a limit of `null` nothing is reported**, also not after 3 hours. With one of 3 hours or more, activity changes only the text.
 - **A signal that waits is not withdrawn** if the agent writes again. It was true when it was stored. To withdraw it, it would have to count as untold, and an attempt that may have been read could then be told twice. The price is one look too many, if the orchestrator was busy when the worker went on.
 
-The text says which of the two it is. If nothing was written for the limit, it is the first one, with the minutes since the last write or event. Otherwise it is the second, with the minutes since the last event:
+The text says which of the two it is. If nothing was heard for the limit, or for 30 minutes if that is less, it is the first one, with the minutes since the last write or event. Otherwise it is the second, with the minutes since the last event:
 
 ```text
 nothing heard for 34 minutes in turn 9a2e… (a long job or a hang)
@@ -121,6 +123,8 @@ Either can go first, and either can go back. A stored `written` means nothing to
 ## 7. Review, and what is open
 
 A Gemini model reviewed the draft and the model against the code: `REVISE`, with two P1, five P2 and two P3 findings. All nine were checked and worked in. The larger ones: where the file may be and that no lock is held, the refused sessions, one report for a host instead of one for each session, the exact rule for the text, clocks that are set back, and a check in the model that could not fail for the right reason.
+
+It then reviewed the code: `REVISE`, with four P2 and three P3 findings, all worked in. With a limit of 3 hours or more, a worker that wrote once and then hung was called busy. The time was also taken before the files were looked at, a session refused meanwhile was still told, and some checks had no test.
 
 - [ ] A turn of more than 30 minutes with a real agent, from `onod` to a deployed `ono-worker`: no report.
 - [ ] A real agent that runs one command for more than 30 minutes: one report.

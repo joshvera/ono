@@ -32,7 +32,8 @@ export type Project = {
   icon: string;
   orchestrator: "vacant" | { session: string };
   vacancyReason: EndReason | "moved" | null;
-  // After how many minutes without an event a worker counts as silent, or null for never. Without it, 30.
+  // After how many minutes without an event or a write to its transcript a worker counts as silent, or null for never.
+  // Without it, 30. One that goes on writing counts after 3 hours, or after the limit if that is longer.
   silentAfterMinutes?: number | null;
 };
 

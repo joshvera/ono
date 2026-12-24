@@ -215,13 +215,14 @@ impl Outgoing {
     }
 
     /// The agents whose silence the worker counts, with where they write. One that waits for
-    /// a person is not silent, and of a mute one the worker has an old turn or none.
+    /// a person is not silent, and of a mute one the worker has an old turn or none. One that
+    /// is closing counts: after a restart all of them are, until Rex has answered.
     pub(super) fn at_work(&self, log: &Log) -> Vec<(String, Source)> {
         let is_at_work = |s: &&Session| {
             s.is_managed()
                 && !s.ended()
                 && s.turn().is_some()
-                && s.waiting_for() != Some(BusyState::Blocked)
+                && !s.is_blocked()
                 && !self.mute.contains(s.id())
         };
         let found = log.sessions().filter(is_at_work).filter_map(|session| {
@@ -231,8 +232,10 @@ impl Outgoing {
         found.collect()
     }
 
-    /// Behind the events that are already in the queue.
-    pub(super) fn add_activity(&mut self, sessions: Vec<Written>) {
+    /// Behind the events that are already in the queue. One can have been refused since
+    /// `at_work`.
+    pub(super) fn add_activity(&mut self, mut sessions: Vec<Written>) {
+        sessions.retain(|written| !self.mute.contains(&written.session));
         if sessions.is_empty() {
             return;
         }

@@ -509,11 +509,29 @@ for (const [limit, text] of [[200, /still busy after 200 minutes/], [null, null]
   });
 }
 
-test("with a limit of more than 3 hours, a worker that hangs from the start was not busy", () => {
-  const account = writing({ busy: true });
-  account.run("projects_update", { projectId: account.projectId, silentAfterMinutes: 240 });
-  account.pass(240);
-  assert.match(waiting(account)[0].text, /nothing heard for 240 minutes/);
+for (const limit of [180, 240]) {
+  test(`with a limit of ${limit}, a worker that writes once and hangs was not busy`, () => {
+    const account = writing({ busy: true });
+    account.run("projects_update", { projectId: account.projectId, silentAfterMinutes: limit });
+    account.pass(1);
+    writes(account);
+    account.pass(limit - 2);
+    assert.equal(told(account), 0);
+    account.pass(1);
+    assert.ok(waiting(account)[0].text.includes(`nothing heard for ${limit - 1} minutes`));
+  });
+}
+
+test("a busy turn is named with the prompt that it took", () => {
+  const account = Account.team();
+  account.ready(account.worker);
+  account.prompt(account.worker, "fix-1");
+  const { key } = account.delivery();
+  const turn = account.tell(account.worker, { type: "working" });
+  account.must({ type: "turn_linked", key, turn });
+  account.tick = 0;
+  writesFor(account, 180);
+  assert.ok(waiting(account)[0].text.includes(`still busy after 180 minutes in turn ${turn} for fix-1 (`));
 });
 
 test("after a sleep past the 3 hours, a worker that had stopped writing was not busy", () => {

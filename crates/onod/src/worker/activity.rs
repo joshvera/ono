@@ -36,7 +36,7 @@ impl Activity {
     pub(super) fn news(
         &mut self,
         at_work: Vec<(String, Source)>,
-        now: SystemTime,
+        now: impl Fn() -> SystemTime,
         last_written: impl Fn(&Source) -> Option<SystemTime>,
     ) -> Vec<Written> {
         self.told
@@ -46,7 +46,8 @@ impl Activity {
             let Some(at) = last_written(&source) else {
                 continue;
             };
-            let quiet = match now.duration_since(at) {
+            // Now, and not before the first of them: a disk can be slow.
+            let quiet = match now().duration_since(at) {
                 Ok(quiet) => quiet,
                 Err(ahead) if ahead.duration() <= AHEAD => Duration::ZERO,
                 Err(_) => continue,
@@ -70,11 +71,19 @@ mod tests {
     use super::*;
     use crate::{
         clock::SystemClock,
+        config::{Config, HarnessConfig},
         delivery::{Conversation, Sighting},
+        history::last_written,
         log::Log,
-        worker::{outgoing::Outgoing, wire::Refusal},
+        worker::{
+            outgoing::Outgoing,
+            wire::{HostMessage, Refusal},
+        },
     };
-    use ono_harnesses::{Moment, event::Harness};
+    use ono_harnesses::{
+        Moment,
+        event::{Harness, HostReport},
+    };
     use ono_rex::{Change, RecordId, Report, Status};
 
     struct Tabs {
@@ -129,6 +138,12 @@ mod tests {
         tabs.open("done", &[Status::Idle, Status::Working, Status::Done]);
         tabs.open("asks", &[Status::Working, Status::Blocked { kind }]);
         tabs.open("unknown there", &[Status::Idle, Status::Working]);
+        // The hold says less than the question behind it.
+        let kind = "permission".to_owned();
+        tabs.open(
+            "asks, and is held",
+            &[Status::Working, Status::Idle, Status::Blocked { kind }],
+        );
         let mut outgoing = Outgoing::default();
         let ids = |outgoing: &Outgoing| {
             let found = outgoing.at_work(&tabs.log).into_iter();
@@ -137,6 +152,21 @@ mod tests {
         assert_eq!(ids(&outgoing), ["unknown there", "working"]);
         outgoing.refused("unknown there", &Refusal::NotFound, None);
         assert_eq!(ids(&outgoing), ["working"]);
+
+        // The worker can refuse one while its file is looked at.
+        let quiet_seconds = 0;
+        let news = ["unknown there", "working"].map(|session| Written {
+            session: session.into(),
+            quiet_seconds,
+        });
+        outgoing.add_activity(vec![news[0].clone()]);
+        assert!(outgoing.next().is_none());
+        outgoing.add_activity(news.to_vec());
+        let Some(HostMessage::Report(HostReport::Activity { sessions, .. })) = outgoing.next()
+        else {
+            panic!("no activity");
+        };
+        assert_eq!(sessions, news[1..]);
     }
 
     #[test]
@@ -147,7 +177,7 @@ mod tests {
         let now = SystemTime::now();
         let mut activity = Activity::default();
         let mut quiet = |at: Option<SystemTime>| {
-            let news = activity.news(at_work(), now, |_| at);
+            let news = activity.news(at_work(), || now, |_| at);
             news.first().map(|written| written.quiet_seconds)
         };
         let ago = |seconds| Some(now - Duration::from_secs(seconds));
@@ -158,8 +188,40 @@ mod tests {
         assert_eq!(quiet(ago(90)), Some(90), "the clock was set back");
         assert_eq!(quiet(ahead(1)), Some(0));
         assert_eq!(quiet(ahead(3600)), None, "nobody knows when that was");
-        assert_eq!(activity.news(vec![], now, |_| ago(1)), []);
+        assert_eq!(activity.news(vec![], || now, |_| ago(1)), []);
         assert!(activity.told.is_empty());
+    }
+
+    #[test]
+    fn only_a_regular_file_where_the_harness_writes_says_when() {
+        let mut tabs = Tabs::new("where");
+        tabs.open("s", &[Status::Idle, Status::Working]);
+        let work = tabs.dir.join("projects/work");
+        std::fs::create_dir_all(work.join("directory")).unwrap();
+        for file in [work.join("file"), tabs.dir.join("outside")] {
+            std::fs::write(file, "").unwrap();
+        }
+        std::os::unix::fs::symlink(work.join("file"), work.join("link")).unwrap();
+        let config = Config {
+            harnesses: BTreeMap::from([(
+                "claude".to_owned(),
+                HarnessConfig {
+                    config_dir: tabs.dir.clone(),
+                    hooks: tabs.dir.join("settings.json"),
+                },
+            )]),
+            ..Config::default()
+        };
+        let (_, mut source) = Outgoing::default().at_work(&tabs.log).remove(0);
+        let mut is_known = |path: PathBuf| {
+            source.part.path = path;
+            last_written(&source, &config).is_some()
+        };
+        assert!(is_known(work.join("file")));
+        for name in ["link", "directory", "missing", "../../outside"] {
+            assert!(!is_known(work.join(name)), "{name}");
+        }
+        assert!(!is_known(tabs.dir.join("outside")));
     }
 
     #[test]

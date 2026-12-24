@@ -29,7 +29,7 @@ The rule behind 2: **a timer belongs to the role.** Whoever holds the role when 
 
 - the session's status is `working` as `agents_list` shows it: a turn is open, nothing waits for a person, and it has not ended or been archived;
 - its host is online;
-- `since` is at least the limit ago, or the last write to the transcript if that was later ([RFD 0009](RFD0009-transcript-activity.md));
+- `since` is at least the limit ago, or the last write to the transcript if that was later, but no more than 3 hours of writing count ([RFD 0009](RFD0009-transcript-activity.md));
 - this supervision has not been told of this silence;
 - its reader is not the worker itself.
 
