@@ -794,16 +794,25 @@ fn a_fifth_read_at_once_is_refused_and_each_answer_has_the_id_of_its_question() 
 
 #[test]
 fn an_export_that_stops_during_a_read_holds_its_answer_back() {
-    let (machine, turn) = slow();
+    let mut agent = Agent::new(Harness::Claude);
+    let turn = agent.turn("a", "one");
+    let machine = Machine::exporting(agent, true, true);
     let (_control, mut reader) = machine.reader();
     let read = HistoryRead {
         reader: HistoryReader::Mcp,
         ..of(&turn)
     };
     assert!(reader.read(read.clone()).is_ok());
-    reader.ask(read);
-    std::thread::sleep(Duration::from_millis(5));
-    machine.export(true, false);
+    // No read gets past the engine while the test has it.
+    let daemon = machine.daemon.as_ref().unwrap();
+    let hold = |_: &mut onod::engine::Engine| {
+        reader.ask(read);
+        // Time for its first look at the export. Without it the answer is the same.
+        std::thread::sleep(Duration::from_millis(200));
+        machine.export(true, false);
+        Ok(())
+    };
+    daemon.with(hold).unwrap();
     let reason = HistoryRefusal::Denied;
     let denied = HistoryReply::Refuse {
         id: "r".into(),
