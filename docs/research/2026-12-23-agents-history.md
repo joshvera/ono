@@ -58,7 +58,21 @@ choice of the first one rests on its position, not on the text.
 So the file has to be saved for each link. `Session::conversation()` has only the latest one.
 
 **A prompt during a turn.** For `ono` it is one turn that ends once, after the second answer. By rule 5 the reader gives the first prompt and its answer, and sets `partial`. For Codex it gives both prompts
-and the one answer. Claude Code's hook for such a prompt carries the id of the prompt *before* it (6 of 6), so a `prompt_id` alone proves nothing.
+and the one answer, and nothing is missing. Claude Code's hook for such a prompt carries the id of the prompt *before* it (6 of 6), so a `prompt_id` alone proves nothing.
+
+On disk that second prompt looks like the next turn's. What tells them apart is **the length of the file at `turn_ended`**: a prompt of the top level that begins before it came during the turn.
+
+| Turns | The next prompt begins | `partial` |
+|---|---|---|
+| 20 without a second prompt | at or after the length | no |
+| 18 with one in the same `ono` turn, 3 of them with `agy` and 5 with each of the others | before the length | yes, except for Codex |
+| 1 with `agy`, where the second prompt became an `ono` turn of its own | exactly at the length | no |
+| 1 with `agy` | no length was taken, the test was over | not scored |
+
+A flag that a second prompt hook sets on the link would not do: **Pi runs no hook for a prompt that a person types during a turn** (0 of 5, against 5 of 5 with Claude Code and Codex and 4 of 4 with `agy`).
+The lengths were taken from outside `onod`, right after the event. If a length is taken late, a whole turn can get `partial`, but a second prompt is never hidden. That happened outside the table, in two turns
+that a person began in `agy`: the next prompt was already on disk. Without a length, as after a gap,
+any later prompt sets `partial`.
 
 **The end of the turn is not on disk at once.** At Claude Code's `Stop` hook the last answer was missing from the file in 7 of 42 cases. From outside `onod` it was there up to 21 ms after `turn_ended`. With `agy` it was there in 40 of 40.
 `onod` hears of the end from Rex with Codex and Pi, and there it was on disk each time. A read right after a wakeup can therefore come too early, and has to look for the harness's own end mark (below).
@@ -139,9 +153,11 @@ type Item = { id: string; turnId?: string; submissionId?: string } & (
 ```
 
 - The result is one session, or one turn of it. `end` gives the newest page first. Inside a page the order is always that of the file.
-- **8 KiB** is the size of the JSON text of the result, with escapes. `structuredContent` repeats it, so the whole answer is a little over twice that. A page ends between items. An item that is too large alone is cut at a character,
-  from the end that was asked for, and gets `truncated`.
-- `partial` means that something is missing that paging does not bring: a cut item, a line that cannot be read, an answer whose end is not on disk, or a turn that went on after a second prompt.
+- **8 KiB** is the size of the JSON text of the result, with escapes. `structuredContent` repeats it, so the whole answer is a little over twice that. A page ends between items. An item that is too large alone is cut
+  after the secrets are taken out, and gets `truncated`. With `from: "end"` its **last** part is kept, with `"start"` its **first**. The cut is between two Unicode characters, never inside one.
+- `partial` means that something is missing that paging does not bring: a cut item, a line that cannot be read, an answer whose end is not on disk, a second prompt during the turn, or an earlier file of the session.
+- **Without `turnId` it reads one file: the session's latest.** After `/clear`, `/new` or a rewind in Codex the earlier files are not paged into, and the last page has `partial`. A turn in one of them is still
+  found by its `turnId`. One list across files would put a conversation that the person cleared in front of the new one, and after a rewind both branches one after the other.
 - `turnId` on an item is given only by the rule above. A read of the whole session shows the other lines without one. `submissionId` comes from the markers of a proven prompt, and the marker lines are taken off its text.
 - `id` is a short hash of the conversation, the file and the position. It stays the same from page to page.
 - The word "durable" goes from the tool's description. An agent whose host is away cannot be read.
@@ -165,20 +181,32 @@ An error is never an empty page. An empty page says that the session has no text
 `pending` ends in two ways: the end mark is there, or 5 s are over and the page comes with `partial`. The end marks are `stop_reason` `end_turn` for Claude Code, `task_complete` or `turn_aborted` for Codex, a `PLANNER_RESPONSE` without tool calls
 for `agy`, and `stopReason` for Pi. An interrupted turn does not wait. `onod` first looks again for 500 ms itself, which covers what was measured.
 
+### Limits on a read
+
+| | Limit | Beyond it |
+|---|---|---|
+| Parsed | 4 MiB for each request | the page ends with a cursor |
+| Looked through for the next prompt | 64 MiB | `too_large` |
+| One line, which is also the largest buffer | 4 MiB. The longest seen had 3.3 MB | without `turnId` the line is skipped, with `partial`. A turn ends before it, with `partial`, since it could be a prompt |
+| Time | 5 s, counted by the worker | `timeout` |
+
 ### Cursor
 
-Opaque to the caller, at most 512 bytes: version, session, turn, direction, the file (device, inode), the end of the last whole line at the first page, a hash of that line, and the position.
+Opaque to the caller, at most 512 bytes: version, session, turn, direction, the number of the session's part (see "What `onod` saves"), its file (device, inode), the end of the last whole line at the first page, a hash of that line,
+and the position.
 
 - New lines do not appear while paging. They do on a new read.
-- `stale_cursor`: another file, a shorter one, another line at the end, or other arguments than at first. No harness was seen rewriting a file. All steps of the probe only added to it.
-- It is not signed. `onod` checks each field again and keeps to the session's bounds, so an invented cursor shows nothing that a plain read would not.
+- **A cursor stays in its file.** When the session moves on to another one between two pages, the next page still comes from the old file, and a read without a cursor begins in the new one. So a `/clear` does not make a cursor stale.
+- `stale_cursor`: the file at that path is another one or shorter, another line stands at the end, or the arguments are not those of the first page. No harness was seen rewriting a file. All steps of the probe only added to it.
+- It is not signed. On every page `onod` looks up the part by its number in its own list and takes no path from the cursor. The end has to lie inside the part. The position has to lie between the part's beginning, or the turn's, and that end,
+  and be the beginning of a line, so 0 or right after a line feed. Anything else is `stale_cursor`. An invented cursor then shows nothing that a plain read would not.
 
 ### Data socket
 
 `GET /api/hosts/<host>/history`, opened by `onod` with the host's token, only while the export is on.
 
 ```text
-host   → worker   hello  { viewer: bool, mcp: bool }
+host   → worker   hello  { viewer: bool, mcp: bool }     first, and again after each change
 worker → host     read   { id, reader: "viewer" | "mcp", session, turn?, from, cursor?, limit }
 host   → worker   page   { id, items, cursor?, partial? }
 host   → worker   refuse { id, reason }
@@ -186,22 +214,42 @@ host   → worker   refuse { id, reason }
 
 - It has its own tag, lookup, retirement and close codes. Today `#socket(host)`, `#dropSilent` and `#disconnect` take each socket of a host for the control socket, so a second one would end supervision (`data_socket_replaces_control`).
 - A reply counts only for the request with its `id`, on the socket that asked. When the socket goes, its requests fail with `offline`. Nothing is sent again.
+- **The flags of `hello` stay with the socket.** An idle Durable Object loses its memory [after 10 seconds](https://developers.cloudflare.com/durable-objects/concepts/durable-object-lifecycle/), while the socket stays open. So each `hello` writes the whole attachment again with `serializeAttachment`:
+  `{ kind: "history", host, since, retired, viewer, mcp }`. The control socket's gets `kind: "control"`, and one without a `kind` is a control socket from before the update. Before the first `hello` both flags are false.
+  The worker uses them only to say `denied` at once. `onod` decides.
+- When a person changes the setting, `onod` sends a new `hello`. When both are off, it closes the socket.
 - No bodies in the Durable Object's storage, in OTP state, in `View`, in SSE or in logs.
 - In `onod` the reads run beside the loop that handles hooks, with at most 4 at once.
 - Types come from Rust through `ts-rs`.
 
 ### What `onod` saves
 
-- With each link: the transcript's path, its length at the hook, and the native id if there is one. Links from before the update have none of this and give `turn_unmapped`.
-- For each session: the file and its length at the adoption, the open or the resume, and at the end. A change of conversation adds a file. Reads stay inside these bounds, so nothing from before an adoption is shown.
+- With each link: the transcript's path, its length at the prompt hook, and the native id if there is one. Links from before the update have none of this and give `turn_unmapped`.
+  **They are taken while the hook is handled**, before it is answered. The link itself is often made later: `confirmation` puts the key into `self.expecting`, and only the next `working` pushes it to `self.links`. By then the prompt can be on disk, and a
+  search from that length would miss it. So `expecting` holds the three values with the key, and so does the slot for a link that `confirmation` makes itself.
+- With the same link: the file's length when `onod` handles `turn_ended`. Nothing if it did not see the end.
+- For each session: its **parts**, in order. A part is a file (path, device, inode), the conversation, the length at which it begins, and the length at which it ends. The first begins at the adoption, the open or the resume. A hook that names another file ends the part and begins the next,
+  at 0 for a new file. The end of the session ends the last one. A session that comes back to an earlier file gets a new part for it. Reads stay inside a part, so nothing from before an adoption or from a later session is shown.
 
 ## Privacy
 
 The worker sees plain text, and an MCP reader can put it into a model request.
 
-1. **Off by default.** The host decides, in `onod`'s settings, separately for the viewer and for MCP. The second covers every agent of the account, since the `mcp` token does not tell a supervisor from another agent. The setting has to say so.
+1. **Off by default.** The host decides, separately for the viewer and for MCP: `"history": { "viewer": true, "mcp": true }` in `onod`'s `config.json`. A person edits the file. `ono` gets no command for it, since an agent can run a CLI, and only keeps the key when it writes the file.
+   A file that cannot be read means off. `Config` refuses unknown keys, so an older `onod` that finds this one can no longer open agents for the worker. The key has to go before a downgrade.
+   `onod` looks at the setting before and after each read, and every 5 s for a new `hello`. As RFD 0001 §6 says of all of `onod`'s files, this does not stop an agent that sets out to edit it: both belong to the same user.
+   For MCP, the setting covers every agent of the account, since the `mcp` token does not tell a supervisor from another agent. The documentation of the key has to say so.
 2. `/mcp` passes on whether the caller is `viewer` or `mcp`. Today `handleMcp` does not get the role.
-3. **Checked again after the read.** `onod`: the export is still on and the session still there. The worker: the agent is not erased, and the token still counts.
+3. **Checked again after the read**, in three places:
+   - `onod`: the export to this kind of reader is still on, and the session is still there.
+   - `Account`, the Durable Object: the agent is not erased, and the data socket is still the one that was asked.
+   - **The Worker in front: the caller may still ask.** Only it can tell, since `introduce()` takes the token, cookie and JWT off before `Account` gets the request. `Account` marks an answer with history in it with the header `ono-recheck`. The Worker then runs
+     `identify(request, env)` again, compares account and role, and takes the header off. If they differ, the caller gets the 401 or 403 and no body. Other answers of `/mcp` are not checked twice, or a change that was made would look refused.
+     `local.ts` signs people in itself and does the same with its sessions.
+
+   **What the last check does not see.** It finds a sign-in that has expired. It does not find a token that was just taken out of `ONO_ACCESS`: [`wrangler secret put`](https://developers.cloudflare.com/workers/configuration/secrets/) makes a new version of the Worker, and a request that already runs probably keeps the `env` it began with.
+   I found nothing from Cloudflare about running requests, so the design assumes the worse case. New requests are refused once the new version is everywhere. A read that began before can still be answered, for at most its 5 s.
+   Nothing in `ono-worker` closes a host's open sockets when its token is taken out. That is so today for the control socket too. The Durable Object can also run its old version [for up to 5 minutes](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/), which is one more reason to check in front.
 4. No paths from callers. The file has to be a regular one inside the harness's own directory, opened without following links, with the conversation's id where the format has one.
 5. Secrets are taken out on the host, before anything is cut, so a cut cannot hide half a key from the rule. `recall`'s redactor is TypeScript. The patterns and the leak fixtures can be shared, not the code. Neither product depends on the other.
 6. Never shown: reasoning, system messages, assignments, subagents' files, tool arguments and results, attachments.
@@ -209,36 +257,46 @@ The worker sees plain text, and an MCP reader can put it into a model request.
 
 ## Model
 
-`node tools/spock/check.mjs specs/history.spock`: 24 expectations matched, 4 models checked in full and 20 expected counterexamples.
+`node tools/spock/check.mjs specs/history.spock`: 32 expectations matched, 4 models checked in full and 28 expected counterexamples.
 
 | Model | States | Shows |
 |---|---|---|
-| `attribution` | 25,805 | with a native id: a turn shows only its own text, and a linked prompt on disk is found |
-| `attribution_by_markers` | 12,281 | the same with markers and length only, if every confirmed prompt is written |
-| `pages` | 21,588 | pages are of one snapshot, and only of the session's own lines, across new lines, rewrites and a resume |
-| `data_socket` | 9,760 | supervision does not notice the data socket, replies fit their request, and nothing is shown after an erase or sent after the export stops |
+| `attribution` | 605,097 | with a native id: a turn shows only its own text, a linked prompt on disk is found, and a second prompt during the turn sets `partial` |
+| `attribution_by_markers` | 174,961 | the same with markers and length only, if every confirmed prompt is written |
+| `pages` | 649,261 | in both directions, pages are of one snapshot and only of the session's own lines, across new lines, a rewrite, a resume and a move to another file |
+| `data_socket` | 367,712 | supervision does not notice the data socket, replies fit their request, the flags of `hello` outlast a sleep, viewer and MCP are switched separately, and nothing is shown after an erase or an expired sign-in, or sent after the export stops |
 
-Each rule above that the model covers has a counterexample without it. Sizes, times, `pending`, `partial` and redaction are not in it.
+Each rule above that the model covers has a counterexample without it. Two more state limits: `only_the_copy_was_recorded` and `token_is_taken_out_during_a_read`.
+
+What the model leaves out:
+
+- The hook and the length are one step, and the search goes forward from it. `agy`'s search back from the length is not modeled. If something came in between, it finds another prompt, and that gives `turn_unmapped`.
+- Two files for a session, one rewrite for each, and no return to an earlier file.
+- Sizes, times, `pending`, the other reasons for `partial`, redaction and invented cursors.
 
 ## Tests for the code
 
 - The scenarios of the probe with real harnesses, asserting the text and `turn_unmapped`, not only that they run.
 - Supervision events are the same with the data socket absent, lost during a read, and with a reader that hangs.
 - Canaries in reasoning, tool results, a quoted record, a subagent's file and text from before an adoption never leave the host. The same for a secret at the place where an item is cut.
-- A file that is cut, replaced or linked elsewhere between two pages.
-- An erase, a revoked token and a stopped export while a read is held open.
+- A file that is cut, replaced or linked elsewhere between two pages. A `/clear` between two pages.
+- Invented cursors: a position outside the part, inside a line, another part, another session.
+- A prompt typed during a turn, on each harness, and a hook that is answered long before `working` comes.
+- An erase, an expired sign-in and a stopped export while a read is held open, also with only MCP switched off.
+- A read after the Durable Object has slept, in `workerd`.
+- A cut in the middle of a character of several bytes, from both ends.
 
 ## Before or with the code
 
 - **The supervision message names the agent wrongly for MCP.** The footer in `packages/ono-otp/src/signals.ts` has `worker.id`, and the tools want `<host>:<session>`. It also has to keep each turn id when messages are merged. This comes first, or nobody can call the tool from a wakeup.
 - RFD 0001 still draws a continuous "transcript tail". It becomes a read on request. The checklist's "Transcript sync, on its own connection" stays, with the new wording. Both change once this is accepted.
 
-## For the reviewer
+## Decided in review
 
-1. Is `turnUnmapped` for every turn that `onod` did not deliver acceptable at first? Claude Code and Codex have the ids to go further. The two other harnesses have not.
-2. Should a prompt that holds a delivery *and* a person's draft be shown? RFD 0001 credits markers anywhere in a prompt. The rule here refuses it, and it was not probed.
-3. MCP codes are in camel case like the others of the `agents` family, and snake case on the wire. The blueprint had `stale_cursor` and `turn_unmapped` for both.
-4. Is an unsigned cursor enough?
+1. A turn that `onod` did not deliver gives `turnUnmapped`. A person's turns on Claude Code and Codex can be added later without changing the contract.
+2. A prompt that holds a delivery *and* a person's draft is refused too, although RFD 0001 credits its markers.
+3. MCP codes are in camel case like the others of the `agents` family, and snake case on the wire.
+4. The cursor is not signed, with the checks above on every page.
 
 ## Method
 
@@ -254,3 +312,4 @@ Neither is in the repository.
 - 1,173 Codex transcripts on that machine are `.zst`, all from 2026-12-14 or earlier. The reader answers `unsupported` for them.
 - Pi's sizes: there was one real file.
 - The way from the worker to `onod` and back, and its time.
+- What a running request on Cloudflare sees of a changed secret. Nothing was deployed for this.
