@@ -45,11 +45,15 @@ pub fn tab_in(home: u8) -> TabId {
     TabId(format!("session:{home}/block:b"))
 }
 /// What an agent draws around the text in its composer, as Rex tells of it.
-fn drawn(harness: Harness, text: &str) -> String {
+fn drawn(harness: Harness, text: &str, hint: bool) -> String {
     let rule = "─".repeat(40);
     let (sign, empty) = match harness {
         Harness::Claude => ("❯ ", "❯\u{a0}"),
         Harness::Codex => ("› ", "› \x1b[2mAsk Codex to do anything\x1b[0m"),
+        Harness::Agy if hint => (
+            "> ",
+            "\x1b[38;5;12m>\x1b[0m \x1b[38;5;8mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[0m",
+        ),
         Harness::Agy => ("> ", ">"),
         Harness::Pi => ("", ""),
     };
@@ -75,6 +79,8 @@ pub struct Rex {
     pub harness: Option<Harness>,
     /// What waits in the composer.
     pub composer: String,
+    /// agy shows its mode in an empty composer, until someone types.
+    pub hint: bool,
     /// A menu is open where the composer would be.
     pub menu: bool,
     /// The agent takes the Enter behind a paste for a part of it.
@@ -133,10 +139,11 @@ impl Tab for Rex {
             return Some(Screen::parse("Select a model\r\n1. Default\x1b[2;1H"));
         }
         let harness = self.harness.unwrap_or(Harness::Claude);
-        Some(Screen::parse(&drawn(harness, &self.composer)))
+        Some(Screen::parse(&drawn(harness, &self.composer, self.hint)))
     }
     fn send(&mut self, text: &str) {
         self.pastes.push(text.into());
+        self.hint = false;
         if self.swallows {
             self.composer.push_str(text)
         } else {

@@ -396,7 +396,7 @@ set whatever the delivery state is, and closes the gate too ("Text that comes ba
     start. That gap is one call to Rex, with no disk write and nothing else in it.
 - **`onod` looks before every paste.** An agent reports that it rests while a person's draft is in its composer, while a menu such as `/model` is open, and in the `!` mode, where a prompt runs as a shell command. So the last thing before the paste
   is one `format` call with `format: "vt"`, `extra_style` and `extra_cursor`, which gives the screen, its styles and the cursor.
-  - **Only a composer that is clearly empty lets a paste through:** the row with the cursor holds the agent's own sign and nothing else, or that sign and dim text with the cursor at its start ([the rows](../research/2026-12-23-delivery-recovery-and-composer-wipe.md#seeing-that-it-is-empty)). Freeing a tab and `clear` use the same reading.
+  - **Only a composer that is clearly empty lets a paste through:** the row with the cursor holds the agent's own sign and nothing else, or that sign and the agent's own hint with the cursor at its start: dim text, or in `agy` its mode in [a colour of its own](../research/2026-12-23-delivery-recovery-and-composer-wipe.md#the-hint-of-agy) ([the rows](../research/2026-12-23-delivery-recovery-and-composer-wipe.md#seeing-that-it-is-empty)). Freeing a tab and `clear` use the same reading.
   - **The whole composer counts, not just that row**, since a draft of several lines can have the cursor on an empty first one. In Claude Code, `agy` and Pi, the composer is everything between its two rules, and has to be exactly one row. Codex draws no rules, but shows its dim placeholder only while the
     whole composer is empty. So there a bare `›` is never empty, and the row below must be blank. With this, none of 96 such drafts passed, except those of nothing but spaces, which do no harm.
   - **Anything else is `Busy { composer }`**, also a row that `onod` does not recognize. The tab goes back to `free` and the receipt `typed` is taken back, since nothing was typed, and the message stays in the mailbox under the usual rules.
@@ -474,7 +474,7 @@ that `onod` logged for the session while the tab was `typing`, `unconfirmed` or 
   1. The agent must rest, with every event up to the read handled.
   2. `onod` sends Ctrl+K 64 times, Ctrl+U 64 times and Backspace in one call. These only delete. In no agent do they stop a turn, quit or send anything, as Ctrl+C and Esc can
      ([measurements](../research/2026-12-23-delivery-recovery-and-composer-wipe.md#one-recipe-for-all)).
-  3. It reads the composer until it is empty twice in a row, and otherwise starts again, up to 12 times. Dim text that an agent shows in an empty composer, such as Claude Code's suggestions, counts as empty, so the
+  3. It reads the composer until it is empty twice in a row, and otherwise starts again, up to 12 times. A hint that an agent shows in an empty composer, such as Claude Code's suggestions, counts as empty, so the
      reading needs the styles too.
   4. It reads the tab again. If the agent still rests as before, the tab is `free`.
   5. If any step fails, it stays `dirty`, and `ono-web` says so. A person can then empty the composer and send `clear` again.
