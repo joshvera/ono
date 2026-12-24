@@ -10,6 +10,7 @@ pub mod engine;
 pub mod ipc;
 mod link;
 pub mod log;
+pub mod names;
 pub mod opens;
 pub mod placeholder;
 pub mod process;

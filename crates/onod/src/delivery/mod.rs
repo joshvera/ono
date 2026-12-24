@@ -8,7 +8,7 @@ mod status;
 
 pub use note::{Abandoned, Ignored, Note, Unread};
 
-use crate::{log::Log, process::ProcessIdentity};
+use crate::{log::Log, names::Names, process::ProcessIdentity};
 use ono_harnesses::{Moment, event::*};
 use ono_harnesses::{Screen, Typed};
 use ono_rex::{
@@ -285,6 +285,9 @@ pub struct Session {
     bare: u8,
     stops: BTreeMap<String, StopResult>,
     lost: BTreeSet<String>,
+    /// Whose name the tab shows. An older file has none.
+    #[serde(default)]
+    names: Names,
     #[serde(skip)]
     absence: Option<u64>,
     #[serde(skip)]
@@ -350,6 +353,7 @@ impl Session {
             bare: 0,
             stops: BTreeMap::new(),
             lost: BTreeSet::new(),
+            names: Names::default(),
             absence: None,
             closed: None,
             missing: None,
@@ -389,9 +393,26 @@ impl Session {
     pub fn out_of_sight(&self) -> bool {
         !self.displaced.is_empty()
     }
-    pub(crate) fn placed(mut self, place: Place) -> Self {
+    pub(crate) fn placed(mut self, place: Place, names: Names) -> Self {
         self.place = Some(place);
+        self.names = names;
         self
+    }
+    /// None for an agent that a person started. The worker has no name for it.
+    pub fn names(&self) -> Option<&Names> {
+        self.by_hand().is_none().then_some(&self.names)
+    }
+    pub(crate) fn names_mut(&mut self) -> &mut Names {
+        &mut self.names
+    }
+    /// The last rename that the worker has not taken.
+    pub(crate) fn renamed(&self) -> Option<HostReport> {
+        let (count, label) = self.names()?.untaken()?;
+        Some(HostReport::Renamed {
+            session: self.id.clone(),
+            count,
+            label: label.clone(),
+        })
     }
     pub fn conversation(&self) -> Option<&Conversation> {
         self.conversation.as_ref()
@@ -596,6 +617,7 @@ impl Session {
             });
         }
         out.extend(self.links().skip(old.links.len()));
+        out.extend(self.renamed().filter(|_| self.renamed() != old.renamed()));
         out
     }
     fn abandon(&mut self, why: Abandoned) {

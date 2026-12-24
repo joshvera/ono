@@ -1,8 +1,9 @@
 import type {
-  ActiveHold, AttemptState, Clear, DeliveryResult, Host, HostCommand, HostReport, Input, State, Stop, Unresolved,
+  ActiveHold, AttemptState, Clear, DeliveryResult, Host, HostCommand, HostFeature, HostReport, Input, Settle, State, Stop, Unresolved,
 } from "./contract";
 import { notFound, sameKey, without, type Draft, type Refusal } from "#otp/draft";
 import { replaceHostHolds } from "#otp/holds";
+import { readLabel } from "#otp/label";
 import { abandoned, busy, forget, receive, resolve, taken } from "#otp/mailbox";
 import { linkedOutcome } from "#otp/outcomes";
 import { end } from "#otp/roles";
@@ -235,7 +236,18 @@ export function report(draft: Draft, input: HostReport): Refusal {
       return undefined;
     case "host_result":
       return hostResult(draft, input);
+    case "renamed":
+      renamed(draft, input);
+      return undefined;
   }
+}
+
+/** A person has renamed the tab. A repeat changes nothing, but its answer may have been lost. */
+function renamed(draft: Draft, { session: id, count, label }: Extract<HostReport, { type: "renamed" }>): void {
+  const session = draft.next.sessions.get(id);
+  if (!session) return;
+  if (count > session.renamesTaken) draft.session(id, { ...readLabel(label), renamesTaken: count });
+  draft.name(id);
 }
 
 function hostResult(draft: Draft, input: Extract<HostReport, { type: "host_result" }>): Refusal {
@@ -297,14 +309,19 @@ export function understands(host: Host, command: HostCommand["command"]): boolea
   return !isNew || host.features?.includes("effort") === true;
 }
 
+/** What an onod is told that this knows. It keeps back what an older ono-worker would not understand. */
+const KNOWN: readonly HostFeature[] = ["names"];
+
 /** On every connection, say again whatever has no answer. Assignments go ahead of any prompt. */
 export function connect(draft: Draft, host: Host): Refusal {
   draft.next.hosts = new Map(draft.next.hosts).set(host.id, host);
   if (!host.online) return undefined;
+  if (host.features?.includes("names")) draft.effects.push({ type: "hello", host: host.id, features: KNOWN, adopted: [] });
   const here = (session: string) => draft.next.sessions.get(session)?.host === host.id;
   for (const { id, assignment, ended } of draft.next.sessions.values()) {
     if (!here(id) || ended) continue;
     draft.effects.push({ type: "assign", session: id, assignment });
+    draft.name(id);
     draft.retries.add(id);
   }
   for (const { confirmed, ...command } of draft.next.pendingHostCommands.values()) {

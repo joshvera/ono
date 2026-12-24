@@ -354,6 +354,14 @@ pub enum HostReport {
         session: String,
         result: HostResult,
     },
+    // A person gave the tab another label, or none. The count rises with each such
+    // rename of the session. The last one is repeated on every connection until a
+    // name says that it was taken.
+    Renamed {
+        session: String,
+        count: u32,
+        label: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

@@ -45,7 +45,7 @@ export const SILENCE_MS = 90_000;
 
 /** The header of the handshake in which onod lists what it knows, by comma. Without it, nothing. */
 export const FEATURES_HEADER = "ono-features";
-const FEATURES: readonly HostFeature[] = ["effort", "recovery"];
+const FEATURES: readonly HostFeature[] = ["effort", "names", "recovery"];
 
 /** Names from a newer onod are ignored. */
 export function featuresOf(header: string | null): readonly HostFeature[] {
@@ -158,6 +158,7 @@ export function parseHostMessage(source: string): HostMessage {
     case "tab_hold": return from.state === "freed"
       ? { type: from.type, state: from.state, key: clear(from.key, "key") } : { type: from.type, ...activeHold(value, at) };
     case "host_result": return { type: from.type, ...object({ request: text, session: text, result: hostResult })(value, at) };
+    case "renamed": return { type: from.type, ...object({ session: text, count, label: nullable(text) })(value, at) };
     case "elicit_result": return { type: from.type, ...object({ request: text, answer })(value, at) };
     default: throw new Malformed(`unknown message type ${JSON.stringify(from.type)}`);
   }
@@ -170,6 +171,7 @@ export function sessionsOf(message: HostMessage): readonly string[] {
     case "stop_result": return [message.stop.session];
     case "received":
     case "composer_refusal":
+    case "renamed":
     case "host_result": return [message.session];
     case "composer_refusals":
     case "tab_holds":

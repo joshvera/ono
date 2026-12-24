@@ -1,0 +1,505 @@
+// RFD 0003, "One name", driven against `onod::names`. The design and its proofs are `Tab` in specs/adoption-and-rename.spock.
+// Here Rex, the person, `ono-worker` and the clock are simulated by examples/names.rs. What `onod` stores and decides is real.
+//
+// Labels and names: 0 none, 1 and 2 are given in ono, 3 by a person, 4 is another window's. `repeats` is 5 if there is no rename to repeat.
+// `news`: the event of a label that somebody else gave. 0 none, 1 on its way, 2 heard, and waiting for the answer to a write.
+// `news_old`: that answer is about a later moment. `request`: 0 none, 1 on its way, 2 carried out.
+// `stage`, of a file without names: 0 nothing known, 1 the tab was read, 2 the name came, 3 it came second, 4 both are known.
+// `holds`: 0 the window shows the name, 1 it had one of its own, 2 another agent was there first.
+struct Tab {
+    rex: Bool, label: 0..=4, window: 1..=2, group: 1..=2, other_first: Bool,
+    news: 0..=2, news_label: 0..=4, news_old: Bool, request: 0..=2, asked: 0..=4, stray: Bool, stray_label: 0..=4,
+    stage: 0..=4, known_window: 0..=2, holds: 0..=2, agreed: 0..=4, wanted: 0..=4, renames: 0..=6, untaken: Bool, repeats: 0..=5,
+    waits: Bool, lost_none: Bool, lost_1: Bool, lost_2: Bool, lost_3: Bool, lost_4: Bool,
+    acts: 0..=3,
+}
+impl Tab {
+    fn first_state() -> Tab {
+        Tab {
+            rex: true, label: 1, window: 1, group: 1, other_first: false,
+            news: 0, news_label: 0, news_old: false, request: 0, asked: 0, stray: false, stray_label: 0,
+            stage: 4, known_window: 1, holds: 0, agreed: 1, wanted: 1, renames: 0, untaken: false, repeats: 5,
+            waits: false, lost_none: false, lost_1: false, lost_2: false, lost_3: false, lost_4: false,
+            acts: 0,
+        }
+    }
+    action init() -> Tab { Tab::first_state() }
+
+    fn is_lost(self, name: 0..=4) -> Bool {
+        name == 0 && self.lost_none || name == 1 && self.lost_1 || name == 2 && self.lost_2 || name == 3 && self.lost_3 || name == 4 && self.lost_4
+    }
+    fn loses(self, name: 0..=4) -> Tab {
+        Self {
+            ..self, lost_none: self.lost_none || name == 0, lost_1: self.lost_1 || name == 1, lost_2: self.lost_2 || name == 2,
+            lost_3: self.lost_3 || name == 3, lost_4: self.lost_4 || name == 4,
+        }
+    }
+    fn forgets(self) -> Tab { Self { ..self, lost_none: false, lost_1: false, lost_2: false, lost_3: false, lost_4: false } }
+    fn no_news(self) -> Tab { Self { ..self, news: 0, news_label: 0, news_old: false } }
+
+    fn report(self, name: 0..=4) -> Tab {
+        Self { ..self, agreed: name, wanted: name, renames: if self.renames < 6 { self.renames + 1 } else { 6 }, untaken: true, repeats: name, holds: 0 }
+    }
+    fn look(self, name: 0..=4) -> Tab {
+        if name == self.agreed { self }
+        else if self.is_lost(name) || self.holds == 2 { Self { ..self, agreed: name } }
+        else { self.report(name) }
+    }
+    fn first_name(self) -> Tab {
+        if !self.untaken && self.wanted == 0 && self.agreed != 0 && self.holds != 2 { self.report(self.agreed) } else { self }
+    }
+    fn compare(self) -> Tab {
+        let same = if self.known_window == 0 { self.holds != 2 } else { self.known_window == self.window };
+        let now = Self { ..self, known_window: self.window };
+        if same && (self.holds != 2 || self.other_first) { now.look(self.label) }
+        else { Self { ..now, agreed: self.label, holds: if self.other_first { 2 } else if self.label == 0 { 0 } else { 1 } } }
+    }
+    // `onod` reads the tab.
+    fn found(self) -> Tab {
+        let now = Self { ..self, waits: false };
+        if self.stage == 1 { now }
+        else if self.stage == 4 { now.compare() }
+        else if self.stage == 3 { Self { ..now.compare(), stage: 4 }.first_name() }
+        else {
+            let read = Self { ..now, known_window: self.window, agreed: self.label, holds: if self.other_first { 2 } else { 0 } };
+            if self.stage == 0 { Self { ..read, stage: 1 } } else { Self { ..read, stage: 4 }.first_name() }
+        }
+    }
+
+    // ─── People ───
+    fn labeled(self, name: 0..=4) -> Tab {
+        if self.label == name { self }
+        else if self.rex { Self { ..self, label: name, news: 1, news_label: name, news_old: false } }
+        else { Self { ..self, label: name } }
+    }
+    fn person_gives(self, name: 0..=4) -> Tab { Self { ..self.labeled(name), acts: if self.acts < 3 { self.acts + 1 } else { 3 } } }
+    fn may_act(self) -> Bool { self.acts < 3 && self.news == 0 }
+    action person_gives_it_a_name(self) -> Tab { require self.may_act() && self.label != 3; self.person_gives(3) }
+    action person_gives_it_the_agents_first_name(self) -> Tab { require self.may_act() && self.label != 1; self.person_gives(1) }
+    action person_gives_it_the_agents_second_name(self) -> Tab { require self.may_act() && self.label != 2; self.person_gives(2) }
+    action person_clears_it(self) -> Tab { require self.may_act() && self.label != 0; self.person_gives(0) }
+    fn may_move(self) -> Bool { self.news == 0 && self.request == 0 && !self.stray }
+    fn moves(self, name: 0..=4) -> Tab {
+        let there = Self { ..self, window: 2, label: name };
+        if self.rex { there.found() } else { there }
+    }
+    action pane_moves_to_a_new_window(self) -> Tab { require self.may_move() && self.window == 1 && !self.other_first; self.moves(0) }
+    action pane_moves_to_a_named_window(self) -> Tab { require self.may_move() && self.window == 1 && !self.other_first; self.moves(4) }
+    // Its revisions count from the start there.
+    action window_moves_to_another_session(self) -> Tab {
+        require self.may_move() && self.group == 1;
+        let there = Self { ..self, group: 2 };
+        if self.rex { there.found() } else { there }
+    }
+    action first_agent_leaves(self) -> Tab {
+        require self.other_first && self.may_move();
+        let alone = Self { ..self, other_first: false };
+        if self.rex { alone.found() } else { alone }
+    }
+
+    // ─── Rex ───
+    // It answers with the revision of now, which covers all that came before.
+    fn carried_out(self) -> Tab { Self { ..self, label: self.asked, request: 2, news_old: self.news != 0 } }
+    action rex_carries_it_out(self) -> Tab { require self.request == 1; self.carried_out() }
+    action rex_carries_it_out_and_the_event_is_late(self) -> Tab { require self.request == 1; self.carried_out() }
+    fn hears_what_waited(self) -> Tab {
+        let now = if self.news == 2 { self.no_news() } else { self };
+        if self.news == 2 && !self.news_old { now.look(self.news_label) } else { now }
+    }
+    action rex_answers(self) -> Tab {
+        require self.request == 2;
+        Self { ..self, agreed: self.asked, request: 0, asked: 0 }.hears_what_waited()
+    }
+    action rex_refuses(self) -> Tab {
+        require self.request == 1;
+        Self { ..self, request: 0, asked: 0, waits: true }.hears_what_waited()
+    }
+    fn gap(self) -> Tab {
+        let gone = Self { ..self.no_news(), rex: false, waits: false, request: 0, asked: 0 };
+        let known = if self.request == 0 { gone } else { gone.loses(self.asked) };
+        if self.request == 1 { Self { ..known, stray: true, stray_label: self.asked } } else { known }
+    }
+    action rex_is_lost(self) -> Tab { require self.rex && !(self.request == 1 && self.stray); self.gap() }
+    action rex_is_back(self) -> Tab { require !self.rex; Self { ..self, rex: true }.found() }
+    action lost_request_is_carried_out(self) -> Tab {
+        require self.stray && self.news == 0;
+        Self { ..self.labeled(self.stray_label), stray: false, stray_label: 0 }
+    }
+    action lost_request_is_dropped(self) -> Tab { require self.stray; Self { ..self, stray: false, stray_label: 0 } }
+    action five_minutes_pass(self) -> Tab { require !self.stray; self.forgets() }
+    action another_rex_has_the_tab(self) -> Tab { require !self.rex && !self.stray; self.forgets() }
+
+    // ─── onod ───
+    action hear_the_event(self) -> Tab {
+        require self.rex && self.news == 1;
+        if self.request != 0 { Self { ..self, news: 2 } }
+        else if self.stage != 4 || self.news_old { self.no_news() }
+        else { self.no_news().look(self.news_label) }
+    }
+    action write(self) -> Tab {
+        require self.rex && self.stage == 4 && self.holds == 0 && self.request == 0 && !self.untaken && !self.waits && self.wanted != self.agreed;
+        Self { ..self, request: 1, asked: self.wanted }
+    }
+    action onod_restarts(self) -> Tab { require !(self.request == 1 && self.stray); self.gap() }
+    action older_onod_ran_in_between(self) -> Tab {
+        require !self.stray && self.request == 0 && !self.other_first;
+        Self {
+            ..self.forgets().no_news(), rex: false, waits: false, stage: 0, known_window: 0, holds: 0, agreed: 0, wanted: 0, renames: 0,
+            untaken: false, repeats: 5,
+        }
+    }
+
+    // ─── ono-worker ───
+    fn told(self, name: 0..=4) -> Tab {
+        let now = Self {
+            ..self, wanted: name, untaken: false, repeats: 5, renames: if self.stage < 2 { 1 } else { self.renames },
+            stage: if self.stage < 2 { self.stage + 2 } else { self.stage },
+            holds: if self.stage == 4 && self.holds == 1 && name != self.wanted { 0 } else { self.holds },
+        };
+        if self.stage == 1 && self.rex { now.found() } else { now }
+    }
+    action ono_calls_it_1(self) -> Tab { self.told(1) }
+    action ono_calls_it_2(self) -> Tab { self.told(2) }
+    action ono_calls_it_nothing(self) -> Tab { self.told(0) }
+    action ono_takes_the_rename(self) -> Tab { require self.untaken; self.told(self.wanted) }
+    // Sent before the last rename arrived there.
+    action ono_calls_it_2_too_early(self) -> Tab { require self.stage == 4 && self.renames > 0; self }
+
+    action another_tab_opens(self) -> Tab { Tab::first_state() }
+    fn beside(name: 0..=4) -> Tab { Self { ..Tab::first_state(), label: name, agreed: name, other_first: true, holds: 2 } }
+    action another_tab_opens_beside_an_agent(self) -> Tab { Tab::beside(4) }
+    action another_tab_opens_beside_one_without_a_name(self) -> Tab { Tab::beside(0) }
+
+    action next(self) -> Tab {
+        any {
+            self.person_gives_it_a_name(), self.person_gives_it_the_agents_first_name(),
+            self.person_gives_it_the_agents_second_name(), self.person_clears_it(),
+            self.pane_moves_to_a_new_window(), self.pane_moves_to_a_named_window(), self.window_moves_to_another_session(),
+            self.first_agent_leaves(), self.rex_carries_it_out(), self.rex_carries_it_out_and_the_event_is_late(), self.rex_answers(),
+            self.rex_refuses(), self.rex_is_lost(), self.rex_is_back(), self.lost_request_is_carried_out(), self.lost_request_is_dropped(),
+            self.five_minutes_pass(), self.another_rex_has_the_tab(), self.hear_the_event(), self.write(), self.onod_restarts(),
+            self.older_onod_ran_in_between(), self.ono_calls_it_1(), self.ono_calls_it_2(), self.ono_calls_it_nothing(),
+            self.ono_takes_the_rename(), self.ono_calls_it_2_too_early(), self.another_tab_opens(),
+            self.another_tab_opens_beside_an_agent(), self.another_tab_opens_beside_one_without_a_name(),
+        }
+    }
+
+    // Random walks through all of them seldom lose a write and then see its label.
+    action with_lost_writes(self) -> Tab {
+        any {
+            self.ono_calls_it_2(), self.write(), self.rex_is_lost(), self.rex_is_back(), self.lost_request_is_carried_out(),
+            self.lost_request_is_dropped(), self.five_minutes_pass(), self.another_rex_has_the_tab(), self.hear_the_event(),
+            self.person_gives_it_the_agents_second_name(), self.another_tab_opens(),
+        }
+    }
+    // Nor do they move a pane whose rename has not been taken.
+    action with_moves(self) -> Tab {
+        any {
+            self.person_gives_it_a_name(), self.hear_the_event(), self.pane_moves_to_a_new_window(), self.write(),
+            self.ono_takes_the_rename(), self.another_tab_opens(),
+        }
+    }
+
+    action with_refusals(self) -> Tab {
+        any {
+            self.ono_calls_it_2(), self.write(), self.rex_refuses(), self.rex_is_lost(), self.lost_request_is_dropped(), self.rex_is_back(),
+            self.window_moves_to_another_session(), self.another_tab_opens(),
+        }
+    }
+
+    // A rename that nobody has taken yet is what the tab showed last, as far as onod knows, unless the pane has moved.
+    fn a_rename_is_not_written_over(self) -> Bool { self.untaken ==> self.request == 0 || self.asked != self.wanted }
+    fn a_guest_reports_nothing(self) -> Bool { self.holds == 2 ==> self.request == 0 }
+}
+model names {
+    init = Tab::init; next = Tab::next;
+    invariants = [Tab::a_rename_is_not_written_over, Tab::a_guest_reports_nothing];
+}
+model lost_writes { ..names; next = Tab::with_lost_writes; }
+model moves { ..names; next = Tab::with_moves; }
+model refusals { ..names; next = Tab::with_refusals; }
+test names_drive {
+    model = names;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "names"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 60;
+    expect = ok;
+}
+
+test lost_writes_drive {
+    model = lost_writes;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "names"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 60;
+    expect = ok;
+}
+
+test moves_drive {
+    model = moves;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "names"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 60;
+    expect = ok;
+}
+
+test refusals_drive {
+    model = refusals;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "names"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 60;
+    expect = ok;
+}
+
+test own_event_is_a_rename {
+    model = names;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["names", "own_event_is_a_rename"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 60;
+    expect = diverges;
+}
+
+test events_do_not_wait_for_the_answer {
+    model = names;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["names", "events_do_not_wait_for_the_answer"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 60;
+    expect = diverges;
+}
+
+test lost_write_is_a_rename {
+    model = lost_writes;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["names", "lost_write_is_a_rename"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 60;
+    expect = diverges;
+}
+
+test lost_write_is_ours_forever {
+    model = lost_writes;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["names", "lost_write_is_ours_forever"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 60;
+    expect = diverges;
+}
+
+test lost_write_reaches_another_rex {
+    model = lost_writes;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["names", "lost_write_reaches_another_rex"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 60;
+    expect = diverges;
+}
+
+test name_wins_after_a_gap {
+    model = names;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["names", "name_wins_after_a_gap"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 60;
+    expect = diverges;
+}
+
+test crossed_name_undoes_a_rename {
+    model = names;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["names", "crossed_name_undoes_a_rename"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 60;
+    expect = diverges;
+}
+
+test move_is_a_rename {
+    model = names;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["names", "move_is_a_rename"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 60;
+    expect = diverges;
+}
+
+test revisions_are_the_same_everywhere {
+    model = names;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["names", "revisions_are_the_same_everywhere"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 60;
+    expect = diverges;
+}
+
+test refused_write_is_repeated {
+    model = refusals;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["names", "refused_write_is_repeated"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 60;
+    expect = diverges;
+}
+
+test older_file_counts_from_zero {
+    model = names;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["names", "older_file_counts_from_zero"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 60;
+    expect = diverges;
+}
+
+test named_tab_loses_its_name {
+    model = names;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["names", "named_tab_loses_its_name"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 60;
+    expect = diverges;
+}
+
+test rename_before_the_first_name_is_missed {
+    model = names;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["names", "rename_before_the_first_name_is_missed"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 60;
+    expect = diverges;
+}
+
+test guest_renames_the_window {
+    model = names;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["names", "guest_renames_the_window"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 60;
+    expect = diverges;
+}
+
+test untaken_rename_is_written_over {
+    model = moves;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["names", "untaken_rename_is_written_over"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 60;
+    expect = diverges;
+}
+
+test repeated_rename_has_the_label_of_now {
+    model = moves;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["names", "repeated_rename_has_the_label_of_now"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 60;
+    expect = diverges;
+}
+
+test label_of_an_open_is_not_known {
+    model = names;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["names", "label_of_an_open_is_not_known"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 60;
+    expect = diverges;
+}
+
+test write_is_not_stored {
+    model = names;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["names", "write_is_not_stored"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 60;
+    expect = diverges;
+}

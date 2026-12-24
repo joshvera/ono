@@ -13,6 +13,7 @@ use ono_harnesses::{
     Moment,
     event::{Harness, Lifecycle},
 };
+use ono_rex::{MuxDriver, RexDriver, TabId};
 use serde_json::{Value, json};
 use std::{
     fs, thread,
@@ -253,6 +254,76 @@ fn a_prompt_whose_answer_is_lost_is_typed_once_and_its_events_come_again() {
         assert_eq!(team.given(text), 1, "{text}");
     }
     assert_eq!(team.given(SIGNAL), 3);
+}
+
+/// Of the window, as another client of Rex sees it.
+fn tab_label(app: &RexDriver, rig: &Rig, id: &str) -> Option<String> {
+    let tab = rig.session(id, |s| TabId(s.place().unwrap().tab.clone()));
+    app.window(&tab).unwrap().unwrap().label
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn an_agent_and_its_tab_have_one_name_whoever_gives_it() {
+    let team = Team::new();
+    let app = RexDriver::new(team.rig.settings().rex);
+    let _events = app.events().unwrap();
+    let mut plan = team.plan("builder");
+    plan["name"] = json!("Fix login");
+    plan["emoji"] = json!("🔥");
+    let made = team.cloud.tool("agents_create", &plan);
+    let agent = made["agent"]["id"].as_str().unwrap().to_owned();
+    let id = session(&agent);
+    let until_label = |id: &str, label: &str| {
+        until(label, PATIENCE, || {
+            (tab_label(&app, &team.rig, id).as_deref() == Some(label)).then_some(())
+        });
+    };
+    // It was there from the start, so there is nothing to wait for.
+    assert_eq!(
+        tab_label(&app, &team.rig, id).as_deref(),
+        Some("🔥 Fix login")
+    );
+    team.until_status(&agent, "idle");
+
+    let update = json!({"agentId": agent, "name": "Fix logout"});
+    team.cloud.tool("agents_update", &update);
+    until_label(id, "🔥 Fix logout");
+
+    let at = team
+        .rig
+        .session(id, |s| TabId(s.place().unwrap().tab.clone()));
+    let at = app.window(&at).unwrap().unwrap();
+    app.label(&at.session, &at.window, Some("🧪 Test logout"))
+        .unwrap();
+    until("the agent's new name", PATIENCE, || {
+        let found = team.cloud.tool("agents_get", &json!({"agentId": agent}))["agent"].clone();
+        (found["name"] == "Test logout" && found["emoji"] == "🧪").then_some(())
+    });
+    until("the rename to be taken", PATIENCE, || {
+        let is_taken = |s: &onod::delivery::Session| s.names().unwrap().untaken().is_none();
+        team.rig.session(id, is_taken).then_some(())
+    });
+    assert_eq!(
+        tab_label(&app, &team.rig, id).as_deref(),
+        Some("🧪 Test logout")
+    );
+
+    // The next agent of the conversation goes on with that name.
+    team.prompt(&agent, "first", "build it");
+    team.until_state(&agent, "first", "completed");
+    let args = json!({"agentId": agent, "mode": "archive"});
+    team.cloud.tool("agents_delete", &args);
+    // Until then the closed tab could come back.
+    until("the end", PATIENCE, || {
+        team.rig.session(id, |s| s.ended()).then_some(())
+    });
+    team.until_acknowledged();
+    let woken = team.cloud.tool("agents_wake", &json!({"agentId": agent}));
+    let woken = woken["agent"]["id"].as_str().unwrap().to_owned();
+    assert_ne!(woken, agent);
+    let label = tab_label(&app, &team.rig, session(&woken));
+    assert_eq!(label.as_deref(), Some("🧪 Test logout"));
 }
 
 /// ono-otp has the limit, onod adds the frame and the contract, and Claude Code cuts off what is too long.

@@ -1,7 +1,10 @@
 //! A transaction replaces one session image (outbox and checkpoint together).
 //! Only the directory lock owner writes. A failed publish poisons that owner:
 //! after a rename followed by a failed sync only reopening can resolve the commit.
-use crate::delivery::{Abandoned, Note, Place, Session};
+use crate::{
+    delivery::{Abandoned, Note, Place, Session},
+    names::Names,
+};
 use ono_harnesses::event::*;
 use std::{
     collections::BTreeMap,
@@ -82,11 +85,12 @@ impl Log {
         harness: Harness,
         boot: &str,
         place: Place,
+        names: Names,
     ) -> io::Result<()> {
         if self.sessions.contains_key(id) {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
-        self.publish(Session::new(id, harness, boot).placed(place))
+        self.publish(Session::new(id, harness, boot).placed(place, names))
     }
     /// Keep the session until it has ended and the worker has all its events.
     pub fn erase(&mut self, id: &str) -> io::Result<()> {
@@ -135,6 +139,18 @@ impl Log {
         self.session(id)?;
         self.sessions.get_mut(id).map(f);
         Ok(())
+    }
+    /// Takes in something about the tab's name. Most of it changes nothing in the file.
+    pub fn names<T>(&mut self, id: &str, f: impl FnOnce(&mut Names) -> T) -> io::Result<T> {
+        let mut state = self.session(id)?.clone();
+        let old = state.names_mut().stored().clone();
+        let result = f(state.names_mut());
+        if *state.names_mut().stored() != old {
+            self.publish(state)?;
+        } else {
+            self.sessions.insert(id.into(), state);
+        }
+        Ok(result)
     }
     pub fn session(&self, id: &str) -> io::Result<&Session> {
         if self.poisoned {

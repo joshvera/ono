@@ -1,4 +1,5 @@
 import type { ContractError, Effect, HostFeature, Project, Session, State, SubmissionStatus, CommandResponse, Unresolved } from "./contract";
+import { labelOf } from "#otp/label";
 
 export type Pending = State["inFlight"][number];
 export type Mail = Pending["mail"];
@@ -112,6 +113,13 @@ export class Draft {
   /** Dropped while the host is offline. Reconnecting sends everything still pending. */
   send(session: string, effect: Effect): void {
     if (this.online(session)) this.effects.push(effect);
+  }
+
+  /** Tells onod what its tab is to be called. An older onod would not know what to do with it. */
+  name(id: string): void {
+    const session = this.next.sessions.get(id);
+    if (!session || this.next.hosts.get(session.host)?.features?.includes("names") !== true) return;
+    this.send(id, { type: "name", session: id, label: labelOf(session), taken: session.renamesTaken });
   }
 
   /** The revision rises on every change, and the new assignment goes out before any prompt. */

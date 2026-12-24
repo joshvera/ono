@@ -389,6 +389,7 @@ fn tab(rig: &Rig) -> OpenTab {
         model: None,
         effort: None,
         resumed_from: None,
+        label: None,
         program: Some(rig.agent()),
         env: Default::default(),
     }
@@ -534,6 +535,7 @@ fn lost_open(rig: &mut Rig, session: &str) {
         cwd: rig.file(""),
         config_dir: rig.config(),
         resumed_from: None,
+        label: None,
         key: "key".into(),
         opened_as: ono_rex::OpenedAs::Tab,
         sent_ms: 0,

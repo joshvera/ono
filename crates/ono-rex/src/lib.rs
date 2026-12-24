@@ -150,12 +150,57 @@ pub enum Change {
     BlockClosed,
 }
 
+/// What a window is called as of one revision of its Rex session. A tab shows the
+/// label of its window. Its block's label and its terminal's title are others.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowLabel {
+    /// Each Rex session numbers its revisions by itself.
+    pub session: String,
+    pub window: String,
+    /// None is Rex's own `Window 1a2b3c4d`, which nobody has chosen.
+    pub label: Option<String>,
+    pub revision: u64,
+}
+
+/// At most so many characters. Rex refuses more.
+const LABEL_MAX: usize = 128;
+
+/// Whether Rex takes this as the label of a window, and as it stands. For any other
+/// it refuses the whole request, also one that opens a tab.
+pub fn is_label(label: &str) -> bool {
+    label.chars().count() <= LABEL_MAX
+        && !label.contains(char::is_control)
+        && !label.is_empty()
+        && label.trim() == label
+}
+
+/// Why a window did not get its new label.
+#[derive(Debug)]
+pub enum LabelError<E> {
+    /// Rex takes no such label.
+    BadLabel(E),
+    /// Nothing was changed. The window is hidden, or in another session by now.
+    Refused(E),
+    /// Rex may have done it, or still do it.
+    Unanswered(E),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowChange {
+    /// Somebody gave the window this label. Rex does not say who.
+    Labeled(WindowLabel),
+    /// The tab is in another window than before, or its window in another session.
+    Moved(TabId),
+}
+
 /// One entry per Rex sequence, including empty batches for unrelated events.
 /// Finish every affected tab before advancing the processed sequence.
 #[derive(Debug, Clone)]
 pub struct MuxEvent {
     pub seq: u64,
     pub changes: Vec<(TabId, Change)>,
+    /// What is new about windows, in order.
+    pub windows: Vec<WindowChange>,
 }
 
 /// The sequence belongs to this connection's answers. NotFound means that no
@@ -217,8 +262,15 @@ pub trait MuxDriver {
     type Error: std::error::Error + Send + Sync + 'static;
     type Events: Iterator<Item = Result<MuxEvent, Self::Error>> + Send + 'static;
 
-    /// The stream has every report of the new tab, from its first one on.
-    fn open(&self, group: &str, launch: &Launch) -> Result<TabId, OpenError<Self::Error>>;
+    /// The stream has every report of the new tab, from its first one on. Its window
+    /// has the label from the start, or Rex's own for None. See `is_label`.
+    fn open(
+        &self,
+        group: &str,
+        label: Option<&str>,
+        launch: &Launch,
+    ) -> Result<TabId, OpenError<Self::Error>>;
+    /// The window keeps its label.
     fn split(&self, beside: &TabId, launch: &Launch) -> Result<TabId, OpenError<Self::Error>>;
     /// The tab that has this key, by its block. If no request has used the key yet,
     /// the placeholder gets it, and a late one gets the placeholder. Each way to
@@ -238,6 +290,16 @@ pub trait MuxDriver {
     fn program(&self, tab: &TabId) -> Result<Option<Program>, Self::Error>;
     /// The process that gets what is typed. None if the tab's program has ended.
     fn foreground(&self, tab: &TabId) -> Result<Option<u32>, Self::Error>;
+    /// Where the tab is, and what its window is called. None if it is in no window.
+    fn window(&self, tab: &TabId) -> Result<Option<WindowLabel>, Self::Error>;
+    /// Gives the window a label, or Rex's own again for None. The answer is the
+    /// revision with that label, which tells its event from anybody else's.
+    fn label(
+        &self,
+        session: &str,
+        window: &str,
+        label: Option<&str>,
+    ) -> Result<u64, LabelError<Self::Error>>;
     fn close(&self, tab: &TabId) -> Result<(), Self::Error>;
     fn focus(&self, tab: &TabId) -> Result<(), Self::Error>;
     /// Pastes the text and presses Enter in one write, so that nothing can come between.

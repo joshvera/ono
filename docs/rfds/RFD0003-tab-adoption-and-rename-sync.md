@@ -252,6 +252,7 @@ with Rex's `instance_id`, the boot id and the end of its four minutes on the clo
   the window's own name. One that is changed there and back during a gap cannot be seen. Without a window there is nothing to write.
 - **A second agent in the window**, in a split. The window belongs to the first of `ono`'s agents in it, and the second has its name only in `ono`. `holds` is on file, so that stays so after a restart. When the first has ended or moved away, the second is in the
   same position as after a move: **a label that is there stays** until somebody renames either side, and only a default label is replaced at once.
+  A pane that is detached, or closed as long as Undo can bring it back, has moved away too. If it comes back, it is the second one now. That is on file as well, or after a restart it would count as the owner again.
 - **A label never says which agent is in a tab** (RFD 0001, section 2). Only the block id does.
 
 ### At an adoption

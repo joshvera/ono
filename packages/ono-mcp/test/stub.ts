@@ -16,7 +16,7 @@ const missing = (resource: Resource, id: string) => no({ code: "not_found", reso
 export function session(fields: Partial<Session> & { id: string }): Session {
   return {
     createdAt: 1, host: "mac", name: fields.id, emoji: "", harness: "claude", workspace: "/work", resumedFrom: null,
-    requested: { model: null, effort: null },
+    requested: { model: null, effort: null }, renamesTaken: 0,
     assignment: { role: "worker", projectId: null, projectName: null, instructions: "", revision: 0 },
     placement: null, sequence: 1, ready: true, activeTurn: null, awaitingSubagents: new Map(), blocks: new Map(),
     ended: null, archived: false, ...fields,

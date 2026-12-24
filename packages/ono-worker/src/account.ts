@@ -298,8 +298,10 @@ export class Account extends DurableObject {
       // To whoever reported it. The session may be erased by now.
       case "ack_event":
       case "ack_unresolved": return from && send(from, effect);
+      case "hello":
       case "host_command": return this.#send(effect.host, effect);
-      case "assign": return toSession(effect.session, effect);
+      case "assign":
+      case "name": return toSession(effect.session, effect);
       case "stop": return toSession(effect.stop.session, effect);
       case "deliver": return toSession(effect.delivery.session, effect);
       case "confirm": return toSession(effect.key.session, effect);

@@ -32,7 +32,8 @@ pub(crate) struct Control {
     ws: WebSocket<UnixStream>,
     pending: VecDeque<Reply>,
     sequence: u64,
-    request: u64,
+    /// How many there have been.
+    pub request: u64,
     pub broken: bool,
 }
 
@@ -165,6 +166,7 @@ impl Control {
                 self.broken = false;
                 let kind = match error.code.as_str() {
                     "session_not_found" | "not_found" => io::ErrorKind::NotFound,
+                    "bad_request" => io::ErrorKind::InvalidInput,
                     _ => io::ErrorKind::Other,
                 };
                 return Err(io::Error::new(
