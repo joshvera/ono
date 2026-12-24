@@ -182,22 +182,23 @@ impl Log {
     pub fn drain_notes(&mut self) -> Vec<Note> {
         std::mem::take(&mut self.notes)
     }
-    /// Worker reconnection replaces all live hold and refusal deltas, even with empty lists.
+    /// Worker reconnection replaces all live hold deltas, even with an empty list.
     pub fn replay(&mut self, host: String) -> Vec<HostReport> {
         self.reports.clear();
-        let refused = self.sessions().filter(|s| s.is_refused());
-        let mut reports = vec![
-            HostReport::TabHolds {
-                host: host.clone(),
-                holds: self.sessions().flat_map(Session::holds).collect(),
-            },
-            HostReport::ComposerRefusals {
-                host,
-                sessions: refused.map(|s| s.id().to_owned()).collect(),
-            },
-        ];
+        let mut reports = vec![HostReport::TabHolds {
+            host,
+            holds: self.sessions().flat_map(Session::holds).collect(),
+        }];
         reports.extend(self.sessions().flat_map(Session::links));
         reports
+    }
+    /// Replaces every refusal that the worker has from this host, even with an empty list.
+    pub fn refusals(&self, host: String) -> HostReport {
+        let refused = self.sessions().filter(|s| s.is_refused());
+        HostReport::ComposerRefusals {
+            host,
+            sessions: refused.map(|s| s.id().to_owned()).collect(),
+        }
     }
     pub fn unresolved(&self) -> impl Iterator<Item = &Unresolved> {
         self.sessions().flat_map(Session::unresolved)

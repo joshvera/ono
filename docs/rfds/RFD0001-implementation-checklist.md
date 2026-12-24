@@ -354,6 +354,7 @@ it runs long, ship Claude Code and Codex and let the other two follow.
   - [ ] Answer `resend` on a page that is some events behind `ono-worker`. `seen` is the number the page showed, and `onod` asks again if a turn came after it.
   - [x] Let the first attempt be taken late and confirm it, so that its receipt is deleted. Then replay a delivery of the newer attempt. It answers `Delivered` and types nothing.
   - [ ] Deliver a text with tabs, Windows line endings and `</pasted_content>` in it to all four.
+  - [x] Update `onod` before `ono-worker`. The connection stays, with a worker whose `hello` lacks `recovery` and with one that says none, and what was held back is said once the worker is newer (`crates/onod/tests/worker.rs`).
 
 ## Phase 3: the worker
 

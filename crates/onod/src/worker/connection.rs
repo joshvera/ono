@@ -59,6 +59,13 @@ pub(super) struct Socket {
     tcp: TcpStream,
 }
 
+/// What the worker has sent, in order.
+#[derive(Debug)]
+enum Heard {
+    Pong,
+    Message(Box<WorkerMessage>),
+}
+
 /// Why a connection ended, or never began.
 #[derive(Debug)]
 pub(super) enum End {
@@ -149,19 +156,32 @@ impl Connection {
             let mut outgoing = self.outgoing();
             outgoing.add_news(engine);
             if let Some(answer) = answer {
-                outgoing.add(answer);
+                outgoing.add(engine.log(), answer.into());
             }
             Ok(())
         })
     }
 
-    /// An error stops the daemon, see `change`.
+    /// An error stops the daemon, see `change`. A worker says its `hello` first or not at
+    /// all, so even a pong tells that there is none.
+    fn take(self: &Arc<Self>, state: &Path, heard: Heard) -> io::Result<()> {
+        let is_hello = matches!(&heard, Heard::Message(message) if matches!(**message, WorkerMessage::Hello { .. }));
+        if !is_hello && self.outgoing().awaits_hello() {
+            change(&self.shared, |engine| {
+                self.outgoing().not_greeted(engine);
+                Ok(())
+            })?;
+        }
+        match heard {
+            Heard::Pong => Ok(()),
+            Heard::Message(message) => self.obey(state, *message),
+        }
+    }
+
     fn obey(self: &Arc<Self>, state: &Path, message: WorkerMessage) -> io::Result<()> {
         match message {
             WorkerMessage::Hello { features } => change(&self.shared, |engine| {
-                if features.iter().any(|feature| feature == "names") {
-                    self.outgoing().tell_renames(engine);
-                }
+                self.outgoing().greeted(engine, &features);
                 Ok(())
             }),
             WorkerMessage::Name {
@@ -344,10 +364,10 @@ pub(super) fn serve(
         let (connection, state) = (Arc::clone(&connection), state.to_owned());
         thread::spawn(move || {
             // What was not carried out in time comes again on the next connection.
-            while let Ok(message) = inbox.recv()
+            while let Ok(heard) = inbox.recv()
                 && connection.is_open()
             {
-                if connection.obey(&state, message).is_err() {
+                if connection.take(&state, heard).is_err() {
                     return;
                 }
             }
@@ -372,7 +392,7 @@ fn talk(
     connection: &Connection,
     socket: &mut Socket,
     woken: &UnixStream,
-    orders: &mpsc::Sender<WorkerMessage>,
+    orders: &mpsc::Sender<Heard>,
     still_linked: impl Fn() -> bool,
 ) -> End {
     let mut pulse = Pulse::new(Instant::now());
@@ -444,7 +464,7 @@ fn written(result: tungstenite::Result<()>) -> Result<bool, String> {
 fn hear(
     connection: &Connection,
     web: &mut WebSocket<Tls>,
-    orders: &mpsc::Sender<WorkerMessage>,
+    orders: &mpsc::Sender<Heard>,
 ) -> Result<bool, End> {
     let mut heard = false;
     loop {
@@ -455,10 +475,14 @@ fn hear(
         };
         heard = true;
         match message {
-            Message::Text(text) if text.as_str() == "pong" => {}
+            Message::Text(text) if text.as_str() == "pong" => {
+                if orders.send(Heard::Pong).is_err() {
+                    return Err(End::Stopping);
+                }
+            }
             Message::Text(text) => match serde_json::from_str(text.as_str()) {
                 Ok(message) => {
-                    if orders.send(message).is_err() {
+                    if orders.send(Heard::Message(message)).is_err() {
                         return Err(End::Stopping);
                     }
                 }
@@ -590,6 +614,53 @@ mod tests {
         };
         let freed = HostReport::TabHold { change };
         assert_eq!(first, serde_json::to_value(freed).unwrap());
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    /// With nothing to say, an older worker is only heard when it answers a ping.
+    #[test]
+    fn a_pong_before_any_hello_tells_that_the_worker_is_an_older_one() {
+        let state = std::env::temp_dir().join(format!("onod-pong-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        let engine = Engine::open(engine::Settings {
+            state: state.clone(),
+            rex: state.join("no-rex.sock"),
+            placeholder: vec!["unused".into()],
+            approvals: Approvals::at(state.join("approval.json"), u32::MAX),
+        })
+        .unwrap();
+        let (shared, _woken) = Shared::new(engine, state.join("sock")).unwrap();
+        let shared = Arc::new(shared);
+        let connection = || {
+            Arc::new(Connection {
+                shared: Arc::clone(&shared),
+                open: AtomicBool::new(true),
+                outgoing: Mutex::default(),
+                waiting: Mutex::default(),
+            })
+        };
+        let hello = || {
+            let features = vec!["recovery".into()];
+            Heard::Message(Box::new(WorkerMessage::Hello { features }))
+        };
+        let refusals = |connection: &Connection| {
+            let next = connection.outgoing().next();
+            matches!(
+                next,
+                Some(HostMessage::Report(HostReport::ComposerRefusals { .. }))
+            )
+        };
+        let older = connection();
+        assert!(older.outgoing().awaits_hello());
+        older.take(&state, Heard::Pong).unwrap();
+        assert!(!older.outgoing().awaits_hello());
+        assert!(!refusals(&older));
+
+        let newer = connection();
+        newer.take(&state, hello()).unwrap();
+        newer.take(&state, Heard::Pong).unwrap();
+        assert!(refusals(&newer));
+        drop((older, newer, shared));
         std::fs::remove_dir_all(state).unwrap();
     }
 

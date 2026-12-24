@@ -4,13 +4,25 @@
 use crate::{
     delivery::Session,
     engine::Engine,
+    log::Log,
     worker::{
         link::Link,
         wire::{HostMessage, Own, Refusal},
     },
 };
-use ono_harnesses::event::HostReport;
+use ono_harnesses::event::{BusyState, ClearState, DeliveryResult, Event, HostReport, Lifecycle};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+/// Whether the worker knows of late prompts, refusals, failed clears and gaps. One that
+/// does not closes the connection over a message, an event or a state of that kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Recovery {
+    /// It has said nothing yet. Its `hello` would come first.
+    #[default]
+    Unsaid,
+    Unknown,
+    Known,
+}
 
 #[derive(Default)]
 pub(super) struct Outgoing {
@@ -28,20 +40,23 @@ pub(super) struct Outgoing {
     restarted: BTreeMap<String, u32>,
     /// Whether the worker knows of renames. It says so in its `hello`.
     tells_renames: bool,
+    recovery: Recovery,
+    /// What this machine is called there.
+    host: String,
 }
 
 impl Outgoing {
     /// What onod says first on every connection: the holds, also if there are none,
     /// then whatever nobody has acknowledged, then which turns took which message.
     pub(super) fn begin(engine: &mut Engine, link: &Link) -> Self {
-        let mut outgoing = Self::default();
-        let (holds, links): (Vec<_>, Vec<_>) =
-            engine.replay(link).into_iter().partition(|report| {
-                matches!(
-                    report,
-                    HostReport::TabHolds { .. } | HostReport::ComposerRefusals { .. }
-                )
-            });
+        let mut outgoing = Self {
+            host: link.host.to_string(),
+            ..Self::default()
+        };
+        let (holds, links): (Vec<_>, Vec<_>) = engine
+            .replay(link)
+            .into_iter()
+            .partition(|report| matches!(report, HostReport::TabHolds { .. }));
         outgoing.queue.extend(holds.into_iter().map(Into::into));
         outgoing.add_news(engine);
         outgoing.queue.extend(links.into_iter().map(Into::into));
@@ -50,26 +65,24 @@ impl Outgoing {
 
     /// Adds what has happened since. A hold is lifted before the `ready` it allows.
     pub(super) fn add_news(&mut self, engine: &mut Engine) {
-        let mut reports = engine.drain_reports();
-        if !self.tells_renames {
-            reports.retain(|report| !matches!(report, HostReport::Renamed { .. }));
+        for report in engine.drain_reports() {
+            self.report(engine.log(), report);
         }
-        self.queue.extend(reports.into_iter().map(Into::into));
         for session in engine.log().sessions() {
             if self.mute.contains(session.id()) {
                 continue;
             }
             let last = self.sent.get(session.id()).copied().unwrap_or(0);
             let fresh = session.events().iter().filter(|e| e.sequence > last);
-            let fresh = fresh.map(|event| {
-                Own::Event {
-                    event: event.clone(),
-                }
-                .into()
-            });
-            self.queue.extend(fresh);
-            if let Some(event) = session.events().back().filter(|e| e.sequence > last) {
+            for event in fresh {
+                let event = match (&event.event, self.recovery) {
+                    // The worker refuses whatever comes behind a missing number.
+                    (Lifecycle::Gap, Recovery::Unsaid) => break,
+                    (Lifecycle::Gap, Recovery::Unknown) => stand_in(event),
+                    _ => event.clone(),
+                };
                 self.sent.insert(session.id().to_owned(), event.sequence);
+                self.queue.push_back(Own::Event { event }.into());
             }
         }
         for key in engine.log().unresolved() {
@@ -78,6 +91,9 @@ impl Outgoing {
                 self.queue
                     .push_back(Own::Unresolved { key: key.clone() }.into());
             }
+        }
+        if self.recovery != Recovery::Known {
+            return;
         }
         for key in engine.log().taken_late() {
             let id = (key.session.clone(), key.attempt.clone());
@@ -88,16 +104,75 @@ impl Outgoing {
         }
     }
 
-    /// From now on, and those that the worker has not taken.
-    pub(super) fn tell_renames(&mut self, engine: &mut Engine) {
+    /// The worker's `hello`. What it knows of is told from now on, and as it stands.
+    pub(super) fn greeted(&mut self, engine: &mut Engine, features: &[String]) {
         self.add_news(engine);
-        self.tells_renames = true;
-        self.queue
-            .extend(engine.renames().into_iter().map(Into::into));
+        let knows = |name: &str| features.iter().any(|feature| feature == name);
+        if knows("recovery") {
+            self.recovery = Recovery::Known;
+            let refusals = engine.log().refusals(self.host.clone());
+            self.queue.push_back(refusals.into());
+        } else {
+            self.recovery = Recovery::Unknown;
+        }
+        if knows("names") {
+            self.tells_renames = true;
+            self.queue
+                .extend(engine.renames().into_iter().map(Into::into));
+        }
     }
 
-    pub(super) fn add(&mut self, message: impl Into<HostMessage>) {
-        self.queue.push_back(message.into());
+    /// Whether the worker has yet to say what it knows.
+    pub(super) fn awaits_hello(&self) -> bool {
+        self.recovery == Recovery::Unsaid
+    }
+
+    /// Something else came first, so there will be no `hello`.
+    pub(super) fn not_greeted(&mut self, engine: &mut Engine) {
+        self.recovery = Recovery::Unknown;
+        self.add_news(engine);
+    }
+
+    pub(super) fn add(&mut self, log: &Log, message: HostMessage) {
+        match message {
+            HostMessage::Report(report) => self.report(log, report),
+            HostMessage::Own(Own::Reply { key, result }) if self.recovery != Recovery::Known => {
+                let result = without_composer(result);
+                self.queue.push_back(Own::Reply { key, result }.into());
+            }
+            own => self.queue.push_back(own),
+        }
+    }
+
+    /// Leaves out what the worker does not know. It is all said again after a `hello` from
+    /// one that does, and a clear without an answer is asked for again.
+    fn report(&mut self, log: &Log, report: HostReport) {
+        match report {
+            HostReport::Renamed { .. } if !self.tells_renames => {}
+            HostReport::ComposerRefusal { .. }
+            | HostReport::ComposerRefusals { .. }
+            | HostReport::Taken { .. }
+            | HostReport::ClearFailed { .. }
+                if self.recovery == Recovery::Unsaid => {}
+            HostReport::ComposerRefusal { .. }
+            | HostReport::ComposerRefusals { .. }
+            | HostReport::Taken { .. }
+                if self.recovery == Recovery::Unknown => {}
+            // It would wait for its answer until the next connection. So it hears that the
+            // clear is done, and that the tab is in the way again.
+            HostReport::ClearFailed { key } if self.recovery == Recovery::Unknown => {
+                let holds = log.session(key.session()).map(Session::holds);
+                let gate_open = false;
+                self.queue
+                    .push_back(HostReport::Cleared { key, gate_open }.into());
+                let holds = holds.unwrap_or_default().into_iter();
+                self.queue.extend(holds.map(|hold| {
+                    let change = ClearState::Active(hold);
+                    HostReport::TabHold { change }.into()
+                }));
+            }
+            known => self.queue.push_back(known.into()),
+        }
     }
 
     pub(super) fn next(&mut self) -> Option<HostMessage> {
@@ -128,5 +203,73 @@ impl Outgoing {
             Refusal::Other => format!("the worker does not take the events of session {id}"),
         };
         self.mute.insert(id.into()).then_some(reason)
+    }
+}
+
+/// An event with the gap's place in the order that means nothing to a worker without gaps.
+/// No program has a record of this name, so it lifts no block. The number has to be used,
+/// and `onod` still counts the gap itself when a message is sent again.
+fn stand_in(gap: &Event) -> Event {
+    Event {
+        event: Lifecycle::Unblocked {
+            record: Some("onod/gap".into()),
+        },
+        ..gap.clone()
+    }
+}
+
+/// `working` has the same effect there: a message that has to go now is refused, and any
+/// other waits for `ready`.
+fn without_composer(result: DeliveryResult) -> DeliveryResult {
+    match result {
+        DeliveryResult::Busy {
+            state: BusyState::Composer,
+        } => DeliveryResult::Busy {
+            state: BusyState::Working,
+        },
+        known => known,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ono_harnesses::event::Unresolved;
+
+    #[test]
+    fn only_a_worker_that_knows_of_composers_hears_that_one_was_not_empty() {
+        let path = std::env::temp_dir().join(format!("onod-outgoing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        let log = Log::open(&path).unwrap();
+        let busy = |state| DeliveryResult::Busy { state };
+        for (recovery, told) in [
+            (Recovery::Unsaid, BusyState::Working),
+            (Recovery::Unknown, BusyState::Working),
+            (Recovery::Known, BusyState::Composer),
+        ] {
+            let mut outgoing = Outgoing {
+                recovery,
+                ..Outgoing::default()
+            };
+            for (state, expected) in [
+                (BusyState::Composer, told),
+                (BusyState::Typing, BusyState::Typing),
+            ] {
+                let key = Unresolved {
+                    message: "m".into(),
+                    session: "s".into(),
+                    attempt: "a".into(),
+                };
+                let result = busy(state);
+                outgoing.add(&log, Own::Reply { key, result }.into());
+                let Some(HostMessage::Own(Own::Reply { result, .. })) = outgoing.next() else {
+                    panic!("no reply")
+                };
+                assert_eq!(result, busy(expected), "{recovery:?}");
+            }
+        }
+        drop(log);
+        std::fs::remove_dir_all(path).unwrap();
     }
 }

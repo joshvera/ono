@@ -138,7 +138,7 @@ fn a_refused_attempt_is_typed_once_after_the_draft_is_gone() {
             let sessions = vec!["s".to_owned()];
             let host = "host".to_owned();
             let refusals = HostReport::ComposerRefusals { host, sessions };
-            assert_eq!(h.log.replay("host".into())[1], refusals);
+            assert_eq!(h.log.refusals("host".into()), refusals);
         }
         h.seconds(100);
         assert!(!h.s().gate_open());

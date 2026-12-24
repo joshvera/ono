@@ -310,7 +310,7 @@ export function understands(host: Host, command: HostCommand["command"]): boolea
 }
 
 /** What an onod is told that this knows. It keeps back what an older ono-worker would not understand. */
-const KNOWN: readonly HostFeature[] = ["names"];
+const KNOWN: readonly HostFeature[] = ["names", "recovery"];
 
 /** On every connection, say again whatever has no answer. Assignments go ahead of any prompt. */
 export function connect(draft: Draft, host: Host): Refusal {

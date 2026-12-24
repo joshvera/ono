@@ -184,18 +184,27 @@ impl Worker {
         serde_json::from_str(message.to_text().unwrap()).unwrap()
     }
     fn holds(&mut self) -> Vec<ActiveHold> {
-        let holds = match self.hear() {
+        match self.hear() {
             Said::Report(HostReport::TabHolds { host, holds }) => {
                 assert_eq!(host, "mac");
                 holds
             }
             other => panic!("expected the holds first: {other:?}"),
-        };
-        let host = "mac".into();
-        let sessions = vec![];
-        let refusals = HostReport::ComposerRefusals { host, sessions };
-        assert_eq!(self.hear(), Said::Report(refusals));
-        holds
+        }
+    }
+    /// Says what this worker knows, and hears the refusals if it knows of them.
+    fn hello(&mut self, features: &[&str]) -> Vec<String> {
+        self.say(&json!({"type": "hello", "features": features, "adopted": []}));
+        if !features.contains(&"recovery") {
+            return vec![];
+        }
+        match self.hear() {
+            Said::Report(HostReport::ComposerRefusals { host, sessions }) => {
+                assert_eq!(host, "mac");
+                sessions
+            }
+            other => panic!("expected the refusals: {other:?}"),
+        }
     }
     fn event(&mut self) -> Event {
         match self.hear() {
@@ -408,6 +417,7 @@ fn attempts_and_their_turns_follow_the_events_and_an_answer_follows_its_effects(
         state: Some(AttemptState::Dirty),
     });
     // Without Rex nobody can empty the composer, so the tab stays as it is.
+    worker.hello(&["names", "recovery"]);
     worker.say(&json!({"type": "clear", "clear": key}));
     let failed = HostReport::ClearFailed { key };
     assert_eq!(worker.hear(), Said::Report(failed));
@@ -442,32 +452,150 @@ fn a_late_prompt_and_a_refusal_are_told_on_every_connection_until_they_are_over(
     let machine = Machine::linked(Some(host));
 
     let taken = Said::Report(HostReport::Taken { key: key() });
-    for _ in 0..2 {
+    let connect = || {
         let mut worker = machine.accept(TOKEN);
-        assert!(matches!(
-            worker.hear(),
-            Said::Report(HostReport::TabHolds { .. })
-        ));
-        let refusals = HostReport::ComposerRefusals {
-            host: "mac".into(),
-            sessions: vec!["t".into()],
-        };
-        assert_eq!(worker.hear(), Said::Report(refusals));
+        worker.holds();
         worker.sequences(events);
-        assert_eq!(worker.hear(), taken);
+        assert_eq!(worker.hello(&["names", "recovery"]), ["t"]);
+        worker
+    };
+    for _ in 0..2 {
+        assert_eq!(connect().hear(), taken);
     }
-    let mut worker = machine.accept(TOKEN);
-    worker.hear();
-    worker.hear();
-    worker.sequences(events);
+    let mut worker = connect();
     assert_eq!(worker.hear(), taken);
     worker.confirm(key());
     drop(worker);
+    connect().nothing_more();
+}
+
+/// Workers from before `recovery` close the connection over a message, an event or a
+/// state that they do not know. Those before `names` do not even say hello.
+const OLDER: [Option<&[&str]>; 2] = [Some(&["names"]), None];
+
+#[test]
+fn an_older_worker_hears_no_report_that_it_does_not_know() {
+    let mut host = given_up();
+    assert!(host.take());
+    let place = host.s().place().unwrap().clone();
+    let names = Names::opened(None, false);
+    host.log
+        .place("t", Harness::Claude, "boot", place, names)
+        .unwrap();
+    let mut other = Rex {
+        records: host.tab.records.clone(),
+        composer: "a draft".into(),
+        ..Rex::default()
+    };
+    let change = Change::Reported {
+        record: RecordId::Main,
+        report: other.records[&RecordId::Main].clone(),
+        reporter: None,
+    };
+    host.log.change("t", change).unwrap();
+    let mail = Delivery {
+        session: "t".into(),
+        ..mail("b")
+    };
+    host.log.deliver(&mail, &mut other, &host.time).unwrap();
+    assert!(host.log.session("t").unwrap().is_refused());
+    let events: usize = host.log.sessions().map(|s| s.events().len()).sum();
+    let machine = Machine::linked(Some(host));
+    for features in OLDER {
+        let mut worker = machine.accept(TOKEN);
+        worker.holds();
+        worker.sequences(events);
+        if let Some(features) = features {
+            worker.hello(features);
+        }
+        worker.nothing_more();
+    }
+    // Nothing of it is lost once the worker is newer.
     let mut worker = machine.accept(TOKEN);
-    worker.hear();
-    worker.hear();
+    worker.holds();
     worker.sequences(events);
-    worker.nothing_more();
+    assert_eq!(worker.hello(&["names", "recovery"]), ["t"]);
+    let taken = HostReport::Taken { key: key() };
+    assert_eq!(worker.hear(), Said::Report(taken));
+}
+
+#[test]
+fn an_older_worker_gets_a_gap_as_an_event_that_changes_nothing_there() {
+    let mut host = given_up();
+    host.log.gap("s").unwrap();
+    host.read();
+    host.report(Status::Working);
+    let logged: Vec<_> = host.s().events().iter().cloned().collect();
+    let gap = logged.iter().position(|e| e.event == Lifecycle::Gap);
+    let gap = gap.expect("a held tab has a gap");
+    assert!(gap + 1 < logged.len(), "something has to follow it");
+    let machine = Machine::linked(Some(host));
+
+    for features in OLDER {
+        let mut worker = machine.accept(TOKEN);
+        worker.holds();
+        for event in &logged[..gap] {
+            assert_eq!(&worker.event(), event);
+        }
+        assert!(matches!(worker.hear(), Said::Own(Own::Unresolved { .. })));
+        // Nothing behind it is said before onod knows which worker this is.
+        match features {
+            Some(features) => drop(worker.hello(features)),
+            None => worker.say(&json!({"type": "ack_event", "session": "s", "id": "none"})),
+        }
+        let stand_in = worker.event();
+        let (id, sequence) = (&logged[gap].id, logged[gap].sequence);
+        assert_eq!((&stand_in.id, stand_in.sequence), (id, sequence));
+        assert!(
+            matches!(&stand_in.event, Lifecycle::Unblocked { record: Some(_) }),
+            "{stand_in:?}"
+        );
+        for event in &logged[gap + 1..] {
+            assert_eq!(&worker.event(), event);
+        }
+        worker.nothing_more();
+    }
+
+    let mut worker = machine.accept(TOKEN);
+    worker.holds();
+    worker.sequences(gap);
+    worker.hear();
+    worker.hello(&["names", "recovery"]);
+    for event in &logged[gap..] {
+        assert_eq!(&worker.event(), event);
+    }
+}
+
+#[test]
+fn an_older_worker_hears_that_a_tab_is_still_dirty_after_a_clear_that_failed() {
+    let mut host = given_up();
+    host.settle(release());
+    let events = host.s().events().len();
+    let machine = Machine::linked(Some(host));
+    for features in OLDER {
+        let mut worker = machine.accept(TOKEN);
+        let holds = worker.holds();
+        let [hold @ ActiveHold::Dirty { key: tab }] = &holds[..] else {
+            panic!("{holds:?}")
+        };
+        worker.sequences(events);
+        if let Some(features) = features {
+            worker.hello(features);
+        }
+        // It names no state, since it knows of none.
+        let key = Clear::Attempt(AttemptClear {
+            session: tab.session.clone(),
+            attempt: tab.attempt.clone(),
+            state: None,
+        });
+        worker.say(&json!({"type": "clear", "clear": key}));
+        let gate_open = false;
+        let answer = HostReport::Cleared { key, gate_open };
+        assert_eq!(worker.hear(), Said::Report(answer));
+        let change = ClearState::Active(hold.clone());
+        assert_eq!(worker.hear(), Said::Report(HostReport::TabHold { change }));
+        worker.nothing_more();
+    }
 }
 
 #[test]

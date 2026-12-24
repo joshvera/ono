@@ -219,6 +219,8 @@ test("a composer that keeps mail waiting is shown after a minute, and no longer 
   await page.shows("Composer not empty");
   await eventually(() => page.document.title.startsWith("(1) "), "the count in the title");
   assert.equal(page.find("Clear"), null, "there is no way around it");
+  const later = await Page.open(t, cloud, { path: "/tabs", ahead: 61_000 });
+  await later.shows("Composer not empty");
   worker.deleteDraft();
   await page.hides("Composer not empty");
   await got(worker, "one");

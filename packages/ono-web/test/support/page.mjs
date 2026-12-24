@@ -34,9 +34,9 @@ export class Page {
   logged = [];
   requests = [];
 
-  static async open(t, cloud, { path = "/projects", token = VIEWER, isStorageBlocked = false, web = WEB, jwt = null, hasWorkerCookie = true } = {}) {
+  static async open(t, cloud, { path = "/projects", token = VIEWER, isStorageBlocked = false, web = WEB, jwt = null, hasWorkerCookie = true, ahead = 0 } = {}) {
     const page = new Page();
-    Object.assign(page, { jwt, hasWorkerCookie });
+    Object.assign(page, { jwt, hasWorkerCookie, ahead });
     const virtualConsole = new VirtualConsole();
     for (const kind of ["log", "info", "warn", "error", "debug", "jsdomError"]) {
       virtualConsole.on(kind, (...args) => page.logged.push([kind, ...args.map(String)].join(" ")));
