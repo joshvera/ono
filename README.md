@@ -76,11 +76,62 @@ target/debug/ono daemon status
 `ono link` asks for an administrator's password, because an agent could run it too. With `--no-sudo` it
 prints the command for an administrator instead. `onod` connects only once that has been run.
 
+### Or keep everything on one machine, without Cloudflare
+
+`ono local` runs the worker and `ono-web` beside `onod`, and needs no account anywhere. The server listens on this machine only.
+[How it works, and what it does not protect against](docs/research/2026-12-23-local-stack.md).
+
+On the computer where the agents run, which needs Rust, Node and pnpm:
+
+```sh
+cargo install --path crates/ono              # so that the line that the page shows works as it is
+pnpm install
+pnpm --filter ono-worker build:local         # packages/ono-worker/dist/local
+ono daemon install --rex SOCKET              # if onod does not run yet, see above
+ono local init --from packages/ono-worker/dist/local --host work
+ono local up                                 # now and at every login. macOS only; elsewhere let your own service manager run `ono local run`
+ono doctor
+```
+
+`init` asks for an administrator's password, links `onod` to the server, and shows a token once. Agents need it in their MCP configuration, for
+`http://127.0.0.1:47800/mcp`. For Claude Code: `claude mcp add --transport http ono http://127.0.0.1:47800/mcp --header "Authorization: Bearer <token>"`.
+If the machine is linked to another worker, `init` stops, unless you pass `--replace-link`.
+
+**To see it from another machine**, forward the port through the Rex server on the work computer, which your Tailscale already reaches. No other port
+is opened. On the machine in front of you, where `work` is that server as `rex hosts` shows it:
+
+```sh
+rex -S work forward open --port 47800 http://127.0.0.1:47800    # opens http://localhost:47800
+```
+
+Always name the port, and keep to the same one: a passkey is good for one port of `localhost`. If 47800 is taken here, for example by a local server of this
+machine's own, use another fixed one, such as `--port 47801`.
+
+**The first time in each browser**, the page makes a passkey (Touch ID) and shows one line, `ono local allow <name> <port>:<alg>:<id>:<public key>`.
+Run it on the work computer, for example in a tab of the same Rex server. Compare the ID that it prints with the one in your browser, since an agent could
+show you a line of its own, and enter the administrator's password. The page then goes on by itself. After that, signing in is one tap. It lasts 12
+hours, or until the server restarts.
+
+```sh
+ono local status             # the server, the link, and who may get in
+ono local revoke laptop      # takes a passkey or a token back at once
+ono local token claude       # another token for agents
+ono local down               # stops it, also for the next login. Everything is kept
+```
+
+- **To upgrade**, build again and repeat `ono local init --from packages/ono-worker/dist/local`. If `workerd` has another version, it first copies the data to
+  `local/data.<old version>.<time>` in `ono`'s state directory. To go back, run `ono local down`, then `init` with the old build, put the copy in place of
+  `local/data`, and run `ono local up`.
+- **A restart loses the questions that agents have asked and nobody has answered**, and nothing else. `allow`, `revoke`, `token` and an upgrade all restart the server.
+- **If something is wrong**, `ono doctor` says what. The server's log is `local/server.log` in the state directory (`~/Library/Application Support/ono`).
+- **To stop using it**: `ono local down` and `ono link --remove`.
+
 To test all of it on this machine, with the real worker in `workerd`:
 
 ```sh
 pnpm install
 cargo test -p ono --test cloud --test adoption
+cargo test -p ono --bin ono local::     # `ono local`, without sudo and launchd
 ```
 
 ## Adopt an agent that you started yourself

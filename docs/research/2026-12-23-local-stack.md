@@ -11,9 +11,9 @@ elsewhere, Josh reaches it through the Rex server that his Tailscale already lea
 - The existing `ono-worker` runs in plain `workerd serve`, on `127.0.0.1` and `::1` only, with a config of our own and without Miniflare around it.
 - A small local entry Worker serves `ono-web` from the same origin, so that one forwarded port carries everything.
 - A person signs in with a passkey (Touch ID) on `http://localhost:<port>`. A new passkey is allowed once with `sudo` on the work computer.
-- `ono local install` sets it up as a second LaunchAgent beside `onod`.
+- `ono local init` and `ono local up` set it up as a second LaunchAgent beside `onod`.
 
-The server is built ([how to run it](../../packages/ono-worker/README.md#on-one-machine-without-cloudflare)). The rest is in the [checklist](#checklist).
+All of it is built ([how to set it up](../../README.md#or-keep-everything-on-one-machine-without-cloudflare)). What is left is in the [checklist](#checklist).
 
 ## Options
 
@@ -114,33 +114,39 @@ memory levelled off between 113 and 133 MB. **Not checked:** days of running, sl
 - **CORS is not involved.** The entry compares `Origin` with the request's own URL, and through a forward both have the same host and port.
   `WEB_ORIGIN` stays unset, and every other origin gets 403.
 - **No outbound network** for the Worker. Only `CF_ACCESS` needs one, so the config allows none.
-- **`ono local run` replaces itself with `workerd`.** It checks the port, reads the lists of tokens and passkeys, and passes only those,
+- **`ono local run` replaces itself with `workerd`.** It reads the lists of tokens and passkeys, and passes only those,
   in an otherwise empty environment (`fromEnvironment`, probed). The config itself is a fixed file. Port and data directory are flags (probed).
 - **Port 47800**, not 8787: that is `wrangler dev`'s default, which could then receive `onod`'s token while this server is down.
 
 ## Operating it
 
 ```sh
-ono local install                 # LaunchAgent, tokens, and the link of this machine's onod. One sudo prompt
-ono local status
-ono local allow <name> <passkey>  # lets a passkey in: <port>:<alg>:<id>:<public key>. The page shows this line. sudo
-ono local token mcp <name>        # another token for agents, shown once. sudo
-ono local list | revoke <name>    # revoke: sudo
-ono local run | restart | upgrade | remove
+ono local init --from <directory> --host <name>   # files, tokens, and the link of this machine's onod. One sudo prompt
+ono local up | down | status       # the LaunchAgent. up also at every login
+ono local allow <name> <passkey>   # lets a passkey in: <port>:<alg>:<id>:<public key>. The page shows this line. sudo
+ono local token <name>             # another token for agents, shown once. sudo
+ono local revoke <name>            # a passkey or a token. sudo
+ono local run                      # what the LaunchAgent runs
 ```
 
 | Who | Proves it with | Made by | Secret kept in |
 |---|---|---|---|
-| `host` | a token | `install`, which passes it straight to the link | `worker.json`, 0600, as today |
-| `mcp` | a token | `install`, shown once with the address for an agent's MCP configuration | that configuration |
+| `host` | a token | `init`, which passes it straight to the link | `worker.json`, 0600, as today |
+| `mcp` | a token | `init`, shown once with the address for an agent's MCP configuration | that configuration |
 | `viewer` | a passkey | the person's browser | the device or its password manager, behind Touch ID |
 
-- **`install`** starts the server, waits until it answers, and links `onod` to `http://127.0.0.1:47800`. If `onod` is linked to another worker it
-  stops, unless `--replace-link` is given. A second `install` keeps the data and the tokens.
-- **`remove`** stops the server and removes the link, so that `onod` does not go on talking to whatever takes the port next. The data stays unless
-  `--data` is given.
+- **`init`** checks both addresses of the port, and links `onod` to `http://127.0.0.1:47800`. If this machine is linked to another worker it stops, unless
+  `--replace-link` is given. It looks at the approval as well, which counts for every state directory of the user. A second `init` keeps the data, the
+  tokens and the passkeys, and asks for no password if nothing changes for anyone.
+- **`up`** waits until the server answers. If it does already, `up` leaves it alone.
+- **`down`** keeps the data and the link. So `onod` goes on offering its token to whatever takes the port. A program of this user could read that token
+  anyway, but one of another user could not. `ono link --remove` ends it.
+- **The lists** are one file, `/etc/ono-sendai/<uid>.local.json`, with the port, the hashes of the tokens, and the passkeys. A passkey's line that was not
+  copied whole is refused before the password. Only the worker can tell whether a whole key is a good one. So `allow` waits until the restarted server
+  offers it, and otherwise says how to take it back.
+- **Upgrade:** `init --from` with a new build. With another version of `workerd` it copies the data first, with the server stopped.
 - **Where the files come from:** at first from a checkout, like `ono` itself. `pnpm --filter ono-worker build:local` makes one directory with
-  `workerd`, the bundle, `ono-web` and a version, and `install --from <directory>` copies it to `<state>/local`. So a work computer needs Rust, Node
+  `workerd`, the bundle, `ono-web` and a version, and `init --from <directory>` copies it to `<state>/local/program`. So a work computer needs Rust, Node
   and pnpm once. A release archive for each platform would remove that, together with the one that `ono` needs anyway.
 
 ### Signing in with a passkey
@@ -197,7 +203,7 @@ so `ono local run` has to give both. A computer without IPv6 on its loopback int
 **Every change needs an administrator.** RFD 0001 says that a CLI cannot stand for the person, "because an agent can run a CLI". So the lists of
 tokens and passkeys are files that only root can write, beside the approval of `ono link` and checked in the same way, and each change goes through `sudo -k`.
 A change restarts the server, so the command first says that open questions will be lost. Where `sudo` asks for no password, none of this protects
-anything, as the RFD says of `ono link`: an agent could let itself in. `install` and `allow` therefore refuse if `sudo -k -n /usr/bin/true` succeeds.
+anything, as the RFD says of `ono link`: an agent could let itself in. `init`, `allow` and `token` therefore refuse if `sudo -k -n /usr/bin/true` succeeds.
 The person also has to compare: an agent can show a line of its own to copy.
 
 **What this does not stop.** `onod`'s own token is in `worker.json`, as today. An agent that reads it can pose as `onod`, whose messages may
@@ -270,11 +276,11 @@ One PR each:
 2. **`ono-web`'s local mode** (built). A start page of its own, which only `build:local` bundles. It makes a passkey (with a random `user.id`, or another app on
    `localhost` could replace it), shows the line to copy, waits, signs in and out, and keeps the session's key in `localStorage`, which all tabs share like the cookie.
    By hand, still to do: Touch ID in Chrome and Safari.
-3. **`ono local`.** All commands above. It shares the LaunchAgent code of `daemon.rs`, with `ExitTimeOut`, and the root-owned file of `link.rs`.
-   `ono doctor` learns about it. Tests: the real `onod` against it, like `crates/ono/tests/cloud.rs`, a list that is not root's, an existing link,
-   a port in use on `127.0.0.1` or `::1`, `sudo` without a password, an upgrade and the way back. Needs a security review, since it decides who counts as the person.
-4. **README, and a trial by hand:** install on the work computer, `rex forward` over Tailscale from the personal machine, let a passkey in, a
-   dropped connection, and `onod` beside a forward in the same Rex server.
+3. **`ono local`** (built). It shares the LaunchAgent code with `ono daemon`, and the root-owned files with `ono link`. `ono doctor` checks it. Tests: the real server
+   and the real `onod`, a list that is not root's, an existing link, a port in use on `127.0.0.1` or `::1`, `sudo` without a password, an upgrade and the way back.
+   In them, a child process stands in for launchd and this user for root. Needs a security review, since it decides who counts as the person.
+4. **A trial by hand** (the README is written): `init` and `up` with the real `sudo` on the work computer, `rex forward` over Tailscale from the personal
+   machine, let a passkey in, a dropped connection, and `onod` beside a forward in the same Rex server.
 
 Before it is recommended to anyone else: a week of real use with sleep and wake, and Linux. `ono-otp` does not change, so no Spock model does.
 A second machine's `onod` is left out, since everything runs on one. `WorkerUrl` accepts only `https` or a loopback address, so it too would come

@@ -1,11 +1,11 @@
 //! `ono link`: which worker this machine belongs to, with an administrator's word
 //! that a person wants it so.
-use crate::{Outcome, args::Args, config::State};
+use crate::{Outcome, admin, args::Args, config::State};
 use onod::worker::link::{Approval, Approvals, HostName, Link, Token, WorkerUrl};
 use std::{
     io::{IsTerminal, Read},
     path::Path,
-    process::{Command, ExitCode},
+    process::ExitCode,
 };
 
 const USAGE: &str = "\
@@ -23,10 +23,6 @@ connects nowhere else.
   --no-sudo   store the link and print the command that approves it
 
 Agents that the worker opens get the PATH of the shell that this is run in.";
-
-/// Runs as root, and nothing else does: no file that an agent could replace. Its
-/// arguments are a directory, a file's name and what goes into the file.
-const APPROVE: &str = r#"umask 022 && /bin/mkdir -p "$1" && if [ -L "$1" ] || [ ! -O "$1" ] || [ -n "$(/usr/bin/find "$1" -prune \( -perm -020 -o -perm -002 \))" ]; then echo "$1 is not a directory that only an administrator can write to" >&2; exit 1; fi && new=$(/usr/bin/mktemp "$1/.new.XXXXXX") && printf '%s\n' "$3" >"$new" && /bin/chmod 644 "$new" && /bin/mv -f "$new" "$1/$2""#;
 
 pub fn run(mut args: Args) -> Outcome {
     if args.help(USAGE) {
@@ -59,14 +55,9 @@ pub fn run(mut args: Args) -> Outcome {
     let approve = approval(&link, approvals.file())?;
     if !no_sudo && !approvals.allow(&link) {
         println!("Linking this machine to {} as {}.", link.worker, link.host);
-        // `-k` asks for the password even if somebody gave it a minute ago.
-        let status = Command::new("/usr/bin/sudo")
-            .arg("-k")
-            .args(&approve)
-            .status();
-        let done = status.map_err(|e| format!("sudo: {e}"))?.success();
-        if !done || !approvals.allow(&link) {
-            return Err("no administrator approved it, so nothing was changed".into());
+        admin::sudo(&approve)?;
+        if !approvals.allow(&link) {
+            return Err("the approval cannot be used, so nothing was changed".into());
         }
     }
     let mut config = state.load()?;
@@ -76,8 +67,7 @@ pub fn run(mut args: Args) -> Outcome {
     state.save(&config)?;
     if no_sudo && !approvals.allow(&link) {
         println!("Stored. onod uses the link once an administrator has run this:\n");
-        let words: Vec<_> = approve.iter().map(|word| quoted(word)).collect();
-        println!("sudo -k {}", words.join(" "));
+        println!("sudo -k {}", admin::quoted(&approve));
     } else {
         println!("Linked. `ono daemon status` says whether onod is connected.");
     }
@@ -98,30 +88,9 @@ fn token() -> Result<Token, String> {
 }
 
 /// The command that writes the approval down, for `sudo`.
-fn approval(link: &Link, file: &Path) -> Result<[String; 7], String> {
+fn approval(link: &Link, file: &Path) -> Result<Vec<String>, String> {
     let text = serde_json::to_string(&Approval::from(link)).map_err(|e| e.to_string())?;
-    let part = |part: Option<&std::ffi::OsStr>| {
-        part.and_then(|p| p.to_str())
-            .map(str::to_owned)
-            .ok_or("the approval has no usable place")
-    };
-    Ok([
-        "/bin/sh".into(),
-        "-c".into(),
-        APPROVE.into(),
-        "ono-link".into(),
-        part(file.parent().map(Path::as_os_str))?,
-        part(file.file_name())?,
-        text,
-    ])
-}
-
-fn quoted(word: &str) -> String {
-    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-".contains(c);
-    if !word.is_empty() && word.chars().all(plain) {
-        return word.into();
-    }
-    format!("'{}'", word.replace('\'', r"'\''"))
+    admin::write(&[(file, text)])
 }
 
 #[cfg(test)]
@@ -130,10 +99,12 @@ mod tests {
     use std::{
         fs,
         os::unix::fs::{MetadataExt, PermissionsExt},
+        process::Command,
     };
 
     #[test]
     fn the_command_for_an_administrator_writes_an_approval_that_onod_accepts() {
+        let _turn = crate::alone();
         let root = std::env::temp_dir().join(format!("ono-approve-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let file = root.join("it's here/501.json");
@@ -149,11 +120,8 @@ mod tests {
             assert!(!approvals.allow(&link));
             // As a person pastes it.
             let words = approval(&link, &file).unwrap();
-            let line: Vec<_> = words.iter().map(|word| quoted(word)).collect();
-            let status = Command::new("/bin/sh")
-                .arg("-c")
-                .arg(line.join(" "))
-                .status();
+            let line = admin::quoted(&words);
+            let status = Command::new("/bin/sh").arg("-c").arg(line).status();
             assert!(status.unwrap().success());
             assert!(approvals.allow(&link));
         }
@@ -165,8 +133,9 @@ mod tests {
         fs::create_dir(&open).unwrap();
         fs::set_permissions(&open, fs::Permissions::from_mode(0o775)).unwrap();
         for bad in [&alias, &open] {
-            let [program, args @ ..] = approval(&link("mac"), &bad.join("new.json")).unwrap();
-            let output = Command::new(program).args(args).output().unwrap();
+            let words = approval(&link("mac"), &bad.join("new.json")).unwrap();
+            let output = Command::new(&words[0]).args(&words[1..]).output();
+            let output = output.unwrap();
             let said = String::from_utf8(output.stderr).unwrap();
             assert!(
                 !output.status.success() && said.contains("only an administrator"),

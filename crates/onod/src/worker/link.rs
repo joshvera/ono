@@ -5,14 +5,14 @@
 //! is a file that only an administrator can write, because an agent can run `ono link`
 //! too and could attach the machine to someone else's account (RFD 0001, section 6).
 //! The hash of the token in it stands for the account, which only the token names.
-use crate::log::replace;
+use crate::{admin::AdminFile, log::replace};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fmt,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Read},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
 };
 use tungstenite::http::Uri;
@@ -48,6 +48,14 @@ pub struct HostName(String);
 pub struct Token(String);
 
 impl WorkerUrl {
+    /// The worker of `ono local`. By number, since any program could answer for a name.
+    pub fn of_this_machine(port: u16) -> Self {
+        Self {
+            secure: false,
+            host: "127.0.0.1".into(),
+            port: Some(port),
+        }
+    }
     /// For `TcpStream`, which takes an IPv6 address without its brackets.
     pub(super) fn address(&self) -> (&str, u16) {
         let host = self.host.trim_start_matches('[').trim_end_matches(']');
@@ -101,12 +109,18 @@ impl From<WorkerUrl> for String {
     }
 }
 
+/// What `ono-worker` takes as the name of a host, an account or a passkey.
+pub fn is_name(text: &str) -> bool {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    text.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && text.len() <= 64
+        && text.chars().all(allowed)
+}
+
 impl TryFrom<String> for HostName {
     type Error = String;
     fn try_from(text: String) -> Result<Self, String> {
-        let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
-        let starts = text.starts_with(|c: char| c.is_ascii_alphanumeric());
-        if !starts || text.len() > 64 || !text.chars().all(allowed) {
+        if !is_name(&text) {
             return Err(r#"a host's name is up to 64 letters, digits, ".", "_" or "-""#.into());
         }
         Ok(Self(text))
@@ -127,7 +141,14 @@ impl Token {
     pub(super) fn authorization(&self) -> String {
         format!("Bearer {}", self.0)
     }
-    fn sha256(&self) -> String {
+    /// A new one, as `ono-worker`'s `token` script makes it, but with 256 bits in hex.
+    pub fn random() -> io::Result<Self> {
+        let mut bytes = [0_u8; 32];
+        File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        Ok(Self(format!("ono_{hex}")))
+    }
+    pub fn sha256(&self) -> String {
         let hash = Sha256::digest(self.0.as_bytes());
         hash.iter().map(|byte| format!("{byte:02x}")).collect()
     }
@@ -215,51 +236,33 @@ impl From<&Link> for Approval {
     }
 }
 
-/// Where the approval is, and whose file it has to be.
+/// Where the approval is.
 #[derive(Debug, Clone)]
-pub struct Approvals {
-    file: PathBuf,
-    owner: u32,
-}
+pub struct Approvals(AdminFile);
 impl Approvals {
-    /// One file for each user, that only root can write. No option or variable of
-    /// `ono` or onod changes this, or an agent could use it.
     pub fn of_this_machine() -> Self {
-        // SAFETY: geteuid has no preconditions.
-        let user = unsafe { libc::geteuid() };
-        Self::at(format!("/etc/ono-sendai/{user}.json").into(), 0)
+        Self(AdminFile::of_this_machine(""))
     }
 
     pub fn at(file: PathBuf, owner: u32) -> Self {
-        Self { file, owner }
+        Self(AdminFile::at(file, owner))
     }
 
     pub fn file(&self) -> &Path {
-        &self.file
+        self.0.path()
     }
 
     pub fn allow(&self, link: &Link) -> bool {
         self.read().is_ok_and(|found| found == Approval::from(link))
     }
 
+    /// The worker that this user's onod may connect to, whatever its state directory.
+    pub fn worker(&self) -> Option<WorkerUrl> {
+        self.read().ok().map(|found| found.worker)
+    }
+
     fn read(&self) -> io::Result<Approval> {
-        // Whoever can write to the directory can put another file there.
-        let directory = self.file.parent().ok_or(io::ErrorKind::NotFound)?;
-        let found = fs::symlink_metadata(directory)?;
-        if !found.is_dir() || found.uid() != self.owner || found.mode() & 0o022 != 0 {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        let mut file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&self.file)?;
-        let found = file.metadata()?;
-        if !found.is_file() || found.uid() != self.owner || found.mode() & 0o022 != 0 {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        let mut text = String::new();
-        file.read_to_string(&mut text)?;
-        Ok(serde_json::from_str(&text)?)
+        self.0.read()
     }
 }
 

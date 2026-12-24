@@ -50,6 +50,8 @@ export type SignIn =
   /** The person said no or took too long, or this browser has none of the passkeys. The browser does not tell which. */
   | { type: "declined" }
   | { type: "refused" }
+  /** It has no passkeys at all, as in some apps that show pages. */
+  | { type: "unsupported" }
   /** Look at the offer again: it says what is wrong. */
   | { type: "no_offer" };
 
@@ -58,6 +60,7 @@ export async function signIn(): Promise<SignIn> {
   const offer = await ask();
   // Without IDs the browser would offer the passkeys of every other page on localhost.
   if (offer.type !== "ready" || offer.ids.length === 0) return { type: "no_offer" };
+  if (!("PublicKeyCredential" in window) || !("credentials" in navigator)) return { type: "unsupported" };
   const credential = await navigator.credentials.get({ publicKey: offer.options }).catch(() => null);
   if (!(credential instanceof PublicKeyCredential) || !(credential.response instanceof AuthenticatorAssertionResponse)) return { type: "declined" };
   const { clientDataJSON, authenticatorData, signature } = credential.response;
