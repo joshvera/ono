@@ -164,7 +164,7 @@ Types and the parser are in [`src/protocol.ts`](src/protocol.ts). Each text mess
 and `Effect` wherever there is one.
 
 1. Connect, with the header `ono-features: effort,names,recovery,adopt`. It lists what this `onod` knows and an older one would ignore without a word. Without `effort`, a create with
-   an effort is `unsupported`, and so is a wake with a model or an effort. With `names` or `adopt`, `ono-worker` first says `hello`: what it knows itself, and which agents of
+   an effort is `unsupported`, and so is a wake with a model or an effort. With `names`, `recovery` or `adopt`, `ono-worker` first says `hello`: what it knows itself, and which agents of
    this host that a person started it has. Then it sends every assignment and name, and whatever has no answer yet,
    except for such an open: that waits for an `onod` with the header. An adoption without an answer fails when an `onod` without `adopt` connects.
 2. Send `tab_holds`, always, also when empty. Then every event without an acknowledgement in order, every `unresolved` attempt, and every

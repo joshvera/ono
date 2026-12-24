@@ -46,15 +46,32 @@ test("held and dirty tabs need a person at once, but not one that also just took
 });
 
 test("mail that waits for a tab is normal for a minute, and a new wait starts again", () => {
-  const seen = observe(new Map(), view({ waits: [wait()] }), after(0));
-  assert.equal(isOverdue(wait(), seen, after(59_999)), false);
-  assert.equal(isOverdue(wait(), seen, after(60_000)), true);
-  for (const next of [wait({ since: 6 }), wait({ reason: "typing" })]) {
-    const later = observe(seen, view({ waits: [next] }), after(60_000));
-    assert.equal(isOverdue(next, later, after(60_001)), false);
-  }
-  const shown = view({ waits: [wait()] });
+  const since = after(0).wall;
+  const seen = observe(new Map(), view({ waits: [wait({ since })] }), after(0));
+  assert.equal(isOverdue(wait({ since }), seen, after(59_999)), false);
+  assert.equal(isOverdue(wait({ since }), seen, after(60_000)), true);
+  const next = wait({ since: after(60_000).wall });
+  const later = observe(seen, view({ waits: [next] }), after(60_000));
+  assert.equal(isOverdue(next, later, after(60_001)), false);
+  const shown = view({ waits: [wait({ since })] });
   assert.deepEqual([0, 60_000].map(ms => countAttention(shown, seen, after(ms)).tabs), [0, 1]);
+});
+
+test("mail that has waited for over a minute is overdue as soon as the page is opened", () => {
+  const { wall } = after(0);
+  for (const [age, expected] of [[600_000, true], [60_000, true], [59_999, false]]) {
+    const shown = view({ waits: [wait({ since: wall - age })] });
+    const seen = observe(new Map(), shown, after(0));
+    assert.equal(isOverdue(shown.waits[0], seen, after(0)), expected, `${age} ms`);
+    assert.equal(countAttention(shown, seen, after(0)).tabs, expected ? 1 : 0);
+  }
+});
+
+test("a clock behind the worker's hides overdue mail for no longer than a minute", () => {
+  const ahead = wait({ since: after(0).wall + 3_600_000 });
+  const seen = observe(new Map(), view({ waits: [ahead] }), after(0));
+  assert.equal(isOverdue(ahead, seen, after(59_999)), false);
+  assert.equal(isOverdue(ahead, seen, after(60_000)), true);
 });
 
 test("a stop has failed at once if nothing was pressed, otherwise after ten seconds of this viewer's clock", () => {

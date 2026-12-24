@@ -330,7 +330,7 @@ export function understands(host: Host, command: HostCommand["command"]): boolea
 }
 
 /** What an onod is told that this knows. It keeps back what an older ono-worker would not understand. */
-const KNOWN: readonly HostFeature[] = ["names", "adopt"];
+const KNOWN: readonly HostFeature[] = ["names", "recovery", "adopt"];
 
 /** An onod without `adopt` would never answer, and would send all that the agent did before. */
 function failUnanswerable(draft: Draft, host: Host): void {

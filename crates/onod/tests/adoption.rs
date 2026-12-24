@@ -257,17 +257,11 @@ fn nothing_of_an_agent_that_nobody_adopted_is_for_the_worker_and_little_is_kept(
     assert_eq!(h.log.drain_reports(), []);
     let holds = vec![];
     let host = "mac".to_owned();
-    let nothing = [
-        HostReport::TabHolds {
-            host: host.clone(),
-            holds,
-        },
-        HostReport::ComposerRefusals {
-            host: host.clone(),
-            sessions: vec![],
-        },
-    ];
-    assert_eq!(h.log.replay(host), nothing);
+    let nothing = HostReport::TabHolds {
+        host: host.clone(),
+        holds,
+    };
+    assert_eq!(h.log.replay(host), [nothing]);
 }
 
 /// An older onod drops the mark when it writes the file, or never knew one.
@@ -428,6 +422,11 @@ fn a_composer_that_is_not_empty_is_told_only_while_the_worker_has_the_agent() {
     };
     assert_eq!(h.log.drain_reports(), [refusal(true)]);
     h.log.let_go("s").unwrap();
+    let nobody = HostReport::ComposerRefusals {
+        host: "mac".into(),
+        sessions: vec![],
+    };
+    assert_eq!(h.log.refusals("mac".into()), nobody);
     h.tab.menu = false;
     h.seconds(5);
     assert!(!h.s().is_refused());

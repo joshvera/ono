@@ -503,6 +503,14 @@ The session is part of the key because the role can change hands while a reply i
 orchestrator has not seen the message, so it gets its own delivery. Both orchestrators may then have
 read it, which is better than neither acting on it.
 
+**An older `ono-worker`** closes the connection on a message, an event or a `Busy` state that it does not know. So `onod` says what is new here only after a `hello` that names `recovery`, and an `onod` can be updated first. Until then:
+
+- `taken`, refusals and failed clears wait. The next `hello` with `recovery` brings the first two as they stand. A failed clear is answered as `cleared`, followed by the hold that is still there, so that a person can ask again.
+- `Busy { composer }` is said as `Busy { working }`, which has the same effect there.
+- A gap has a number, and the worker refuses all events behind one that is missing. It is sent as an `unblocked` for a record that no program has, which changes nothing. Nobody is shown that gap, also not after the worker is updated. `onod` holds it back, and what follows it in that session, until the
+  worker has said something: its `hello`, or anything else, a pong included, which means that there is none. That takes 30 seconds at most, plus the answer.
+- Without `seen`, `onod` asks again after every `resend` if a turn has run since the first attempt. `read` and `release` work as before.
+
 ### Stopping a turn
 
 `agents_cancel`, and `agents_prompt` with `interrupt`, send `stop { session, turn }`. `turn` is the id of

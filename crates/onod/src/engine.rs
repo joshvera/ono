@@ -1243,12 +1243,7 @@ impl Engine {
 
     /// None if the answer has to wait. It comes with `drain_reports` then.
     pub fn clear(&mut self, clear: Clear) -> io::Result<Option<HostReport>> {
-        let session = match &clear {
-            Clear::Attempt(key) => &key.session,
-            Clear::Hold(key) => &key.session,
-            Clear::Both(key) => &key.session,
-        };
-        if !self.known(session) {
+        if !self.known(clear.session()) {
             let (key, gate_open) = (clear, false);
             return Ok(Some(HostReport::Cleared { key, gate_open }));
         }
