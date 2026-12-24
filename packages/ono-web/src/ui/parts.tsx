@@ -17,7 +17,7 @@ export function duration(ms: number): string {
 }
 
 /** The path alone. Its machine is always named next to it. */
-export const folder = ({ workspace, host }: SessionView) =>
+export const folder = ({ workspace, host }: Pick<SessionView, "workspace" | "host">) =>
   workspace.startsWith(`file://${host}/`) ? workspace.slice(`file://${host}`.length) : workspace;
 
 export function Ago({ at }: { at: number }) {

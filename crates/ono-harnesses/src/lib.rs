@@ -19,7 +19,7 @@ pub use composer::{Screen, Typed};
 pub use context::assignment_text;
 pub use hook::{HarnessError, Hook};
 pub use pi::Pi;
-pub use status::sets_hold;
+pub use status::{open_blocks, sets_hold};
 
 use crate::event::{Assignment, Effort, Harness, Lifecycle, Subagents};
 use ono_rex::{Change, Launch, Records};

@@ -51,6 +51,14 @@ pub enum Request {
         session: Option<String>,
         all: bool,
     },
+    /// Registers an agent that a person started with the worker. It can name no project
+    /// and no role, since an agent can send it.
+    Adopt {
+        /// None is the agent in whose tab the caller runs.
+        session: Option<String>,
+        name: Option<String>,
+        emoji: Option<String>,
+    },
     Status,
 }
 
@@ -66,6 +74,9 @@ pub enum Response {
         result: HostResult,
     },
     Done,
+    Adopted {
+        session: String,
+    },
     Sessions {
         sessions: Vec<SessionView>,
     },
@@ -127,6 +138,9 @@ pub struct SessionView {
     pub unanswered: bool,
     /// A person started the agent, and onod found it.
     pub by_hand: bool,
+    /// Somebody adopted it since. An older onod does not say.
+    #[serde(default)]
+    pub adopted: bool,
 }
 
 /// A tab in Rex that belongs to no session.

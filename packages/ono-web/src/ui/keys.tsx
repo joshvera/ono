@@ -12,6 +12,7 @@ export const KEYS = [
   ["r, s, l", "Read, resend or release the delivery"],
   ["c", "Clear the tab"],
   ["p", "Promote an orchestrator"],
+  ["a", "Adopt the agent"],
   ["Esc", "Close or go back"],
   ["?", "These keys"],
 ] as const;

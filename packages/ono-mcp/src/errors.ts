@@ -1,5 +1,6 @@
 import type { ContractError } from "ono-otp/contract";
 import type { Issue } from "#src/schema";
+import { wireAgent } from "#src/wire";
 
 // Axo's tool families spell the same failure differently. Orchestrators match on these codes.
 export type Family = "agents" | "projects" | "extension" | "elicitation";
@@ -98,12 +99,25 @@ function contractError(tool: string, family: Family, error: ContractError): Tool
           return { code: codes.invalid, message: "Unknown supervision.", retry: "never" };
       }
     // Every resource above returns.
+    case "already_managed":
+      return {
+        code: error.code, retry: "never", data: { agent: wireAgent(error.session), projectId: error.session.assignment.projectId },
+        message: "ono has this agent already, and not as asked. agents_update, projects_move, projects_orchestrate and agents_supervise change it.",
+      };
     case "orchestrator_protected":
+      if (tool === "agents_adopt") {
+        return {
+          code: codes.forbidden, retry: "never",
+          message: "This project has an orchestrator. Adopt the agent without the role, then hand it over with projects_orchestrate.",
+        };
+      }
       return {
         code: codes.forbidden, retry: "never",
         message: "This session orchestrates a project. Choose another orchestrator with projects_orchestrate first.",
       };
     case "session_ended":
+      // Only an agent that ono opened can be woken.
+      if (tool === "agents_adopt") return { code: codes.unavailable, message: "The agent has ended.", retry: "never" };
       return { code: codes.unavailable, message: "The agent has ended. Reopen it with agents_wake.", retry: "never" };
     case "host_offline":
       // Axo's extensions do not route to an offline machine, so its agents are unknown to them.

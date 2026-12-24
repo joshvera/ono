@@ -29,6 +29,7 @@ fn main() {
         Harness::decl(&cfg),
         Effort::decl(&cfg),
         HostReport::decl(&cfg),
+        FoundAgent::decl(&cfg),
         ActiveHold::decl(&cfg),
         ClearState::decl(&cfg),
         HostResult::decl(&cfg),

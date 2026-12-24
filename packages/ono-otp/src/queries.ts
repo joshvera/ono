@@ -1,4 +1,4 @@
-import type { CancelResult, ProjectSnapshot, Queries, Result, Session, State, Submission, Supervision } from "./contract";
+import type { Adoptable, CancelResult, ProjectSnapshot, Queries, Result, Session, State, Submission, Supervision } from "./contract";
 import { submissionKey, invalid, notFound, recipient } from "#otp/draft";
 
 type Lookup<T> = Result<T>;
@@ -38,12 +38,21 @@ export type SessionStatus = "starting" | "idle" | "working" | "input_required" |
 export function sessionStatus(session: Session): SessionStatus {
   if (session.archived) return "archived";
   if (session.ended) return "unavailable";
+  // onod may still say that the agent has gone.
+  if (session.adoption === "pending") return "starting";
   if (session.blocks.size > 0) return "input_required";
   // activeTurn may be stale after a host restart, so an open gate wins.
   if (session.ready) return "idle";
   if (session.activeTurn !== null) return "working";
-  // Nothing is running. The gate may still be shut, for example by a composer hold.
-  return session.sequence === 0 ? "starting" : "idle";
+  // Nothing is running. The gate may still be shut, for example by a composer hold. An adopted agent
+  // was there before, so it may have nothing to say until somebody clears that.
+  return session.sequence === 0 && session.adoption === null ? "starting" : "idle";
+}
+
+/** By host, for those that are online and can hand an agent over. */
+export function adoptable(state: Pick<State, "found" | "sessions">): readonly Adoptable[] {
+  return [...state.found].map(([host, agents]) =>
+    ({ host, agents: agents.filter(({ session }) => !state.sessions.has(session)) }));
 }
 
 /** Oldest first. Filtered before paging, so only the last page is short. Archived sessions only on request. */

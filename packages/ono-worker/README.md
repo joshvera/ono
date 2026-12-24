@@ -163,9 +163,10 @@ Types: `import type { View } from "ono-worker/view"`. Each field says there what
 Types and the parser are in [`src/protocol.ts`](src/protocol.ts). Each text message is one JSON object, `ono-otp`'s own `HostReport`, `Event`
 and `Effect` wherever there is one.
 
-1. Connect, with the header `ono-features: effort`. It lists by comma what this `onod` knows and an older one would ignore without a word. Without it, a create with
-   an effort is `unsupported`, and so is a wake with a model or an effort. `ono-worker` at once sends every assignment, then whatever has no answer yet,
-   except for such an open: that waits for an `onod` with the header.
+1. Connect, with the header `ono-features: effort,names,recovery,adopt`. It lists what this `onod` knows and an older one would ignore without a word. Without `effort`, a create with
+   an effort is `unsupported`, and so is a wake with a model or an effort. With `names`, `recovery` or `adopt`, `ono-worker` first says `hello`: what it knows itself, and which agents of
+   this host that a person started it has. Then it sends every assignment and name, and whatever has no answer yet,
+   except for such an open: that waits for an `onod` with the header. An adoption without an answer fails when an `onod` without `adopt` connects.
 2. Send `tab_holds`, always, also when empty. Then every event without an acknowledgement in order, every `unresolved` attempt, and every
    known `turn_linked`.
 3. Send the text `ping` every 30 seconds and expect `pong`. A host silent for 90 seconds counts as
@@ -175,6 +176,9 @@ and `Effect` wherever there is one.
 - `refused` says that an event was not stored. After `sequence_gap`, start again from `expected`. After `not_found`, the session does not exist
   here (its open failed, or `ono open` made it) and repeating is no use.
 - Answer a repeated `host_command` from the stored result.
+- Send `found`, `adopt` and `renamed` only after a `hello` that names `adopt` or `names`. `found` is the whole list of agents that a person started and nobody
+  has adopted, on each connection and after each change. `adopt` is `ono adopt`, and `adopt_result` its answer: `error` is `null` once the agent is registered, and the host command
+  `agents_adopt` follows ([RFD 0003](../../docs/rfds/RFD0003-tab-adoption-and-rename-sync.md)).
 - Close codes are in `CLOSE`. After 4409 another connection has taken over, so do not reconnect.
 
 ## What holds it together

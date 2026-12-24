@@ -469,3 +469,56 @@ test("the sessions list shows the group or split each tab opened in", async t =>
   page.row("custom").click();
   await eventually(() => page.document.querySelector("article")?.textContent.includes("Group Builds"));
 });
+
+test("an agent started by hand is adopted from its row, with another name, a project and the vacant role", async t => {
+  const { worker: cloud, onod, project, boss } = await team(t, 0);
+  const page = await Page.open(t, cloud, { path: "/sessions" });
+  await page.shows("boss");
+  assert.equal(page.document.querySelector("[aria-label='Started by hand']"), null);
+  const tab = onod.start("s1", "🔥 Fix login");
+  await page.shows("Started by hand");
+  await page.shows(/🔥 Fix login.*Claude Code on mac, \/w/);
+  const form = () => page.document.querySelector("form");
+  const field = name => form().querySelector(`[name=${name}]`);
+  await page.press("Adopt");
+  await eventually(form);
+  assert.equal(field("name").value, "Fix login");
+  page.type(field("project"), project.id);
+  assert.equal(field("orchestrator"), null, "the project has an orchestrator");
+  boss.end();
+  await eventually(() => field("orchestrator"), "the vacant role to be offered");
+  field("orchestrator").click();
+  page.type(field("name"), "Lead");
+  assert.equal(page.requests.some(({ path }) => path === "/mcp"), false, "nothing is sent before confirming");
+  await page.press("Adopt", form);
+  await page.hides("Started by hand");
+  // The tab gets its name a moment after the page has its next view.
+  await eventually(() => tab.label === "🔥 Lead", "the tab's new name");
+  const { projects: [{ orchestrator }], sessions } = await cloud.view();
+  assert.deepEqual([orchestrator, sessions.find(({ id }) => id === "s1").name], ["s1", "Lead"]);
+  const { body } = page.requests.find(({ path }) => path === "/mcp");
+  assert.deepEqual(body.params, { name: "agents_adopt",
+    arguments: { agentId: "mac:s1", name: "Lead", projectId: project.id, orchestrator: true } });
+});
+
+test("an adoption that was refused or lost says so and can be sent again, without a name that nobody touched", async t => {
+  const { worker: cloud, onod } = await team(t, 0);
+  onod.start("s1", "Fix login");
+  const page = await Page.open(t, cloud, { path: "/sessions" });
+  const form = () => page.document.querySelector("form");
+  const name = () => form().querySelector("[name=name]");
+  await page.press("Adopt");
+  await eventually(form);
+  page.type(name(), "x".repeat(81));
+  await page.press("Adopt", form);
+  await page.shows(/name .*80/);
+  page.isOffline = true;
+  await page.press("Adopt", form);
+  await page.shows("No answer from the worker");
+  page.isOffline = false;
+  page.type(name(), "Fix login");
+  await page.press("Adopt", form);
+  await page.hides("Started by hand");
+  const { body } = page.requests.findLast(({ path }) => path === "/mcp");
+  assert.deepEqual(body.params.arguments, { agentId: "mac:s1" });
+});

@@ -48,6 +48,13 @@ test("sessions from older workers fall back to the project default", () => {
   assert.equal(parseView(view({ sessions: [legacy] }), "view").sessions[0].placement, null);
 });
 
+test("an older worker lists nothing to adopt, and an agent need not have a folder", () => {
+  const { adoptable, ...older } = view();
+  assert.deepEqual(parseView(older, "view").adoptable, []);
+  const agent = { agentId: "mac:s1", host: "mac", harness: "codex", workspace: null, name: "", emoji: "" };
+  assert.deepEqual(parseView(view({ adoptable: [agent] }), "view").adoptable, [agent]);
+});
+
 test("a view that does not fit is refused, with the place", () => {
   const bad = [
     [{ sessions: [session("s", { placement: { splitWith: 42 } })] }, /placement\.splitWith must be a string/],

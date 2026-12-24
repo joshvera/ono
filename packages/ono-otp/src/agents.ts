@@ -9,16 +9,16 @@ import { isOrchestrator, supervise, superviseByRole, unsupervise } from "#otp/ro
 
 type Args<K extends keyof Commands> = Commands[K]["args"];
 
-const live = (draft: Draft, id: string): Session | Refusal => {
+export const live = (draft: Draft, id: string): Session | Refusal => {
   const session = draft.next.sessions.get(id);
   if (!session) return notFound("session", id);
   return session.ended ? { code: "session_ended", session: id } : session;
 };
-const isRefusal = (value: Session | Refusal): value is Refusal => value === undefined || "code" in value;
+export const isRefusal = (value: Session | Refusal): value is Refusal => value === undefined || "code" in value;
 
 const hostOf = (workspace: string) => /^file:\/\/([^/]+)\//.exec(workspace)?.[1];
 
-function command(draft: Draft, effect: HostCommand): void {
+export function command(draft: Draft, effect: HostCommand): void {
   draft.next.pendingHostCommands = new Map(draft.next.pendingHostCommands).set(effect.request, { ...effect, confirmed: false });
   draft.send(effect.session, effect);
 }
@@ -31,6 +31,10 @@ export function placementOf(asked: Placement | null | undefined, project: Projec
 }
 
 type Plan = Pick<Session, "harness" | "workspace" | "name" | "emoji" | "placement" | "resumedFrom" | "requested">;
+
+/** Its harness may have run with other settings than ono's own, and the conversation is only there. */
+const cannotResume = ({ adoption }: Session): Refusal => (adoption === null ? undefined
+  : { code: "unsupported", reason: "A person started this agent, so ono does not know where its conversation is. Resume it by hand and adopt it again." });
 
 function open(draft: Draft, plan: Plan, project: Project | null, opening: Opening): string | Refusal {
   const host = hostOf(plan.workspace);
@@ -45,7 +49,7 @@ function open(draft: Draft, plan: Plan, project: Project | null, opening: Openin
   const id = draft.id("session");
   draft.next.sessions = new Map(draft.next.sessions).set(id, {
     ...plan, id, host, createdAt: draft.now, sequence: 0, ready: false, activeTurn: null, awaitingSubagents: new Map(),
-    blocks: new Map(), ended: null, archived: false, renamesTaken: 0,
+    blocks: new Map(), ended: null, archived: false, renamesTaken: 0, adoption: null,
     assignment: { role: "worker", projectId: null, projectName: null, instructions: "", revision: 0 },
   });
   draft.next.revision += 1;
@@ -73,6 +77,8 @@ export function create(draft: Draft, opening: Extract<Command, { name: "agents_c
   if (project === undefined) return notFound("project", args.projectId ?? "");
   if (project?.archived) return { code: "archived" };
   const resumed = args.sessionId === undefined ? undefined : draft.next.sessions.get(args.sessionId);
+  const refusal = resumed && cannotResume(resumed);
+  if (refusal) return refusal;
   const harness = args.harness ?? resumed?.harness ?? project?.harness;
   if (!harness) return invalid("harness", "Neither the request nor the project names a harness.");
   const workspace = args.workspace ?? resumed?.workspace;
@@ -102,6 +108,8 @@ export function wake(draft: Draft, opening: Extract<Command, { name: "agents_wak
   const { agentId } = opening.args;
   const old = draft.next.sessions.get(agentId);
   if (!old) return notFound("session", agentId);
+  const refusal = cannotResume(old);
+  if (refusal) return refusal;
   const isOpen = [...draft.next.sessions.values()].some(({ resumedFrom, ended }) => resumedFrom === agentId && !ended);
   if (!old.ended || isOpen) return undefined;
   const project = old.assignment.projectId === null ? null
@@ -145,6 +153,9 @@ export function remove(draft: Draft, request: Extract<Command, { name: "agents_d
     if (mode === "erase") erase(draft, agentId);
     else draft.session(agentId, { archived: true });
     return undefined;
+  }
+  if (session.adoption !== null) {
+    return { code: "unsupported", reason: "A person started this agent in a tab of their own, which ono does not close. Delete the agent once it has ended." };
   }
   if (!draft.online(agentId)) return { code: "host_offline", session: agentId };
   // It ends when onod says so. Its last signals still arrive.
@@ -224,7 +235,7 @@ function stop(draft: Draft, session: string, turn: string): Refusal {
 
 // ─── Supervision ─────────────────────────────────────────────────────────────
 
-function monitor(
+export function monitor(
   on: readonly Signal[] | undefined, once: boolean | undefined, delivery: "followUp" | "steer" | undefined,
 ): MonitorOptions {
   return { ...(on?.length ? { on } : {}), ...(once ? { once } : {}), ...(delivery ? { delivery } : {}) };

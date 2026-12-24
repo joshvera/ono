@@ -1,6 +1,7 @@
 // One account: its state, its hosts' connections, and the HTTP interface to both.
 import { DurableObject } from "cloudflare:workers";
 import type { DurableObjectState, WebSocket } from "@cloudflare/workers-types";
+import { adoptionIssue, explainAdoption } from "ono-mcp";
 import type { Command, ContractError, Effect, HostFeature, Input, Result } from "ono-otp/contract";
 import { introduced } from "#worker/access";
 import type { Principal } from "#worker/access";
@@ -11,7 +12,7 @@ import { AccountOtp } from "#worker/otp";
 import { count, json, Malformed, object, oneOf, optional, text } from "#worker/parse";
 import type { Parse } from "#worker/parse";
 import { answer, clear, CLOSE, FEATURES_HEADER, featuresOf, parseHostMessage, sessionsOf, SILENCE_MS } from "#worker/protocol";
-import type { Answer, HostMessage, WorkerMessage } from "#worker/protocol";
+import type { Adopt, Answer, HostMessage, WorkerMessage } from "#worker/protocol";
 import { Questions } from "#worker/questions";
 import type { Question } from "#worker/questions";
 import { Store } from "#worker/store";
@@ -212,6 +213,8 @@ export class Account extends DurableObject {
   }
 
   #hear(socket: WebSocket, host: string, message: HostMessage): void {
+    // Anybody could be meant by a list of agents for another host, so nobody is.
+    if (message.type === "found" && message.host !== host) return;
     const isForeign = (session: string) => (this.#machine.state.sessions.get(session)?.host ?? host) !== host;
     // The session of a command can be erased before its answer, so the command says whose it is.
     const asked = message.type === "host_result" ? this.#machine.state.pendingHostCommands.get(message.request)?.host : undefined;
@@ -225,11 +228,24 @@ export class Account extends DurableObject {
       if (asked?.host === host) this.#answer(message.request, message.answer);
       return;
     }
+    if (message.type === "adopt") {
+      send(socket, { type: "adopt_result", request: message.request, error: this.#adopt(host, message) });
+      return;
+    }
     const result = this.#apply(message, socket);
     // Reports are never refused, only events are.
     if (!result.ok && message.type === "event") {
       send(socket, { type: "refused", session: message.event.session, id: message.event.id, error: result.error });
     }
+  }
+
+  /** For `ono adopt`. What a person got wrong is an answer, and no reason to close the connection. */
+  #adopt(host: string, { session, name, emoji }: Adopt): string | null {
+    const names = { ...(name !== null && { name }), ...(emoji !== null && { emoji }) };
+    const issue = adoptionIssue(names);
+    if (issue !== null) return issue;
+    const result = this.#apply({ type: "command", command: { name: "agents_adopt", args: { host, agentId: session, ...names } } });
+    return result.ok ? null : explainAdoption(result.error);
   }
 
   #socket(host: string): WebSocket | undefined {

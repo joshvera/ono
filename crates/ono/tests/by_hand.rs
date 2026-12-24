@@ -73,6 +73,8 @@ fn found_and_left_alone_until_a_marker(harness: Option<Harness>) {
     assert!(list.contains(&id) && list.contains("(by hand)"), "{list}");
     rig.until_ready(&id);
 
+    // Adopted or not, its tab is the person's until then.
+    rig.adopt(&id);
     let first = rig.assign(&id, 1);
     rig.say(&id, "Typed first.");
     rig.turns(&id, 1);
@@ -274,6 +276,7 @@ fn two_codex_tabs() -> (Rig, [(Pane, String); 2]) {
         let pane = rig.shell();
         let id = rig.start_in(&pane, "");
         rig.until_ready(&id);
+        rig.adopt(&id);
         (pane, id)
     };
     let tabs = [tab(), tab()];
@@ -377,6 +380,7 @@ fn a_codex_conversation_resumed_in_another_tab_belongs_to_neither_until_a_marker
     end(&rig, &b);
     let b = rig.start_in(&pane, &format!("resume {conversation}"));
     rig.until_ready(&b);
+    rig.adopt(&b);
 
     let secrets = [rig.assign(&a, 2), rig.assign(&b, 2)];
     rig.say(&b, "Goes on here.");

@@ -48,33 +48,34 @@ For [RFD 0003](RFD0003-tab-adoption-and-rename-sync.md). Nothing starts before t
 
 ## B. Adoption
 
-- [ ] `onod`: `found` with the whole list, on each connection and after each change, only after a `hello` with `adopt`, and without tabs that are `closing`. An unknown folder is `null`. Agents that are not adopted
-  keep no events for sending. Files of theirs that have ended are removed.
-- [ ] `onod`: `agents_adopt` draws the line in one write: adopted, the log from 1 with what is true now, new event ids and a new id for the open turn, which `resting` names too, `working` before `resting`, `blocked` and `ready`, nothing owed for
+- [x] `onod`: `found` with the whole list, on each connection and after each change, only after a `hello` with `adopt`, and without tabs that are `closing`. An unknown folder is `null`. Agents that are not adopted
+  keep no events for sending. Files of theirs that have ended are removed, after a minute.
+- [x] `onod`: `agents_adopt` draws the line in one write: adopted, the log from 1 with what is true now, new event ids and a new id for the open turn, which `resting` names too, `working` before `resting`, `blocked` and `ready`, nothing owed for
   subagents, `agreed` from the command, `wanted` from a `name` that came before, `renames` at 0. `sent` and `mute` of the connection start over. Then a `tab_hold` for each hold.
-- [ ] `onod`: the answers in section 1 of the RFD. A repeat changes nothing. No answer while the tab is `closing` or unread. `failed` only for a session that has ended or is unknown.
-- [ ] `hello` lists what is adopted, and `onod` follows it. Before it `onod` sends no `found` and holds back only the events of agents that a person started and that have no mark on file. Test: an adopted agent that has ended is not found again.
-- [ ] `ono-worker`: `found` of another host is dropped, like `tab_holds`, and so is each session in it that `ono` has already, on any host. The connection stays open. `agents_adoptable` leaves such sessions out also if the list is older than the adoption. Test: an agent whose adoption has
+- [x] `onod`: the answers in section 1 of the RFD. A repeat changes nothing. No answer while the tab is `closing` or unread. `failed` only for a session that has ended or is unknown.
+- [x] `hello` lists what is adopted, and `onod` follows it. Before it `onod` sends no `found` and holds back only the events of agents that a person started and that have no mark on file. Test: an adopted agent that has ended is not found again.
+- [x] `ono-worker`: `found` of another host is dropped, like `tab_holds`, and so is each session in it that `ono` has already, on any host. The connection stays open. `agents_adoptable` leaves such sessions out also if the list is older than the adoption. Test: an agent whose adoption has
   failed is not offered before the next list.
-- [ ] `ono-otp`: the list per host, the command `agents_adopt` in one transition with project, role and supervision, `already_managed`, and a failure that ends and forgets the session. The role only if it is vacant, and only with a project. `understands` covers `agents_adopt`, and a host without `adopt` fails a pending one when it connects.
-- [ ] Tests for supervision: an agent adopted with the role is not supervised by it, and is after another one takes the role; a `supervisor` given with the role is registered; the agent itself is refused as its `supervisor`.
-- [ ] Tests for "Adopting twice": each row of the table, matching and not; a repeat after a person has renamed the tab; while the first call has no answer yet; an agent that `ono` opened; one that has ended.
-- [ ] `ono-otp`: `agents_delete` of a live adopted agent is `unsupported`, and so are `agents_wake` and `agents_create` with `sessionId` for any adopted one.
-- [ ] `ono-mcp`: `agents_adoptable` and `agents_adopt`. `ono-web`: the list and the button.
-- [ ] `adopt` and `adopt_result` between `onod` and `ono-worker`, accepted only for sessions on the list of that host. A bad name or emoji, a session that is managed, unknown or on another host is an `error` in the answer. Test: after each of them the connection is still open.
-- [ ] `ono adopt` ends well only when the line is drawn. Tests: the agent quits after it was registered; the connection breaks before the answer and after it; the worker is too old; the same call twice, where the second succeeds too and does not wait.
-- [ ] `ono adopt`, and `ono ls` that tells `(by hand)` from adopted. Tests: it cannot name a project or a role, and without an argument it finds the agent that runs it, also in Codex with `--no-daemon`. With the shared
+- [x] `ono-otp`: the list per host, the command `agents_adopt` in one transition with project, role and supervision, `already_managed`, and a failure that ends and forgets the session. The role only if it is vacant, and only with a project. `understands` covers `agents_adopt`, and a host without `adopt` fails a pending one when it connects.
+- [x] Tests for supervision: an agent adopted with the role is not supervised by it, and is after another one takes the role; a `supervisor` given with the role is registered; the agent itself is refused as its `supervisor`.
+- [x] Tests for "Adopting twice": each row of the table, matching and not; a repeat after a person has renamed the tab; while the first call has no answer yet; an agent that `ono` opened; one that has ended.
+- [x] `ono-otp`: `agents_delete` of a live adopted agent is `unsupported`, and so are `agents_wake` and `agents_create` with `sessionId` for any adopted one.
+- [x] `ono-mcp`: `agents_adoptable` and `agents_adopt`. `ono-web`: the list and the button.
+- [x] `adopt` and `adopt_result` between `onod` and `ono-worker`, accepted only for sessions on the list of that host. A bad name or emoji, a session that is managed, unknown or on another host is an `error` in the answer. Test: after each of them the connection is still open.
+- [x] `ono adopt` ends well only when the line is drawn. Tests: the agent quits after it was registered; the connection breaks before the answer and after it; the worker is too old; the same call twice, where the second succeeds too and does not wait.
+- [x] `ono adopt`, and `ono ls` that tells `(by hand)` from adopted. Tests: it cannot name a project or a role, and without an argument it finds the agent that runs it, also in Codex with `--no-daemon`. With the shared
   daemon it says that it cannot tell.
-- [ ] `ono-otp`: name and emoji, each from the call or else from the label. Test: the four rows of the RFD.
-- [ ] `ono-otp`: `starting` until the command is answered, and not longer. Test with an agent that is held and one that is suspended.
-- [ ] Test: the `name` of an adoption is handled before its command. The tab gets it.
-- [ ] Test: an adoption fails after its first event has arrived, and the agent is adopted again in the same turn. All its events arrive.
-- [ ] Tests: each control of `World` in the spec has a test that fails without its rule.
-- [ ] Tests: adopt an agent at rest, in a turn, waiting for approval, suspended, and one that quits before the command arrives, each with the orchestrator role too.
-- [ ] Tests of what is true at the line: a hold after Esc is shown and can be cleared; a resting turn signals `completed` once, with the new id of the turn, and leaves a `superviseOnce` in place; an open block signals; subagents of an earlier turn signal nothing when they end, nor after a gap.
-- [ ] Test: a tab is hidden, or `onod` has just started, when the command comes. It is answered when the tab has been read, and `failed` only if the agent is gone.
-- [ ] Tests: an older `onod` connects before and after the answer, then a new one. Another account is linked. In each case the agent is either managed and followed, or back on the list.
-- [ ] Test: two callers adopt one agent into two projects at once. The second gets `already_managed`, and the project of the first has it.
-- [ ] Test: the connection breaks before and after the answer to `agents_adopt`, and `onod` restarts in between. No turn after the line is lost, and none before it signals.
-- [ ] With the four real agents, and two Codex tabs on one shared daemon: adopt one as orchestrator during a turn. The end of the turn signals to nobody but its supervisor, its first prompt carries the role, and the other tab gets nothing.
-- [ ] RFD 0001: the parts that this one changes.
+- [x] `ono-otp`: name and emoji, each from the call or else from the label. Test: the four rows of the RFD.
+- [x] `ono-otp`: `starting` until the command is answered, and not longer. Test with an agent that is held and one that is suspended.
+- [x] Test: the `name` of an adoption is handled before its command. The tab gets it.
+- [x] Test: an adoption fails after its first event has arrived, and the agent is adopted again in the same turn. All its events arrive.
+- [x] Tests: each control of `World` in the spec has a test that fails without its rule. Checked once by breaking each rule in a copy of the source (11 changes in `onod`, 5 in `ono-otp`). Unlike `names.spock`, no drive repeats that in CI.
+- [x] Tests: adopt an agent at rest, in a turn, waiting for approval, suspended, and one that quits before the command arrives, each with the orchestrator role too.
+- [x] Tests of what is true at the line: a hold after Esc is shown and can be cleared; a resting turn signals `completed` once, with the new id of the turn, and leaves a `superviseOnce` in place; an open block signals; subagents of an earlier turn signal nothing when they end, nor after a gap.
+- [x] Test: a tab is hidden, or `onod` has just started, when the command comes. It is answered when the tab has been read, and `failed` only if the agent is gone.
+- [x] Tests: an older `onod` connects before and after the answer, then a new one. Another account is linked. In each case the agent is either managed and followed, or back on the list. The older `onod` is simulated: by its messages, and by a session file without its marks. No older binary was run.
+- [x] Test: two callers adopt one agent into two projects at once. The second gets `already_managed`, and the project of the first has it.
+- [x] Test: the connection breaks before and after the answer to `agents_adopt`, and `onod` restarts in between. No turn after the line is lost, and none before it signals.
+- [x] With the four real agents (a stand-in for their models), and two Codex tabs on one shared daemon: adopt one as orchestrator during a turn. The end of the turn signals to nobody but its supervisor, its first prompt carries the role, and the other tab gets nothing.
+- [x] RFD 0001: the parts that this one changes.
+- [ ] With the Rex app: adopt an agent in a tab that a person closes and brings back with Undo. Tested with another client of Rex that does the same.

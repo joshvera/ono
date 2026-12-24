@@ -7,7 +7,7 @@ use crate::{
         WorkerStatus, drain,
         link::Link,
         outgoing::Outgoing,
-        wire::{HostMessage, Own, WorkerMessage},
+        wire::{HostMessage, Own, Refusal, WorkerMessage},
     },
 };
 use ono_harnesses::event::{DeliveryResult, HostReport, Unresolved};
@@ -50,7 +50,7 @@ const REPLACED: u16 = 4409;
 
 /// What this onod knows that an older one would ignore without a word. It is in the
 /// handshake, since the worker repeats its commands before onod has said anything.
-const FEATURES: (&str, &str) = ("ono-features", "effort,names,recovery");
+const FEATURES: (&str, &str) = ("ono-features", "effort,names,recovery,adopt");
 
 type Tls = MaybeTlsStream<TcpStream>;
 pub(super) struct Socket {
@@ -180,8 +180,16 @@ impl Connection {
 
     fn obey(self: &Arc<Self>, state: &Path, message: WorkerMessage) -> io::Result<()> {
         match message {
-            WorkerMessage::Hello { features } => change(&self.shared, |engine| {
+            WorkerMessage::Hello { features, adopted } => change(&self.shared, |engine| {
+                // First, since it says whose events and renames are to be told.
+                if features.iter().any(|feature| feature == "adopt") {
+                    engine.follow_hello(&adopted)?;
+                }
                 self.outgoing().greeted(engine, &features);
+                Ok(())
+            }),
+            WorkerMessage::AdoptResult { request, error } => change(&self.shared, |engine| {
+                engine.adopt_result(&request, error);
                 Ok(())
             }),
             WorkerMessage::Name {
@@ -228,6 +236,9 @@ impl Connection {
                 let note = self.outgoing().refused(&session, &error, found);
                 if let Some(note) = note {
                     engine.note(&note);
+                }
+                if matches!(error, Refusal::NotFound) {
+                    engine.refused_ended(&session)?;
                 }
                 Ok(())
             }),
@@ -384,6 +395,10 @@ pub(super) fn serve(
     // daemon that stops, since nothing can be changed any more.
     if !matches!(end, End::Stopping) {
         let _ = hands.join();
+        let _ = change(shared, |engine| {
+            engine.worker_gone();
+            Ok(())
+        });
     }
     end
 }
@@ -641,7 +656,8 @@ mod tests {
         };
         let hello = || {
             let features = vec!["recovery".into()];
-            Heard::Message(Box::new(WorkerMessage::Hello { features }))
+            let adopted = vec![];
+            Heard::Message(Box::new(WorkerMessage::Hello { features, adopted }))
         };
         let refusals = |connection: &Connection| {
             let next = connection.outgoing().next();

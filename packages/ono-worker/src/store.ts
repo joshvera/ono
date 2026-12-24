@@ -58,12 +58,16 @@ function keepsOrder(before: Rows, next: Rows): boolean {
   return true;
 }
 
-type Later = "requested" | "renamesTaken";
+type Later = "requested" | "renamesTaken" | "adoption";
 type Stored = Omit<Session, Later> & Partial<Pick<Session, Later>>;
 
-/** A session can be from before these were stored. Nobody knows what it was opened with, and no rename was taken. */
+/**
+ * A session can be from before these were stored. Nobody knows what it was opened with, no rename was taken, and ono
+ * opened it itself.
+ */
 const current = (session: Stored): Session => ({
   ...session, requested: session.requested ?? { model: null, effort: null }, renamesTaken: session.renamesTaken ?? 0,
+  adoption: session.adoption ?? null,
 });
 
 // ─── The database ────────────────────────────────────────────────────────────
