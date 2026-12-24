@@ -1027,12 +1027,15 @@ a CLI.
      prompt. If there are several, it takes none without `--attempt`.
   2. One step under `sudo -k` writes the decision to `/etc/ono-sendai/<uid>.settle.json`, under the same rules: the message, the session, the attempt, the
      answer, and `seen`. The password is the confirmation. There is no question on stdin, which an agent could answer, and no `--yes`.
-     Without a terminal, `--no-sudo` prints the step for a person to run in another one.
+     Without a terminal, `--no-sudo` prints the step for a person to run in another one, and exits with 2 since nothing is settled.
+     An agent may have written the prompt, so `ono` quotes each row of it, fits it to the terminal and shows invisible characters by number.
   3. `onod` reads the file itself and sends `decide` only if it names exactly this decision. It sends the `seen` of the file, which is what the person was shown.
   4. `ono-worker` takes it only for a session of that host, and then does what it does for `ono-web`.
 
-  An attempt is settled once, and a `resend` makes a new one. So an approval cannot be used for anything else, and nothing has to delete it.
-  The `mcp` token gets no new tool or route, and neither it nor the `host` token can use `/api/settle`. It works the same with `ono local` and on Cloudflare, since `onod` speaks the
+  An attempt is settled once, and a `resend` makes a new one. So an approval cannot be used for anything else, and nothing has to delete it. One that was
+  not used yet stays good until that attempt is settled or another approval takes its place.
+  The `mcp` token gets no new tool or route, and neither it nor the `host` token can use `/api/settle`. The `host` token can send `decide` over its connection, for its own sessions
+  only. Whoever takes that token from `onod`'s files needs no approval. They could already report a prompt as taken. It works the same with `ono local` and on Cloudflare, since `onod` speaks the
   same protocol to both. `onod` sends these messages only to a worker whose `hello` has `settle`, so either side can be updated first.
   Where `sudo` asks for no password, `ono settle` refuses and points to `ono-web`.
 

@@ -375,6 +375,11 @@ fn a_person_settles_an_unconfirmed_prompt_with_ono_and_an_agent_cannot() {
     let ono = |rig: &Rig, args: &[&str]| {
         let output = rig.command(args).output().unwrap();
         let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+        // 2 is for a decision that waits for an administrator.
+        assert_eq!(
+            output.status.code() == Some(2),
+            text.contains("Nothing is settled yet")
+        );
         (output.status.success(), text)
     };
     let (is_ok, text) = ono(&team.rig, &["settle", &id, "--read", "--no-sudo"]);
@@ -401,7 +406,7 @@ fn a_person_settles_an_unconfirmed_prompt_with_ono_and_an_agent_cannot() {
         "| build it",
         attempt,
     ] {
-        assert!(is_ok && text.contains(part), "{part}: {text}");
+        assert!(!is_ok && text.contains(part), "{part}: {text}");
     }
     assert_eq!(
         unresolved().len(),

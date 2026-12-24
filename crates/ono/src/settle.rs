@@ -22,7 +22,7 @@ agent got it. Look at its tab, then say what is to happen:
                  is to get it now. That can be the same session, and then it is sent
                  there again. To have it sent to nobody, use --read
   --attempt ID   which one, if there are several
-  --no-sudo      print the command that approves it, for another terminal
+  --no-sudo      print the command that approves it, for another terminal, and exit with 2
 
 It shows the prompt and asks for an administrator's password, since an agent could
 run this too. The password approves this one decision about this one attempt.

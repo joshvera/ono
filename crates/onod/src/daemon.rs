@@ -26,7 +26,7 @@ use std::{
 /// answered within a second.
 const UNKNOWN_TAB: Duration = Duration::from_millis(300);
 /// How long the worker may take to answer `ono settle`. Less than `ono` waits.
-const WORKER_ANSWERS: Duration = Duration::from_secs(20);
+const WORKER_ANSWERS: Duration = Duration::from_secs(10);
 
 pub(crate) struct Shared {
     engine: Mutex<Engine>,
@@ -395,6 +395,12 @@ fn ask_worker(
     question: Question,
 ) -> io::Result<Result<Told, String>> {
     wait_for_hello(shared)?;
+    let late = match question {
+        Question::Prompts { .. } => "the worker did not answer in time: run this again",
+        Question::Decide(_) => {
+            "the worker did not answer in time, so it is not known whether the prompt was settled: run this again"
+        }
+    };
     let request = match change(shared, |engine| engine.pose(question))? {
         Ok(request) => request,
         Err(message) => return Ok(Err(message)),
@@ -404,9 +410,7 @@ fn ask_worker(
         return Ok(told);
     }
     shared.engine()?.forget_question(&request);
-    Ok(Err(
-        "the worker did not answer in time: run this again".into()
-    ))
+    Ok(Err(late.into()))
 }
 
 /// A worker may still say what it knows.

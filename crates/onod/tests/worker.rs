@@ -812,7 +812,8 @@ impl Machine {
     /// What `ono` asks, which waits for its answer.
     fn ask(&self, request: &ipc::Request) -> JoinHandle<ipc::Response> {
         let stream = UnixStream::connect(ipc::socket(&self.state())).unwrap();
-        stream.set_read_timeout(Some(LIMIT)).unwrap();
+        // onod itself waits as long as LIMIT for a worker.
+        stream.set_read_timeout(Some(LIMIT * 2)).unwrap();
         ipc::send(&stream, request).unwrap();
         std::thread::spawn(move || ipc::Receiver::new(&stream).receive().unwrap().unwrap())
     }
@@ -1158,6 +1159,19 @@ fn what_there_is_to_decide_comes_from_the_worker() {
             other => panic!("{other:?}"),
         }
     }
+}
+
+#[test]
+fn a_worker_that_does_not_answer_leaves_nobody_waiting_and_is_not_taken_for_a_no() {
+    let machine = Machine::linked(None);
+    machine.decide(&decision(SettleAction::Read, 7), 0o644);
+    let mut worker = machine.accept(TOKEN);
+    greet(&mut worker);
+    let asked = machine.ask(&settling(SettleAction::Read));
+    assert!(matches!(worker.hear(), Said::Own(Own::Decide { .. })));
+    let refused = refusal(asked);
+    assert!(refused.contains("did not answer in time"), "{refused}");
+    assert!(refused.contains("not known whether"), "{refused}");
 }
 
 /// It would close the connection over a message that it does not know.

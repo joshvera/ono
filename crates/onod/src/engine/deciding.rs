@@ -63,10 +63,11 @@ impl Engine {
         Ok(Ok(request))
     }
 
-    /// What the connection has to pass on.
+    /// What the connection has to pass on. Nothing that another one has failed already.
     pub(crate) fn drain_questions(&mut self) -> Vec<(String, Question)> {
-        let unsent = self.questions.posed.iter_mut().filter(|(_, p)| !p.is_sent);
-        unsent
+        let posed = self.questions.posed.iter_mut();
+        posed
+            .filter(|(_, posed)| !posed.is_sent && posed.told.is_none())
             .map(|(request, posed)| {
                 posed.is_sent = true;
                 (request.clone(), posed.question.clone())
@@ -105,5 +106,26 @@ impl Engine {
                 .into())
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::tests::connected;
+
+    #[test]
+    fn a_question_that_a_lost_connection_did_not_send_is_not_sent_on_the_next() {
+        let (mut engine, _server, _) = connected();
+        engine.worker = WorkerStatus::Connected {
+            worker: "https://ono.example".into(),
+            host: "mac".into(),
+        };
+        engine.worker_takes_decisions(true);
+        let session = "s".to_owned();
+        let request = engine.pose(Question::Prompts { session }).unwrap().unwrap();
+        engine.worker_gone();
+        assert_eq!(engine.drain_questions(), []);
+        assert!(matches!(engine.told(&request), Some(Err(_))));
     }
 }

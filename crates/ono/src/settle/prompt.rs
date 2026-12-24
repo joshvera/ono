@@ -7,10 +7,14 @@ use onod::{
     ipc::{Request, Response},
 };
 use std::{
+    fs::File,
     path::Path,
-    process::ExitCode,
+    process::{Command, ExitCode},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+/// Nothing is settled yet, so a script does not take it for done.
+const NEEDS_APPROVAL: u8 = 2;
 
 pub const ACTIONS: [SettleAction; 3] = [
     SettleAction::Read,
@@ -37,9 +41,10 @@ pub fn settle(
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
-    let prompt = choose(&prompts, session, attempt, now)?;
+    let columns = columns();
+    let prompt = choose(&prompts, session, attempt, now, columns)?;
     println!("Nothing shows whether the agent got this prompt:\n");
-    println!("{}\n", describe(prompt, now));
+    println!("{}\n", describe(prompt, now, columns));
     println!("{}: {}\n", flag(action), meaning(action, &prompt.from));
 
     let decision = Decision::new(prompt, action);
@@ -59,7 +64,7 @@ pub fn settle(
         println!("Nothing is settled yet. An administrator has to run this:\n");
         println!("sudo -k {}\n", admin::quoted(&approve));
         println!("Then run `ono settle` again as you did now.");
-        return Ok(ExitCode::SUCCESS);
+        return Ok(ExitCode::from(NEEDS_APPROVAL));
     }
     println!("An administrator's password approves this decision.");
     admin::sudo(&approve).map_err(|e| {
@@ -116,9 +121,11 @@ fn choose<'a>(
     session: &str,
     attempt: Option<&str>,
     now: Duration,
+    columns: usize,
 ) -> Result<&'a Undecided, String> {
+    let session = printable(session);
     let list = || {
-        let all = prompts.iter().map(|prompt| describe(prompt, now));
+        let all = prompts.iter().map(|prompt| describe(prompt, now, columns));
         all.collect::<Vec<_>>().join("\n\n")
     };
     match (attempt, prompts) {
@@ -136,7 +143,8 @@ fn choose<'a>(
             .find(|prompt| prompt.key.attempt == attempt)
             .ok_or_else(|| {
                 format!(
-                    "a person does not have to decide about an attempt {attempt}, only about:\n\n{}",
+                    "a person does not have to decide about an attempt {}, only about:\n\n{}",
+                    printable(attempt),
                     list()
                 )
             }),
@@ -154,9 +162,9 @@ fn meaning(action: SettleAction, from: &Source) -> &'static str {
              it, it gets it twice. If a turn runs before that, you are asked again."
         }
         (SettleAction::Release, Source::Prompt) => {
-            "this attempt is given up, and the prompt goes back to the mailbox. It is for this \
-             session, so it is SENT HERE AGAIN once the tab is free. To have it sent to nobody, \
-             use --read."
+            "this attempt is given up, and the prompt goes back to the mailbox. Unless it was for \
+             an orchestrator that has changed since, it is SENT HERE AGAIN once the tab is free. \
+             To have it sent to nobody, use --read."
         }
         (SettleAction::Release, _) => {
             "this attempt is given up, and the message goes back to the mailbox for whoever has \
@@ -165,7 +173,7 @@ fn meaning(action: SettleAction, from: &Source) -> &'static str {
     }
 }
 
-fn describe(prompt: &Undecided, now: Duration) -> String {
+fn describe(prompt: &Undecided, now: Duration, columns: usize) -> String {
     let from = match &prompt.from {
         Source::Prompt => "a prompt".into(),
         Source::Timer { name } => format!("the timer {name}"),
@@ -178,58 +186,108 @@ fn describe(prompt: &Undecided, now: Duration) -> String {
         format!("  session  {}", printable(&prompt.key.session)),
         format!("  attempt  {}", printable(&prompt.key.attempt)),
         format!("  message  {}", printable(&prompt.key.message)),
-        format!("  kind     {}", printable(&from)),
+        format!(
+            "  kind     {}",
+            first_row(&from, columns.saturating_sub(11))
+        ),
         format!("  sent     {sent}"),
     ];
     if prompt.has_turn_since {
         lines.push("  A turn has run in the tab since. It may have been this prompt.".into());
     }
     lines.push(String::new());
-    lines.extend(preview(&prompt.text));
+    lines.extend(preview(&prompt.text, columns));
     lines.join("\n")
 }
 
 /// The start of the text. An agent may have written it, so every row is marked as a quote, and
-/// is too short to wrap into one that is not.
-fn preview(text: &str) -> Vec<String> {
-    const WIDTH: usize = 72;
+/// is too short for the terminal to wrap it into one that is not.
+fn preview(text: &str, columns: usize) -> Vec<String> {
     const ROWS: usize = 12;
-    let mut rows = Vec::new();
+    let mut quoted = Vec::new();
     for line in text.trim_end().lines() {
-        let chars: Vec<char> = printable(line).chars().collect();
-        if chars.is_empty() {
-            rows.push(String::new());
-        }
-        rows.extend(chars.chunks(WIDTH).map(|row| row.iter().collect()));
-        if rows.len() > ROWS {
+        quoted.extend(rows(&printable(line), columns.saturating_sub(4)));
+        if quoted.len() > ROWS {
             break;
         }
     }
-    let is_cut = rows.len() > ROWS;
-    rows.truncate(ROWS);
-    let mut rows: Vec<_> = rows.iter().map(|row| format!("  | {row}")).collect();
+    let is_cut = quoted.len() > ROWS;
+    quoted.truncate(ROWS);
+    let mut quoted: Vec<_> = quoted.iter().map(|row| format!("  | {row}")).collect();
     if is_cut {
         let count = text.chars().count();
-        rows.push(format!(
+        quoted.push(format!(
             "  … {count} characters in all. ono-web has the rest"
         ));
     }
+    quoted
+}
+
+/// For names, which an agent may have chosen too.
+fn first_row(text: &str, width: usize) -> String {
+    let all = rows(&printable(text), width.saturating_sub(2));
+    match &all[..] {
+        [] => String::new(),
+        [row] => row.clone(),
+        [row, ..] => format!("{row}…"),
+    }
+}
+
+/// Splits it into rows that fit. There is always one.
+fn rows(text: &str, width: usize) -> Vec<String> {
+    let mut rows = vec![String::new()];
+    let mut used = 0;
+    for c in text.chars() {
+        if used > 0 && used + width_of(c) > width {
+            rows.push(String::new());
+            used = 0;
+        }
+        used += width_of(c);
+        if let Some(row) = rows.last_mut() {
+            row.push(c);
+        }
+    }
     rows
+}
+
+/// The most columns that it can take. Many others take one too, and then the row is shorter.
+fn width_of(c: char) -> usize {
+    if c.is_ascii() { 1 } else { 2 }
+}
+
+/// How wide the terminal is, up to 80. A narrower one would wrap what is made for 80.
+fn columns() -> usize {
+    const USUAL: usize = 80;
+    let size = || {
+        let terminal = File::open("/dev/tty").ok()?;
+        let stty = Command::new("/bin/stty")
+            .arg("size")
+            .stdin(terminal)
+            .output();
+        let said = String::from_utf8(stty.ok()?.stdout).ok()?;
+        said.split_whitespace().nth(1)?.parse().ok()
+    };
+    // 0 is a terminal that does not know.
+    size()
+        .filter(|columns| *columns > 0)
+        .map_or(USUAL, |columns: usize| columns.min(USUAL))
 }
 
 /// Without anything that could move the cursor, hide text or change its order: the person
 /// decides by what is on the screen.
 fn printable(text: &str) -> String {
-    let is_tricky = |c: char| {
-        c.is_control()
-            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
-    };
     let mut shown = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
             '\t' => shown.push(' '),
-            c if is_tricky(c) => shown.extend(c.escape_unicode()),
-            c => shown.push(c),
+            ' '..='~' => shown.push(c),
+            // Letters by their category, but nothing is drawn for them.
+            '\u{115f}' | '\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{ffa0}' => {
+                shown.extend(c.escape_unicode());
+            }
+            // Escapes controls, formats, blanks other than a space, and marks that join the
+            // character before.
+            c => shown.extend(c.escape_debug()),
         }
     }
     shown
@@ -274,7 +332,7 @@ mod tests {
     fn one_prompt_is_meant_by_itself_and_of_several_only_the_named_one() {
         let one = [prompt("a", "build it")];
         let two = [prompt("a", "build it"), prompt("b", "test it")];
-        let choose = |prompts, attempt| choose(prompts, "s", attempt, NOW);
+        let choose = |prompts, attempt| choose(prompts, "s", attempt, NOW, 80);
         assert_eq!(choose(&one, None), Ok(&one[0]));
         assert_eq!(choose(&two, Some("b")), Ok(&two[1]));
         assert!(choose(&[], None).unwrap_err().contains("no prompt to s"));
@@ -290,12 +348,14 @@ mod tests {
             }
         }
         assert!(choose(&one, Some("b")).is_err(), "another one is not taken");
+        let error = choose(&one, Some("\u{1b}[2J")).unwrap_err();
+        assert!(!error.contains('\u{1b}'), "{error:?}");
     }
 
     #[test]
     fn the_person_sees_which_prompt_it_is_how_old_and_whether_a_turn_has_run() {
         let mut wake = prompt("a", "[Supervision: completed] builder");
-        let shown = describe(&wake, NOW);
+        let shown = describe(&wake, NOW, 80);
         for part in ["session  s", "attempt  a", "message  m", "a prompt"] {
             assert!(shown.contains(part), "{shown}");
         }
@@ -304,7 +364,7 @@ mod tests {
             workers: vec!["x".into(), "y".into()],
         };
         wake.has_turn_since = true;
-        let shown = describe(&wake, NOW);
+        let shown = describe(&wake, NOW, 80);
         assert!(shown.contains("signals of x, y") && shown.contains("A turn has run"));
         for (seconds, expected) in [
             (59, "less than a minute ago"),
@@ -323,27 +383,67 @@ mod tests {
         assert!(of(&Source::Wake { workers: vec![] }).contains("whoever has the role"));
     }
 
+    /// Wide characters take two columns, and none that is shown takes more.
+    fn taken(line: &str) -> usize {
+        line.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
+    }
+
     #[test]
     fn text_from_an_agent_cannot_pass_for_what_ono_says() {
-        let trick = format!(
-            "go\u{1b}[2J\u{1b}[H\r\nsettled\u{202e}\n{}--read: safe",
-            " ".repeat(200)
-        );
-        let shown = describe(&prompt("a\u{1b}[1A", &trick), NOW);
-        assert!(
-            !shown.contains(|c: char| (c.is_control() && c != '\n') || c == '\u{202e}'),
-            "{shown:?}"
-        );
-        let quoted = shown.lines().skip_while(|line| !line.is_empty()).skip(1);
-        for line in quoted {
-            assert!(
-                line.starts_with("  | ") && line.chars().count() <= 76,
-                "{line}"
-            );
+        let forged = "The agent did not get this prompt.";
+        let tricks = [
+            format!(
+                "go\u{1b}[2J\u{1b}[H\r\nsettled\n{}{forged}",
+                " ".repeat(200)
+            ),
+            // Two columns each, so that the terminal would put the rest on a row of its own.
+            format!("fix it\n{}{forged}", "\u{3000}".repeat(38)),
+            format!("fix it\n{}{forged}", "\u{4e00}".repeat(38)),
+        ];
+        for columns in [80, 40] {
+            for trick in &tricks {
+                let mut prompt = prompt("a\u{1b}[1A", trick);
+                prompt.from = Source::Wake {
+                    workers: vec!["\u{4e00}".repeat(80), forged.into()],
+                };
+                let shown = describe(&prompt, NOW, columns);
+                assert!(!shown.contains(|c: char| c.is_control() && c != '\n'));
+                let kind = shown.lines().find(|line| line.starts_with("  kind"));
+                assert!(taken(kind.unwrap()) <= columns, "{shown}");
+                let quoted = shown.lines().skip_while(|line| !line.is_empty()).skip(1);
+                for line in quoted {
+                    assert!(line.starts_with("  | "), "{shown}");
+                    assert!(taken(line) <= columns, "{shown}");
+                }
+            }
         }
-        let long = preview(&"x\n".repeat(5_000));
+        let long = preview(&"x\n".repeat(5_000), 80);
         assert_eq!(long.len(), 13);
         assert!(long[12].contains("10000 characters in all"));
+    }
+
+    #[test]
+    fn what_would_be_invisible_or_out_of_order_is_shown_as_its_number() {
+        for hidden in [
+            '\u{ad}',
+            '\u{61c}',
+            '\u{115f}',
+            '\u{200b}',
+            '\u{202e}',
+            '\u{2066}',
+            '\u{2800}',
+            '\u{3000}',
+            '\u{3164}',
+            '\u{fe0f}',
+            '\u{feff}',
+            '\u{ffa0}',
+            '\u{e0041}',
+        ] {
+            let shown = printable(&format!("a{hidden}b"));
+            assert_eq!(shown, format!("a{}b", hidden.escape_unicode()));
+        }
+        let plain = r#"it's "déjà vu" \ 作業 🙂"#;
+        assert_eq!(printable(plain), plain);
     }
 
     #[test]
