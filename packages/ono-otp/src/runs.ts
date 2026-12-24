@@ -1,4 +1,4 @@
-import type { Lifecycle, Run, State } from "./contract";
+import type { FailureCause, Lifecycle, Run, State } from "./contract";
 import { without, type Draft, type Queued } from "#otp/draft";
 import { turnName } from "#otp/signals";
 
@@ -48,7 +48,21 @@ export function follow(
   const run = isRepeat ? last : { id, outcome };
   if (!isRepeat) draft.next.runs = new Map(runs).set(worker, run);
   const turn = turnName(event.turn, worker);
-  return { id: run.id, outcome, repeats: isRepeat ? 1 : 0, turns: [turn, turn] };
+  return {
+    id: run.id, outcome, repeats: isRepeat ? 1 : 0, turns: [turn, turn],
+    ...(outcome === "errored" && event.cause && { causes: [event.cause] }),
+  };
+}
+
+/** One of each kind, with its latest time. */
+export function joined(causes: readonly FailureCause[]): readonly FailureCause[] {
+  const kinds = new Map<FailureCause["type"], FailureCause>();
+  const until = (cause: FailureCause | undefined) => cause?.type === "usage_limit" ? cause.resets_at ?? 0 : 0;
+  for (const cause of causes) {
+    const known = kinds.get(cause.type);
+    if (!known || until(cause) > until(known)) kinds.set(cause.type, cause);
+  }
+  return [...kinds.values()];
 }
 
 export function endRuns(draft: Draft, session: string): void {
@@ -60,17 +74,33 @@ export function endRuns(draft: Draft, session: string): void {
 
 const windowKey = (reader: string, worker: string, run: string) => JSON.stringify([reader, worker, run]);
 
-/** The reader has been told of a failure. Until the window ends, others of its run come along but wake nobody. */
+/** A failure without a cause was told as "failed with an error", which is what "other" says. */
+const UNEXPLAINED: readonly FailureCause["type"][] = ["other"];
+
+/**
+ * The reader has been told of a failure. Until the window ends, others of its run come along but wake nobody, unless
+ * they have a cause of another kind than all that it was told.
+ */
 export function openWindow(draft: Draft, reader: string, { source }: Queued): void {
   if (source.type !== "signal" || source.kind !== "failed" || !source.run) return;
-  const { worker, run: { id: run } } = source;
-  draft.next.windows = new Map(draft.next.windows).set(windowKey(reader, worker, run),
-    { reader, worker, run, until: draft.now + WINDOW });
+  const { worker, run: { id: run, causes } } = source;
+  const key = windowKey(reader, worker, run);
+  const open = draft.next.windows.get(key);
+  const before = open && open.until > draft.now ? open.told ?? UNEXPLAINED : [];
+  const kinds = causes?.length ? causes.map(({ type }) => type) : UNEXPLAINED;
+  draft.next.windows = new Map(draft.next.windows).set(key,
+    { reader, worker, run, until: draft.now + WINDOW, told: [...new Set([...before, ...kinds])] });
 }
 
+/** The first failure of a run never is. A late cause is not a first failure, though it repeats none. */
 export function isHeld(state: State, reader: string, { source }: Queued): boolean {
-  return source.type === "signal" && source.kind === "failed" && source.run !== undefined && source.run.repeats > 0
-    && state.windows.has(windowKey(reader, source.worker, source.run.id));
+  if (source.type !== "signal" || source.kind !== "failed" || !source.run) return false;
+  const { id, repeats, isLate = false, causes = [] } = source.run;
+  const window = state.windows.get(windowKey(reader, source.worker, id));
+  if (!window || !(isLate || repeats > 0)) return false;
+  const { told = UNEXPLAINED } = window;
+  // Of folded failures one in the middle can have the news.
+  return causes.every(({ type }) => told.includes(type));
 }
 
 export function closeWindows(draft: Draft): void {

@@ -46,3 +46,12 @@ export const prompts = {
   reported_prompt: stuck,
   reported_to_roles: roles,
 };
+
+/** The same for the driven models of specs/failure-causes.spock. */
+export const failures = {
+  driven_causes: { turns: 3, handovers: false, times: false },
+  driven_handovers: { turns: 3, handovers: true, times: false },
+  driven_times: { turns: 3, handovers: false, times: true },
+  held_causes: { turns: 3, handovers: false, times: false },
+  held_times: { turns: 3, handovers: false, times: true },
+};

@@ -132,7 +132,9 @@ A failure that is not the first of its run is **held** while a window is open fo
 
 So a worker that fails by itself costs an orchestrator one wake at first and then at most one per 15 minutes.
 
-**Limits.** `onod` reports that a turn failed, not why. Two different errors in a row without a prompt look the same, and the second can be 15 minutes late. A worker that alternates between failing and completing is not slowed down. `agents_wake` makes a new session, which starts a new run. If a link is lost and another turn began just before the prompt was typed, the failure of the prompted turn can count as a repeat, and be 15 minutes late.
+**Since [RFD 0008](RFD0008-failure-causes.md) a failure can have a cause**, such as a usage limit. A repeat with a kind of cause that the reader has not been told in this window wakes it at once.
+
+**Limits.** Two different errors in a row without a prompt look the same if their causes are not known or of the same kind, and the second can be 15 minutes late. A worker that alternates between failing and completing is not slowed down. `agents_wake` makes a new session, which starts a new run. If a link is lost and another turn began just before the prompt was typed, the failure of the prompted turn can count as a repeat, and be 15 minutes late.
 
 ## 5. With the rules that exist
 

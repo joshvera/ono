@@ -8,6 +8,8 @@ fn main() {
         Event::decl(&cfg),
         Lifecycle::decl(&cfg),
         Outcome::decl(&cfg),
+        FailureCause::decl(&cfg),
+        ResetsAt::decl(&cfg),
         EndReason::decl(&cfg),
         Delivery::decl(&cfg),
         DeliveryResult::decl(&cfg),

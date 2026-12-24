@@ -44,6 +44,8 @@ pub(super) struct Outgoing {
     tells_renames: bool,
     /// The same for adoptions.
     tells_found: bool,
+    /// The same for a cause that comes after its failure.
+    tells_causes: bool,
     /// The last list of agents that nobody has adopted.
     found: Option<Vec<FoundAgent>>,
     /// Where the log of each agent that a person started began when it was last sent.
@@ -89,11 +91,16 @@ impl Outgoing {
             let last = self.sent.get(session.id()).copied().unwrap_or(0);
             let fresh = session.events().iter().filter(|e| e.sequence > last);
             for event in fresh {
-                let event = match (&event.event, self.recovery) {
+                let stand_in = match &event.event {
+                    Lifecycle::Gap if self.recovery != Recovery::Known => Some("onod/gap"),
+                    Lifecycle::FailureExplained { .. } if !self.tells_causes => Some("onod/cause"),
+                    _ => None,
+                };
+                let event = match stand_in {
                     // The worker refuses whatever comes behind a missing number.
-                    (Lifecycle::Gap, Recovery::Unsaid) => break,
-                    (Lifecycle::Gap, Recovery::Unknown) => stand_in(event),
-                    _ => event.clone(),
+                    Some(_) if self.awaits_hello() => break,
+                    Some(record) => without_meaning(event, record),
+                    None => event.clone(),
                 };
                 self.sent.insert(session.id().to_owned(), event.sequence);
                 self.queue.push_back(Own::Event { event }.into());
@@ -170,6 +177,7 @@ impl Outgoing {
     pub(super) fn greeted(&mut self, engine: &mut Engine, features: &[String]) {
         self.add_news(engine);
         let knows = |name: &str| features.iter().any(|feature| feature == name);
+        self.tells_causes = knows("causes");
         if knows("recovery") {
             self.recovery = Recovery::Known;
             let refusals = engine.log().refusals(self.host.clone());
@@ -273,15 +281,15 @@ impl Outgoing {
     }
 }
 
-/// An event with the gap's place in the order that means nothing to a worker without gaps.
-/// No program has a record of this name, so it lifts no block. The number has to be used,
-/// and `onod` still counts the gap itself when a message is sent again.
-fn stand_in(gap: &Event) -> Event {
+/// An event with this one's place in the order that means nothing to a worker that does not
+/// know this one. No program has a record of this name, so it lifts no block. The number has
+/// to be used, and `onod` still counts a gap itself when a message is sent again.
+fn without_meaning(event: &Event, record: &str) -> Event {
     Event {
         event: Lifecycle::Unblocked {
-            record: Some("onod/gap".into()),
+            record: Some(record.into()),
         },
-        ..gap.clone()
+        ..event.clone()
     }
 }
 

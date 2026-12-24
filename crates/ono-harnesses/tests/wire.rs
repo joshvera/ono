@@ -24,6 +24,7 @@ fn lifecycle_preserves_record_and_exit_evidence() {
             outcome: Outcome::Unknown,
             subagents: Subagents::Unknown,
             asked: false,
+            cause: None,
         },
         Lifecycle::Ended {
             reason: EndReason::HostRebooted,
@@ -42,6 +43,34 @@ fn lifecycle_preserves_record_and_exit_evidence() {
             assert!(wire.contains(r#""reason":"host_rebooted""#));
         }
     }
+}
+
+#[test]
+fn a_cause_is_a_kind_and_at_most_a_time() {
+    let failed = |cause| Lifecycle::TurnEnded {
+        turn: "t".into(),
+        outcome: Outcome::Errored,
+        subagents: Subagents::Count(0),
+        asked: false,
+        cause,
+    };
+    let limit = FailureCause::UsageLimit {
+        resets_at: ResetsAt::new(1_798_138_508, 1_798_130_528),
+    };
+    let wire = round_trip(failed(Some(limit)));
+    let cause = r#""cause":{"type":"usage_limit","resets_at":1798138508}"#;
+    assert!(wire.contains(cause), "{wire}");
+    // A worker from before knows neither field.
+    assert!(!round_trip(failed(None)).contains("cause"));
+    let limit = FailureCause::UsageLimit { resets_at: None };
+    assert_eq!(round_trip(limit), r#"{"type":"usage_limit"}"#);
+    assert_eq!(
+        round_trip(Lifecycle::FailureExplained {
+            turn: "t".into(),
+            cause: FailureCause::Connection,
+        }),
+        r#"{"type":"failure_explained","turn":"t","cause":{"type":"connection"}}"#
+    );
 }
 
 #[test]
@@ -248,6 +277,7 @@ fn unknown_subagents_are_distinct_from_zero_and_finished() {
         outcome: Outcome::Completed,
         subagents: Subagents::Count(2),
         asked: true,
+        cause: None,
     });
     for outcome in [SubagentOutcome::Finished, SubagentOutcome::Unknown] {
         let wire = round_trip(Lifecycle::SubagentsEnded {

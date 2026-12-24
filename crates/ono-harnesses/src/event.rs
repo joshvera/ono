@@ -33,6 +33,16 @@ pub enum Lifecycle {
         outcome: Outcome,
         subagents: Subagents,
         asked: bool,
+        // Only of a turn that ended with `errored`, and only if it is known by then.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        cause: Option<FailureCause>,
+    },
+    // Why the last turn failed, if that was not known when it ended. At most one for a
+    // turn, and none once the next one has begun.
+    FailureExplained {
+        turn: String,
+        cause: FailureCause,
     },
     SubagentsEnded {
         turn: String,
@@ -77,6 +87,44 @@ pub enum Outcome {
     Errored,
     Interrupted,
     Unknown,
+}
+
+/// Why a turn failed (RFD 0008). A closed set: no text of a provider is passed on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FailureCause {
+    UsageLimit {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        resets_at: Option<ResetsAt>,
+    },
+    /// The provider rejected the login.
+    Auth,
+    /// Also a short rate limit: trying again soon helps with both.
+    Overloaded,
+    /// The provider was not reached, or the connection broke.
+    Connection,
+    Other,
+}
+
+/// When a usage limit ends, in whole seconds since 1970.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS)]
+pub struct ResetsAt(#[ts(type = "number")] u64);
+
+impl ResetsAt {
+    /// A month and a bit. No limit that is known lasts longer.
+    const MAX_AHEAD: u64 = 32 * 24 * 60 * 60;
+
+    /// None if it is not in the future, or too far in it to be believed.
+    pub fn new(seconds: u64, now: u64) -> Option<Self> {
+        let ahead = seconds.checked_sub(now)?;
+        (1..=Self::MAX_AHEAD)
+            .contains(&ahead)
+            .then_some(Self(seconds))
+    }
+    pub fn seconds(self) -> u64 {
+        self.0
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

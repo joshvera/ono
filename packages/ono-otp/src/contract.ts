@@ -1,7 +1,7 @@
 // Account-local domain interface. MCP owns external schemas and result formatting.
 import type {
-  ActiveHold, Assignment, AttemptKey, BusyState, Clear, Delivery, DeliveryResult, Effort, EndReason, Event, FoundAgent,
-  Harness, HistoryContent, HistoryEnd, HistoryRefusal, HostReport, Lifecycle, Outcome, Settle, Stop, StopResult, Unresolved,
+  ActiveHold, Assignment, AttemptKey, BusyState, Clear, Delivery, DeliveryResult, Effort, EndReason, Event, FailureCause,
+  FoundAgent, Harness, HistoryContent, HistoryEnd, HistoryRefusal, HostReport, Lifecycle, Outcome, Settle, Stop, StopResult, Unresolved,
 } from "./generated/event";
 
 export type * from "./generated/event";
@@ -15,6 +15,9 @@ export type Placement =
 // adopt: it tells which agents a person has started, and can hand one over.
 // recovery: `seen` in a delivery and `state` in a clear, which one from before that refuses.
 export type HostFeature = "effort" | "names" | "recovery" | "adopt";
+// What ono-otp says that it knows. onod keeps the rest back, or an older ono-worker would close the connection.
+// causes: `failure_explained`.
+export type OwnFeature = HostFeature | "causes";
 export type Host = { id: string; online: boolean; features?: readonly HostFeature[] };
 export type Project = {
   id: string;
@@ -75,6 +78,9 @@ export type Session = {
   // Since when an open turn has given no event, and until when a report about that has to wait. null once it is over.
   // Older states do not have it. Only then a reconnect fills it in.
   silence?: { since: number; notBefore: number } | null;
+  // The last turn, if it failed and nobody knows why. eventId is what told of the failure, and run the failures that it
+  // belongs to. null once the cause is known or another turn has begun. Older states do not have it.
+  unexplained?: { turn: string; eventId: string; run: string; requestId?: string } | null;
   ended: Extract<Lifecycle, { type: "ended" }> | null;
   archived: boolean;
 };
@@ -105,7 +111,13 @@ export type About = { host: string; label: string };
  * Turns of one session that failed alike, one after the other. id is the event of the first. repeats is 0 for that
  * one, and otherwise how many later ones a signal stands for. turns are its first and last, as a wake names them.
  */
-export type Run = { id: string; outcome: Exclude<Outcome, "completed">; repeats: number; turns: readonly [string, string] };
+export type Run = {
+  id: string; outcome: Exclude<Outcome, "completed">; repeats: number; turns: readonly [string, string];
+  // The known causes of these failures, one of each kind with its latest time. Without any, none is known.
+  causes?: readonly FailureCause[];
+  // It only gives the cause of a failure that was told before, and is no other failure.
+  isLate?: true;
+};
 
 type Prompt = { type: "prompt"; quiet?: boolean; agentId: string; requestId: string; digest: string };
 // Signals from before a wake told several do not have about.
@@ -223,8 +235,11 @@ export type State = {
   readonly runs: ReadonlyMap<string, { id: string; outcome: Outcome }>;
   // By attempt. Prompts that a turn may have taken, and the session's last event when each was sent.
   readonly doubts: ReadonlyMap<string, { session: string; sequence: number }>;
-  // While one is open, its reader is not woken for more failures of this run.
-  readonly windows: ReadonlyMap<string, { reader: string; worker: string; run: string; until: number }>;
+  // While one is open, its reader is not woken for more failures of this run, unless they have a cause of a kind that is not
+  // in told. That has all kinds since the window first opened. Older states do not have it.
+  readonly windows: ReadonlyMap<string, {
+    reader: string; worker: string; run: string; until: number; told?: readonly FailureCause["type"][];
+  }>;
   // By message. Prompts to a worker that nobody has taken. cause: why one is stuck, or null while it only waits for its
   // turn. since: when it became stuck, whichever the cause, or without one when somebody last looked. It is null if there
   // is no cause and nobody has to look. An alert waits until notBefore. told: the causes that its project has heard of.
@@ -390,7 +405,7 @@ export type Input =
 export type Effect =
   // First on a connection, and only to an onod that names `names` or `adopt`. adopted are all the live
   // agents on it that a person started. onod follows it, and says nothing of its own before.
-  | { type: "hello"; host: string; features: readonly HostFeature[]; adopted: readonly { session: string; pending: boolean }[] }
+  | { type: "hello"; host: string; features: readonly OwnFeature[]; adopted: readonly { session: string; pending: boolean }[] }
   | { type: "assign"; session: string; assignment: Assignment }
   // What the agent is called now, as the label of its tab. onod ignores one that is older than its last rename.
   | { type: "name"; session: string; label: string | null; taken: number }

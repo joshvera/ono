@@ -175,7 +175,7 @@ impl Log {
             }
             // Closed or moved, whether or not the events have said so yet.
             Some(_) => {
-                self.change(id, Change::Hidden)?;
+                self.change(id, Change::Hidden, clock)?;
                 return Ok(Err(Unread::Moved));
             }
             None => return Ok(Err(Unread::NoAnswer)),
@@ -191,7 +191,7 @@ impl Log {
             let Some(change) = tab.pending(deadline) else {
                 break;
             };
-            self.change(id, change)?;
+            self.change(id, change, clock)?;
         }
         Ok(Err(Unread::Behind))
     }
@@ -429,13 +429,15 @@ impl Log {
             let retry_at = s.retry_at;
             let processed = tab.processed_seq();
             if s.missing.is_some_and(|missing| processed >= missing.seq) {
-                self.update(id, |s| s.take_missing(boot, processed, now))?;
+                self.update(id, |s| s.take_missing(boot, processed, clock))?;
             }
             if now >= retry_at {
                 return self.reconcile(id, boot, tab, clock);
             }
             return Ok(());
         }
+        self.search_cause(id, clock)?;
+        let s = self.session(id)?;
         if s.turn
             .as_ref()
             .is_some_and(|t| t.published && t.rest_due.is_some_and(|due| now >= due))

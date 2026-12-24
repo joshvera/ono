@@ -17,11 +17,11 @@ const files = {
 };
 // [module, unique expression, replacement]
 const rules = {
-  hidden_report_blocks_typing: ["status", "s.reopen(records)", "s.reopen(s.records.clone())"],
+  hidden_report_blocks_typing: ["status", "s.reopen(records, clock)", "s.reopen(s.records.clone(), clock)"],
   typing_without_reading: ["input","if let Err(why) = self.checked_read(id, tab, clock, deadline)? {\n            return Ok(Check::Failed(why));","if let Some(why) = None::<Unread> {\n            return Ok(Check::Failed(why));"],
   a_later_stop_wipes_held_text: ["input", "if s.hold.is_none() {", "if true {"],
   undo_before_the_event_is_handled: ["status", "Change::Hidden | Change::Returned => self.hide(Abandoned::OutOfSight)", "Change::Hidden | Change::Returned => Ok(())"],
-  unchanged_tab_is_not_ready_again: ["status", "s.reopen(records)", "if s.records==records{s.closing=false;s.read_since_connect=true;Ok(())}else{s.reopen(records)}"],
+  unchanged_tab_is_not_ready_again: ["status", "s.reopen(records, clock)", "if s.records==records{s.closing=false;s.read_since_connect=true;Ok(())}else{s.reopen(records, clock)}"],
   wait_goes_on_after_a_gap: ["status", "self.absence = None;\n        self.closed = None;\n        self.missing = None;\n        self.retry_at", "self.closed = None;\n        self.missing = None;\n        self.retry_at"],
   wiping_after_a_later_turn_began: ["input", "let wiped = s.wipe == Some(at)\n                && read\n                    == Ok(Report {\n                        status: Status::Idle,\n                        updated_at: at,\n                    })", "let wiped = read.is_ok()"],
   any_turn_lifts_the_hold: ["input", "if self.session(id)?.ended\n            || matches!", "if matches!(moment,Moment::AgentPrompt){self.update(id,|s|{s.hold=None;s.refresh()})?;} if self.session(id)?.ended || matches!"],
@@ -61,12 +61,12 @@ const rules = {
   wipe_survives_a_gap: ["status", "self.sent = None;\n        self.wipe = None;", "self.sent=self.stops.iter().find(|(_,r)|**r==StopResult::Sent).map(|(id,_)|id.clone());"],
   hidden_counts_as_ended: ["status", "Change::Returned => self.hide(Abandoned::OutOfSight)", "Change::Returned => self.end(EndReason::Normal,false,None)"],
   start_does_not_wait: ["status", "asked_ms.saturating_sub(since_ms) >= UNDO_MS", "true"],
-  returned_tab_is_not_read: ["status", "s.reopen(records)", "{s.closing=false;s.read_since_connect=true;Ok(())}"],
+  returned_tab_is_not_read: ["status", "s.reopen(records, clock)", "{s.closing=false;s.read_since_connect=true;Ok(())}"],
   closed_turn_is_not_stranded: ["table", "!matches!(state.turn, Turn::Closed) || !was_read(state.tab)", "!was_read(state.tab)"],
   reconnect_does_not_wait: ["status", "if !self.read_since_connect {\n            if self.boot", "if false {\n            if self.boot"],
   wait_goes_on_after_a_return: ["status", "s.absence = None;", "();"],
   wait_ends_behind_the_stream: ["status", "if processed < seq {", "if processed < seq && self.closed.is_some() {"],
-  block_closed_ends_the_session: ["status", "self.closed = Some(Closed::default());\n                Ok(())", "self.observe(Observation::Live(Change::BlockClosed))"],
+  block_closed_ends_the_session: ["status", "self.closed = Some(Closed::default());\n                Ok(())", "self.observe(Observation::Live(Change::BlockClosed), clock)"],
   missing_after_block_closed_is_gone: ["status", "asked_ms.saturating_sub(since_ms) >= MOVE_MS", "true"],
   moved_tab_is_looked_for_where_it_was: ["status", "place.tab = tab.0;", "drop((place, tab));"],
   short_wait_goes_on_after_a_move: ["status", "self.closed = None;\n        self.missing = None;\n        self.retry_at", "self.missing = None;\n        self.retry_at"],
