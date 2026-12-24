@@ -9,9 +9,10 @@ export const project = (id, more = {}) => ({
 });
 export const view = (more = {}) => ({
   revision: 1, hosts: [{ id: "mac", online: true }], projects: [], sessions: [], approvals: [], questions: [],
-  unresolved: [], uncleared: [], stops: [], retained: [], ...more,
+  unresolved: [], uncleared: [], waits: [], stops: [], retained: [], ...more,
 });
 export const submitted = (attempt, more = {}) => ({
-  session: "s", agentId: "mac:s", states: ["submitted"], clear: { session: "s", attempt }, clearing: false, ...more,
+  session: "s", agentId: "mac:s", states: ["submitted"], clear: { session: "s", attempt }, clearing: false, failed: false, ...more,
 });
+export const wait = (more = {}) => ({ session: "s", agentId: "mac:s", reason: "composer", since: 5, ...more });
 export const stop = (more = {}) => ({ session: "s", agentId: "mac:s", turn: "t", requestedAt: 5, result: "sent", ...more });

@@ -19,6 +19,8 @@ pub(super) struct Outgoing {
     sent: BTreeMap<String, u32>,
     /// Attempts reported as unresolved, by session and attempt.
     unresolved: BTreeSet<(String, String)>,
+    /// The same for those whose prompt came late.
+    taken: BTreeSet<(String, String)>,
     /// Sessions that the worker does not have, or whose next event is gone. Their
     /// events stay in the log.
     mute: BTreeSet<String>,
@@ -33,10 +35,13 @@ impl Outgoing {
     /// then whatever nobody has acknowledged, then which turns took which message.
     pub(super) fn begin(engine: &mut Engine, link: &Link) -> Self {
         let mut outgoing = Self::default();
-        let (holds, links): (Vec<_>, Vec<_>) = engine
-            .replay(link)
-            .into_iter()
-            .partition(|report| matches!(report, HostReport::TabHolds { .. }));
+        let (holds, links): (Vec<_>, Vec<_>) =
+            engine.replay(link).into_iter().partition(|report| {
+                matches!(
+                    report,
+                    HostReport::TabHolds { .. } | HostReport::ComposerRefusals { .. }
+                )
+            });
         outgoing.queue.extend(holds.into_iter().map(Into::into));
         outgoing.add_news(engine);
         outgoing.queue.extend(links.into_iter().map(Into::into));
@@ -72,6 +77,13 @@ impl Outgoing {
             if self.unresolved.insert(id) {
                 self.queue
                     .push_back(Own::Unresolved { key: key.clone() }.into());
+            }
+        }
+        for key in engine.log().taken_late() {
+            let id = (key.session.clone(), key.attempt.clone());
+            if self.taken.insert(id) {
+                self.queue
+                    .push_back(HostReport::Taken { key: key.clone() }.into());
             }
         }
     }

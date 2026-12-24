@@ -1,13 +1,13 @@
 // What needs a person, worked out from one View. The only thing remembered between views is when an
 // entry without a time of its own was first seen.
 import type { Moment } from "#web/clock";
-import type { ProjectView, SessionView, StopView, UnclearedView, View } from "ono-worker/view";
+import type { ProjectView, SessionView, StopView, UnclearedView, View, WaitView } from "ono-worker/view";
 import { HARNESS, STATUS } from "#web/labels";
 
 export const STUCK_AFTER_MS = 60_000;
 export const STOP_AFTER_MS = 10_000;
 
-/** The tick at which each submitted attempt and each stop was first seen. */
+/** The tick at which each submitted attempt, each wait and each stop was first seen. */
 export type Sightings = ReadonlyMap<string, number>;
 
 const keyOf = (...parts: readonly string[]) => JSON.stringify(parts);
@@ -18,13 +18,14 @@ function submittedKey({ session, states, clear }: UnclearedView): string | null 
 }
 // Timed here too, because the worker's clock may differ by more than the ten seconds that count.
 const stopKey = ({ session, turn, requestedAt }: StopView) => keyOf("stop", session, turn, String(requestedAt));
+const waitKey = ({ session, reason, since }: WaitView) => keyOf("wait", session, reason, String(since));
 
 /**
  * Keeps the time of whatever is still there, also across a reconnect: an attempt is submitted once, so
  * seeing it again means that it was all along. A new attempt starts at zero.
  */
 export function observe(before: Sightings, view: View, now: Moment): Sightings {
-  const keys = [...view.uncleared.map(submittedKey), ...view.stops.map(stopKey)];
+  const keys = [...view.uncleared.map(submittedKey), ...view.waits.map(waitKey), ...view.stops.map(stopKey)];
   return new Map(keys.filter(key => key !== null).map(key => [key, before.get(key) ?? now.tick]));
 }
 
@@ -40,6 +41,10 @@ export function settlingMs(tab: UnclearedView, seen: Sightings, now: Moment): nu
 
 export const isStuck = (tab: UnclearedView, seen: Sightings, now: Moment) =>
   tab.states.includes("submitted") && settlingMs(tab, seen, now) === 0;
+
+/** Mail often waits a moment for a composer or an agent. After a minute someone should look. */
+export const isOverdue = (wait: WaitView, seen: Sightings, now: Moment) =>
+  left(seen, waitKey(wait), STUCK_AFTER_MS, now) === 0;
 
 /** A stop that pressed nothing has failed at once. Any other gets ten seconds. */
 export function hasStopFailed(stop: StopView, seen: Sightings, now: Moment): boolean {
@@ -138,6 +143,7 @@ export function countAttention(view: View, seen: Sightings, now: Moment): Counts
     sessions: 0,
     deliveries: view.unresolved.length,
     tabs: view.uncleared.filter(tab => !tab.clearing && settlingMs(tab, seen, now) === 0).length
+      + view.waits.filter(wait => isOverdue(wait, seen, now)).length
       + view.stops.filter(stop => hasStopFailed(stop, seen, now)).length,
     inbox: view.approvals.length + view.questions.length,
   };

@@ -1,6 +1,8 @@
 //! One serialized event loop per tab. Deadlines use awake milliseconds.
 //! The worker owns prompt text. Only identity and the pasted assignment survive.
+mod held;
 mod input;
+mod marker;
 mod note;
 mod status;
 
@@ -8,6 +10,7 @@ pub use note::{Abandoned, Ignored, Note, Unread};
 
 use crate::{log::Log, names::Names, process::ProcessIdentity};
 use ono_harnesses::{Moment, event::*};
+use ono_harnesses::{Screen, Typed};
 use ono_rex::{
     Change, RecordId, Records, Removal, Report, Reporter, Reporters, Status, TabId, TabRead,
 };
@@ -31,8 +34,13 @@ pub trait Tab {
         None
     }
     fn processed_seq(&self) -> u64;
-    fn paste(&mut self, text: &str);
+    /// The screen as it is now, with its styles and the cursor. None if there is no answer.
+    fn screen(&mut self, deadline_ms: u64) -> Option<Screen>;
+    /// The text and an Enter in one write.
+    fn send(&mut self, text: &str);
     fn enter(&mut self);
+    /// Keys that only delete, in one write.
+    fn delete_text(&mut self);
     fn escape(&mut self) -> bool;
     fn ctrl_c(&mut self) -> bool;
 }
@@ -40,10 +48,17 @@ pub trait Tab {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Slot {
     Free,
+    /// Provisional until `due` is set. After that the text and one Enter were sent.
     Typing {
         key: Unresolved,
         enters: u8,
         due: u64,
+        /// Nothing more is pressed, because the composer was empty when it was looked at.
+        #[serde(default)]
+        emptied: bool,
+        /// Since when no check before the second Enter was good.
+        #[serde(default)]
+        failing: Option<u64>,
     },
     Submitted {
         key: Unresolved,
@@ -57,7 +72,25 @@ pub enum Receipt {
     Typed,
     Taken,
     Abandoned,
-    Confirmed { until: u64 },
+    /// The worker has stored that the message was delivered. This is what is left of each
+    /// of its attempts, so that no copy still on its way is typed.
+    Confirmed {
+        until: u64,
+        #[serde(default = "yes")]
+        taken: bool,
+    },
+}
+impl Receipt {
+    /// Nobody can tell what became of it, but its text can still be sent.
+    fn is_given_up(self) -> bool {
+        matches!(self, Self::Abandoned | Self::Confirmed { taken: false, .. })
+    }
+    fn is_taken(self) -> bool {
+        matches!(self, Self::Taken | Self::Confirmed { taken: true, .. })
+    }
+}
+fn yes() -> bool {
+    true
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Entry {
@@ -65,6 +98,17 @@ struct Entry {
     result: Receipt,
     revision: Option<u32>,
     ack: bool,
+    /// False if a turn may have taken an earlier attempt at the message that the person
+    /// had not seen when they decided. Then this one was only reported as unresolved.
+    #[serde(default = "yes")]
+    typed: bool,
+    /// The sequence number of the last `working`, `turn_ended` or `gap` while the text
+    /// could still be sent from the tab. Any of them can stand for the turn that took it.
+    #[serde(default)]
+    last_turn: Option<u32>,
+    /// Its prompt came after it was given up on. The worker hears of it until it confirms.
+    #[serde(default)]
+    late: bool,
     /// How many there were once it was taken or abandoned. Only for onod's log.
     #[serde(skip)]
     enters: Option<u8>,
@@ -81,6 +125,36 @@ struct Turn {
     unknown: bool,
     asked: bool,
     agents: BTreeSet<String>,
+}
+
+/// What may free a tab that is held, without a clear.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+struct Freeing {
+    /// A turn is running that onod saw in the held tab.
+    worked: bool,
+    /// Such a turn has ended with `done`.
+    turned: bool,
+    /// The person has said that the agent has the message.
+    read: bool,
+}
+/// Two looks at a held tab, a second apart. The first can miss a prompt that the agent
+/// has taken and not started on.
+#[derive(Debug, Clone, Copy, Default)]
+struct Looks {
+    first_good: Option<u64>,
+    next: u64,
+    /// The worker waits for the answer to a `read`.
+    settles: bool,
+}
+/// Emptying the composer of a dirty tab.
+#[derive(Debug, Clone)]
+struct Emptying {
+    key: Clear,
+    rounds: u8,
+    /// Looks in a row that found it empty.
+    empty: u8,
+    look_at: u64,
+    round_ends: u64,
 }
 
 /// `block_closed` was the last event about the tab. It is gone, or on its way to
@@ -176,6 +250,21 @@ pub struct Session {
     approval: bool,
     unavailable: bool,
     slot: Slot,
+    #[serde(default)]
+    freeing: Freeing,
+    #[serde(skip)]
+    looks: Looks,
+    #[serde(skip)]
+    emptying: Option<Emptying>,
+    /// The composer was not clearly empty when a prompt was to be pasted.
+    #[serde(default)]
+    refused: bool,
+    /// When to look again after that.
+    #[serde(skip)]
+    refused_look_at: u64,
+    /// What `send` wrote last.
+    #[serde(skip)]
+    text: Option<Typed>,
     hold: Option<String>,
     receipts: Vec<Entry>,
     links: Vec<(Unresolved, String)>,
@@ -219,6 +308,9 @@ pub struct Session {
     /// For onod's log, once this image is on disk.
     #[serde(skip)]
     pub(crate) notes: Vec<Note>,
+    /// Answers to the worker that had to wait, once this image is on disk.
+    #[serde(skip)]
+    pub(crate) answers: Vec<HostReport>,
 }
 impl Session {
     pub(crate) fn new(id: &str, harness: Harness, boot: &str) -> Self {
@@ -244,6 +336,12 @@ impl Session {
             approval: false,
             unavailable: false,
             slot: Slot::Free,
+            freeing: Freeing::default(),
+            looks: Looks::default(),
+            emptying: None,
+            refused: false,
+            refused_look_at: 0,
+            text: None,
             hold: None,
             receipts: vec![],
             links: vec![],
@@ -265,6 +363,7 @@ impl Session {
             wipe: None,
             wipe_due: None,
             notes: vec![],
+            answers: vec![],
         }
     }
     pub fn id(&self) -> &str {
@@ -420,17 +519,47 @@ impl Session {
     pub fn revision(&self, key: &Unresolved) -> Option<u32> {
         self.receipts.iter().find(|r| r.key == *key)?.revision
     }
+    fn entry(&self, key: &Unresolved) -> Option<&Entry> {
+        self.receipts.iter().find(|r| r.key == *key)
+    }
+    fn entry_mut(&mut self, key: &Unresolved) -> Option<&mut Entry> {
+        self.receipts.iter_mut().find(|r| r.key == *key)
+    }
     pub fn receipt(&self, key: &Unresolved) -> Option<Receipt> {
-        self.receipts
-            .iter()
-            .find(|r| r.key == *key)
-            .map(|r| r.result)
+        self.entry(key).map(|r| r.result)
+    }
+    /// The last turn or gap that could have taken this attempt.
+    pub fn last_turn(&self, key: &Unresolved) -> Option<u32> {
+        self.entry(key)?.last_turn
     }
     pub fn unresolved(&self) -> impl Iterator<Item = &Unresolved> {
         self.receipts
             .iter()
-            .filter(|r| r.result == Receipt::Abandoned && !r.ack)
+            .filter(|r| r.result.is_given_up() && !r.ack)
             .map(|r| &r.key)
+    }
+    /// Attempts whose prompt came late, and which the worker has not confirmed.
+    pub fn taken_late(&self) -> impl Iterator<Item = &Unresolved> {
+        self.receipts
+            .iter()
+            .filter(|r| r.late && r.result == Receipt::Taken)
+            .map(|r| &r.key)
+    }
+    /// Whether onod looks at the composer until it can paste again.
+    pub fn is_refused(&self) -> bool {
+        self.refused
+    }
+    /// Whether a held tab is free as soon as its composer is empty.
+    pub fn frees_itself(&self) -> bool {
+        self.freeing.turned || self.freeing.read
+    }
+    /// Whether onod is about to look at a tab that a person or the worker waits for.
+    pub fn is_urgent(&self) -> bool {
+        matches!(self.slot, Slot::Typing { .. })
+            || self.may_wipe()
+            || self.emptying.is_some()
+            || self.looks.settles
+            || self.looks.first_good.is_some()
     }
     pub fn links(&self) -> impl Iterator<Item = HostReport> + '_ {
         self.links.iter().map(|(key, turn)| HostReport::TurnLinked {
@@ -469,9 +598,8 @@ impl Session {
         for h in before.iter().filter(|h| !after.contains(h)) {
             let key = match h {
                 ActiveHold::Held { key } => Clear::Hold(key.clone()),
-                ActiveHold::Dirty { key } | ActiveHold::Submitted { key } => {
-                    Clear::Attempt(key.clone())
-                }
+                ActiveHold::Dirty { key } => clear_of(key, AttemptState::Dirty),
+                ActiveHold::Submitted { key } => clear_of(key, AttemptState::Submitted),
             };
             out.push(HostReport::TabHold {
                 change: ClearState::Freed { key },
@@ -482,23 +610,45 @@ impl Session {
                 change: ClearState::Active(h),
             });
         }
+        if self.refused != old.refused {
+            out.push(HostReport::ComposerRefusal {
+                session: self.id.clone(),
+                refused: self.refused,
+            });
+        }
         out.extend(self.links().skip(old.links.len()));
         out.extend(self.renamed().filter(|_| self.renamed() != old.renamed()));
         out
     }
     fn abandon(&mut self, why: Abandoned) {
         if let Slot::Typing { key, enters, .. } = &self.slot {
-            if let Some(r) = self.receipts.iter_mut().find(|r| r.key == *key) {
+            let (key, enters) = (key.clone(), *enters);
+            if let Some(r) = self.entry_mut(&key) {
                 r.result = Receipt::Abandoned;
-                r.enters = Some(*enters);
+                r.enters = Some(enters);
             }
             self.notes.push(Note::Abandoned {
                 key: key.clone(),
-                enters: *enters,
+                enters,
                 why,
             });
-            self.slot = Slot::Unconfirmed(key.clone());
+            self.slot = Slot::Unconfirmed(key);
+            self.looks = Looks::default();
+            self.freeing = Freeing {
+                worked: self.turn.is_some(),
+                ..Freeing::default()
+            };
         }
+    }
+    /// The attempt whose text may still be sent from this tab.
+    fn unsent(&self) -> Option<&Unresolved> {
+        match &self.slot {
+            Slot::Typing { key, .. } | Slot::Unconfirmed(key) | Slot::Dirty(key) => Some(key),
+            Slot::Free | Slot::Submitted { .. } => None,
+        }
+    }
+    fn is_held(&self) -> bool {
+        matches!(self.slot, Slot::Unconfirmed(_) | Slot::Dirty(_))
     }
     fn busy(&self) -> Option<BusyState> {
         if self.closing {
@@ -514,7 +664,9 @@ impl Session {
             Slot::Typing { .. } => Some(BusyState::Typing),
             Slot::Submitted { .. } => Some(BusyState::Submitted),
             Slot::Dirty(_) | Slot::Unconfirmed(_) => Some(BusyState::Dirty),
-            Slot::Free => self.program_busy(),
+            Slot::Free => self
+                .program_busy()
+                .or(self.refused.then_some(BusyState::Composer)),
         }
     }
     fn program_busy(&self) -> Option<BusyState> {
@@ -527,6 +679,13 @@ impl Session {
             _ => None,
         }
     }
+}
+fn clear_of(key: &AttemptKey, state: AttemptState) -> Clear {
+    Clear::Attempt(AttemptClear {
+        session: key.session.clone(),
+        attempt: key.attempt.clone(),
+        state: Some(state),
+    })
 }
 fn main(records: &Records) -> Option<&Report> {
     records.get(&RecordId::Main)
@@ -611,79 +770,38 @@ impl Log {
             let Some(r) = s
                 .receipts
                 .iter_mut()
-                .find(|r| r.key == *key && r.result == Receipt::Abandoned)
+                .find(|r| r.key == *key && r.result.is_given_up())
             else {
                 return Ok(false);
             };
             r.ack = true;
+            // The worker takes the tab for held now, although nothing was typed into it.
+            if !r.typed && s.gate {
+                s.emit(Lifecycle::Ready)?;
+            }
             Ok(true)
         })
     }
     pub fn confirm(&mut self, key: Unresolved, clock: &impl Clock) -> io::Result<HostReport> {
         self.update(&key.session.clone(), |s| {
-            if let Some(r) = s
-                .receipts
-                .iter_mut()
-                .find(|r| r.key == key && r.result == Receipt::Taken)
-            {
-                r.result = Receipt::Confirmed {
-                    until: clock.unix_ms().saturating_add(604_800_000),
-                };
-                r.revision = None;
+            // An attempt that is still in progress is given up on once this is known, so it
+            // is left as it is.
+            let same = |r: &&mut Entry| {
+                r.key.message == key.message
+                    && matches!(r.result, Receipt::Taken | Receipt::Abandoned)
+            };
+            if s.receipt(&key) == Some(Receipt::Taken) {
+                let until = clock.unix_ms().saturating_add(604_800_000);
+                for r in s.receipts.iter_mut().filter(same) {
+                    r.result = Receipt::Confirmed {
+                        until,
+                        taken: r.result == Receipt::Taken,
+                    };
+                    r.revision = None;
+                }
             }
             Ok(HostReport::Confirmed {
                 key,
-                gate_open: s.gate,
-            })
-        })
-    }
-    pub fn settle(&mut self, settle: Settle) -> io::Result<HostReport> {
-        let key = Unresolved {
-            message: settle.message,
-            session: settle.session,
-            attempt: settle.attempt,
-        };
-        self.update(&key.session.clone(), |s| {
-            if s.slot == Slot::Unconfirmed(key.clone()) {
-                s.slot = Slot::Dirty(key.clone())
-            }
-            if let Some(r) = s
-                .receipts
-                .iter_mut()
-                .find(|r| r.key == key && r.result == Receipt::Abandoned)
-            {
-                r.ack = true;
-            }
-            s.refresh()?;
-            Ok(HostReport::Settled {
-                key,
-                gate_open: s.gate,
-            })
-        })
-    }
-    pub fn clear(&mut self, key: Clear) -> io::Result<HostReport> {
-        let (id, a, h) = match &key {
-            Clear::Attempt(k) => (&k.session, Some(&k.attempt), None),
-            Clear::Hold(k) => (&k.session, None, Some(&k.hold)),
-            Clear::Both(k) => (&k.session, Some(&k.attempt), Some(&k.hold)),
-        };
-        self.update(id, |s| {
-            if matches!(&s.slot,Slot::Submitted{key,..}|Slot::Dirty(key) if Some(&key.attempt)==a) {
-                // Its turn was never seen to start, so Esc may have taken the prompt back.
-                if matches!(s.slot, Slot::Submitted { .. }) {
-                    s.forget_injected();
-                }
-                s.slot = Slot::Free;
-                s.expecting = None;
-                s.pasted = None;
-            }
-            if h.is_some() && h == s.hold.as_ref() {
-                s.hold = None;
-                s.wipe = None;
-            }
-            s.refresh()?;
-            Ok(HostReport::Cleared {
-                key: key.clone(),
                 gate_open: s.gate,
             })
         })

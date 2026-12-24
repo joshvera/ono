@@ -1,8 +1,8 @@
 #![allow(dead_code)]
-use ono_harnesses::event::*;
+use ono_harnesses::{Screen, event::*};
 use ono_rex::*;
 use onod::{
-    delivery::{Clock, Place, Session, Tab},
+    delivery::{Clock, Place, Session, Slot, Tab},
     log::Log,
     names::Names,
     process::ProcessIdentity,
@@ -44,8 +44,48 @@ impl Clock for Time {
 pub fn tab_in(home: u8) -> TabId {
     TabId(format!("session:{home}/block:b"))
 }
+/// What an agent draws around the text in its composer, as Rex tells of it.
+fn drawn(harness: Harness, text: &str) -> String {
+    let rule = "─".repeat(40);
+    let (sign, empty) = match harness {
+        Harness::Claude => ("❯ ", "❯\u{a0}"),
+        Harness::Codex => ("› ", "› \x1b[2mAsk Codex to do anything\x1b[0m"),
+        Harness::Agy => ("> ", ">"),
+        Harness::Pi => ("", ""),
+    };
+    let edge = if harness == Harness::Codex { "" } else { &rule };
+    let start = sign.chars().count();
+    let mut rows = vec![edge.to_owned()];
+    let mut column = start;
+    if text.is_empty() {
+        rows.push(empty.into());
+    }
+    for (at, line) in text.split('\n').enumerate().filter(|_| !text.is_empty()) {
+        let before = if at == 0 { sign } else { &"  "[..start] };
+        column = start + line.chars().count();
+        rows.push(format!("{before}{line}"));
+    }
+    let row = rows.len();
+    rows.push(edge.to_owned());
+    format!("{}\x1b[{row};{}H", rows.join("\r\n"), column + 1)
+}
 #[derive(Default)]
 pub struct Rex {
+    /// Claude Code if none is given.
+    pub harness: Option<Harness>,
+    /// What waits in the composer.
+    pub composer: String,
+    /// A menu is open where the composer would be.
+    pub menu: bool,
+    /// The agent takes the Enter behind a paste for a part of it.
+    pub swallows: bool,
+    /// The agent does nothing on an Enter alone.
+    pub deaf: bool,
+    /// Rex does not say what is on the screen.
+    pub blind: bool,
+    /// How many of the next deletions do nothing.
+    pub stubborn: u32,
+    pub deletions: u32,
     pub home: u8,
     pub records: Records,
     /// Who makes the reports from now on.
@@ -85,11 +125,37 @@ impl Tab for Rex {
     fn processed_seq(&self) -> u64 {
         self.processed
     }
-    fn paste(&mut self, text: &str) {
-        self.pastes.push(text.into())
+    fn screen(&mut self, _: u64) -> Option<Screen> {
+        if self.timeout || self.missing || self.blind {
+            return None;
+        }
+        if self.menu {
+            return Some(Screen::parse("Select a model\r\n1. Default\x1b[2;1H"));
+        }
+        let harness = self.harness.unwrap_or(Harness::Claude);
+        Some(Screen::parse(&drawn(harness, &self.composer)))
+    }
+    fn send(&mut self, text: &str) {
+        self.pastes.push(text.into());
+        if self.swallows {
+            self.composer.push_str(text)
+        } else {
+            self.composer.clear()
+        }
     }
     fn enter(&mut self) {
-        self.enters += 1
+        self.enters += 1;
+        if !self.deaf {
+            self.composer.clear()
+        }
+    }
+    fn delete_text(&mut self) {
+        self.deletions += 1;
+        if self.stubborn > 0 {
+            self.stubborn -= 1
+        } else {
+            self.composer.clear()
+        }
     }
     fn escape(&mut self) -> bool {
         self.escapes += 1;
@@ -103,25 +169,49 @@ impl Tab for Rex {
         !self.lost
     }
 }
+/// An attempt of its own message each, and "m" for "a".
 pub fn mail(attempt: &str) -> Delivery {
+    let key = key_of(attempt);
     Delivery {
-        message: "m".into(),
-        session: "s".into(),
-        attempt: attempt.into(),
+        message: key.message,
+        session: key.session,
+        attempt: key.attempt,
         text: "private prompt".into(),
+        seen: None,
+    }
+}
+/// What onod types for `mail`, with nothing assigned.
+pub fn typed_text(attempt: &str) -> String {
+    let ids = serde_json::to_string(&(key_of(attempt).message, attempt)).unwrap();
+    format!("[ono {ids}]\nprivate prompt\n[/ono {ids}]")
+}
+/// Another attempt at the message of "a".
+pub fn again(attempt: &str, seen: Option<u32>) -> Delivery {
+    Delivery {
+        message: key().message,
+        seen,
+        ..mail(attempt)
     }
 }
 pub fn key() -> Unresolved {
+    key_of("a")
+}
+pub fn key_of(attempt: &str) -> Unresolved {
+    let message = match attempt {
+        "a" => "m".into(),
+        other => format!("m-{other}"),
+    };
     Unresolved {
-        message: "m".into(),
+        message,
         session: "s".into(),
-        attempt: "a".into(),
+        attempt: attempt.into(),
     }
 }
 pub fn clear(attempt: &str) -> Clear {
-    Clear::Attempt(AttemptKey {
+    Clear::Attempt(AttemptClear {
         session: "s".into(),
         attempt: attempt.into(),
+        state: None,
     })
 }
 pub fn settle() -> Settle {
@@ -163,7 +253,10 @@ impl Host {
         Self {
             dir,
             log,
-            tab: Rex::default(),
+            tab: Rex {
+                harness: Some(h),
+                ..Rex::default()
+            },
             time: Time::default(),
         }
     }
@@ -207,9 +300,10 @@ impl Host {
         self.flush()
     }
     pub fn send(&mut self, a: &str) -> DeliveryResult {
-        self.log
-            .deliver(&mail(a), &mut self.tab, &self.time)
-            .unwrap()
+        self.deliver(&mail(a))
+    }
+    pub fn deliver(&mut self, mail: &Delivery) -> DeliveryResult {
+        self.log.deliver(mail, &mut self.tab, &self.time).unwrap()
     }
     pub fn hook(&mut self, text: &str) -> bool {
         self.log
@@ -225,6 +319,13 @@ impl Host {
     pub fn take(&mut self) -> bool {
         let text = self.tab.pastes.last().unwrap().clone();
         self.hook(&text)
+    }
+    /// None if the answer comes later, with the log's reports.
+    pub fn settle(&mut self, settle: Settle) -> Option<HostReport> {
+        self.log.settle(settle, &mut self.tab, &self.time).unwrap()
+    }
+    pub fn clear(&mut self, clear: Clear) -> Option<HostReport> {
+        self.log.clear(clear).unwrap()
     }
     pub fn tick(&mut self, ms: u64) {
         self.time.0 += ms;
@@ -245,5 +346,46 @@ impl Host {
     }
     pub fn stop(&mut self, t: &str) -> StopResult {
         self.log.stop(&stop(t), &mut self.tab, &self.time).unwrap()
+    }
+}
+
+pub fn busy(state: BusyState) -> DeliveryResult {
+    DeliveryResult::Busy { state }
+}
+/// Waits in the composer after this many Enters, the first of them in the paste.
+pub fn typed(enters: u32) -> Host {
+    typed_in(Harness::Claude, enters)
+}
+pub fn typed_in(harness: Harness, enters: u32) -> Host {
+    let mut h = Host::new(harness);
+    h.report(Status::Idle);
+    h.tab.swallows = true;
+    assert_eq!(h.send("a"), busy(BusyState::Typing));
+    if enters == 2 {
+        h.tick(5000);
+    }
+    assert_eq!(h.tab.enters, enters - 1);
+    assert_eq!(h.log.drain_notes(), []);
+    h
+}
+/// Unconfirmed, with the text still in the composer.
+pub fn given_up() -> Host {
+    given_up_in(Harness::Claude)
+}
+pub fn given_up_in(harness: Harness) -> Host {
+    let mut h = typed_in(harness, 1);
+    h.tab.blind = true;
+    h.seconds(20);
+    h.tab.blind = false;
+    assert_eq!(h.s().slot(), &Slot::Unconfirmed(key()));
+    assert_eq!((h.tab.enters, h.tab.deletions), (0, 0));
+    h.log.drain_notes();
+    h.log.drain_reports();
+    h
+}
+pub fn release() -> Settle {
+    Settle {
+        action: SettleAction::Release,
+        ..settle()
     }
 }

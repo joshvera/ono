@@ -175,6 +175,7 @@ fn state_of(session: &SessionView) -> &'static str {
         Some(BusyState::Submitted) => "submitted",
         Some(BusyState::Dirty | BusyState::Unconfirmed) => "unconfirmed",
         Some(BusyState::Held) => "held",
+        Some(BusyState::Composer) => "text in composer",
     }
 }
 
@@ -217,6 +218,7 @@ fn describe(event: &Event) -> String {
         Lifecycle::Ready => "ready".into(),
         Lifecycle::Working => "working".into(),
         Lifecycle::Resting { turn } => format!("turn {turn} resting with background jobs"),
+        Lifecycle::Gap => "out of sight for a while, with a text left to send".into(),
         Lifecycle::Blocked { on, record } => format!("blocked on {on}{}", of(record)),
         Lifecycle::Unblocked { record } => format!("unblocked{}", of(record)),
         Lifecycle::TurnEnded {

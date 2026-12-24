@@ -56,6 +56,10 @@ fn lock<T>(m: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
         .map_err(|_| io::Error::other("Rex connection lock poisoned"))
 }
 
+/// How often `delete_text` presses each of its two keys: enough for most texts, and all
+/// four agents are done with them in well under a second.
+const DELETIONS: usize = 64;
+
 /// The label of a tab that is only there to use up a key, and of its session.
 const PLACEHOLDER: &str = "ono placeholder";
 
@@ -94,6 +98,15 @@ impl RexDriver {
         args["session_id"] = json!(session);
         args["block_id"] = json!(block);
         self.connected(|c| c.control.call(method, args).map(|_| ()))
+    }
+
+    /// One write, whatever its parts are.
+    fn input(&self, target: &TabId, parts: Vec<Value>) -> Result<()> {
+        self.action(
+            target,
+            "com.superlogical.terminal.input",
+            json!({"args":{"parts":parts}}),
+        )
     }
 
     fn key(&self, target: &TabId, key: &str, mods: &str, code: u32) -> Result<()> {
@@ -555,12 +568,26 @@ impl MuxDriver for RexDriver {
     fn focus(&self, t: &TabId) -> Result<()> {
         self.action(t, "session.focus_block", json!({}))
     }
-    fn paste(&self, t: &TabId, text: &str) -> Result<()> {
-        self.action(
-            t,
-            "block.event",
-            json!({"event":{"type":"paste","payload":{"text":text}}}),
-        )
+    fn send(&self, t: &TabId, text: &str) -> Result<()> {
+        self.input(t, vec![json!({"paste":text}), json!({"key":"enter"})])
+    }
+    fn screen(&self, t: &TabId) -> Result<String> {
+        let (session, block) = ids(t)?;
+        let args = json!({"session_id":session,"block_id":block,"args":{
+            "format":"vt","extra_style":true,"extra_cursor":true,
+            "area":{"from":{"tag":"active","x":0,"y":0}}}});
+        self.connected(|c| {
+            let reply = c.control.call("com.superlogical.terminal.format", args)?;
+            Ok(field(&reply.payload, "content")?.into())
+        })
+    }
+    fn delete_text(&self, t: &TabId) -> Result<()> {
+        let times = |key: &str| vec![json!({"key":key}); DELETIONS];
+        let mut keys = times("ctrl+k");
+        keys.extend(times("ctrl+u"));
+        // Leaves a shell mode.
+        keys.push(json!({"key":"backspace"}));
+        self.input(t, keys)
     }
     fn enter(&self, t: &TabId) -> Result<()> {
         self.key(t, "enter", "", 0)

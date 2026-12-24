@@ -25,11 +25,17 @@ export class Tab {
   readonly #onod: Onod;
   assignment: Assignment | null = null;
   /** Everything pasted, in order, with the role it was pasted under. */
-  readonly pasted: { text: string; role: string | undefined; attempt: string }[] = [];
+  readonly pasted: { text: string; role: string | undefined; attempt: string; seen: number | undefined }[] = [];
   /** Turns that were stopped with Esc. */
   readonly stopped: string[] = [];
   /** Off: the text stays in the composer until take(). */
   takes = true;
+  /** Something of a person's is in the composer. */
+  hasDraft = false;
+  /** onod has told the worker of the draft. */
+  isRefusing = false;
+  /** The composer cannot be emptied. */
+  isStubborn = false;
   gate: Gate = { state: "free" };
   hold: string | null = null;
   turn: string | null = null;
@@ -54,7 +60,8 @@ export class Tab {
   }
 
   get isOpen(): boolean {
-    return this.#isIdle && this.gate.state === "free" && this.hold === null && this.records.size === 0 && !this.ended;
+    return this.#isIdle && this.gate.state === "free" && this.hold === null && this.records.size === 0 && !this.ended
+      && !this.isRefusing;
   }
 
   log(event: Lifecycle): string {
@@ -118,6 +125,38 @@ export class Tab {
     return turn;
   }
 
+  /** The prompt of an attempt that onod had given up on comes after all. */
+  takeLate(key: Unresolved): void {
+    this.#onod.receipts.set(key.attempt, "taken");
+    if ((this.gate.state === "unconfirmed" || this.gate.state === "dirty") && sameAttempt(this.gate.key, key)) {
+      const wasDirty = this.gate.state === "dirty";
+      this.gate = { state: "free" };
+      if (wasDirty) this.#freed(key);
+    }
+    this.#onod.say({ type: "taken", key });
+  }
+
+  /** A turn has run in the held tab, and its composer is empty. */
+  freeItself(): void {
+    const { gate } = this;
+    if (gate.state !== "unconfirmed" && gate.state !== "dirty") throw new Error(`cannot free itself while ${gate.state}`);
+    this.gate = { state: "free" };
+    if (gate.state === "dirty") this.#freed(gate.key);
+    this.ready();
+  }
+
+  #freed({ session, attempt }: Unresolved): void {
+    this.#onod.say({ type: "tab_hold", state: "freed", key: { session, attempt, state: "dirty" } });
+  }
+
+  deleteDraft(): void {
+    this.hasDraft = false;
+    if (!this.isRefusing) return;
+    this.isRefusing = false;
+    this.#onod.say({ type: "composer_refusal", session: this.session, refused: false });
+    this.ready();
+  }
+
   /** Somebody gives the tab another name in Rex. */
   rename(label: string | null): void {
     this.label = label;
@@ -140,7 +179,7 @@ export class Tab {
     this.#isTaken = true;
   }
 
-  deliver({ text, ...key }: Delivery): DeliveryResult {
+  deliver({ text, seen, ...key }: Delivery): DeliveryResult {
     const receipt = this.#onod.receipts.get(key.attempt);
     if (receipt === "taken") return { type: "delivered" };
     if (receipt === "unconfirmed") return { type: "busy", state: "unconfirmed" };
@@ -149,7 +188,12 @@ export class Tab {
     if (this.hold !== null) return { type: "busy", state: "held" };
     if (this.records.size > 0) return { type: "busy", state: "blocked" };
     if (!this.#isIdle) return { type: "busy", state: this.turn === null ? "starting" : "working" };
-    this.pasted.push({ text, role: this.assignment?.role, attempt: key.attempt });
+    if (this.hasDraft) {
+      if (!this.isRefusing) this.#onod.say({ type: "composer_refusal", session: this.session, refused: true });
+      this.isRefusing = true;
+      return { type: "busy", state: "composer" };
+    }
+    this.pasted.push({ text, role: this.assignment?.role, attempt: key.attempt, seen });
     this.gate = { state: "typing", key };
     this.#onod.receipts.set(key.attempt, "typed");
     return { type: "busy", state: "typing" };
@@ -171,8 +215,9 @@ export class Tab {
   }
 
   clear(key: Clear): void {
+    if (this.isStubborn) return this.#onod.say({ type: "clear_failed", key });
     if ("attempt" in key && (this.gate.state === "dirty" || this.gate.state === "submitted")
-      && this.gate.key.attempt === key.attempt) this.gate = { state: "free" };
+      && this.gate.key.attempt === key.attempt && (key.state ?? this.gate.state) === this.gate.state) this.gate = { state: "free" };
     if ("hold" in key && key.hold === this.hold) this.hold = null;
     this.#onod.say({ type: "cleared", key, gateOpen: this.isOpen });
   }
@@ -196,7 +241,7 @@ export class Tab {
 export class Onod {
   readonly host: string;
   /** What it says in the handshake that it knows. null is an onod from before there was anything to say. */
-  features: string | null = "effort,names";
+  features: string | null = "effort,names,recovery";
   /** Whether the worker of this connection has said hello. */
   isGreeted = false;
   readonly tabs = new Map<string, Tab>();
@@ -259,6 +304,8 @@ export class Onod {
       if (this.#socket === socket) this.#socket = null;
     });
     this.say({ type: "tab_holds", host: this.host, holds: [...this.tabs.values()].flatMap(tab => tab.holds()) });
+    const refusing = [...this.tabs.values()].filter(tab => tab.isRefusing).map(({ session }) => session);
+    if (this.features?.includes("recovery")) this.say({ type: "composer_refusals", host: this.host, sessions: refusing });
     for (const event of this.#events) this.say({ type: "event", event });
     for (const tab of this.tabs.values()) {
       if (tab.gate.state === "unconfirmed") this.say({ type: "unresolved", key: tab.gate.key });
@@ -298,7 +345,7 @@ export class Onod {
       }
       case "host_command": return this.answers ? this.carryOut(message) : undefined;
       case "deliver": {
-        const { text: _text, ...key } = message.delivery;
+        const { text: _text, seen: _seen, ...key } = message.delivery;
         const tab = this.tabs.get(key.session);
         const result: DeliveryResult = tab?.deliver(message.delivery) ?? { type: "session_ended" };
         if (this.breakBeforeAnswering?.(message)) {

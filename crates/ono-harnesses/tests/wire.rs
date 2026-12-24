@@ -18,6 +18,7 @@ fn lifecycle_preserves_record_and_exit_evidence() {
             record: Some("startup/hooks".into()),
         },
         Lifecycle::Unblocked { record: None },
+        Lifecycle::Gap,
         Lifecycle::TurnEnded {
             turn: "t".into(),
             outcome: Outcome::Unknown,
@@ -77,10 +78,17 @@ fn delayed_controls_must_identify_the_attempt() {
         attempt: "a".into(),
         action: SettleAction::Release,
     };
-    round_trip(Clear::Attempt(AttemptKey {
-        session: settle.session.clone(),
-        attempt: settle.attempt.clone(),
-    }));
+    for (state, name) in [
+        (AttemptState::Submitted, "submitted"),
+        (AttemptState::Dirty, "dirty"),
+    ] {
+        let wire = round_trip(Clear::Attempt(AttemptClear {
+            session: settle.session.clone(),
+            attempt: settle.attempt.clone(),
+            state: Some(state),
+        }));
+        assert!(wire.contains(&format!(r#""state":"{name}""#)));
+    }
     round_trip(settle);
     assert!(serde_json::from_str::<Clear>(r#"{"session":"s"}"#).is_err());
     assert!(
@@ -100,6 +108,13 @@ fn host_acknowledgements_keep_attempt_and_gate_after_mail_leaves() {
         session: key.session.clone(),
         attempt: key.attempt.clone(),
     };
+    let clear = Clear::Attempt(AttemptClear {
+        session: key.session.clone(),
+        attempt: key.attempt.clone(),
+        state: None,
+    });
+    round_trip(HostReport::Taken { key: key.clone() });
+    round_trip(HostReport::ClearFailed { key: clear.clone() });
     for report in [
         HostReport::Settled {
             key: key.clone(),
@@ -110,7 +125,7 @@ fn host_acknowledgements_keep_attempt_and_gate_after_mail_leaves() {
             gate_open: false,
         },
         HostReport::Cleared {
-            key: Clear::Attempt(tab.clone()),
+            key: clear.clone(),
             gate_open: true,
         },
     ] {
@@ -119,9 +134,7 @@ fn host_acknowledgements_keep_attempt_and_gate_after_mail_leaves() {
     for change in [
         ClearState::Active(ActiveHold::Submitted { key: tab.clone() }),
         ClearState::Active(ActiveHold::Dirty { key: tab.clone() }),
-        ClearState::Freed {
-            key: Clear::Attempt(tab),
-        },
+        ClearState::Freed { key: clear },
     ] {
         round_trip(HostReport::TabHold { change });
     }
@@ -131,6 +144,36 @@ fn host_acknowledgements_keep_attempt_and_gate_after_mail_leaves() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn only_a_message_that_is_sent_again_names_what_the_person_saw() {
+    let first = Delivery {
+        message: "m".into(),
+        session: "s".into(),
+        attempt: "a".into(),
+        text: "hello".into(),
+        seen: None,
+    };
+    assert!(!round_trip(first.clone()).contains("seen"));
+    let again = Delivery {
+        seen: Some(7),
+        ..first
+    };
+    assert!(round_trip(again).contains(r#""seen":7"#));
+}
+
+#[test]
+fn a_refusal_is_reported_alone_and_in_a_list() {
+    assert_eq!(round_trip(BusyState::Composer), r#""composer""#);
+    round_trip(HostReport::ComposerRefusal {
+        session: "s".into(),
+        refused: true,
+    });
+    round_trip(HostReport::ComposerRefusals {
+        host: "mac".into(),
+        sessions: vec!["s".into()],
+    });
 }
 
 #[test]
@@ -175,6 +218,7 @@ fn held_composer_uses_the_ending_independently_of_delivery() {
         key: Clear::Both(AttemptAndHold {
             session: key.session,
             attempt: "a".into(),
+            state: Some(AttemptState::Dirty),
             hold: key.hold,
         }),
         gate_open: true,

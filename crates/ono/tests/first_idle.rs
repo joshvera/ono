@@ -18,6 +18,7 @@ fn first_idle(harness: Harness) {
         session: id.clone(),
         attempt: "attempt-1".into(),
         text: "Say hello to the first idle.\nIn two lines.".into(),
+        seen: None,
     };
     let deliver = || rig.with(|e| e.deliver(&delivery));
 

@@ -27,7 +27,7 @@ shrunk trace. Build errors and missing coverage do not satisfy `diverges`.
 
 | Drive fixture | Design comparison |
 | --- | --- |
-| delivery | One real paste, another attempt probing Busy, deadlines, hook and retry results, restart, settle and clear from delivery.spock |
+| delivery | The look before the paste, one real paste, another attempt probing Busy, deadlines, a swallowed second Enter, late hooks, turns and drafts in a held tab, restart, settle and clear from delivery.spock |
 | stop | The first published Working ID, including a question, a newer snapshot and an intervening complete turn from stop.spock |
 | links | Confirmation before Working, missing or late reads and abandoned link searches from cancel.spock. The delivery fixture also checks Working before confirmation. |
 | composer | A Claude turn, Esc, interruption, late events and the one-shot wipe from composer.spock |

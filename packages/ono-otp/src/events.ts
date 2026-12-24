@@ -19,7 +19,9 @@ export function ingest(draft: Draft, event: Event): Refusal {
   const expected = session.sequence + 1;
   if (event.sequence !== expected) return { code: "sequence_gap", session: session.id, expected };
   draft.next.seenEvents = new Set(draft.next.seenEvents).add(event.id);
-  draft.session(session.id, { sequence: expected });
+  const { type } = event.event;
+  const isTurn = type === "working" || type === "turn_ended" || type === "gap";
+  draft.session(session.id, { sequence: expected, ...(isTurn && { lastTurn: expected }) });
   if (!session.ended) apply(draft, session, event);
   ack();
   return undefined;

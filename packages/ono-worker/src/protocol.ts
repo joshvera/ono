@@ -1,10 +1,10 @@
 // What onod and ono-worker say to each other on the host connection, one JSON object per text message.
 // Everything but the three elicitation messages and `refused` is ono-otp's own Input and Effect.
 import type {
-  ActiveHold, AttemptKey, BusyState, Clear, Commands, ContractError, DeliveryResult, Effect, Event, HoldKey, HostFeature,
+  ActiveHold, AttemptKey, AttemptState, BusyState, Clear, Commands, ContractError, DeliveryResult, Effect, Event, HoldKey, HostFeature,
   HostReport, HostResult, Lifecycle, StopResult, Unresolved,
 } from "ono-otp/contract";
-import { count, flag, integer, isRecord, json, list, Malformed, nullable, object, oneOf, record, text } from "#worker/parse";
+import { count, flag, integer, isRecord, json, list, Malformed, nullable, object, oneOf, optional, record, text } from "#worker/parse";
 import type { Parse } from "#worker/parse";
 
 export type Answer = Commands["elicitation_create"]["value"];
@@ -45,7 +45,7 @@ export const SILENCE_MS = 90_000;
 
 /** The header of the handshake in which onod lists what it knows, by comma. Without it, nothing. */
 export const FEATURES_HEADER = "ono-features";
-const FEATURES: readonly HostFeature[] = ["effort", "names"];
+const FEATURES: readonly HostFeature[] = ["effort", "names", "recovery"];
 
 /** Names from a newer onod are ignored. */
 export function featuresOf(header: string | null): readonly HostFeature[] {
@@ -58,12 +58,16 @@ export function featuresOf(header: string | null): readonly HostFeature[] {
 const unresolved = object<Unresolved>({ message: text, session: text, attempt: text });
 const attemptKey = object<AttemptKey>({ session: text, attempt: text });
 const holdKey = object<HoldKey>({ session: text, hold: text });
+const attemptState = optional(oneOf<AttemptState>("submitted", "dirty"));
 
 export const clear: Parse<Clear> = (value, at) => {
-  const { attempt, hold } = record(value, at);
-  if (attempt === undefined) return holdKey(value, at);
-  return hold === undefined ? attemptKey(value, at)
-    : object<AttemptKey & HoldKey>({ session: text, attempt: text, hold: text })(value, at);
+  const from = record(value, at);
+  if (from.attempt === undefined) return holdKey(value, at);
+  const state = attemptState(from.state, `${at}.state`);
+  return {
+    ...attemptKey(value, at), ...(state === undefined ? {} : { state }),
+    ...(from.hold === undefined ? {} : { hold: text(from.hold, `${at}.hold`) }),
+  };
 };
 
 const activeHold: Parse<ActiveHold> = (value, at) => {
@@ -76,7 +80,8 @@ const activeHold: Parse<ActiveHold> = (value, at) => {
 };
 
 const busyState = oneOf<BusyState>(
-  "rex_unavailable", "closing", "starting", "working", "blocked", "typing", "submitted", "dirty", "held", "unconfirmed");
+  "rex_unavailable", "closing", "starting", "working", "blocked", "typing", "submitted", "dirty", "held", "composer",
+  "unconfirmed");
 
 const deliveryResult: Parse<DeliveryResult> = (value, at) => {
   const { type, state } = record(value, at);
@@ -94,9 +99,11 @@ const hostResult: Parse<HostResult> = (value, at) => {
 
 const lifecycle: Parse<Lifecycle> = (value, at) => {
   const from = record(value, at);
-  const type = oneOf("ready", "working", "resting", "blocked", "unblocked", "turn_ended", "subagents_ended", "ended")(from.type, `${at}.type`);
+  const type = oneOf("ready", "working", "resting", "blocked", "unblocked", "turn_ended", "subagents_ended", "gap",
+    "ended")(from.type, `${at}.type`);
   switch (type) {
     case "ready":
+    case "gap":
     case "working": return { type };
     case "blocked": return { type, ...object({ on: text, record: nullable(text) })(value, at) };
     case "unblocked": return { type, ...object({ record: nullable(text) })(value, at) };
@@ -138,6 +145,10 @@ export function parseHostMessage(source: string): HostMessage {
     case "settled":
     case "confirmed": return { type: from.type, ...object({ key: unresolved, gateOpen: flag })(value, at) };
     case "cleared": return { type: from.type, ...object({ key: clear, gateOpen: flag })(value, at) };
+    case "clear_failed": return { type: from.type, key: clear(from.key, "key") };
+    case "taken": return { type: from.type, key: unresolved(from.key, "key") };
+    case "composer_refusal": return { type: from.type, ...object({ session: text, refused: flag })(value, at) };
+    case "composer_refusals": return { type: from.type, ...object({ host: text, sessions: list(text) })(value, at) };
     case "received": return { type: from.type, ...object({ session: text, record: text })(value, at) };
     case "turn_linked": return { type: from.type, ...object({ key: unresolved, turn: text })(value, at) };
     case "stop_result": return { type: from.type, ...object({
@@ -153,14 +164,16 @@ export function parseHostMessage(source: string): HostMessage {
   }
 }
 
-/** The sessions a message speaks for. A host may only name its own. tab_holds is filtered by ono-otp. */
+/** The sessions a message speaks for. A host may only name its own. ono-otp filters the lists of a whole host. */
 export function sessionsOf(message: HostMessage): readonly string[] {
   switch (message.type) {
     case "event": return [message.event.session];
     case "stop_result": return [message.stop.session];
     case "received":
+    case "composer_refusal":
     case "renamed":
     case "host_result": return [message.session];
+    case "composer_refusals":
     case "tab_holds":
     case "elicit_result": return [];
     default: return [message.key.session];

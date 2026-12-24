@@ -1,7 +1,7 @@
 // Words for the contract's values. Every table is complete, and the parser reads the allowed values from it.
 import type { EndReason, Harness, Role, SettleAction, StopResult } from "ono-otp/contract";
 import type { SessionStatus } from "ono-otp/queries";
-import type { ProjectView, UnclearedView } from "ono-worker/view";
+import type { ProjectView, UnclearedView, WaitView } from "ono-worker/view";
 
 export const STATUS: Record<SessionStatus, string> = {
   starting: "Starting", idle: "Idle", working: "Working", input_required: "Input required",
@@ -26,8 +26,19 @@ export const VACANCY: Record<Vacancy, string> = {
 type TabState = UnclearedView["states"][number];
 export const TAB: Record<TabState, { label: string; explain: string }> = {
   held: { label: "Held", explain: "A prompt was interrupted, so its text may be back in the composer." },
-  dirty: { label: "Dirty", explain: "Text we typed may still be in the composer." },
+  dirty: { label: "Dirty", explain: "Text we typed may still be in the composer. The tab frees itself once a turn has run in it, or the message was settled as read, and the composer is empty." },
   submitted: { label: "Submitted", explain: "The agent took a prompt but shows no turn yet." },
+};
+
+export const WAIT: Record<WaitView["reason"], { label: string; explain: string }> = {
+  composer: {
+    label: "Composer not empty",
+    explain: "Messages wait because the composer is not empty, or onod cannot read it. Send or delete what is there, or close the menu. If the composer is empty, the agent may draw it in a way that onod does not know yet.",
+  },
+  typing: {
+    label: "Waits for the agent",
+    explain: "A message is being typed, but the agent works or asks something. Look at the tab.",
+  },
 };
 
 export const STOP: Record<StopResult, string> = {
@@ -42,11 +53,11 @@ export const STOP: Record<StopResult, string> = {
 export const SETTLE: Record<SettleAction, { label: string; when: string; does: string }> = {
   read: {
     label: "Read", when: "The agent got it.",
-    does: "Marks the message as received. It is not typed again.",
+    does: "Marks the message as received. It is not typed again. The tab is freed once its composer is empty.",
   },
   resend: {
     label: "Resend", when: "The agent did not get it.",
-    does: "Types it again into the same session, once its tab is clear. If the agent did get it, it gets it twice.",
+    does: "Types it again into the same session, once its tab is free. If the agent did get it, it gets it twice. If another turn runs before that, you are asked again.",
   },
   release: {
     label: "Release", when: "It should go to whoever is responsible now.",

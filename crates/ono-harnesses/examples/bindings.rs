@@ -23,6 +23,7 @@ fn main() {
         Stop::decl(&cfg),
         StopResult::decl(&cfg),
         Clear::decl(&cfg),
+        AttemptState::decl(&cfg),
         Assignment::decl(&cfg),
         Role::decl(&cfg),
         Harness::decl(&cfg),

@@ -2,7 +2,7 @@
 import type {
   Clear, EndReason, Harness, Host, Mail, Placement, Role, Session, State, StopResult, Unresolved,
 } from "ono-otp/contract";
-import { sessionStatus } from "ono-otp/queries";
+import { sessionStatus, waitsFor } from "ono-otp/queries";
 import type { SessionStatus } from "ono-otp/queries";
 import type { Question } from "#worker/questions";
 
@@ -21,6 +21,8 @@ export type View = {
   unresolved: readonly UnresolvedView[];
   /** Tabs that take no prompt until a person has looked. Answer with POST /api/clear. */
   uncleared: readonly UnclearedView[];
+  /** Tabs that keep mail waiting. After a minute, show it. Nothing here can be answered. */
+  waits: readonly WaitView[];
   /** Stops whose turn has not ended. After ten seconds, show that the stop did not work. */
   stops: readonly StopView[];
   /** Mail nobody is left to receive. Kept to read until expiresAt. */
@@ -74,8 +76,14 @@ export type QuestionView = {
   request: string; host: string; session: string | null; askedAt: number; title: string | null; message: string;
 } & ({ mode: "form"; requestedSchema: Record<string, unknown> | null } | { mode: "url"; url: string });
 
-/** key goes back in the answer, with action: read, resend or release. */
-export type UnresolvedView = MailView & { key: Unresolved; agentId: string; startedAt: number };
+/** key and seen go back in the answer, with action: read, resend or release. */
+export type UnresolvedView = MailView & {
+  key: Unresolved; agentId: string; startedAt: number;
+  /** The sequence number of the session's last event in this view. */
+  seen: number;
+  /** A turn has started or ended in the tab since, so the agent may have got the message. */
+  hasTurnSince: boolean;
+};
 
 export type UnclearedView = {
   session: string;
@@ -89,6 +97,19 @@ export type UnclearedView = {
   clear: Clear;
   /** A clear is on its way to the host. */
   clearing: boolean;
+  /** The last clear could not empty the composer. */
+  failed: boolean;
+};
+
+export type WaitView = {
+  session: string;
+  agentId: string;
+  /**
+   * composer: the composer is not empty, or onod cannot read it, so nothing is typed. typing: a message was
+   * typed or is about to be, and waits for the agent.
+   */
+  reason: "composer" | "typing";
+  since: number;
 };
 
 export type StopView = { session: string; agentId: string; turn: string; requestedAt: number; result: StopResult | null };
@@ -127,9 +148,9 @@ export function view(state: State, questions: readonly Question[]): View {
     approvals: [...state.sessions.values()].flatMap(({ id, blocks }) =>
       [...blocks].map(([record, { on, eventId }]) => ({ session: id, agentId: address(id), record, on, eventId }))),
     questions: questions.map(questionView),
-    unresolved: state.unresolved.map(({ key, mail, startedAt }) =>
-      ({ key, agentId: address(key.session), startedAt, ...mailView(mail) })),
+    unresolved: state.unresolved.map(pending => unresolvedView(state, pending, address)),
     uncleared: [...state.sessions.values()].flatMap(session => unclearedView(state, session)),
+    waits: [...state.sessions.values()].flatMap(session => waitView(state, session)),
     stops: state.stops.filter(({ stop, result }) =>
       result !== "already_over" && state.sessions.get(stop.session)?.activeTurn === stop.turn,
     ).map(({ stop, requestedAt, result }) => ({ ...stop, agentId: address(stop.session), requestedAt, result })),
@@ -142,15 +163,43 @@ function mailView({ message, text, createdAt, source }: Mail): MailView {
     : { type: "signal", worker: source.worker, kind: source.kind } };
 }
 
+function unresolvedView(
+  state: State, { key, mail, startedAt, sequence }: State["unresolved"][number], address: (id: string) => string,
+): UnresolvedView {
+  const session = state.sessions.get(key.session);
+  // A message that was sent again counts from what the person saw then, if that was earlier.
+  const from = Math.min(sequence ?? Infinity, mail.seen?.session === key.session ? mail.seen.sequence : Infinity);
+  return {
+    key, agentId: address(key.session), startedAt, seen: session?.sequence ?? 0,
+    hasTurnSince: (session?.lastTurn ?? 0) > from, ...mailView(mail),
+  };
+}
+
+function waitView(state: State, { id, host }: Session): WaitView[] {
+  if (!waitsFor(state, id)) return [];
+  const agentId = `${host}:${id}`;
+  const refused = state.refusals.get(id);
+  if (refused !== undefined) return [{ session: id, agentId, reason: "composer", since: refused }];
+  const typing = state.inFlight.flatMap(({ key, typingSince }) => key.session === id ? typingSince ?? [] : []);
+  return typing.length === 0 ? [] : [{ session: id, agentId, reason: "typing", since: Math.min(...typing) }];
+}
+
 function unclearedView(state: State, { id, host }: Session): UnclearedView[] {
   const holds = state.uncleared.filter(({ key }) => key.session === id);
   const [first, second] = holds;
   if (!first) return [];
+  // An older onod does not know the state, and frees a dirty tab without deleting anything.
+  const isRecovering = state.hosts.get(host)?.features?.includes("recovery") === true;
   // At most one attempt and one hold. One clear names both.
-  const clear: Clear = second ? { ...first.key, ...second.key } : first.key;
+  const keys = [first, second].map(hold => hold && (hold.state === "held" || !isRecovering
+    ? hold.key : { ...hold.key, state: hold.state }));
+  const clear: Clear = { ...first.key, ...keys[0], ...keys[1] };
+  const failed = state.failedClears.get(id);
+  const clearing = state.pendingClears.some(other => other.session === id);
   return [{
     session: id, agentId: `${host}:${id}`, states: holds.map(hold => hold.state), clear,
-    clearing: state.pendingClears.some(other => other.session === id),
+    clearing,
+    failed: !clearing && holds.some(({ state, key }) => state === "dirty" && key.attempt === failed),
   }];
 }
 

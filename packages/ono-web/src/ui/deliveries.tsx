@@ -2,7 +2,7 @@ import type { UnresolvedView } from "ono-worker/view";
 import type { SettleAction } from "ono-otp/contract";
 import { Decision } from "#ui/decision";
 import { useLive } from "#ui/live";
-import { Ago, Empty, MessageText, Row, SessionLink } from "#ui/parts";
+import { Ago, Empty, MessageText, Row, SessionLink, Status } from "#ui/parts";
 import { SETTLE, SIGNAL } from "#web/labels";
 
 const ACTIONS: readonly { action: SettleAction; shortcut: string }[] = [
@@ -17,8 +17,8 @@ export function Deliveries() {
         {unresolved.length === 0 ? <Empty>Every message arrived, or still waits for its turn.</Empty> : (
           <>
             <p className="intro">
-              These were typed into a tab, but nothing shows whether the agent got them. Look at the tab, then say what happened.
-              This is about the message only. The tab itself is cleared under Tabs.
+              These were sent to a tab, but nothing shows whether the agent got them. Look at the tab, then say what happened.
+              This is about the message. If the tab still needs you afterwards, it is under Tabs.
             </p>
             <dl className="legend">
               {ACTIONS.map(({ action }) => <div key={action}><dt>{SETTLE[action].label}</dt><dd>{SETTLE[action].when}</dd></div>)}
@@ -45,14 +45,19 @@ export function Deliveries() {
   );
 }
 
-export function Unresolved({ entry: { key, agentId, text, from, startedAt } }: { entry: UnresolvedView }) {
-  const { api } = useLive();
+export function Unresolved({ entry }: { entry: UnresolvedView }) {
+  const { key, agentId, text, from, startedAt, seen, hasTurnSince } = entry;
+  const { view, api } = useLive();
+  const session = view.sessions.find(({ id }) => id === key.session);
   return (
     <Row tone="alert">
-      <div className="line"><span>To <SessionLink agentId={agentId} /></span><From from={from} /><span>typed <Ago at={startedAt} /></span></div>
+      <div className="line"><span>To <SessionLink agentId={agentId} /></span><From from={from} /><span>sent <Ago at={startedAt} /></span>
+        {session && <Status session={session} />}
+      </div>
+      {hasTurnSince && <p><strong>A turn has run in this tab since.</strong> It may have been this message, so look before you resend it.</p>}
       <MessageText text={text} />
       <Decision key={key.attempt} choices={ACTIONS.map(({ action, shortcut }) => ({
-        id: action, shortcut, label: SETTLE[action].label, explain: SETTLE[action].does, run: () => api.settle(key, action),
+        id: action, shortcut, label: SETTLE[action].label, explain: SETTLE[action].does, run: () => api.settle(key, action, seen),
       }))} />
     </Row>
   );

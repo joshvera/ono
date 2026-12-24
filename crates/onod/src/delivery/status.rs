@@ -104,10 +104,19 @@ impl Session {
             .sequence
             .checked_add(1)
             .ok_or_else(|| io::Error::other("sequence exhausted"))?;
+        let sequence = self.sequence;
+        if matches!(
+            event,
+            Lifecycle::Working | Lifecycle::TurnEnded { .. } | Lifecycle::Gap
+        ) && let Some(key) = self.unsent().cloned()
+            && let Some(entry) = self.entry_mut(&key)
+        {
+            entry.last_turn = Some(sequence);
+        }
         self.events.push_back(Event {
             id,
             session: self.id.clone(),
-            sequence: self.sequence,
+            sequence,
             event,
         });
         Ok(())
@@ -142,6 +151,7 @@ impl Session {
         self.wipe = None;
         self.expecting = None;
         self.abandon(why);
+        self.lose_sight();
         if let Some(t) = &mut self.turn {
             t.unknown = true
         }
@@ -155,8 +165,10 @@ impl Session {
     ) -> io::Result<()> {
         self.settle_notices()?;
         self.abandon(Abandoned::Ended);
+        self.stop_looking();
         self.turn = None;
         self.slot = Slot::Free;
+        self.refused = false;
         self.hold = None;
         self.absence = None;
         self.closed = None;
@@ -323,6 +335,9 @@ impl Session {
                         .map(|t| t.id.clone())
                         .ok_or_else(|| io::Error::other("working without a turn"))?;
                     self.append(id.clone(), event)?;
+                    self.freeing.worked = self.is_held();
+                    // Its end opens the gate as usual.
+                    self.refused = false;
                     if let Some(k) = self.expecting.take() {
                         self.links.push((k, id))
                     }
@@ -363,6 +378,9 @@ impl Session {
         else {
             return Err(io::Error::other("not the end of a turn"));
         };
+        if std::mem::take(&mut self.freeing.worked) && *outcome == Outcome::Completed {
+            self.freeing.turned = true;
+        }
         if matches!(subagents, Subagents::Count(n) if *n > 0) {
             self.owed.insert(turn.clone(), agents);
         }
@@ -422,6 +440,10 @@ impl Session {
     fn reopen(&mut self, records: Records) -> io::Result<()> {
         self.closing = false;
         self.read_since_connect = true;
+        if self.is_held() {
+            // A turn may have come and gone unseen, and taken the text.
+            self.emit(Lifecycle::Gap)?;
+        }
         self.observe(Observation::Reconnected(records))
     }
     fn live(&mut self, change: Change) -> io::Result<()> {
@@ -519,7 +541,7 @@ impl Session {
         let gate = GateInputs {
             approval_pending: self.approval,
             // Without an answer from Rex nothing can be typed either.
-            delivery_free: self.slot == Slot::Free && !self.unavailable,
+            delivery_free: self.slot == Slot::Free && !self.unavailable && !self.refused,
             hold: self.hold.clone(),
         };
         let (next, events) = transition(

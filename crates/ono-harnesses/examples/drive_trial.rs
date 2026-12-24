@@ -64,6 +64,7 @@ impl Tab {
             session: "s".into(),
             attempt: attempt.into(),
             text: "hello".into(),
+            seen: None,
         };
         self.answer = Some(self.deliver(delivery, fault));
         "took"

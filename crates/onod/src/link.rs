@@ -6,7 +6,7 @@
 use crate::delivery::{Clock, Tab};
 use crate::names::Write;
 use crate::process::ProcessIdentity;
-use ono_harnesses::event::Harness;
+use ono_harnesses::{Screen, event::Harness};
 use ono_rex::{
     Change, Exit, LabelError, Launch, MuxDriver, MuxEvent, OpenError, Records, Removal, Reporters,
     RexDriver, TabId, TabRead, WindowChange, WindowLabel,
@@ -718,15 +718,28 @@ impl<C: Clock> Tab for View<'_, C> {
             .as_ref()
             .map_or(0, |link| link.processed(self.tab.block()))
     }
-    /// Waits for the reply so that Enter keeps its distance from the text. What
-    /// the reply says does not matter.
-    fn paste(&mut self, text: &str) {
-        let text = text.to_owned();
-        self.key(KEY_WAIT, move |driver, tab| driver.paste(tab, &text));
+    fn screen(&mut self, deadline_ms: u64) -> Option<Screen> {
+        let wait = self.left(deadline_ms);
+        let link = self.link.as_deref()?;
+        // Keys that are still on their way would change what it shows.
+        if wait.is_zero() || !link.keys.idle() || !link.reads.idle() {
+            return None;
+        }
+        let tab = self.tab.clone();
+        let screen = link.reads.call(wait, move |driver| driver.screen(&tab))?;
+        Some(Screen::parse(&screen.ok()?))
     }
-    /// Does not wait: the hook can arrive before the reply.
+    /// Like the next two it does not wait: the hook can arrive before the reply, and what
+    /// the reply says does not matter.
+    fn send(&mut self, text: &str) {
+        let text = text.to_owned();
+        self.key(Duration::ZERO, move |driver, tab| driver.send(tab, &text));
+    }
     fn enter(&mut self) {
         self.key(Duration::ZERO, |driver, tab| driver.enter(tab));
+    }
+    fn delete_text(&mut self) {
+        self.key(Duration::ZERO, |driver, tab| driver.delete_text(tab));
     }
     fn escape(&mut self) -> bool {
         self.key(KEY_WAIT, |driver, tab| driver.escape(tab))
