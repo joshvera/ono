@@ -112,11 +112,13 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::tests::connected;
+    use crate::engine::tests::settings;
 
     #[test]
     fn a_question_that_a_lost_connection_did_not_send_is_not_sent_on_the_next() {
-        let (mut engine, _server, _) = connected();
+        let state = std::env::temp_dir().join(format!("onod-deciding-{}", std::process::id()));
+        std::fs::create_dir(&state).unwrap();
+        let mut engine = Engine::open(settings(&state, &state.join("no-rex.sock"))).unwrap();
         engine.worker = WorkerStatus::Connected {
             worker: "https://ono.example".into(),
             host: "mac".into(),
@@ -127,5 +129,7 @@ mod tests {
         engine.worker_gone();
         assert_eq!(engine.drain_questions(), []);
         assert!(matches!(engine.told(&request), Some(Err(_))));
+        drop(engine);
+        std::fs::remove_dir_all(state).unwrap();
     }
 }
