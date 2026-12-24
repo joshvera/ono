@@ -1041,9 +1041,9 @@ impl Engine {
                 self.tab_moved(&id)?;
             }
             if held {
-                self.log.held_change(&id, change)?;
+                self.log.held_change(&id, change, &self.clock)?;
             } else {
-                self.log.change(&id, change)?;
+                self.log.change(&id, change, &self.clock)?;
             }
             self.retire(&id)?;
         }
@@ -1735,6 +1735,13 @@ impl Engine {
     ) -> io::Result<bool> {
         let (moment, prompt) = (parsed.moment.clone(), parsed.prompt.as_deref());
         self.log.see(id, sighting)?;
+        if let (Moment::Prompt | Moment::Start, Some(native)) = (&moment, parsed.hook.native()) {
+            self.log.prompted(id, native)?;
+        }
+        let failure = parsed.hook.failure(self.clock.unix_ms() / 1000);
+        if failure.is_some() || matches!(moment, Moment::Stopped { .. }) {
+            self.log.stopped(id, failure)?;
+        }
         self.with_tab(id, Purpose::Look, |log, tab, clock| {
             log.hook(id, moment, prompt, tab, clock)
         })
@@ -2295,6 +2302,85 @@ mod tests {
             engine.deliver(&delivery).unwrap(),
             DeliveryResult::Delivered
         );
+    }
+
+    /// Claude Code's hook names the turn that its transcript speaks of, and agy's says it.
+    #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+    fn hooks_lead_to_the_cause_of_a_failure() {
+        let agy = include_str!("../../ono-harnesses/tests/fixtures/failures-agy.jsonl");
+        let agy = agy
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap());
+        let agy = agy
+            .into_iter()
+            .find(|v| v["case"] == "usage limit")
+            .unwrap()["payload"]
+            .clone();
+        for harness in [Harness::Claude, Harness::Agy] {
+            let (mut engine, _server, state) = connected();
+            let report = |status| format!("printf '\\033]7501;state={status}\\007'\n");
+            let wait = |file| {
+                format!(
+                    "while [ ! -e {}/{file} ]; do sleep 0.05; done\n",
+                    state.display()
+                )
+            };
+            let script = [
+                "#!/bin/sh\n".into(),
+                report("idle"),
+                wait("work"),
+                report("working"),
+                wait("fail"),
+                report("error"),
+                "while :; do sleep 1; done\n".into(),
+            ];
+            std::fs::write(state.join("agent"), script.concat()).unwrap();
+            let Action::Open(mut open) = sleeper(&state) else {
+                panic!("no open");
+            };
+            open.harness = harness;
+            let mut finished = work(&mut engine, &command("s", "r", Action::Open(open))).run();
+            // The test process stands in for the agent.
+            if let Answer::Open(Ok((_, root))) = &mut finished.answer {
+                *root = ProcessIdentity::of(std::process::id());
+            }
+            engine.complete(finished).unwrap();
+            until(&mut engine, "idle", |e| {
+                e.log.session("s").unwrap().gate_open()
+            });
+            let caller = ProcessIdentity::of(std::process::id());
+            let transcript = state.join("transcript.jsonl");
+            let (event, payload) = if harness == Harness::Claude {
+                let lines = "{\"type\":\"user\",\"promptId\":\"p1\"}\n\
+                    {\"type\":\"assistant\",\"isApiErrorMessage\":true,\"apiError\":\"usage_limit_reached\"}\n";
+                std::fs::write(&transcript, lines).unwrap();
+                let payload = serde_json::json!({
+                    "hook_event_name": "UserPromptSubmit", "session_id": "conversation",
+                    "transcript_path": transcript, "prompt": "go", "prompt_id": "p1",
+                });
+                ("UserPromptSubmit", payload)
+            } else {
+                ("Stop", agy.clone())
+            };
+            std::fs::write(state.join("work"), "").unwrap();
+            until(&mut engine, "the turn", |e| {
+                e.log.session("s").unwrap().turn().is_some()
+            });
+            let payload = serde_json::to_vec(&payload).unwrap();
+            engine.hook(caller, harness, event, &payload).unwrap();
+            std::fs::write(state.join("fail"), "").unwrap();
+            let cause = |e: &Engine| {
+                let session = e.log.session("s").unwrap();
+                session.events().iter().find_map(|e| match e.event {
+                    Lifecycle::TurnEnded { cause, .. } => Some(cause),
+                    _ => None,
+                })
+            };
+            until(&mut engine, "the failure", |e| cause(e).is_some());
+            let expected = FailureCause::UsageLimit { resets_at: None };
+            assert_eq!(cause(&engine), Some(Some(expected)), "{harness:?}");
+        }
     }
 
     #[test]

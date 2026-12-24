@@ -314,7 +314,7 @@ impl Host {
     }
     pub fn flush(&mut self) {
         while let Some(c) = self.tab.pending.pop_front() {
-            self.log.change("s", c).unwrap()
+            self.log.change("s", c, &self.time).unwrap()
         }
     }
     pub fn report(&mut self, status: Status) {
@@ -358,8 +358,10 @@ impl Host {
     /// Rex lets go of the tab, or moves it.
     pub fn block_closes(&mut self) {
         self.tab.missing = true;
-        self.log.change("s", Change::Hidden).unwrap();
-        self.log.change("s", Change::BlockClosed).unwrap();
+        self.log.change("s", Change::Hidden, &self.time).unwrap();
+        self.log
+            .change("s", Change::BlockClosed, &self.time)
+            .unwrap();
     }
     pub fn seconds(&mut self, n: u32) {
         for _ in 0..n {

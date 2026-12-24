@@ -1,4 +1,4 @@
-import type { About, Lifecycle, Outcome, Run, Session, Signal, SignalKind, StuckCause } from "./contract";
+import type { About, FailureCause, Lifecycle, Outcome, Run, Session, Signal, SignalKind, StuckCause } from "./contract";
 
 export const inline = (text: string) => text.replace(/\s+/g, " ").trim();
 
@@ -27,9 +27,36 @@ const FAILED: Record<Exclude<Outcome, "completed">, { one: string; many: string 
 export const turnName = (id: string, worker: string) =>
   `turn ${id.startsWith(`${worker}:`) ? id.slice(worker.length + 1) : id}`;
 
+/** In UTC, and rounded up, so that nobody who goes by it is early. */
+const minute = (seconds: number) => `${new Date(Math.ceil(seconds / 60) * 60_000).toISOString().slice(0, 16)}Z`;
+
+/** All words are ono-sendai's. "other" says no more than that the turn failed. */
+const CAUSES: Record<Exclude<FailureCause["type"], "other">, { is: string; because: string }> = {
+  usage_limit: { is: "usage limit", because: "because of a usage limit" },
+  auth: { is: "the provider rejected the login", because: "because the provider rejected the login" },
+  overloaded: { is: "provider overloaded or rate limited", because: "because the provider is overloaded or rate limited" },
+  connection: { is: "no connection to the provider", because: "because there was no connection to the provider" },
+};
+
+function why(cause: FailureCause, form: "is" | "because"): string | null {
+  if (cause.type === "other") return null;
+  const until = cause.type === "usage_limit" && cause.resets_at !== undefined ? `, resets ${minute(cause.resets_at)}` : "";
+  return CAUSES[cause.type][form] + until;
+}
+
+/** A turn that failed, with its cause if that is known. */
+export function failure(id: string, worker: string, request?: string, cause?: FailureCause): string {
+  const forIt = request === undefined ? "" : ` for ${request}`;
+  const reason = cause ? why(cause, "is") : null;
+  return reason === null ? `${turnName(id, worker)} ${FAILED.errored.one}${forIt}` : `${turnName(id, worker)} failed${forIt}: ${reason}`;
+}
+
 /** What one signal says about all the failures that it stands for. */
-export const repeated = ({ repeats, outcome, turns: [first, last] }: Run) =>
-  `${repeats} turns ${FAILED[outcome].many}, from ${first} to ${last}`;
+export function repeated({ repeats, outcome, turns: [first, last], causes = [] }: Run): string {
+  const reasons = causes.map(cause => why(cause, "is")).filter(reason => reason !== null);
+  return reasons.length ? `${repeats} turns failed, from ${first} to ${last}: ${reasons.join("; ")}`
+    : `${repeats} turns ${FAILED[outcome].many}, from ${first} to ${last}`;
+}
 
 const listed = (notes: readonly string[]) => notes.length ? ` (${notes.join("; ")})` : "";
 
@@ -48,6 +75,7 @@ export function describe(
     case "blocked":
       return { kind: "blocked", detail: `waiting for a person${forIt}: ${inline(event.on)}` };
     case "turn_ended": {
+      if (event.outcome === "errored") return { kind: "failed", detail: failure(event.turn, worker, request, event.cause) };
       if (event.outcome !== "completed") {
         return { kind: "failed", detail: `${turn(event.turn)} ${FAILED[event.outcome].one}${forIt}` };
       }
@@ -56,6 +84,10 @@ export function describe(
       else if (event.subagents > 0) notes.push(`subagents: ${event.subagents} running`);
       if (event.asked) notes.push("asked a question");
       return { kind: "completed", detail: `${turn(event.turn)} completed${forIt}${listed(notes)}` };
+    }
+    case "failure_explained": {
+      const reason = why(event.cause, "because");
+      return reason === null ? null : { kind: "failed", detail: `${turn(event.turn)} failed${forIt} ${reason}` };
     }
     case "subagents_ended":
       return event.outcome === "finished"

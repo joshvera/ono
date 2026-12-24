@@ -8,18 +8,19 @@ const CLOSE: &str = "</ono-assignment>";
 /// ono-otp leaves room for it within Claude Code's limit.
 const ORCHESTRATOR_CONTRACT: &str = "
 Orchestrator contract, from ono (project instructions win where they differ):
-- Delegate edits, builds, long test runs and reviews to worker agents. Start each with agents_create \
+- Delegate edits, builds, long tests and reviews to workers. Start each with agents_create \
 and this projectId, in a checkout of its own, with a prompt that stands alone: goal, scope, checks, \
-where to report, and whether to push.
+where to report, whether to push.
 - Never poll. End your turn; [Supervision: completed|blocked|failed|stuck|silent] wakes you and names the agentId for \
-agents_get, and the turn for agents_history. \"completed\" means that a turn ended, not that the task is done: check the report, \
-the diff and the checks. \"silent\" means that a turn has given no event for long, which can be a long job or a hang: \
-look once. \"stuck\": do not resend it. Tell the user, or cancel it if the host is offline. To look at something later, \
-use projects_timer_set. Its [Timer] note goes to whoever orchestrates by then.
+agents_get, and the turn for agents_history. \"completed\" means that a turn ended, not the task: check the report, \
+diff and checks. \"silent\": no event for long in a turn, so a long job or a hang. Look once. \
+\"stuck\": do not resend it. Tell the user, or cancel it if the host is offline. To look later, \
+use projects_timer_set. Its note goes to whoever orchestrates by then.
 - A blocked worker waits for a person: read it once and tell the user what it asks. Re-brief or \
-replace a failed one. In agents_prompt, set quiet: true when you do not need the plain completion.
-- Have another agent review consequential changes before they merge, with its findings in a file or \
-a PR comment.";
+replace a failed one. A limit that \"resets\" restarts nothing: set a timer, or use another harness. \
+In agents_prompt, set quiet: true if you need no plain completion.
+- Have another agent review consequential changes before they merge, with findings in a file or \
+PR comment.";
 
 /// Whether a text already carries an assignment.
 pub(crate) fn has_assignment(text: &str) -> bool {

@@ -591,6 +591,56 @@ impl State {
         }
     }
 
+    // ─── The drive ───────────────────────────────────────────────────────────
+
+    // What the shipped `ono-otp` is driven through. `onod` is played by the driver, so attempts, of which `ono-otp` hears nothing, are left out.
+    // So are wakes that are given up on, which RFD 0004 tells again without what is new, and a handover while a wake is open, whose old
+    // reader keeps what it was told. `wake-batching.spock` has drives for both.
+    action driven(self) -> State {
+        any {
+            any p: Bool {
+                self.turn_starts(p)
+            },
+            self.turn_completes(),
+            any c: Cause {
+                any leaves: Bool {
+                    self.turn_fails(c, leaves)
+                }
+            },
+            self.status_fires(),
+            any e in self.under_way {
+                any again: Bool {
+                    self.evidence_arrives(e, again)
+                }
+            },
+            self.wake_opens(),
+            self.wake_is_confirmed(),
+            any r: Reader {
+                self.window_ends(r)
+            },
+            any b in {b for b: Bool if b && self.open == None} {
+                self.role_moves()
+            },
+            self.limit_resets(),
+        }
+    }
+
+    // The shorter ways to a failure that is held, or that ends a hold. Random steps seldom get there among all the others.
+    action driven_to_a_hold(self) -> State {
+        any {
+            self.turn_starts(false),
+            any c: Cause {
+                self.turn_fails(c, true)
+            },
+            self.status_fires(),
+            any e in self.under_way {
+                self.evidence_arrives(e, false)
+            },
+            self.wake_opens(),
+            self.wake_is_confirmed(),
+        }
+    }
+
     // ─── What has to hold ────────────────────────────────────────────────────
 
     // Program status is enough. No failure waits for its cause.
@@ -995,4 +1045,146 @@ model an_attempt_is_forgotten {
     invariants = [State::forgotten_notes_leave_no_gap];
     step_properties = [];
     expect = invariant(State::forgotten_notes_leave_no_gap);
+}
+
+// ─── The shipped code ────────────────────────────────────────────────────────
+
+// See `driven`.
+
+model driven_causes {
+    ..failure_causes;
+    const HAS_ATTEMPTS = false;
+    next = State::driven;
+}
+
+model driven_handovers {
+    ..driven_causes;
+    const HAS_HANDOVERS = true;
+}
+
+model driven_times {
+    ..driven_causes;
+    const HAS_TIMES = true;
+}
+
+model held_causes {
+    ..driven_causes;
+    next = State::driven_to_a_hold;
+}
+
+model held_times {
+    ..driven_times;
+    next = State::driven_to_a_hold;
+}
+
+test causes_drive {
+    model = driven_causes;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-otp/drive/driver.mjs";
+    args = ["driven_causes"];
+    seeds = 512;
+    steps = 40;
+    coverage = partial;
+    disabled_every = 4;
+    expect = ok;
+}
+
+test handovers_drive {
+    ..causes_drive;
+    model = driven_handovers;
+    args = ["driven_handovers"];
+}
+
+test times_drive {
+    ..causes_drive;
+    model = driven_times;
+    args = ["driven_times"];
+}
+
+test held_drive {
+    ..causes_drive;
+    model = held_causes;
+    args = ["held_causes"];
+    disabled_every = 2;
+}
+
+test held_times_drive {
+    ..held_drive;
+    model = held_times;
+    args = ["held_times"];
+}
+
+// ─── Controls: break the rule in the shipped code, and the drive finds it ────
+
+test a_cause_joins_a_typed_text {
+    ..causes_drive;
+    args = ["driven_causes", "a_cause_joins_a_typed_text"];
+    expect = diverges;
+}
+
+test a_told_failure_stays_unexplained {
+    ..causes_drive;
+    args = ["driven_causes", "a_told_failure_stays_unexplained"];
+    expect = diverges;
+}
+
+test a_second_cause_counts {
+    ..causes_drive;
+    args = ["driven_causes", "a_second_cause_counts"];
+    expect = diverges;
+}
+
+test a_cause_goes_to_a_later_failure {
+    ..causes_drive;
+    args = ["driven_causes", "a_cause_goes_to_a_later_failure"];
+    expect = diverges;
+}
+
+test a_question_outlasts_the_next_turn {
+    ..causes_drive;
+    args = ["driven_causes", "a_question_outlasts_the_next_turn"];
+    expect = diverges;
+}
+
+test a_late_cause_is_never_held {
+    ..held_drive;
+    args = ["held_causes", "a_late_cause_is_never_held"];
+    expect = diverges;
+}
+
+test a_new_cause_is_held {
+    ..held_drive;
+    args = ["held_causes", "a_new_cause_is_held"];
+    expect = refused_enabled;
+}
+
+test an_unknown_cause_is_news {
+    ..held_drive;
+    args = ["held_causes", "an_unknown_cause_is_news"];
+    expect = diverges;
+}
+
+test other_is_told_late {
+    ..causes_drive;
+    args = ["driven_causes", "other_is_told_late"];
+    expect = diverges;
+}
+
+test only_the_last_cause_is_remembered {
+    ..held_drive;
+    args = ["held_causes", "only_the_last_cause_is_remembered"];
+    expect = diverges;
+}
+
+test another_time_is_news {
+    ..held_times_drive;
+    args = ["held_times", "another_time_is_news"];
+    expect = diverges;
+}
+
+test a_cause_in_the_middle_is_lost {
+    ..held_drive;
+    args = ["held_causes", "a_cause_in_the_middle_is_lost"];
+    expect = diverges;
 }

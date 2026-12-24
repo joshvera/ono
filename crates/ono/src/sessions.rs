@@ -230,10 +230,16 @@ fn describe(event: &Event) -> String {
             outcome,
             subagents,
             asked,
+            cause,
             ..
         } => {
             let asked = if *asked { ", asked a question" } else { "" };
-            format!("turn ended: {outcome:?}, subagents: {subagents:?}{asked}")
+            let cause = cause.map(|cause| format!(", cause: {cause:?}"));
+            let cause = cause.unwrap_or_default();
+            format!("turn ended: {outcome:?}, subagents: {subagents:?}{asked}{cause}")
+        }
+        Lifecycle::FailureExplained { turn, cause } => {
+            format!("turn {turn} failed, cause: {cause:?}")
         }
         Lifecycle::SubagentsEnded { outcome, .. } => format!("subagents ended: {outcome:?}"),
         Lifecycle::Ended {

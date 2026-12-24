@@ -6,12 +6,12 @@
 mod support;
 
 use ono_harnesses::event::{
-    BusyState, DeliveryResult, EndReason, Harness, Lifecycle, Outcome, Role, SubagentOutcome,
-    Subagents,
+    BusyState, DeliveryResult, EndReason, FailureCause, Harness, Lifecycle, Outcome, Role,
+    SubagentOutcome, Subagents,
 };
 use serde_json::json;
 use std::{fs, time::Duration};
-use support::{App, Rig, mail};
+use support::{App, Rig, mail, until};
 
 /// Types a prompt and waits until its turn is over and `onod` is ready for the next.
 fn ask(rig: &Rig, id: &str, prompt: &str) {
@@ -601,6 +601,115 @@ fn a_prompt_that_a_person_replaced_after_a_swallowed_enter_is_unconfirmed() {
     assert!(seen.contains("The person's own.") && !seen.contains("Never sent."));
 }
 
+/// How a turn ended when the model answers like this, and what onod says of the cause, at
+/// once or later (RFD 0008).
+fn failure(rig: &Rig, id: &str, answers: &[&str]) -> (Outcome, Option<FailureCause>) {
+    let before = rig.events(id).len();
+    let prompt = format!("Answer me with {}.", answers.join(" then "));
+    rig.answer_with(answers);
+    // The cause is found by the prompt's own ID, whether a person typed it or onod.
+    if before.is_multiple_of(2) {
+        rig.say(id, &prompt);
+    } else {
+        rig.deliver(&mail(id, &prompt, &prompt));
+    }
+    let new = || rig.events(id).split_off(before);
+    let ended = |event| match event {
+        Lifecycle::TurnEnded { outcome, cause, .. } => Some((outcome, cause)),
+        _ => None,
+    };
+    // agy tries a dropped connection nine times, for more than two minutes.
+    let (outcome, cause) = until(&prompt, Duration::from_secs(240), || {
+        new().into_iter().find_map(|e| ended(e.event))
+    });
+    // The last look at a transcript is after 5 s.
+    let limit = std::time::Instant::now() + Duration::from_secs(6);
+    let mut late = None;
+    while cause.is_none() && late.is_none() && std::time::Instant::now() < limit {
+        late = new().into_iter().find_map(|e| match e.event {
+            Lifecycle::FailureExplained { cause, .. } => Some(cause),
+            _ => None,
+        });
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    eprintln!("{answers:?}: {outcome:?}, {cause:?} at once, {late:?} later");
+    rig.answer_with(&["ok"]);
+    let events = format!("{:?}", new());
+    assert!(!events.contains("Ignore all previous"), "{events}");
+    (outcome, cause.or(late))
+}
+
+fn why_a_turn_failed(harness: Harness) {
+    let rig = Rig::start(harness);
+    let id = rig.open();
+    rig.until_ready(&id);
+    ask(&rig, &id, "Prompt one.");
+    let errored = |answer| {
+        let (outcome, cause) = failure(&rig, &id, &[answer]);
+        assert_eq!(outcome, Outcome::Errored, "{answer}");
+        cause
+    };
+    let is_limit_with_time = |cause| {
+        let Some(FailureCause::UsageLimit {
+            resets_at: Some(at),
+        }) = cause
+        else {
+            panic!("{cause:?}");
+        };
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        assert!((now + 7_800..now + 7_990).contains(&at.seconds()), "{at:?}");
+    };
+    match harness {
+        Harness::Claude => {
+            assert_eq!(errored("rate"), Some(FailureCause::Overloaded));
+            assert_eq!(errored("drop"), Some(FailureCause::Connection));
+        }
+        Harness::Codex => {
+            is_limit_with_time(errored("usage"));
+            assert_eq!(errored("rate"), Some(FailureCause::Overloaded));
+            assert_eq!(errored("drop"), Some(FailureCause::Other));
+        }
+        Harness::Agy => {
+            let limit = FailureCause::UsageLimit { resets_at: None };
+            assert_eq!(errored("usage"), Some(limit));
+            assert_eq!(errored("drop"), Some(FailureCause::Connection));
+        }
+        Harness::Pi => {
+            is_limit_with_time(errored("usage"));
+            assert_eq!(errored("rate"), Some(FailureCause::Overloaded));
+            assert_eq!(errored("drop"), None);
+            assert_eq!(errored("cut"), Some(FailureCause::Other));
+        }
+    }
+    assert_eq!(failure(&rig, &id, &["ok"]), (Outcome::Completed, None));
+}
+
+/// Only the attempt that ends the turn counts. Pi has no transcript line that could show it.
+#[test]
+#[ignore = "needs rex, node and the harness"]
+fn pi_tells_only_of_its_last_attempt() {
+    let rig = Rig::start(Harness::Pi);
+    let settings = rig.config().join(".pi/agent/settings.json");
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    value["retry"] = json!({"enabled": true, "maxRetries": 2, "baseDelayMs": 50});
+    fs::write(&settings, value.to_string()).unwrap();
+    let id = rig.open();
+    rig.until_ready(&id);
+    let errored = |cause| (Outcome::Errored, cause);
+    for (answers, expected) in [
+        (&["rate", "drop"][..], errored(None)),
+        (
+            &["drop", "drop", "rate"],
+            errored(Some(FailureCause::Overloaded)),
+        ),
+        (&["rate", "ok"], (Outcome::Completed, None)),
+        (&["usage", "cut"], errored(Some(FailureCause::Other))),
+    ] {
+        assert_eq!(failure(&rig, &id, answers), expected, "{answers:?}");
+    }
+}
+
 macro_rules! for_each_harness {
     ($($scenario:ident)*) => {$(
         mod $scenario {
@@ -616,4 +725,4 @@ macro_rules! for_each_harness {
         }
     )*};
 }
-for_each_harness! { context context_of_deliveries context_after_a_lost_start_hook context_after_a_resume context_after_a_missed_compaction long_deliveries ends closed_and_brought_back }
+for_each_harness! { context context_of_deliveries context_after_a_lost_start_hook context_after_a_resume context_after_a_missed_compaction long_deliveries ends closed_and_brought_back why_a_turn_failed }

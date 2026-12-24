@@ -345,7 +345,7 @@ fn a_late_prompt_and_a_refusal_are_told_on_every_connection_until_they_are_over(
         report: other.records[&RecordId::Main].clone(),
         reporter: None,
     };
-    host.log.change("t", change).unwrap();
+    host.log.change("t", change, &host.time).unwrap();
     let mail = Delivery {
         session: "t".into(),
         ..mail("b")
@@ -395,7 +395,7 @@ fn an_older_worker_hears_no_report_that_it_does_not_know() {
         report: other.records[&RecordId::Main].clone(),
         reporter: None,
     };
-    host.log.change("t", change).unwrap();
+    host.log.change("t", change, &host.time).unwrap();
     let mail = Delivery {
         session: "t".into(),
         ..mail("b")

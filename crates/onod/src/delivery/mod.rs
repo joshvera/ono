@@ -1,5 +1,6 @@
 //! One serialized event loop per tab. Deadlines use awake milliseconds.
 //! The worker owns prompt text. Only identity and the pasted assignment survive.
+mod cause;
 mod held;
 mod input;
 mod marker;
@@ -128,6 +129,12 @@ struct Turn {
     unknown: bool,
     asked: bool,
     agents: BTreeSet<String>,
+    /// The harness's own ID of its last prompt.
+    #[serde(skip)]
+    native: Option<String>,
+    /// Why it is about to fail, if a hook has said so. Only a failure takes it along.
+    #[serde(skip)]
+    cause: Option<FailureCause>,
 }
 
 /// What may free a tab that is held, without a clear.
@@ -267,6 +274,11 @@ pub struct Session {
     #[serde(default, with = "status::record_ids")]
     displaced: BTreeSet<RecordId>,
     turn: Option<Turn>,
+    /// The harness's own ID of a prompt whose turn has not begun.
+    #[serde(skip)]
+    native: Option<String>,
+    #[serde(skip)]
+    unexplained: Option<cause::Question>,
     owed: BTreeMap<String, BTreeSet<String>>,
     ended: bool,
     closing: bool,
@@ -365,6 +377,8 @@ impl Session {
             records: Records::new(),
             displaced: BTreeSet::new(),
             turn: None,
+            native: None,
+            unexplained: None,
             owed: BTreeMap::new(),
             ended: false,
             closing: false,
@@ -628,6 +642,7 @@ impl Session {
             || self.may_wipe()
             || self.emptying.is_some()
             || self.looks.settles
+            || self.looks_for_cause()
             || self.looks.first_good.is_some()
     }
     pub fn links(&self) -> impl Iterator<Item = HostReport> + '_ {

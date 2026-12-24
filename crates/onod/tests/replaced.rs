@@ -156,7 +156,7 @@ fn a_marker_that_two_sessions_were_given_names_neither() {
         report,
         reporter: AGENT,
     };
-    h.log.change("t", change).unwrap();
+    h.log.change("t", change, &h.time).unwrap();
     h.send("a");
     let prompt = h.tab.pastes[0].clone();
     let sent = |h: &Host| h.log.sent_by_hand_to(Harness::Codex, &prompt).len();

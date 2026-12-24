@@ -4,6 +4,7 @@ use crate::{
     Observation, StatusState, TurnInputs,
     context::{assignment_text, has_assignment},
     event::{Assignment, Harness, Lifecycle},
+    failure::{self, Report},
     hook::{self, HarnessError, Hook},
     launch::{self, Command},
     status,
@@ -47,6 +48,13 @@ struct Payload {
     /// Subagents run the same hooks in the same tab. Only this tells them apart.
     root_conversation_id: String,
     transcript_path: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Stop {
+    termination_reason: Option<String>,
+    error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -253,6 +261,10 @@ impl HarnessAdapter for Agy {
             "Stop" => {
                 parsed.moment = Moment::Stopped {
                     background: common.fully_idle == Some(false),
+                };
+                let stop: Stop = hook::payload(name, payload)?;
+                if stop.termination_reason.as_deref() == Some("ERROR") {
+                    parsed.failure = Some(Report::Known(failure::of_agy(stop.error.as_deref())));
                 }
             }
             // It carries the prompt too, but the PreInvocation that follows
