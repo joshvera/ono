@@ -255,22 +255,29 @@ fn width_of(c: char) -> usize {
     if c.is_ascii() { 1 } else { 2 }
 }
 
-/// How wide the terminal is, up to 80. A narrower one would wrap what is made for 80.
+/// How wide the terminal is.
 fn columns() -> usize {
-    const USUAL: usize = 80;
     let size = || {
         let terminal = File::open("/dev/tty").ok()?;
         let stty = Command::new("/bin/stty")
             .arg("size")
             .stdin(terminal)
             .output();
-        let said = String::from_utf8(stty.ok()?.stdout).ok()?;
-        said.split_whitespace().nth(1)?.parse().ok()
+        String::from_utf8(stty.ok()?.stdout).ok()
     };
-    // 0 is a terminal that does not know.
-    size()
-        .filter(|columns| *columns > 0)
-        .map_or(USUAL, |columns: usize| columns.min(USUAL))
+    fitting(&size().unwrap_or_default())
+}
+
+/// The columns to use, from the rows and columns that `stty` says. At most 80, and fewer in a
+/// narrower terminal, which would wrap what is made for 80.
+fn fitting(size: &str) -> usize {
+    const USUAL: usize = 80;
+    let columns = size.split_whitespace().nth(1);
+    match columns.and_then(|columns| columns.parse().ok()) {
+        // 0 is a terminal that does not know.
+        None | Some(0) => USUAL,
+        Some(columns) => USUAL.min(columns),
+    }
 }
 
 /// Without anything that could move the cursor, hide text or change its order: the person
@@ -420,6 +427,20 @@ mod tests {
         let long = preview(&"x\n".repeat(5_000), 80);
         assert_eq!(long.len(), 13);
         assert!(long[12].contains("10000 characters in all"));
+    }
+
+    #[test]
+    fn a_narrow_terminal_gets_rows_that_fit_it() {
+        for (size, columns) in [
+            ("24 40\n", 40),
+            ("24 80\n", 80),
+            ("50 200\n", 80),
+            ("0 0\n", 80),
+            ("", 80),
+            ("not a terminal", 80),
+        ] {
+            assert_eq!(fitting(size), columns, "{size:?}");
+        }
     }
 
     #[test]
