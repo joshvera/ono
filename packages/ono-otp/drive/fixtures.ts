@@ -76,6 +76,11 @@ function mailbox(): Fixture {
   };
   const out = (session: string) =>
     world.state.inFlight.find(({ key }) => key.session === sessions.id(session));
+  /** A wake names events. Those that still wait are what an answer to it is about. */
+  const waiting = (events: readonly string[]) => {
+    const waits = new Set(world.state.mailbox.flatMap(({ source }) => source.type === "signal" ? [source.eventId] : []));
+    return events.filter(id => waits.has(id)).map(signal);
+  };
   const send = (input: Parameters<World["must"]>[0]) => {
     world.send(input);
     answer = { sequence_gap: "Gap", orchestrator_protected: "Protected" }[world.refused ?? ""]
@@ -158,7 +163,6 @@ function mailbox(): Fixture {
     },
     snapshot() {
       const { state } = world;
-      const eventOf = (message: string) => signal(message.slice(0, message.indexOf(".")));
       const holder = state.projects.get(project)?.orchestrator ?? "vacant";
       const which = (test: (id: string) => boolean | undefined) =>
         sessions.names().filter(s => test(sessions.id(s)));
@@ -167,12 +171,14 @@ function mailbox(): Fixture {
         ready: which(id => state.sessions.get(id)?.ready),
         orchestrator: holder === "vacant" ? "None" : { Some: sessions.of(holder.session) },
         deleting: which(id => state.sessions.get(id)?.archived),
-        mailbox: state.mailbox.map(({ message }) => eventOf(message)),
+        mailbox: state.mailbox.flatMap(({ source }) => source.type === "signal" ? [signal(source.eventId)] : []),
         seen: [...state.seenEvents].filter(id => id.includes("/")).map(signal),
         out: sessions.names().map(s => {
-          const pending = out(s);
-          return [s, some(pending && eventOf(pending.key.message))];
+          const source = out(s)?.mail.source;
+          return [s, source?.type === "wake" ? waiting(source.events) : []];
         }),
+        had: sessions.names().map(s => [s, waiting(state.past
+          .filter(({ session, taken }) => taken && session === sessions.id(s)).flatMap(({ events }) => events))]),
         answer,
       };
     },
@@ -576,15 +582,21 @@ function blocks(): Fixture {
   world.promote(project, orchestrator);
   const records = new Map<string, string | null>([["Main", null], ["Other", "hooks"]]);
   let others = 0;
+  let turns = 0;
+  /** What each event was, for a wake that names one that waits no more. */
+  const notes = new Map<string, Json>();
 
   const count = () => [...world.state.seenEvents].filter(id => id.startsWith("n")).length;
   const now = () => world.state.sessions.get(worker);
   const record = (value: Json | undefined) => records.get(text(value)) ?? null;
   const number = (id: string) => Number(id.slice(1));
-  const note = ({ source }: (typeof world.state.unresolved)[number]["mail"]): Json => {
-    if (source.type !== "signal") return "Prompt";
-    const id = number(source.eventId);
-    return source.kind === "blocked" ? { Block: [source.record === null ? "Main" : "Other", id] } : { Outcome: id };
+  const note = (id: string): Json => notes.get(id) ?? "Unknown";
+  const waiting = () => world.state.mailbox.flatMap(({ source }) => source.type === "signal" ? [source.eventId] : []);
+  const decide = (action: SettleAction): boolean => {
+    const [open] = world.state.unresolved;
+    if (!open) return false;
+    world.must({ type: "settle", settle: { ...open.key, action } });
+    return true;
   };
 
   return {
@@ -593,6 +605,7 @@ function blocks(): Fixture {
       switch (action) {
         case "block":
           if (!live || count() >= 5) return false;
+          notes.set(`n${count() + 1}`, { Block: [text(args[0]), count() + 1] });
           world.hears(worker, `n${count() + 1}`, { type: "blocked", on: "permission", record: record(args[0]) });
           return true;
         case "unblock":
@@ -601,9 +614,10 @@ function blocks(): Fixture {
           return true;
         case "finish_turn":
           if (!live || count() >= 5) return false;
-          // Standalone outcomes keep this drive focused on block replacement.
+          // Two failures in a row that are not alike are never merged, which keeps this drive about blocks.
+          notes.set(`n${count() + 1}`, { Outcome: count() + 1 });
           world.hears(worker, `n${count() + 1}`, { type: "turn_ended", turn: "t",
-            outcome: "errored", asked: false, subagents: 0 });
+            outcome: turns++ % 2 ? "errored" : "interrupted", asked: false, subagents: 0 });
           return true;
         case "end_tab":
           if (!live) return false;
@@ -618,22 +632,20 @@ function blocks(): Fixture {
           world.must({ type: "unresolved", key: { message, session, attempt } });
           return true;
         }
-        case "release": {
-          const [open] = world.state.unresolved;
-          if (!open) return false;
-          world.must({ type: "settle", settle: { ...open.key, action: "release" } });
-          return true;
-        }
+        case "release": return decide("release");
+        case "read": return decide("read");
         default: throw new Error(action);
       }
     },
     snapshot() {
-      const open = world.state.unresolved[0];
+      const open = world.state.unresolved[0]?.mail.source;
+      const again = new Set(world.state.past.flatMap(past => past.again));
       return {
         count: count(),
         blocked: [...records].map(([name, id]) => [name, number(now()?.blocks.get(id)?.eventId ?? "n0")]),
-        mailbox: world.state.mailbox.map(note),
-        unresolved: some(open && note(open.mail)),
+        mailbox: waiting().map(note),
+        told: waiting().filter(id => again.has(id)).map(note),
+        asked: some(open?.type === "wake" ? open.events.map(note) : undefined),
         ended: Boolean(now()?.ended),
       };
     },

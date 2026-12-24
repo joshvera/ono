@@ -5,10 +5,12 @@ import { mutations } from "../drive/mutations.mjs";
 
 test("every broken rule has a control that expects a divergence", () => {
   const drive = new URL("../drive/", import.meta.url);
-  const specs = readdirSync(drive).filter(name => name.endsWith(".spock"))
-    .map(name => readFileSync(new URL(name, drive), "utf8")).join("\n");
+  const specs = [
+    ...readdirSync(drive).filter(name => name.endsWith(".spock")).map(name => new URL(name, drive)),
+    new URL("../../../specs/wake-batching.spock", import.meta.url),
+  ].map(path => readFileSync(path, "utf8")).join("\n");
   const controls = [...specs.matchAll(/^test (\w+) \{([^}]*)\}/gm)]
-    .filter(([, , body]) => body.includes("expect = diverges"))
+    .filter(([, , body]) => /expect = (diverges|refused_enabled);/.test(body))
     .map(([, name, body]) => {
       assert.ok(body.includes(`"${name}"]`), `${name} must break the rule it is named after`);
       return name;

@@ -1,13 +1,16 @@
 // spock test starts this with a model name and, for a control, the rule to break.
 import { createInterface } from "node:readline";
-import { breakRule } from "./mutations.mjs";
+import { breakRule, limitWorkers } from "./mutations.mjs";
+import { sizes } from "./sizes.mjs";
 
 const [model, broken] = process.argv.slice(2);
 if (broken) breakRule(broken);
+const size = sizes[model];
+if (size) limitWorkers(size.room);
 // Loaded after the hook, so that the broken rule is in every module.
 const { fixtures } = await import("./fixtures.ts");
-const make = model === "supervision" || model === "once"
-  ? (await import("./supervision.mjs"))[model] : fixtures[model];
+const make = model === "supervision" || model === "once" ? (await import("./supervision.mjs"))[model]
+  : size ? await import("./wakes.mjs").then(({ wakes }) => () => wakes(size)) : fixtures[model];
 if (!make) throw new Error(`unknown model ${model}`);
 
 let fixture = make();

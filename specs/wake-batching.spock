@@ -1355,3 +1355,269 @@ model a_returning_holder_knows_it_already {
     step_properties = [State::a_returning_holder_settles_nothing];
     expect = step_property(State::a_returning_holder_settles_nothing);
 }
+
+// ─── The same steps against the shipped ono-otp ──────────────────────────────
+
+// Each model leaves out some of the actions, so none covers them all.
+test wake_batching_drive {
+    model = wake_batching;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-otp/drive/driver.mjs";
+    args = ["wake_batching"];
+    seeds = 64;
+    steps = 40;
+    coverage = partial;
+    disabled_every = 4;
+    expect = ok;
+}
+
+test no_room_for_all_drive {
+    ..wake_batching_drive;
+    model = no_room_for_all;
+    args = ["no_room_for_all"];
+}
+
+test three_workers_given_up_drive {
+    ..wake_batching_drive;
+    model = three_workers_given_up;
+    args = ["three_workers_given_up"];
+}
+
+test three_workers_handed_over_drive {
+    ..wake_batching_drive;
+    model = three_workers_handed_over;
+    args = ["three_workers_handed_over"];
+}
+
+test news_during_a_wake_drive {
+    ..wake_batching_drive;
+    // A person is only asked after two tries, which takes some luck.
+    seeds = 512;
+    model = news_during_a_wake;
+    args = ["news_during_a_wake"];
+}
+
+test workers_keep_their_order_drive {
+    ..wake_batching_drive;
+    model = workers_keep_their_order;
+    args = ["workers_keep_their_order"];
+}
+
+test repeated_failures_drive {
+    ..wake_batching_drive;
+    model = repeated_failures;
+    args = ["repeated_failures"];
+}
+
+test repeated_failures_given_up_drive {
+    ..wake_batching_drive;
+    seeds = 512;
+    model = repeated_failures_given_up;
+    args = ["repeated_failures_given_up"];
+}
+
+test repeated_failures_of_two_drive {
+    ..wake_batching_drive;
+    model = repeated_failures_of_two;
+    args = ["repeated_failures_of_two"];
+}
+
+test named_supervisors_drive {
+    ..wake_batching_drive;
+    model = named_supervisors;
+    args = ["named_supervisors"];
+}
+
+test deleted_workers_drive {
+    ..wake_batching_drive;
+    seeds = 512;
+    model = deleted_workers;
+    args = ["deleted_workers"];
+}
+
+// Each of these breaks one rule in the shipped code as it loads (packages/ono-otp/drive/mutations.mjs).
+
+test workers_are_told_one_by_one {
+    ..wake_batching_drive;
+    seeds = 512;
+    args = ["wake_batching", "workers_are_told_one_by_one"];
+    expect = diverges;
+}
+
+test completions_crowd_out_a_failure {
+    ..no_room_for_all_drive;
+    seeds = 512;
+    args = ["no_room_for_all", "completions_crowd_out_a_failure"];
+    expect = diverges;
+}
+
+test being_counted_is_being_told {
+    ..no_room_for_all_drive;
+    seeds = 512;
+    args = ["no_room_for_all", "being_counted_is_being_told"];
+    expect = diverges;
+}
+
+test an_answer_settles_one_worker {
+    ..wake_batching_drive;
+    seeds = 512;
+    args = ["wake_batching", "an_answer_settles_one_worker"];
+    expect = diverges;
+}
+
+test a_retry_has_a_new_text {
+    ..wake_batching_drive;
+    seeds = 512;
+    args = ["wake_batching", "a_retry_has_a_new_text"];
+    expect = diverges;
+}
+
+test news_joins_an_open_wake {
+    ..repeated_failures_drive;
+    seeds = 512;
+    args = ["repeated_failures", "news_joins_an_open_wake"];
+    expect = diverges;
+}
+
+test a_given_up_wake_is_forgotten {
+    ..wake_batching_drive;
+    seeds = 512;
+    args = ["wake_batching", "a_given_up_wake_is_forgotten"];
+    expect = diverges;
+}
+
+test a_lost_hook_wakes_without_end {
+    ..news_during_a_wake_drive;
+    seeds = 512;
+    args = ["news_during_a_wake", "a_lost_hook_wakes_without_end"];
+    expect = diverges;
+}
+
+test a_moved_role_holds_up_the_rest {
+    ..named_supervisors_drive;
+    seeds = 512;
+    args = ["named_supervisors", "a_moved_role_holds_up_the_rest"];
+    expect = diverges;
+}
+
+test a_wake_is_forgotten_with_its_reader {
+    ..wake_batching_drive;
+    seeds = 512;
+    args = ["wake_batching", "a_wake_is_forgotten_with_its_reader"];
+    expect = diverges;
+}
+
+test a_late_wake_is_ignored {
+    ..wake_batching_drive;
+    seeds = 512;
+    args = ["wake_batching", "a_late_wake_is_ignored"];
+    expect = diverges;
+}
+
+test a_returning_holder_is_told_again {
+    ..wake_batching_drive;
+    seeds = 512;
+    args = ["wake_batching", "a_returning_holder_is_told_again"];
+    expect = diverges;
+}
+
+test a_deleted_worker_has_completed {
+    ..deleted_workers_drive;
+    seeds = 512;
+    args = ["deleted_workers", "a_deleted_worker_has_completed"];
+    expect = diverges;
+}
+
+test deleting_hides_a_failure {
+    ..deleted_workers_drive;
+    seeds = 512;
+    args = ["deleted_workers", "deleting_hides_a_failure"];
+    expect = refused_enabled;
+}
+
+test a_failed_delete_loses_a_completion {
+    ..deleted_workers_drive;
+    seeds = 512;
+    args = ["deleted_workers", "a_failed_delete_loses_a_completion"];
+    expect = diverges;
+}
+
+test deleting_empties_an_open_wake {
+    ..deleted_workers_drive;
+    seeds = 512;
+    args = ["deleted_workers", "deleting_empties_an_open_wake"];
+    expect = diverges;
+}
+
+// Only a step that the spec does not allow shows it.
+test every_failure_wakes {
+    ..repeated_failures_drive;
+    seeds = 512;
+    args = ["repeated_failures", "every_failure_wakes"];
+    disabled_every = 2;
+    expect = diverges;
+}
+
+test repeats_are_dropped {
+    ..repeated_failures_drive;
+    seeds = 512;
+    args = ["repeated_failures", "repeats_are_dropped"];
+    expect = diverges;
+}
+
+test a_clean_turn_changes_nothing {
+    ..repeated_failures_drive;
+    seeds = 512;
+    args = ["repeated_failures", "a_clean_turn_changes_nothing"];
+    expect = diverges;
+}
+
+test a_requested_failure_is_held {
+    ..repeated_failures_drive;
+    seeds = 512;
+    args = ["repeated_failures", "a_requested_failure_is_held"];
+    expect = diverges;
+}
+
+test a_refused_prompt_ends_a_run {
+    ..repeated_failures_drive;
+    seeds = 512;
+    args = ["repeated_failures", "a_refused_prompt_ends_a_run"];
+    expect = diverges;
+}
+
+test a_doubt_that_never_ends {
+    ..repeated_failures_drive;
+    seeds = 512;
+    args = ["repeated_failures", "a_doubt_that_never_ends"];
+    expect = diverges;
+}
+
+test a_window_opens_before_it_is_told {
+    ..repeated_failures_drive;
+    seeds = 512;
+    args = ["repeated_failures", "a_window_opens_before_it_is_told"];
+    expect = refused_enabled;
+}
+
+test a_successor_is_not_told {
+    ..repeated_failures_drive;
+    seeds = 512;
+    args = ["repeated_failures", "a_successor_is_not_told"];
+    expect = refused_enabled;
+}
+
+test a_window_outlasts_its_run {
+    ..repeated_failures_drive;
+    seeds = 512;
+    args = ["repeated_failures", "a_window_outlasts_its_run"];
+    expect = diverges;
+}
+
+test held_failures_wait_for_other_news {
+    ..repeated_failures_drive;
+    seeds = 512;
+    args = ["repeated_failures", "held_failures_wait_for_other_news"];
+    expect = diverges;
+}

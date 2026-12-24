@@ -14,6 +14,7 @@ export const empty: State = {
   unplaced: new Map(), origins: new Map(), records: new Map(), endedTurns: new Map(), seenEvents: new Set(), submissions: new Map(), creations: new Map(), mailbox: [], inFlight: [],
   unresolved: [], uncleared: [], stops: [], pendingHostCommands: new Map(), pendingSettles: [],
   pendingClears: [], failedClears: new Map(), refusals: new Map(), pendingConfirmations: [], retained: [],
+  past: [], runs: new Map(), doubts: new Map(), windows: new Map(),
 };
 
 /** Pure: the caller persists the state, then carries out the effects in order. */

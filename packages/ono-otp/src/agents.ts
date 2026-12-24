@@ -2,7 +2,7 @@ import type {
   Command, Commands, HostCommand, MonitorOptions, Opening, Placement, Project, Requested, Session,
 } from "./contract";
 import { labelOf } from "#otp/label";
-import { submissionKey, invalid, notFound, recipient, type Draft, type Mail, type Refusal, type Signal, type Target } from "#otp/draft";
+import { submissionKey, invalid, notFound, recipient, type Draft, type Mail, type Refusal, type Sent, type Signal, type Target } from "#otp/draft";
 import { erase, requestStop, understands } from "#otp/host";
 import { deliver, forget, isFull, place } from "#otp/mailbox";
 import { isOrchestrator, supervise, superviseByRole, unsupervise } from "#otp/roles";
@@ -182,7 +182,7 @@ export function prompt(draft: Draft, args: Args<"agents_prompt">): Refusal {
   // The orchestrator's mail belongs to the role. Only an immediate turn is for this session alone.
   const target = project && delivery !== "turn" && isOrchestrator(draft, agentId)
     ? { orchestratorOf: project } : { session: agentId };
-  const mail: Mail = {
+  const mail: Mail & Sent = {
     delivery, message, target, text, createdAt: draft.now,
     source: { type: "prompt", quiet: args.quiet ?? false, agentId, requestId, digest: args.digest },
   };

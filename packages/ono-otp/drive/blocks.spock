@@ -1,7 +1,8 @@
 // Several status records in one tab. specs/ono-otp.spock replaces a waiting block by worker and has
 // no `unblocked`; here a block is replaced by record, which is what ono-otp does.
 //
-// One worker, and an orchestrator that takes a message only to give up on it.
+// One worker, and an orchestrator that is woken only to give up on it. The first time its signals are told again, the
+// second time a person decides. They wait in the mailbox all the while.
 
 const EVENTS: Int;
 
@@ -19,7 +20,10 @@ struct Blocks {
     // The event that blocked each record now, or 0.
     blocked: Map<Record, Int>,
     mailbox: Seq<Note>,
-    unresolved: Option<Note>,
+    // What of it a wake has told that was given up on.
+    told: Set<Note>,
+    // What the wake named that a person has to decide about.
+    asked: Option<Set<Note>>,
     ended: Bool,
 }
 
@@ -29,15 +33,9 @@ impl Blocks {
             count: 0,
             blocked: {Main -> 0, Other -> 0},
             mailbox: [],
-            unresolved: None,
+            told: {},
+            asked: None,
             ended: false,
-        }
-    }
-
-    fn number(n: Note) -> Int {
-        match n {
-            Block(_, i) => i,
-            Outcome(i) => i,
         }
     }
 
@@ -53,15 +51,43 @@ impl Blocks {
         }
     }
 
-    fn by_age(q: Seq<Note>, n: Note) -> Seq<Note> {
+    fn members(q: Seq<Note>) -> Set<Note> {
+        if q.len() == 0 { {} } else { {q.head()} | Blocks::members(q.tail()) }
+    }
+
+    fn only(q: Seq<Note>, gone: Set<Note>) -> Seq<Note> {
         if q.len() == 0 {
-            [n]
+            []
         } else {
-            if Blocks::number(q.head()) > Blocks::number(n) {
-                [n] ++ q
+            let rest = Blocks::only(q.tail(), gone);
+            if q.head() in gone { rest } else { [q.head()] ++ rest }
+        }
+    }
+
+    // 0 with a block, 1 with an outcome, 2 with nothing.
+    fn rank(notes: Set<Note>) -> Int {
+        if notes == {} {
+            2
+        } else {
+            if exists n in notes {
+                match n {
+                    Block(_, _) => true,
+                    Outcome(_) => false
+                }
+            } {
+                0
             } else {
-                [q.head()] ++ Blocks::by_age(q.tail(), n)
+                1
             }
+        }
+    }
+
+    // What was told is only remembered of what waits.
+    fn mail(self, q: Seq<Note>) -> Blocks {
+        Self {
+            ..self,
+            mailbox: q,
+            told: self.told & Blocks::members(q),
         }
     }
 
@@ -73,8 +99,7 @@ impl Blocks {
             ..self,
             count: n,
             blocked: self.blocked.update(r, n),
-            mailbox: Blocks::without(self.mailbox, r).push(Block(r, n)),
-        }
+        }.mail(Blocks::without(self.mailbox, r).push(Block(r, n)))
     }
 
     action unblock(self, r: Record) -> Blocks {
@@ -82,8 +107,7 @@ impl Blocks {
         Self {
             ..self,
             blocked: self.blocked.update(r, 0),
-            mailbox: Blocks::without(self.mailbox, r),
-        }
+        }.mail(Blocks::without(self.mailbox, r))
     }
 
     // The turn follows the main record only. Another record still waits for its person.
@@ -94,8 +118,7 @@ impl Blocks {
             ..self,
             count: n,
             blocked: self.blocked.update(Main, 0),
-            mailbox: Blocks::without(self.mailbox, Main).push(Outcome(n)),
-        }
+        }.mail(Blocks::without(self.mailbox, Main).push(Outcome(n)))
     }
 
     action end_tab(self) -> Blocks {
@@ -103,33 +126,45 @@ impl Blocks {
         Self {
             ..self,
             blocked: {Main -> 0, Other -> 0},
-            mailbox: Blocks::without(Blocks::without(self.mailbox, Main), Other),
             ended: true,
-        }
+        }.mail(Blocks::without(Blocks::without(self.mailbox, Main), Other))
     }
 
-    // The orchestrator's tab opens, and the attempt at the oldest message is given up on.
+    // The orchestrator's tab opens, and the wake is given up on. What is told again and what is new never share one, and
+    // the more urgent goes first.
     action give_up(self) -> Blocks {
-        require self.mailbox.len() > 0 && self.unresolved == None;
-        Self {
-            ..self,
-            mailbox: self.mailbox.tail(),
-            unresolved: Some(self.mailbox.head()),
+        require self.mailbox.len() > 0 && self.asked == None;
+        let news = Blocks::members(self.mailbox) - self.told;
+        if self.told != {} && Blocks::rank(self.told) <= Blocks::rank(news) {
+            Self {
+                ..self,
+                asked: Some(self.told),
+            }
+        } else {
+            Self {
+                ..self,
+                told: self.told | news,
+            }
         }
     }
 
-    // An outcome always comes back, to its place by age. A block only if nothing replaced it.
+    // As if they had never been told.
     action release(self) -> Blocks {
-        require let Some(n) = self.unresolved;
-        let stands = match n {
-            Block(r, i) => self.blocked[r] == i,
-            Outcome(_) => true,
-        };
+        require let Some(wake) = self.asked;
         Self {
             ..self,
-            unresolved: None,
-            mailbox: if stands { Blocks::by_age(self.mailbox, n) } else { self.mailbox },
+            asked: None,
+            told: self.told - wake,
         }
+    }
+
+    // Also for a block that has ended since. The answer frees the tab.
+    action read(self) -> Blocks {
+        require let Some(wake) = self.asked;
+        Self {
+            ..self,
+            asked: None,
+        }.mail(Blocks::only(self.mailbox, wake))
     }
 
     action next(self) -> Blocks {
@@ -139,19 +174,37 @@ impl Blocks {
             self.end_tab(),
             self.give_up(),
             self.release(),
+            self.read(),
         }
     }
 
-    fn waits(q: Seq<Note>, n: Note) -> Bool {
-        q.len() > 0 && (q.head() == n || Blocks::waits(q.tail(), n))
+    // A record that is blocked now has its own message until somebody has read it, whatever happened to the others.
+    // An ended block has none.
+    fn blocks_that_wait_stand(self) -> Bool {
+        let waits = Blocks::members(self.mailbox);
+        all n in waits {
+            match n {
+                Block(r, i) => self.blocked[r] == i,
+                Outcome(_) => true,
+            }
+        }
     }
 
-    // A record that is blocked now has its own message, whatever happened to the others.
-    fn every_block_is_told(self) -> Bool {
+    // A person only decides about what was told twice.
+    fn asked_only_after_a_retry(self) -> Bool {
+        match self.asked {
+            Some(wake) => all n in wake {
+                n in self.told || !(n in Blocks::members(self.mailbox))
+            },
+            None => true,
+        }
+    }
+
+    fn a_new_block_waits(self, next: Self) -> Bool {
         all r: Record {
-            self.blocked[r] != 0
-            ==> Blocks::waits(self.mailbox, Block(r, self.blocked[r]))
-            || self.unresolved == Some(Block(r, self.blocked[r]))
+            next.blocked[r] != self.blocked[r]
+            && next.blocked[r] != 0
+            ==> Block(r, next.blocked[r]) in Blocks::members(next.mailbox)
         }
     }
 }
@@ -160,7 +213,11 @@ model blocks {
     const EVENTS = 5;
     init = Blocks::init;
     next = Blocks::next;
-    invariants = [Blocks::every_block_is_told];
+    invariants = [
+        Blocks::blocks_that_wait_stand,
+        Blocks::asked_only_after_a_retry,
+    ];
+    step_properties = [Blocks::a_new_block_waits];
     deadlock = false;
 }
 
@@ -215,8 +272,20 @@ test ended_session_leaves_blocks {
     expect = diverges;
 }
 
-test released_block_is_not_checked {
+test first_give_up_asks_a_person {
     ..blocks_drive;
-    args = ["blocks", "released_block_is_not_checked"];
+    args = ["blocks", "first_give_up_asks_a_person"];
+    expect = diverges;
+}
+
+test told_again_with_what_is_new {
+    ..blocks_drive;
+    args = ["blocks", "told_again_with_what_is_new"];
+    expect = diverges;
+}
+
+test released_signals_stay_told {
+    ..blocks_drive;
+    args = ["blocks", "released_signals_stay_told"];
     expect = diverges;
 }
