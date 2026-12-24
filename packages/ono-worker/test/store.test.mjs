@@ -115,6 +115,8 @@ test("every field of a busy account is read back as it was, after every input", 
   account.tell(worker, { type: "turn_ended", turn: early, outcome: "errored", subagents: 2, asked: true });
   assert.equal(account.state.endedTurns.get(worker).get(early), "errored");
   assert.equal(account.state.sessions.get(worker).awaitingSubagents.get(early), 2);
+  assert.equal(account.state.sessions.get(worker).unexplained.turn, early);
+  account.tell(worker, { type: "failure_explained", turn: early, cause: { type: "usage_limit", resets_at: 1_798_138_528 } });
 
   // An unresolved delivery, its settle, a dirty tab, a hold and a clear.
   account.must({ type: "unresolved", key: short });

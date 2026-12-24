@@ -129,7 +129,7 @@ fn missing_tab_needs_unbroken_awake_wait_fresh_absence_and_caught_up_stream() {
     h.tick(5000);
     assert!(!h.s().ended());
     h.tab.processed = 1;
-    h.log.change("s", Change::Returned).unwrap();
+    h.log.change("s", Change::Returned, &h.time).unwrap();
     h.read();
     assert!(!h.s().ended());
     h.tick(60000);
@@ -175,14 +175,14 @@ fn hidden_tab_never_times_out_and_return_clears_missing_block() {
         Status::Blocked { kind: "ask".into() },
     );
     h.flush();
-    h.log.change("s", Change::Hidden).unwrap();
+    h.log.change("s", Change::Hidden, &h.time).unwrap();
     h.tab.missing = true;
     h.read();
     h.tick(200000);
     assert!(!h.s().ended());
     h.tab.records.remove(&RecordId::Named("question".into()));
     h.tab.missing = false;
-    h.log.change("s", Change::Returned).unwrap();
+    h.log.change("s", Change::Returned, &h.time).unwrap();
     h.read();
     assert!(h.s().gate_open());
     assert_eq!(h.s().events().back().unwrap().event, Lifecycle::Ready);
@@ -256,7 +256,7 @@ fn whatever_interrupts_the_ten_seconds_starts_them_again() {
         }),
         ("a report comes", |h| h.report(Status::Working)),
         ("it is closed again", |h| {
-            h.log.change("s", Change::Returned).unwrap();
+            h.log.change("s", Change::Returned, &h.time).unwrap();
             h.block_closes();
         }),
     ];
@@ -307,7 +307,7 @@ fn an_exit_that_is_still_on_its_way_gives_the_reason() {
             exit_code: 7,
             error: None,
         };
-        h.log.change("s", exit).unwrap();
+        h.log.change("s", exit, &h.time).unwrap();
         h.tab.processed = 1;
         h.seconds(1);
         assert_eq!(end(&h), Some((EndReason::Crashed, gap)));
@@ -329,7 +329,7 @@ fn a_tab_that_arrives_in_another_session_goes_on_there() {
     h.seconds(5);
     h.tab.home = 1;
     h.tab.missing = false;
-    h.log.change("s", Change::Returned).unwrap();
+    h.log.change("s", Change::Returned, &h.time).unwrap();
     h.seconds(1);
     let mut h = h.reopen();
     assert_eq!(h.s().place().unwrap().tab, tab_in(1).0);
@@ -355,7 +355,7 @@ fn buffered_reports_do_not_reopen_an_old_turn_and_untimed_removals_require_a_rea
     h.queue(RecordId::Main, Status::Done);
     h.read();
     for c in h.tab.pending.drain(..) {
-        h.log.held_change("s", c).unwrap()
+        h.log.held_change("s", c, &h.time).unwrap()
     }
     assert!(h.s().turn().is_none());
     assert_eq!(outcomes(&h), [Outcome::Completed]);
@@ -366,6 +366,7 @@ fn buffered_reports_do_not_reopen_an_old_turn_and_untimed_removals_require_a_rea
                 record: RecordId::Main,
                 why: Removal::Cleared,
             },
+            &h.time,
         )
         .unwrap();
     assert!(h.s().closing());
@@ -433,6 +434,7 @@ fn append_child() {
                 },
                 reporter: None,
             },
+            &Time::default(),
         )
         .unwrap();
         println!("committed {}", log.session("s").unwrap().events().len());
@@ -591,9 +593,9 @@ fn a_report_as_old_as_the_known_one_changes_nothing() {
                 reporter: None,
             };
             if held {
-                h.log.held_change("s", change).unwrap();
+                h.log.held_change("s", change, &h.time).unwrap();
             } else {
-                h.log.change("s", change).unwrap();
+                h.log.change("s", change, &h.time).unwrap();
             }
             assert_eq!(h.s().records(), &known, "{status:?}, held: {held}");
             assert_eq!(h.s().turn(), turn.as_deref());

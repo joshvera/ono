@@ -4,6 +4,7 @@ use crate::{
     Observation, StatusState, TurnInputs,
     context::assignment_text,
     event::{Assignment, Harness, Lifecycle},
+    failure::{Answer, Report},
     hook::{self, HarnessError, Hook},
     launch::{self, Command},
     status,
@@ -27,7 +28,7 @@ impl Default for Pi {
     }
 }
 
-/// What `extension.ts` sends.
+/// What `extension.ts` sends before each run.
 #[derive(Deserialize)]
 struct Payload {
     hook_event_name: String,
@@ -39,7 +40,17 @@ struct Payload {
     start: bool,
 }
 
+/// What it sends once a run has failed and Pi does not try again.
+#[derive(Deserialize)]
+struct Settled {
+    hook_event_name: String,
+    session_id: String,
+    transcript_path: Option<PathBuf>,
+    answer: Answer,
+}
+
 pub(crate) const HOOK_EVENT: &str = "before_agent_start";
+const FAILURE_EVENT: &str = "agent_settled";
 
 impl Pi {
     fn command(&self, request: &LaunchRequest<'_>) -> Result<Command, HarnessError> {
@@ -83,6 +94,18 @@ impl HarnessAdapter for Pi {
     }
 
     fn parse_hook(&self, name: &str, payload: &[u8]) -> Result<Hook, HarnessError> {
+        if name == FAILURE_EVENT {
+            let settled: Settled = hook::payload(name, payload)?;
+            let mut parsed = Hook::new(
+                name,
+                settled.hook_event_name,
+                settled.session_id,
+                settled.transcript_path,
+                Moment::Other,
+            )?;
+            parsed.failure = Some(Report::Answer(settled.answer));
+            return Ok(parsed);
+        }
         let payload: Payload = hook::payload(name, payload)?;
         let moment = match (&payload.prompt, payload.start) {
             _ if name != HOOK_EVENT => Moment::Other,

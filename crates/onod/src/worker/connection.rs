@@ -610,6 +610,7 @@ mod tests {
                     reporter,
                     report,
                 },
+                &crate::clock::SystemClock,
             )
             .unwrap();
         }

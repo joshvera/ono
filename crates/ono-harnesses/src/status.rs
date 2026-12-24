@@ -200,6 +200,8 @@ fn end_turn(state: &mut StatusState, outcome: Outcome, inputs: TurnInputs) -> Li
         outcome,
         subagents: inputs.subagents,
         asked: inputs.asked,
+        // onod adds it. The status does not say.
+        cause: None,
     }
 }
 

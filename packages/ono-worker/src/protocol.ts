@@ -1,8 +1,8 @@
 // What onod and ono-worker say to each other on the host connection, one JSON object per text message.
 // Everything but the elicitation messages, `adopt` with its answer, and `refused` is ono-otp's own Input and Effect.
 import type {
-  ActiveHold, AttemptKey, AttemptState, BusyState, Clear, Commands, ContractError, DeliveryResult, Effect, Event, FoundAgent,
-  Harness, HoldKey, HostFeature, HostReport, HostResult, Lifecycle, StopResult, Unresolved,
+  ActiveHold, AttemptKey, AttemptState, BusyState, Clear, Commands, ContractError, DeliveryResult, Effect, Event, FailureCause,
+  FoundAgent, Harness, HoldKey, HostFeature, HostReport, HostResult, Lifecycle, StopResult, Unresolved,
 } from "ono-otp/contract";
 import { count, flag, integer, isRecord, json, list, Malformed, nullable, object, oneOf, optional, record, text } from "#worker/parse";
 import type { Parse } from "#worker/parse";
@@ -103,10 +103,30 @@ const hostResult: Parse<HostResult> = (value, at) => {
   return kind === "ok" ? { type: kind } : { type: kind, reason: text(reason, `${at}.reason`) };
 };
 
+/** Up to the last minute of the year 9999. ono-otp rounds up to the minute, and writes four digits for the year. */
+const isTime = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 253_402_300_740;
+
+/**
+ * A newer onod can know more kinds. Malformed would close the connection of the whole host, so a kind that is not known
+ * is "other", and a time that is none is left out.
+ */
+const failureCause: Parse<FailureCause> = value => {
+  if (!isRecord(value)) return { type: "other" };
+  const { type, resets_at } = value;
+  switch (type) {
+    case "usage_limit": return { type, ...(isTime(resets_at) && { resets_at }) };
+    case "auth":
+    case "overloaded":
+    case "connection": return { type };
+    default: return { type: "other" };
+  }
+};
+
 const lifecycle: Parse<Lifecycle> = (value, at) => {
   const from = record(value, at);
-  const type = oneOf("ready", "working", "resting", "blocked", "unblocked", "turn_ended", "subagents_ended", "gap",
-    "ended")(from.type, `${at}.type`);
+  const type = oneOf("ready", "working", "resting", "blocked", "unblocked", "turn_ended", "failure_explained", "subagents_ended",
+    "gap", "ended")(from.type, `${at}.type`);
   switch (type) {
     case "ready":
     case "gap":
@@ -119,7 +139,8 @@ const lifecycle: Parse<Lifecycle> = (value, at) => {
       outcome: oneOf("completed", "errored", "interrupted", "unknown"),
       subagents: (left: unknown, where: string) => left === "unknown" ? left : count(left, where),
       asked: flag,
-    })(value, at) };
+    })(value, at), ...(from.cause !== undefined && { cause: failureCause(from.cause, `${at}.cause`) }) };
+    case "failure_explained": return { type, ...object({ turn: text, cause: failureCause })(value, at) };
     case "subagents_ended": return { type, ...object({ turn: text, outcome: oneOf("finished", "unknown") })(value, at) };
     case "ended": return { type, ...object({
       reason: oneOf("normal", "crashed", "host_rebooted"), stranded: flag, evidence: nullable(evidence),

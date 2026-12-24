@@ -414,6 +414,7 @@ fn die_during_escape() {
             report: report.clone(),
             reporter: None,
         },
+        &Time::default(),
     )
     .unwrap();
     let mut rex = Rex {
@@ -469,6 +470,7 @@ fn same_attempt_in_another_message_or_session_has_no_receipt() {
                 report: h.tab.records[&RecordId::Main].clone(),
                 reporter: None,
             },
+            &h.time,
         )
         .unwrap();
     let mut second = mail("a");

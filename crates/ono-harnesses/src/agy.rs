@@ -4,13 +4,14 @@ use crate::{
     Observation, StatusState, TurnInputs,
     context::{assignment_text, has_assignment},
     event::{Assignment, Harness, Lifecycle},
+    failure::{self, Report},
     hook::{self, HarnessError, Hook},
     launch::{self, Command},
     status,
 };
 use ono_rex::Launch;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
     ffi::OsString,
@@ -47,6 +48,14 @@ struct Payload {
     /// Subagents run the same hooks in the same tab. Only this tells them apart.
     root_conversation_id: String,
     transcript_path: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Stop {
+    // Of any type. If agy changes one, the hook still says that the turn stopped.
+    termination_reason: Option<Value>,
+    error: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -253,6 +262,11 @@ impl HarnessAdapter for Agy {
             "Stop" => {
                 parsed.moment = Moment::Stopped {
                     background: common.fully_idle == Some(false),
+                };
+                let stop: Stop = hook::payload(name, payload)?;
+                if stop.termination_reason.as_ref().and_then(Value::as_str) == Some("ERROR") {
+                    let error = stop.error.as_ref().and_then(Value::as_str);
+                    parsed.failure = Some(Report::Known(failure::of_agy(error)));
                 }
             }
             // It carries the prompt too, but the PreInvocation that follows
