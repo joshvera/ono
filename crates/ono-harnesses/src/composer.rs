@@ -174,7 +174,10 @@ impl Screen {
         if harness == Harness::Agy {
             return column == start && row.first().is_some_and(|sign| is_agy_hint(*sign, rest));
         }
-        // Claude Code draws the letter under the cursor as usual.
+        if harness == Harness::Claude && is_claude_suggestion(rest) {
+            return column == start;
+        }
+        // Claude Code can draw the letter under the cursor as usual.
         let under_cursor = usize::from(harness == Harness::Claude);
         let mut hint = rest
             .iter()
@@ -222,6 +225,28 @@ fn is_agy_hint(sign: Cell, rest: &[Cell]) -> bool {
         .map(|cell| cell.style.colour);
     let colour = colours.next().flatten();
     is_name && colour.is_some() && colour != sign.style.colour && colours.all(|c| c == colour)
+}
+
+/// What Claude Code's light themes give a suggestion instead of making it dim: in true
+/// colour, with 256 colours, and in `light-ansi`.
+const CLAUDE_SUGGESTION: [Colour; 3] = [
+    Colour::Rgb(95, 95, 95),
+    Colour::Indexed(240),
+    Colour::Indexed(8),
+];
+
+/// Whether Claude Code shows only a suggestion, in a light theme. Typed text has no colour
+/// there, except for commands and keywords, which are never gray. Without colours a suggestion
+/// looks like typed text and counts as a draft.
+fn is_claude_suggestion(rest: &[Cell]) -> bool {
+    let mut colours = rest
+        .iter()
+        .filter(|cell| !cell.text.is_whitespace())
+        .map(|cell| cell.style.colour);
+    let Some(colour) = colours.next().flatten() else {
+        return false;
+    };
+    CLAUDE_SUGGESTION.contains(&colour) && colours.all(|c| c == Some(colour))
 }
 
 /// Whether a row ends with, for example, `[Pasted text #1 +41 lines]`.
@@ -496,6 +521,116 @@ mod tests {
         // The hint is agy's alone.
         for harness in [Harness::Claude, Harness::Codex, Harness::Pi] {
             assert!(!agy(AGY_HINT, 3).is_empty_composer(harness));
+        }
+    }
+
+    // Claude Code 2.1.358, as Rex 1.1.0-preview.2 gave it in 80 columns, with the cursor at
+    // 22;3. Only the light themes give the suggestion a colour. The dark ones make it dim.
+    const CLAUDE_RULE: &str = "\x1b[0m\x1b[38;2;138;138;138m────────────────────────────────────────────────────────────────────────────────\x1b[0m";
+    const CLAUDE_GHOST: &str = "❯ \x1b[0m\x1b[38;2;95;95;95mfix the add function in calc.py\x1b[0m";
+    /// The same after Tab, which makes it a draft. The cursor was moved to its start.
+    const CLAUDE_ACCEPTED: &str = "❯ fix the add function in calc.py";
+    const CLAUDE_FOOTER: &str =
+        "\x1b[2C\x1b[0m\x1b[38;2;95;95;95m⏸ manual mode on · ? for shortcuts · ← 1 agent\x1b[0m";
+
+    fn claude(row: &str, column: usize) -> Screen {
+        screen(&[CLAUDE_RULE, row, CLAUDE_RULE, CLAUDE_FOOTER], column)
+    }
+
+    #[test]
+    fn the_prompt_that_claude_code_suggests_is_no_draft_in_any_theme() {
+        for row in [
+            CLAUDE_GHOST,
+            // At the start, in light, light with 256 colours, and light-ansi.
+            "❯ \x1b[0m\x1b[38;2;95;95;95mTry \"create a util logging.py that…\"\x1b[0m",
+            "❯ \x1b[0m\x1b[38;5;240mTry\x1b[1C\"fix\x1b[1Ctypecheck\x1b[1Cerrors\"\x1b[0m",
+            "❯ \x1b[0m\x1b[38;5;8mTry \"how does <filepath> work?\"\x1b[0m",
+            // Cut off in 24 columns.
+            "❯ \x1b[0m\x1b[38;2;95;95;95mTry \"create a util lo…\x1b[0m",
+            // In dark, and with the blanks skipped.
+            "❯ \x1b[0m\x1b[2mfix the add function\x1b[0m",
+            "❯ \x1b[0m\x1b[2mTry\x1b[1C\"refactor\x1b[1C<filepath>\"\x1b[0m",
+        ] {
+            assert!(claude(row, 3).is_empty_composer(Harness::Claude), "{row:?}");
+        }
+    }
+
+    #[test]
+    fn a_draft_in_claude_code_is_never_taken_for_its_suggestion() {
+        for (what, row) in [
+            ("an accepted suggestion", CLAUDE_ACCEPTED.to_owned()),
+            (
+                "a command",
+                "❯ \x1b[0m\x1b[38;2;76;76;238m/help\x1b[0m".into(),
+            ),
+            (
+                "a command and its argument",
+                "❯ \x1b[0m\x1b[38;2;76;76;238m/model\x1b[0m haiku".into(),
+            ),
+            (
+                "a keyword",
+                "❯ u\x1b[0m\x1b[38;2;135;0;255mltracode\x1b[0m".into(),
+            ),
+            ("a paste", "❯ [Pasted text #1 +4 lines]".into()),
+            // The suggestion stays there in the shell mode.
+            (
+                "an empty shell mode",
+                "\x1b[0m\x1b[38;2;217;0;128m! \x1b[0m\x1b[38;2;95;95;95mTry \"create a util logging.py that…\"\x1b[0m".into(),
+            ),
+            (
+                "a shell command",
+                "\x1b[0m\x1b[38;2;217;0;128m! \x1b[0mls".into(),
+            ),
+            // With NO_COLOR it looks like typed text.
+            ("no colours", "❯ fix\x1b[1Cthe\x1b[1Cadd\x1b[1Cfunction".into()),
+            // Not seen in Claude Code.
+            ("typed behind it", format!("{CLAUDE_GHOST} and")),
+            ("a typed first letter", CLAUDE_GHOST.replacen("❯ ", "❯ a", 1)),
+            (
+                "the colour ends early",
+                CLAUDE_GHOST.replace("function", "\x1b[39mfunction"),
+            ),
+            (
+                "two of the colours",
+                CLAUDE_GHOST.replace("function", "\x1b[38;5;240mfunction"),
+            ),
+            (
+                "the gray of the rules",
+                CLAUDE_GHOST.replace("95;95;95", "138;138;138"),
+            ),
+        ] {
+            assert!(
+                !claude(&row, 3).is_empty_composer(Harness::Claude),
+                "{what}: {row:?}"
+            );
+        }
+        for column in [1, 2, 4, 34] {
+            let screen = claude(CLAUDE_GHOST, column);
+            assert!(!screen.is_empty_composer(Harness::Claude), "{column}");
+        }
+        // Drafts of several lines with the cursor on the first.
+        for (first, second) in [("❯ ", "  below"), ("❯ one", "  two"), (CLAUDE_GHOST, "")] {
+            let more = screen(&[CLAUDE_RULE, first, second, CLAUDE_RULE], 3);
+            assert!(!more.is_empty_composer(Harness::Claude), "{first:?}");
+        }
+        // Row 5 of an open /model menu, which has the cursor.
+        let menu = screen(
+            &[
+                "    \x1b[0m\x1b[38;2;95;95;95m4.  \x1b[0mSonnet 5.6",
+                "  \x1b[0m\x1b[38;2;76;76;238m❯\x1b[0m \x1b[0m\x1b[38;2;95;95;95m5.  \x1b[0m\x1b[38;2;25;122;59mHaiku 5.5\x1b[0m",
+                "\x1b[4C\x1b[0m\x1b[38;2;95;95;95m▸   \x1b[0mMore models",
+            ],
+            3,
+        );
+        assert!(!menu.is_empty_composer(Harness::Claude));
+        // These colours are Claude Code's alone.
+        let gray = "\x1b[38;2;95;95;95mdraft\x1b[0m";
+        for (harness, screen) in [
+            (Harness::Codex, ruled_not(&format!("› {gray}"))),
+            (Harness::Agy, ruled(&format!("> {gray}"), 3)),
+            (Harness::Pi, ruled(gray, 1)),
+        ] {
+            assert!(!screen.is_empty_composer(harness), "{harness:?}");
         }
     }
 

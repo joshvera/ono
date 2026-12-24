@@ -48,6 +48,10 @@ pub fn tab_in(home: u8) -> TabId {
 fn drawn(harness: Harness, text: &str, hint: bool) -> String {
     let rule = "─".repeat(40);
     let (sign, empty) = match harness {
+        Harness::Claude if hint => (
+            "❯ ",
+            "❯ \x1b[0m\x1b[38;2;95;95;95mcheck CI on PR #139\x1b[0m",
+        ),
         Harness::Claude => ("❯ ", "❯\u{a0}"),
         Harness::Codex => ("› ", "› \x1b[2mAsk Codex to do anything\x1b[0m"),
         Harness::Agy if hint => (
@@ -79,7 +83,8 @@ pub struct Rex {
     pub harness: Option<Harness>,
     /// What waits in the composer.
     pub composer: String,
-    /// agy shows its mode in an empty composer, until someone types.
+    /// agy shows its mode in an empty composer, until someone types, and Claude Code a
+    /// suggested next prompt, here in its light theme.
     pub hint: bool,
     /// A menu is open where the composer would be.
     pub menu: bool,

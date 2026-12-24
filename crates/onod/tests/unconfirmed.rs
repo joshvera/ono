@@ -137,6 +137,23 @@ fn a_prompt_is_typed_into_a_composer_that_shows_only_the_mode_of_agy() {
     assert_eq!(pastes(&h), 1);
 }
 #[test]
+fn a_prompt_is_typed_into_a_composer_that_shows_only_a_suggestion_of_claude_code() {
+    let mut h = ready(Harness::Claude);
+    turn(&mut h, Status::Done);
+    h.tab.hint = true;
+    // Typed, the same words are a draft.
+    h.tab.composer = "check CI on PR #139".into();
+    assert_eq!(h.send("a"), busy(BusyState::Composer));
+    assert_eq!(pastes(&h), 0);
+
+    h.tab.composer.clear();
+    h.seconds(2);
+    assert!(is_ready(&h));
+    assert_eq!(h.send("a"), busy(BusyState::Typing));
+    assert!(h.take());
+    assert_eq!(pastes(&h), 1);
+}
+#[test]
 fn a_refused_attempt_is_typed_once_after_the_draft_is_gone() {
     for restart in [false, true] {
         let mut h = ready(Harness::Claude);

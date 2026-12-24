@@ -83,7 +83,7 @@ The slowest took 4.8 seconds, and one round never more than 2.5. Meanwhile the c
 
 | | Sign | Dim text in an empty composer |
 |---|---|---|
-| Claude Code | `❯`, between two rules | `Try "how do I log an error?"` at the start; a suggested next prompt after two turns. The first letter is under the cursor and not dim. |
+| Claude Code | `❯`, between two rules | `Try "how do I log an error?"` at the start; a suggested next prompt after a turn or two. The first letter is under the cursor and was not dim in 2.1.357. In the light themes **gray and not dim**, see [below](#the-suggestion-of-claude-code) |
 | Codex | `›` | `Ask Codex to do anything` |
 | `agy` | `>`, between two rules | its mode, such as `Auto mode: edits & safe commands auto-approved (shift+tab to cycle)`. **Not dim**, see [below](#the-hint-of-agy) |
 | Pi | none, between two rules | none seen |
@@ -105,6 +105,24 @@ Added after `onod` refused three idle tabs of `agy` 1.6.3, whose hint the readin
 
 So the hint counts as empty if it reads `<name> mode: …`, all in one colour that is not the colour of the `>`. All 39 screens, from the nine schemes, 16 colours,
 `NO_COLOR`, after a turn and in Auto mode, read as they should: the hint, `/help` and typed words, the last two with the cursor at the start.
+
+#### The suggestion of Claude Code
+
+Added on 2026-12-24, after `onod` refused an idle tab that showed `❯ check CI on PR #139`. The readings above had missed the light themes. Read again with the same call from Claude Code 2.1.358, in a private Rex server, with real models.
+
+| Theme | True colour | 256 colours |
+|---|---|---|
+| `dark`, `dark-daltonized`, `dark-ansi` | dim, no colour | the same |
+| `light`, `light-daltonized` | `38;2;95;95;95`, not dim | `38;5;240`, not dim |
+| `light-ansi` | `38;5;8`, not dim | the same |
+
+- **The whole suggestion has that one style,** in 2.1.358 with its first letter too, also after a report that the terminal has the focus. The cursor is on that letter. If a light theme drew it in another style, `onod` would refuse. The hint at the start, `Try "…"`, looks the same. In 24 columns its end is cut off, and it stays one row.
+- **Typed text has no colour,** also with the words of a suggestion, and also after Tab or → has accepted one. A known command is blue, and keywords such as `ultrathink` have bright colours. Nothing typed was gray.
+- **Deleting does not remove a suggestion,** since there is no text. A paste replaces it, and only the paste is sent (2 of 2).
+- **In the `!` mode it stays,** but the sign is `!`, so the row does not count as empty.
+- **With `NO_COLOR`** it looks like typed text. `onod` then takes it for a draft and refuses.
+
+So a suggestion counts as empty if all of it is dim, or all of it has one of these three grays. A theme of a person's own with another gray is refused.
 
 **That row alone is not enough.** A draft of several lines can have the cursor on an empty first row. Four kinds were tried in each agent: text one row below, text twelve rows below, empty rows only, and spaces, the last with the cursor at the end and at the start.
 
@@ -241,7 +259,7 @@ The gap between the look and the write was not measured as `onod` will have it. 
 
 - Rex.app itself. The letters came from the API and the command line, so what the app sends with a person's keys was not seen, such as claims to own a block.
 - Input methods and dead keys, whose letters are not in the composer yet.
-- The look in a narrow tab, with other themes, or with a status line of a person's own.
+- The look with a theme or a status line of a person's own, and in a narrow tab except for the hints of `agy` and Claude Code.
 
 - The keys in a permission question, in vim mode, and with key bindings of a person's own.
 - Whether pasted text outlasts a question that opens over it.
