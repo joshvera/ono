@@ -17,8 +17,8 @@
 * { box-sizing: border-box; }
 html, body, #root { height: 100%; margin: 0; }
 body { background: var(--ground); color: var(--ink); }
-h1, h2, h3, p, ul, dl, dd { margin: 0; padding: 0; }
-ul { list-style: none; }
+h1, h2, h3, p, ul, ol, dl, dd { margin: 0; padding: 0; }
+ul, ol { list-style: none; }
 h1 { font-size: 24px; line-height: 1.2; }
 h2 { font-size: 15px; font-weight: 600; }
 h3 { font-size: 14px; font-weight: 600; }
@@ -130,6 +130,10 @@ section > h2 small { font-size: 13px; font-weight: 400; }
 .detail header h2 { font-size: 18px; }
 .detail > section h3 { padding: 12px 12px 0; }
 .detail > section .empty { padding-top: 4px; }
+.detail > section > .buttons, .detail > section > .problem, .detail > section > .hint { padding: 6px 12px 0; }
+.transcript { padding: 6px 12px 16px; }
+.transcript li { padding: 6px 0; }
+.transcript li + li { border-top: 1px solid var(--line); }
 .back { display: none; padding: 10px 12px 0; }
 .about { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 4px 16px; padding: 10px 12px; }
 .about div { display: grid; grid-template-columns: 92px minmax(0, 1fr); }

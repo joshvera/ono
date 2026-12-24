@@ -27,6 +27,18 @@ test("a refusal says what happened, also with a code that is new", async () => {
   assert.match((await refusing("brand_new")).message, /brand_new/);
 });
 
+test("a transcript that is not as agreed is no page", async () => {
+  const page = structuredContent => answering(() => Response.json({ jsonrpc: "2.0", id: 1, result: { structuredContent } }));
+  const good = page({ items: [{ id: "1", kind: "assistant", text: "a", truncated: true }], nextCursor: "c" });
+  assert.deepEqual(await good.api.transcript("mac:s", "b"), {
+    type: "page", items: [{ id: "1", kind: "assistant", text: "a", isCut: true }], older: "c", isPartial: false,
+  });
+  assert.deepEqual(good.calls[0][1].params, { name: "agents_history", arguments: { agentId: "mac:s", cursor: "b" } });
+  for (const items of [undefined, ["text"], [{ id: "1", kind: "reasoning", text: "a" }], [{ id: "1", kind: "tool", name: "Bash" }]]) {
+    assert.deepEqual(await page({ items }).api.transcript("mac:s", null), { type: "unknown" });
+  }
+});
+
 test("a tool that failed inside a 200 is not a success", async () => {
   const args = { projectId: "p", session: "mac:s", mode: "assign", revision: 3 };
   const tool = body => answering(() => Response.json({ jsonrpc: "2.0", id: 1, ...body }));

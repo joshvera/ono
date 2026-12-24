@@ -8,6 +8,7 @@ import { promotion, promotionKey } from "#ui/projects";
 import { Question } from "#ui/question";
 import { Link } from "#ui/router";
 import { Stop, Uncleared, Wait } from "#ui/tabs";
+import { Transcript } from "#ui/transcript";
 import { isOverdue, placementLabel, tabPlacement } from "#web/attention";
 import { END, HARNESS, ROLE } from "#web/labels";
 import { pathOf } from "#web/route";
@@ -59,13 +60,7 @@ export function Session({ agentId }: { agentId: string }) {
           <Decision key={promotionKey(project)} choices={[{ ...promotion(api, project, session, view.revision), shortcut: "p" }]} />
         </Row></ul>
       )}
-      <section aria-label="Transcript">
-        <h3>Transcript</h3>
-        <p className="empty">
-          Transcripts do not reach this viewer yet. To read the conversation, open the tab of {name} on {host}.
-          Everything else on this page is live.
-        </p>
-      </section>
+      <Transcript key={agentId} agentId={agentId} />
     </article>
   );
 }
