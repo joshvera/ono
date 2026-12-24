@@ -38,7 +38,7 @@ impl State {
 Agents' transcripts on this machine can be read through the worker by:
 
   viewer: {}  you, in ono-web
-  mcp:    {}  every agent with the account's token, on any linked machine
+  mcp:    {}  every agent with the account's token, wherever it runs
 
 What looks like a secret is taken out, but only by its pattern. To turn a reader
 off, set it to false in {}:

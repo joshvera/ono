@@ -38,7 +38,7 @@ want to be able to walk up to any of them and take over the keyboard.
 |---|---|---|
 | `ono`, `onod` | your machine | The CLI and the daemon. Open and follow agents in Rex tabs, and deliver prompts |
 | [`ono-worker`](packages/ono-worker/README.md) | Cloudflare (one Durable Object per account), or plain `workerd` | Projects, the role, supervision and the mailbox. Serves the MCP tools |
-| [`ono-web`](packages/ono-web/README.md) | browser | See every project and agent, answer questions, settle uncertain deliveries, read transcripts if you allow it |
+| [`ono-web`](packages/ono-web/README.md) | browser | See every project and agent, answer questions, settle uncertain deliveries, read transcripts unless you turn that off |
 
 ## Quick start
 

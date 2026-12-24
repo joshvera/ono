@@ -197,7 +197,7 @@ and `Effect` wherever there is one.
 - **While `mcp` is on, any agent with the account's token can read the transcripts of the agents on that machine**, wherever it runs itself. All agents have the same token, so it is not only their supervisor. With the default, that is so for every linked machine.
 - The text can hold whatever the agent and the person wrote. `onod` leaves out reasoning, and the arguments and results of tools. **It takes secrets out by their pattern only**, and no such rule finds everything.
 - It counts for the next read, and `onod` needs no restart. A file that is missing or cannot be read means off, and so does a key with a mistake in it.
-- `ono` keeps the key when it writes the file, and never adds it. If you delete the file, your no is gone with it: the next `ono` command writes one without the key, which means on.
+- `ono` keeps the key when it writes the file, and never adds it. If you delete the file, your no is gone with it: the next `ono` command that writes the file leaves the key out, which means on.
 - **Upgrading from before v0.1.0**, where it was off by default: without the key it is now on. If you had written the key, look at it again. That `ono` left it out whenever it wrote the file and no reader was `true` in it.
 - **Going back to an older version:** one that knows the key has it off by default, and can drop your no as above. One from before transcripts refuses a configuration with the key, and then opens no agents, so take the key out first.
 - An agent that a person started with another configuration directory is `unsupported`, and so is a compressed transcript. `onod` forgets an adopted agent a minute after its end, and then it is `unsupported` too.

@@ -237,6 +237,13 @@ fn hooks_install_default_and_remove_round_trip() {
     );
 }
 
+fn line(said: &str, start: &str) -> String {
+    let found = said.lines().find(|line| line.trim().starts_with(start));
+    found
+        .unwrap_or_else(|| panic!("{start}: {said}"))
+        .to_owned()
+}
+
 #[test]
 fn a_no_to_a_reader_of_transcripts_outlives_each_command_that_writes_the_config() {
     for (said, viewer, mcp) in [
@@ -265,20 +272,18 @@ fn a_no_to_a_reader_of_transcripts_outlives_each_command_that_writes_the_config(
             assert!(output.status.success(), "{command:?}: {output:?}");
             check(&command.join(" "));
         }
-        env.link();
+        let said = env.link();
         check("link");
+        for (reader, is_on) in [("viewer:", viewer), ("mcp:", mcp)] {
+            let word = if is_on { " on " } else { " off " };
+            assert!(line(&said, reader).contains(word), "{said}");
+        }
     }
 }
 
 #[test]
 fn link_says_who_can_read_transcripts_and_how_to_turn_each_reader_off() {
     let env = TempEnv::new();
-    let line = |said: &str, reader: &str| {
-        let found = said.lines().find(|line| line.trim().starts_with(reader));
-        found
-            .unwrap_or_else(|| panic!("{reader}: {said}"))
-            .to_owned()
-    };
     let said = env.link();
     assert!(line(&said, "viewer:").contains(" on "), "{said}");
     let mcp = line(&said, "mcp:");

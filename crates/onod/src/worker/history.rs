@@ -1,5 +1,5 @@
 //! The second connection to `ono-worker`, only for reading transcripts. There is one only
-//! while a person exports them. It shares nothing with the first one, so that whatever
+//! while somebody may read them. It shares nothing with the first one, so that whatever
 //! happens here, supervision does not notice.
 use crate::{
     config::HistoryExport,
