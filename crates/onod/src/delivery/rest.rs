@@ -55,10 +55,9 @@ impl Log {
         &mut self,
         id: &str,
         moment: &Moment,
-        has_prompt: bool,
         clock: &impl Clock,
     ) -> io::Result<()> {
-        if has_prompt {
+        if matches!(moment, Moment::Prompt) {
             let now = clock.awake_ms();
             self.remember(id, |s| s.prompted_at = Some(now))?;
         }

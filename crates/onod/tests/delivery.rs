@@ -3,7 +3,7 @@ use common::*;
 use ono_harnesses::{Moment, event::*};
 use ono_rex::*;
 use onod::decision::{Decisions, Restarts};
-use onod::delivery::{Abandoned, Ignored, Note, Receipt, Slot, Unread};
+use onod::delivery::{Abandoned, Ignored, Note, Receipt, Slot, Unread, Unrest};
 use onod::engine::{Engine, Settings};
 use onod::log::Log;
 use onod::process::ProcessIdentity;
@@ -833,4 +833,59 @@ fn onod_log_tells_of_an_abandoned_attempt_and_of_its_late_hook() {
         assert_eq!(log.matches(line).count(), 1, "{line}{log}");
     }
     assert!(!log.contains("private prompt"), "{log}");
+}
+
+fn unrest(h: &mut Host) -> Option<Unrest> {
+    h.log.unrest("s", &mut h.tab, &h.time).unwrap()
+}
+
+#[test]
+fn a_hold_for_a_restart_keeps_mail_back_and_says_ready_when_it_is_lifted() {
+    let mut h = ready();
+    let readies = |h: &Host| {
+        let ready = |e: &&Event| matches!(e.event, Lifecycle::Ready);
+        h.s().events().iter().filter(ready).count()
+    };
+    let before = readies(&h);
+    h.log.hold_for_restart("s", true).unwrap();
+    assert_eq!(h.send("a"), busy(BusyState::Closing));
+    assert!(h.tab.pastes.is_empty());
+    h.log.hold_for_restart("s", false).unwrap();
+    assert_eq!(readies(&h), before + 1);
+    assert_eq!(h.send("a"), busy(BusyState::Typing));
+    assert_eq!(h.tab.pastes.len(), 1);
+}
+
+#[test]
+fn a_tab_is_at_rest_only_without_a_draft_a_fresh_prompt_or_anything_that_runs() {
+    let mut h = ready();
+    assert_eq!(unrest(&mut h), None);
+    h.tab.composer = "half a thought".into();
+    assert_eq!(unrest(&mut h), Some(Unrest::Composer));
+    h.tab.composer.clear();
+    hook(&mut h, Moment::Prompt);
+    assert_eq!(unrest(&mut h), Some(Unrest::JustPrompted));
+    h.time.0 += 5000;
+    assert_eq!(unrest(&mut h), None);
+    h.queue(RecordId::Named("shell".into()), Status::Working);
+    h.flush();
+    assert_eq!(unrest(&mut h), Some(Unrest::Busy(BusyState::Working)));
+}
+
+#[test]
+fn background_work_that_only_agy_or_codex_tells_of_keeps_a_tab_from_rest() {
+    let mut h = Host::new(Harness::Agy);
+    h.tab.harness = Some(Harness::Agy);
+    h.report(Status::Done);
+    hook(&mut h, Moment::Stopped { background: true });
+    assert_eq!(unrest(&mut h), Some(Unrest::Background));
+    hook(&mut h, Moment::Stopped { background: false });
+    assert_eq!(unrest(&mut h), None);
+
+    let mut h = Host::new(Harness::Codex);
+    h.tab.harness = Some(Harness::Codex);
+    h.report(Status::Done);
+    assert_eq!(unrest(&mut h), None);
+    h.tab.above = "1 background terminal running · /ps to view".into();
+    assert_eq!(unrest(&mut h), Some(Unrest::Background));
 }

@@ -52,19 +52,24 @@ fn plan(team: &Team) -> Vec<Candidate> {
 }
 
 fn approve(team: &Team, id: &str, sessions: &[&str]) {
+    approve_for(team, id, sessions, 60);
+}
+
+fn approve_for(team: &Team, id: &str, sessions: &[&str], wait_s: u64) {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let approval = RestartApproval {
         id: id.into(),
         sessions: sessions.iter().map(|s| (*s).to_owned()).collect(),
         until: u64::try_from(now.as_millis()).unwrap() + RESTART_WITHIN_MS - 1000,
+        wait_s,
     };
     let text = serde_json::to_string(&approval).unwrap();
     fs::write(team.rig.file("../restart.json"), text).unwrap();
 }
 
-fn restart(team: &Team, approval: &str, wait_s: u64) -> Vec<Response> {
+fn restart(team: &Team, approval: &str) -> Vec<Response> {
     let approval = approval.into();
-    ask(team, &Request::Restart { approval, wait_s })
+    ask(team, &Request::Restart { approval })
 }
 
 fn outcome(mut answers: Vec<Response>) -> Outcome {
@@ -97,19 +102,19 @@ fn an_approved_restart_resumes_the_conversation_with_the_role_once() {
     assert_eq!(candidates[0].refusal, None);
 
     // Nothing without an approval, and none but the one that it names.
-    let refused = restart(&team, "none", 30);
+    let refused = restart(&team, "none");
     assert!(
         matches!(refused[..], [Response::NotApproved]),
         "{refused:?}"
     );
     approve(&team, "one", &[&old]);
-    let refused = restart(&team, "two", 30);
+    let refused = restart(&team, "two");
     assert!(
         matches!(refused[..], [Response::NotApproved]),
         "{refused:?}"
     );
 
-    let done = outcome(restart(&team, "one", 60));
+    let done = outcome(restart(&team, "one"));
     assert_eq!(done.error, None, "{done:?}\n{}", team.rig.journal());
     assert_eq!((done.role, done.closed), (Holder::New, true));
     let new = done.successor.unwrap();
@@ -120,12 +125,12 @@ fn an_approved_restart_resumes_the_conversation_with_the_role_once() {
     assert_eq!(resumed.resumed_from.as_deref(), Some(old.as_str()));
 
     // The same approval, which the file still says, also after onod has started again.
-    let again = restart(&team, "one", 30);
+    let again = restart(&team, "one");
     assert!(matches!(again[..], [Response::NotApproved]), "{again:?}");
     let mut team = team;
     team.rig.stop_daemon();
     team.rig.start_daemon();
-    let again = restart(&team, "one", 30);
+    let again = restart(&team, "one");
     assert!(matches!(again[..], [Response::NotApproved]), "{again:?}");
 }
 
@@ -142,8 +147,8 @@ fn a_prompt_sent_while_a_restart_waits_reaches_the_new_session() {
     approve(&team, "queued", &[&id]);
     let state = team.rig.settings().state;
     let restarting = thread::spawn(move || {
-        let (approval, wait_s) = ("queued".into(), 60);
-        outcome(ask_at(&state, &Request::Restart { approval, wait_s }))
+        let approval = "queued".into();
+        outcome(ask_at(&state, &Request::Restart { approval }))
     });
     // onod holds its deliveries by now.
     thread::sleep(Duration::from_secs(2));
@@ -154,6 +159,14 @@ fn a_prompt_sent_while_a_restart_waits_reaches_the_new_session() {
     // The role's mail, so the new session gets it.
     team.until_state(&boss, "during", "completed");
     assert_eq!(team.given("build it"), 1);
+    // Typed once, and into the new tab.
+    let new = done.successor.unwrap();
+    let conversation = team
+        .rig
+        .session(&new, |s| s.conversation().unwrap().id.clone());
+    let transcript = format!("projects/work/{conversation}.jsonl");
+    let written = fs::read_to_string(team.rig.config().join(transcript)).unwrap();
+    assert!(written.contains("build it"), "{written}");
 }
 
 #[test]
@@ -176,8 +189,8 @@ fn a_draft_in_the_composer_keeps_the_tab_open_and_is_not_touched() {
             .then_some(())
     });
 
-    approve(&team, "draft", &[&id]);
-    let left = outcome(restart(&team, "draft", 3));
+    approve_for(&team, "draft", &[&id], 3);
+    let left = outcome(restart(&team, "draft"));
     let why = left.error.clone().unwrap();
     assert!(why.contains("composer"), "{why}");
     assert!(!team.rig.session(&id, |s| s.ended()));
@@ -194,8 +207,8 @@ fn a_busy_orchestrator_is_left_alone_and_gets_what_waited() {
     team.prompt(&boss, "long", "HOLD on");
     team.until_status(&boss, "working");
 
-    approve(&team, "busy", &[&id]);
-    let left = outcome(restart(&team, "busy", 3));
+    approve_for(&team, "busy", &[&id], 3);
+    let left = outcome(restart(&team, "busy"));
     let why = left.error.clone().unwrap();
     assert!(why.contains("the agent is working"), "{why}");
     assert_eq!((left.role, left.closed), (Holder::Same, false));
@@ -211,6 +224,78 @@ fn a_busy_orchestrator_is_left_alone_and_gets_what_waited() {
     let args = json!({"agentId": boss});
     let found = team.cloud.tool("agents_get", &args);
     assert_eq!(found["agent"]["status"], "idle");
+}
+
+/// Runs `body` while a restart of the working orchestrator waits for it.
+fn while_it_waits(team: &Team, boss: &str, body: impl FnOnce()) -> Outcome {
+    team.until_status(boss, "idle");
+    team.prompt(boss, "long", "HOLD on");
+    team.until_status(boss, "working");
+    approve(team, "waits", &[session(boss)]);
+    let state = team.rig.settings().state;
+    let restarting = thread::spawn(move || {
+        let approval = "waits".into();
+        outcome(ask_at(&state, &Request::Restart { approval }))
+    });
+    thread::sleep(Duration::from_secs(2));
+    body();
+    team.finish();
+    restarting.join().unwrap()
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_role_that_is_given_away_during_the_wait_keeps_the_tab_open() {
+    let team = Team::new();
+    let boss = team.orchestrator();
+    let other = team.open("other");
+    let left = while_it_waits(&team, &boss, || {
+        let role = json!({"projectId": team.project, "session": other});
+        team.cloud.tool("projects_orchestrate", &role);
+    });
+    assert!(left.error.is_some(), "{left:?}");
+    assert_eq!((left.role, left.closed), (Holder::Other, false));
+    assert!(!team.rig.session(session(&boss), |s| s.ended()));
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_reopen_that_fails_is_told_as_a_vacant_role() {
+    let team = Team::new();
+    let boss = team.orchestrator();
+    let done = while_it_waits(&team, &boss, || {
+        // The running agent has read its program. No other can start from it.
+        fs::write(team.rig.agent(), "#!/no/such/interpreter\n").unwrap();
+    });
+    assert_eq!(
+        (done.role, done.closed),
+        (Holder::Vacant, true),
+        "{done:?}\n{}",
+        team.rig.journal()
+    );
+    assert!(done.error.is_some() && done.successor.is_none(), "{done:?}");
+    assert_eq!(holder(&team), "null");
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn an_agent_cannot_restart_the_session_that_it_runs_in() {
+    let team = Team::new();
+    let boss = team.orchestrator();
+    team.until_status(&boss, "idle");
+    let state = team.rig.settings().state;
+    let ono = env!("CARGO_BIN_EXE_ono");
+    let run = format!(
+        "RUN {ono} restart Ono --state {} >inside.txt 2>&1",
+        state.display()
+    );
+    team.prompt(&boss, "inside", &run);
+    until("the command to be refused", PATIENCE, || {
+        let said = fs::read_to_string(team.rig.file("inside.txt")).ok()?;
+        said.contains("nothing was restarted").then_some(said)
+    });
+    let said = fs::read_to_string(team.rig.file("inside.txt")).unwrap();
+    assert!(said.contains("run this from outside the session"), "{said}");
 }
 
 #[test]
@@ -236,8 +321,8 @@ fn a_real_claude_keeps_its_conversation_and_is_left_alone_while_a_shell_runs() {
     };
     let before = conversation(&old);
 
-    approve(&team, "idle", &[&old]);
-    let done = outcome(restart(&team, "idle", 60));
+    approve_for(&team, "idle", &[&old], 60);
+    let done = outcome(restart(&team, "idle"));
     assert_eq!(done.error, None, "{done:?}\n{}", team.rig.explain(&old));
     assert_eq!(done.role, Holder::New);
     let new = done.successor.unwrap();
@@ -257,8 +342,8 @@ fn a_real_claude_keeps_its_conversation_and_is_left_alone_while_a_shell_runs() {
             .contains("shell still running")
             .then_some(())
     });
-    approve(&team, "shell", &[&new]);
-    let left = outcome(restart(&team, "shell", 8));
+    approve_for(&team, "shell", &[&new], 8);
+    let left = outcome(restart(&team, "shell"));
     let why = left.error.clone().unwrap();
     assert!(
         why.contains("working") || why.contains("background"),

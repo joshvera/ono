@@ -2,7 +2,7 @@
 //! administrator's word that a person wants it (RFD 0009). onod does the work.
 use crate::{Outcome as Run, admin, args::Args, client::Client, config::State, settle::prompt};
 use onod::{
-    decision::{RESTART_WITHIN_MS, RestartApproval, Restarts},
+    decision::{MAX_WAIT_S, RESTART_WITHIN_MS, RestartApproval, Restarts},
     ipc::{Candidate, Holder, Outcome, Request, Response, Targets},
 };
 use std::{
@@ -20,7 +20,7 @@ servers. It waits until the session is idle, with an empty composer and no backg
 work, closes its tab, resumes the same conversation and gives it the role again.
 
   --all-orchestrators  every orchestrator on this machine, one after the other
-  --wait SECONDS       how long each may take to be idle (600)
+  --wait SECONDS       how long each may take to be idle (600, at most 3600)
   --no-sudo            print the command that approves it, for another terminal, and
                        exit with 2
 
@@ -42,7 +42,10 @@ pub fn run(mut args: Args) -> Run {
     let all = args.flag("--all-orchestrators");
     let no_sudo = args.flag("--no-sudo");
     let wait_s = match args.option("--wait")? {
-        Some(given) => given.parse().map_err(|_| USAGE.to_owned())?,
+        Some(given) => match given.parse() {
+            Ok(seconds) if seconds <= MAX_WAIT_S => seconds,
+            _ => return Err(USAGE.into()),
+        },
         None => WAIT_S,
     };
     let words = args.rest()?;
@@ -78,16 +81,19 @@ pub fn run(mut args: Args) -> Run {
     }
     let restarts = Restarts::of_this_machine();
     // An administrator may have approved it in another terminal.
-    let earlier = restarts.current(now()?).filter(|a| a.sessions == sessions);
+    let earlier = restarts
+        .current(now()?)
+        .filter(|a| a.sessions == sessions && a.wait_s == wait_s);
     if let Some(approval) = earlier
-        && let Some(done) = restart(&state, &approval.id, wait_s)?
+        && let Some(done) = restart(&state, &approval.id, &sessions, &plan)?
     {
         return Ok(exit(done && !refused));
     }
     let approval = RestartApproval {
         id: onod::engine::new_id().map_err(|e| e.to_string())?,
-        sessions,
+        sessions: sessions.clone(),
         until: now()? + RESTART_WITHIN_MS,
+        wait_s,
     };
     let approve = command(&approval, restarts.file())?;
     if no_sudo {
@@ -102,7 +108,7 @@ pub fn run(mut args: Args) -> Run {
             "{e}\nWithout a terminal for the password, --no-sudo prints the command for another one"
         )
     })?;
-    match restart(&state, &approval.id, wait_s)? {
+    match restart(&state, &approval.id, &sessions, &plan)? {
         Some(done) => Ok(exit(done && !refused)),
         None => Err("the approval cannot be used, so nothing was restarted".into()),
     }
@@ -156,30 +162,52 @@ fn show(plan: &[Candidate]) {
 }
 
 /// Whether all were restarted. None if the approval does not count.
-fn restart(state: &State, approval: &str, wait_s: u64) -> Result<Option<bool>, String> {
+fn restart(
+    state: &State,
+    approval: &str,
+    sessions: &[String],
+    plan: &[Candidate],
+) -> Result<Option<bool>, String> {
     let mut client = Client::connect(state)?;
     client.wait_forever()?;
     let approval = approval.to_owned();
-    let mut response = Some(client.ask(&Request::Restart { approval, wait_s })?);
+    let mut response = client.ask(&Request::Restart { approval }).map(Some);
+    let mut reported = Vec::new();
     let mut all_done = true;
-    loop {
+    let broke = loop {
         match response {
-            Some(Response::NotApproved) => return Ok(None),
-            Some(Response::Restarted { outcome }) => {
+            Ok(Some(Response::NotApproved)) => return Ok(None),
+            Ok(Some(Response::Restarted { outcome })) => {
                 all_done &= outcome.error.is_none();
                 println!("{}", describe(&outcome));
+                reported.push(outcome.session.clone());
             }
-            Some(Response::Done) => return Ok(Some(all_done)),
-            Some(other) => return Err(format!("unexpected answer from onod: {other:?}")),
-            None => {
-                return Err(
-                    "onod closed the connection, so it is not known how this ended. \
-                     See `ono ls` and onod's log"
-                        .into(),
-                );
-            }
+            Ok(Some(Response::Done)) => return Ok(Some(all_done)),
+            Ok(Some(other)) => break format!("unexpected answer from onod: {other:?}"),
+            Ok(None) => break "onod closed the connection".into(),
+            Err(error) => break error,
         }
-        response = client.next()?;
+        response = client.next();
+    };
+    let unreported = sessions
+        .iter()
+        .filter(|session| !reported.contains(session));
+    for candidate in unreported.filter_map(|s| plan.iter().find(|c| c.session == *s)) {
+        println!("{}", describe(&unheard(candidate)));
+    }
+    Err(format!("{broke}. See `ono ls` and onod's log"))
+}
+
+/// What is to be said of one that onod has not reported on. It may have been closed.
+fn unheard(candidate: &Candidate) -> Outcome {
+    Outcome {
+        session: candidate.session.clone(),
+        project_id: candidate.project_id.clone(),
+        project_name: candidate.project_name.clone(),
+        successor: None,
+        closed: true,
+        role: Holder::Unknown,
+        error: Some("it is not known how this ended. If its tab is closed, finish by hand".into()),
     }
 }
 
@@ -197,6 +225,9 @@ fn describe(outcome: &Outcome) -> String {
     };
     let mut lines = vec![format!("{name}: {}", prompt::printable(error))];
     lines.push(match outcome.role {
+        Holder::Same if outcome.closed => {
+            format!("  role: {old} still has it, though its tab may yet close")
+        }
         Holder::Same => format!("  role: {old} still has it, and was not closed"),
         Holder::New => format!("  role: {} has it", new_or()),
         Holder::Other => match &new {
@@ -259,6 +290,20 @@ mod tests {
     }
 
     #[test]
+    fn of_one_that_onod_did_not_report_on_the_commands_to_finish_are_told() {
+        let candidate = Candidate {
+            session: "old".into(),
+            project_id: "p".into(),
+            project_name: "star".into(),
+            refusal: None,
+        };
+        let said = describe(&unheard(&candidate));
+        for part in ["not known", "agents_wake", "projects_orchestrate"] {
+            assert!(said.contains(part), "{said}");
+        }
+    }
+
+    #[test]
     fn the_command_for_an_administrator_writes_an_approval_that_onod_accepts() {
         let _turn = crate::alone();
         let root = std::env::temp_dir().join(format!("ono-restart-{}", std::process::id()));
@@ -271,6 +316,7 @@ mod tests {
             id: "a".into(),
             sessions: vec!["it's $(s)".into()],
             until: at + RESTART_WITHIN_MS,
+            wait_s: 1,
         };
         // As a person pastes it.
         let line = admin::quoted(&command(&approval, &file).unwrap());

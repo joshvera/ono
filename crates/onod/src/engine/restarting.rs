@@ -2,6 +2,7 @@
 //! is in `daemon/restart.rs`.
 use super::*;
 use crate::{
+    decision::RestartApproval,
     delivery::Unrest,
     ipc::{Candidate, Targets},
 };
@@ -125,12 +126,19 @@ impl Engine {
     }
 
     /// Takes the approval with this ID, once. Only one restart runs at a time.
-    pub(crate) fn start_restart(&mut self, id: &str) -> io::Result<Result<Vec<String>, Refused>> {
+    pub(crate) fn start_restart(
+        &mut self,
+        id: &str,
+    ) -> io::Result<Result<RestartApproval, Refused>> {
         let now = self.clock.unix_ms();
         let approval = self.settings.restarts.current(now);
         let Some(approval) = approval.filter(|a| a.id == id) else {
             return Ok(Err(Refused::NotApproved));
         };
+        // In memory too, since the file is in a directory of the person's own.
+        if self.restart_spent.as_deref() == Some(id) {
+            return Ok(Err(Refused::NotApproved));
+        }
         let file = self.settings.state.join(SPENT);
         match std::fs::read_to_string(&file) {
             Ok(spent) if spent == id => return Ok(Err(Refused::NotApproved)),
@@ -148,7 +156,8 @@ impl Engine {
         std::fs::rename(next, file)?;
         File::open(&self.settings.state)?.sync_all()?;
         self.restarting = true;
-        Ok(Ok(approval.sessions))
+        self.restart_spent = Some(approval.id.clone());
+        Ok(Ok(approval))
     }
 
     pub(crate) fn end_restart(&mut self) {
@@ -172,4 +181,50 @@ pub(crate) enum Successor {
     Up,
     /// Its tab did not open, or it has ended.
     Gone,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{decision::Restarts, engine::tests::settings};
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn one_restart_runs_at_a_time_and_an_approval_starts_one() {
+        let state = std::env::temp_dir().join(format!("onod-restarting-{}", std::process::id()));
+        std::fs::create_dir(&state).unwrap();
+        let file = state.join("approved.json");
+        let mut given = settings(&state, &state.join("no-rex.sock"));
+        given.restarts = Restarts::at(file.clone(), std::fs::metadata(&state).unwrap().uid());
+        let mut engine = Engine::open(given.clone()).unwrap();
+        let approve = |engine: &Engine, id: &str| {
+            let approval = RestartApproval {
+                id: id.into(),
+                sessions: vec!["s".into()],
+                until: engine.clock.unix_ms() + 60_000,
+                wait_s: 1,
+            };
+            std::fs::write(&file, serde_json::to_string(&approval).unwrap()).unwrap();
+        };
+        approve(&engine, "one");
+        assert_eq!(
+            engine.start_restart("one").unwrap().unwrap().sessions,
+            ["s"]
+        );
+        approve(&engine, "two");
+        assert_eq!(engine.start_restart("two").unwrap(), Err(Refused::Busy));
+        engine.end_restart();
+        approve(&engine, "one");
+        assert_eq!(
+            engine.start_restart("one").unwrap(),
+            Err(Refused::NotApproved)
+        );
+        std::fs::remove_file(state.join(SPENT)).unwrap();
+        assert_eq!(
+            engine.start_restart("one").unwrap(),
+            Err(Refused::NotApproved)
+        );
+        drop(engine);
+        std::fs::remove_dir_all(state).unwrap();
+    }
 }

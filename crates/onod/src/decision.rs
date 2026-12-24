@@ -55,7 +55,12 @@ pub struct RestartApproval {
     pub sessions: Vec<String>,
     /// Unix time in milliseconds, after which it starts nothing.
     pub until: u64,
+    /// How long each may take to be at rest, in seconds.
+    pub wait_s: u64,
 }
+
+/// Longer than that, deliveries are not held back.
+pub const MAX_WAIT_S: u64 = 3600;
 
 /// How long after `ono restart` asks an approval can start the restart.
 pub const RESTART_WITHIN_MS: u64 = 120_000;

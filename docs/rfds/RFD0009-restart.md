@@ -15,7 +15,7 @@ An orchestrator loads mods and MCP servers when it starts. `ono restart <project
 
 Today `ono` on the local socket can stop nothing and give no role (`onod/src/ipc.rs`). A restart does both, so it follows `ono settle`:
 
-- **`onod` restarts nothing that an administrator has not approved.** `ono restart` shows which sessions it means and asks for one password. The file that `sudo` writes (`/etc/ono-sendai/<uid>.restart.json`) has an ID of its own, the session IDs, and a time two minutes ahead.
+- **`onod` restarts nothing that an administrator has not approved.** `ono restart` shows which sessions it means and asks for one password. The file that `sudo` writes (`/etc/ono-sendai/<uid>.restart.json`) has an ID of its own, the session IDs, how long to wait (at most an hour), and a time two minutes ahead.
 - **An approval starts one restart.** One request names all its sessions. `onod` writes the approval's ID down in its state directory before it does anything, and never takes that ID again, also after Ctrl+C, a timeout or a restart of `onod`. So a restart that closed nothing leaves nothing behind that an agent could use. `onod` runs one restart at a time.
 - If `sudo` asks for no password, `ono restart` refuses. `--no-sudo` prints the command for another terminal and exits with 2; the command then has to be run again within the two minutes.
 - The worker takes a restart only from the host of the session, and only for a session that has held the role. It never takes the role from another session.
@@ -38,6 +38,7 @@ Before the password, `ono` lists the orchestrators that match, and for each one 
 | Not connected to a worker, or one that does not know `restart` | the role could not be restored |
 | The worker says no: not the role's holder, project gone or archived | the same |
 | A prompt to it waits for a person's decision | ending a session gives such an attempt up and sends the prompt again: only `ono settle` may decide that |
+| A prompt for this session alone is on its way to it (from before it had the role) | it would be cancelled with the session |
 | Placed beside a session that has ended | the reopen would fail |
 
 The worker answers the ones that are about its own state, and is asked again right before the close.
@@ -67,7 +68,7 @@ What `onod` cannot see is lost by a restart: session-scoped schedules (Claude Co
 
 While it waits, **`onod` types nothing new into the sessions of this restart that it is working on**: a delivery is answered `busy(closing)`, or a busy orchestrator would never be at rest. Its mail waits in the mailbox, and goes to the role afterwards. This hold is separate from the gate, and from `closing` (a tab out of sight). When it is lifted without a close and the gate is open, `onod` reports `ready` again, so that the worker sends what waited.
 
-It waits `--wait` seconds for each session (default 600). If `ono` goes away while `onod` waits (Ctrl+C), nothing is closed.
+It waits `--wait` seconds for each session (default 600, at most 3600). The checks of section 2 are made again right before the close. If `ono` goes away while `onod` waits (Ctrl+C), nothing is closed.
 
 **A gap remains**, as with a paste: a person who types between the last look and the close loses that text.
 
@@ -76,8 +77,8 @@ It waits `--wait` seconds for each session (default 600). If `ono` goes away whi
 1. **Look** (section 3).
 2. **Close** the tab through Rex.
 3. **Wait for the end**, up to 3 minutes (Rex can keep a closed tab for one or two), and for the worker to acknowledge it. Ending vacates the role, and its mail waits.
-4. **Ask the worker** to restore it. This is one step of `ono-otp`, so nothing comes between: it wakes the conversation as `agents_wake` does and, if the role is vacant and the project is not archived, gives it to the new session, without the supervision of itself that a wake would leave. `onod` gets the assignment as orchestrator along with the command that opens the tab, long before the agent can ask for it. If somebody else has the role by now, the conversation is still reopened, as a worker. Asking twice finds the session that the first opened, so `onod` asks again if the connection breaks.
-5. **Wait for the new session** to come up, up to 2 minutes: Rex has a status of it and it does not wait for a person. It may be at work already, on the mail that waited.
+4. **Ask the worker** to restore it. This is one step of `ono-otp`, so nothing comes between: it wakes the conversation as `agents_wake` does and, if the role is vacant and the project is not archived, gives it to the new session, without the supervision of itself that a wake would leave. `onod` gets the assignment as orchestrator along with the command that opens the tab, long before the agent can ask for it. If somebody else has the role by now, the conversation is still reopened, as a worker. If somebody else has already woken it, that session gets the vacant role. Asking twice finds the session that the first opened, so `onod` asks again if the connection breaks.
+5. **Wait for the new session** to come up, up to 2 minutes, asking the worker meanwhile whether it still has it (a failed open drops it, and the role with it): Rex has a status of it and it does not wait for a person. It may be at work already, on the mail that waited.
 
 From step 2 on, `onod` finishes by itself, whether or not `ono` is still there, and writes the outcome to its log.
 
@@ -97,6 +98,8 @@ Every failure says where the role stands: **held by the same session**, **held b
 | the new session does not come up | held by the new one | what it waits for |
 | another session has the role | held by another | the conversation is open again as a worker |
 | `onod` stops | not known | the commands |
+
+Before a role is named after a failure, the worker is asked. If `onod` goes away, `ono` says "not known" and prints the commands for each session that it has not heard of.
 
 The commands to finish by hand are `agents_wake` with the old session, then `projects_orchestrate` with the project, the new session and `mode: "assign"`, so that a role that somebody else has taken is left alone.
 

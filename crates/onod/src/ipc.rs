@@ -75,8 +75,6 @@ pub enum Request {
     /// open, with one `Restarted` for each session and then `Done`.
     Restart {
         approval: String,
-        /// How long each may take to be at rest.
-        wait_s: u64,
     },
     Status,
 }

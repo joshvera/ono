@@ -294,10 +294,7 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
             let sessions = restart::plan(shared, &targets, caller)?;
             ipc::send(stream, &Response::RestartPlan { sessions })
         }
-        Request::Restart { approval, wait_s } => {
-            let wait = Duration::from_secs(wait_s);
-            restart::run(shared, stream, caller, &approval, wait)
-        }
+        Request::Restart { approval } => restart::run(shared, stream, caller, &approval),
         Request::Focus { session } => {
             let found = shared.engine()?.focusing(&session);
             let focused =

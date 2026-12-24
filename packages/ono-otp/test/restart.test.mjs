@@ -57,6 +57,34 @@ test("a role that somebody else has by then is left to them, and the conversatio
   assert.equal(session(a, successor).assignment.role, "worker");
 });
 
+test("a conversation that somebody else has woken is given the vacant role", () => {
+  const a = Account.team();
+  a.end(a.orchestrator);
+  a.run("agents_wake", { agentId: a.orchestrator });
+  const { successor } = restored(a.state, a.orchestrator);
+  assert.equal(holder(a), "vacant");
+  assert.equal(restart(a), true);
+  assert.equal(restored(a.state, a.orchestrator).role, "new");
+  assert.equal(holder(a).session, successor);
+});
+
+test("a prompt that names the session and would be cancelled with it stops a restart", () => {
+  const a = Account.team();
+  a.prompt(a.worker, "for the worker");
+  a.promote(a.projectId, a.worker);
+  assert.match(restartable(a.state, a.worker).error, /this session alone/);
+});
+
+test("an open that fails leaves the role vacant, and says so", () => {
+  const a = Account.team();
+  a.end(a.orchestrator);
+  restart(a);
+  const [{ request, session: opened }] = a.sent("host_command");
+  a.must({ type: "host_result", request, session: opened, result: { type: "failed", reason: "no" } });
+  const { successor, role } = restored(a.state, a.orchestrator);
+  assert.deepEqual([successor, role], [null, "vacant"]);
+});
+
 test("an open session or a worker is not restored", () => {
   const a = Account.team();
   assert.equal(restart(a), false);

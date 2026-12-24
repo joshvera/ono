@@ -329,6 +329,8 @@ pub struct Engine {
     questions: deciding::Questions,
     /// A restart is under way.
     restarting: bool,
+    /// The approval that has started the last one.
+    restart_spent: Option<String>,
     /// When to read a window's label again that Rex did not tell.
     label_at: BTreeMap<String, u64>,
     /// The link that they came over. It has the token's hash only.
@@ -406,6 +408,7 @@ impl Engine {
             asks: adoption::Asks::default(),
             questions: deciding::Questions::default(),
             restarting: false,
+            restart_spent: None,
             label_at: BTreeMap::new(),
             early_from: None,
             worker: WorkerStatus::default(),

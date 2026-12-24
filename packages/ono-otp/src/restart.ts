@@ -23,6 +23,9 @@ export function restartable(state: State, id: string): RestartAnswer {
     : session.ended ? "It has ended."
     : session.adoption !== null ? "A person started this agent, so ono does not know how to resume it."
     // Ending a session gives such an attempt up and sends the prompt again, which only a person may decide.
+    // Mail from before it had the role names the session, and would be cancelled with it.
+    : [...state.mailbox, ...state.inFlight.map(({ mail }) => mail)].some(({ source, target }) =>
+      source.type === "prompt" && "session" in target && target.session === id) ? "A prompt for this session alone is on its way to it."
     : state.unresolved.some(({ key }) => key.session === id) ? "A prompt to it waits for a person's decision: see `ono settle`."
     : beside !== undefined && state.sessions.get(beside)?.ended !== null ? "Its tab was beside one that is gone, so it cannot be opened there again."
     : null;
@@ -47,8 +50,8 @@ export function restored(state: State, id: string): RestartAnswer {
 }
 
 /**
- * Wakes the conversation of an orchestrator that has ended and, if nobody has the role, gives it to the new
- * session before anything else can. Asking again changes nothing.
+ * Wakes the conversation of an orchestrator that has ended, unless somebody has already, and gives the role to the
+ * session that resumes it if nobody has it. It is all one step. Asking again changes nothing.
  */
 export function restart(draft: Draft, id: string): Refusal {
   const old = draft.next.sessions.get(id);
@@ -56,13 +59,15 @@ export function restart(draft: Draft, id: string): Refusal {
   if (!old.ended || old.assignment.role !== "orchestrator") {
     return invalid("session", "Only an orchestrator that has ended can be restored.");
   }
-  if (successorOf(draft.next, id)) return undefined;
-  const refusal = wake(draft, { name: "agents_wake", args: { agentId: id } });
-  if (refusal) return refusal;
+  if (!successorOf(draft.next, id)) {
+    const refusal = wake(draft, { name: "agents_wake", args: { agentId: id } });
+    if (refusal) return refusal;
+  }
   const successor = successorOf(draft.next, id);
   const { projectId } = old.assignment;
   const project = projectId === null ? undefined : draft.next.projects.get(projectId);
-  if (!successor || !project || project.archived || holderOf(draft.next, project.id) !== null) return undefined;
+  if (!successor || successor.assignment.projectId !== projectId || successor.archived) return undefined;
+  if (!project || project.archived || holderOf(draft.next, project.id) !== null) return undefined;
   // A wake supervises for the role, which this session is about to hold itself.
   const role = { orchestratorOf: project.id };
   unsupervise(draft, ({ worker, target }) => worker === successor.id && sameTarget(target, role));

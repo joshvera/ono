@@ -355,7 +355,7 @@ impl Log {
             }
             return Ok(false);
         }
-        self.hears_of_rest(id, &moment, prompt.is_some(), clock)?;
+        self.hears_of_rest(id, &moment, clock)?;
         let Some(text) = prompt else {
             self.detail(id, moment)?;
             return Ok(false);

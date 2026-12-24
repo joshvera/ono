@@ -295,7 +295,11 @@ export class Account extends DurableObject {
   /** For `ono restart`. A host restarts only its own sessions, and an `mcp` token has no way here. */
   #restart(host: string, session: string, apply: boolean): RestartAnswer {
     if (!this.#isOn(host, session)) return { successor: null, role: "unknown", error: "There is no such session on this machine." };
-    if (!apply) return restartable(this.#machine.state, session);
+    if (!apply) {
+      // Once it has ended, what onod asks is what has become of it.
+      const { state } = this.#machine;
+      return state.sessions.get(session)?.ended ? restored(state, session) : restartable(state, session);
+    }
     const result = this.#apply({ type: "restart", session });
     if (result.ok) return restored(this.#machine.state, session);
     const { error } = result;

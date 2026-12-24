@@ -4,6 +4,7 @@
 use crate::process::ProcessIdentity;
 use crate::{
     daemon::{Shared, WORKER_ANSWERS, change, gone, wait_for_hello},
+    decision::MAX_WAIT_S,
     delivery::Unrest,
     engine::{Action, HostCommand, Next, Question, Refused, Restarted, Successor, Told, new_id},
     ipc::{self, Candidate, Holder, Outcome, Response, Targets},
@@ -21,9 +22,9 @@ const SECOND_LOOK: Duration = Duration::from_secs(1);
 const AGAIN: Duration = Duration::from_millis(500);
 /// Rex can keep a closed tab for a minute or two.
 const END_WITHIN: Duration = Duration::from_secs(180);
-/// After a close that Rex did not confirm.
-const UNCONFIRMED_END_WITHIN: Duration = Duration::from_secs(20);
 const UP_WITHIN: Duration = Duration::from_secs(120);
+/// How often the worker is asked meanwhile whether it still has the new session.
+const ASK_EVERY: Duration = Duration::from_secs(3);
 /// How often the worker is asked to restore the role. Asking again changes nothing more.
 const TRIES: u8 = 6;
 const BETWEEN_TRIES: Duration = Duration::from_secs(5);
@@ -61,19 +62,45 @@ pub(super) fn run(
     stream: &UnixStream,
     caller: Option<ProcessIdentity>,
     approval: &str,
-    wait: Duration,
 ) -> io::Result<()> {
-    let sessions = match change(shared, |engine| engine.start_restart(approval))? {
-        Ok(sessions) => sessions,
+    let approval = match change(shared, |engine| engine.start_restart(approval))? {
+        Ok(approval) => approval,
         Err(Refused::NotApproved) => return ipc::send(stream, &Response::NotApproved),
         Err(Refused::Busy) => {
             let message = "another restart is under way".into();
             return ipc::send(stream, &Response::Error { message });
         }
     };
-    let result = all(shared, stream, caller, sessions, wait);
-    shared.engine()?.end_restart();
-    result
+    let _underway = Underway(shared);
+    let wait = Duration::from_secs(approval.wait_s.min(MAX_WAIT_S));
+    all(shared, stream, caller, approval.sessions, wait)
+}
+
+/// The one restart at a time, until it is dropped.
+struct Underway<'a>(&'a Shared);
+impl Drop for Underway<'_> {
+    fn drop(&mut self) {
+        // Without the engine onod stops, and then this is over too.
+        if let Ok(mut engine) = self.0.engine() {
+            engine.end_restart();
+        }
+    }
+}
+
+/// Deliveries to a session wait, until this is dropped.
+struct Hold<'a>(&'a Shared, &'a str);
+impl<'a> Hold<'a> {
+    fn on(shared: &'a Shared, session: &'a str) -> io::Result<Self> {
+        change(shared, |engine| engine.hold_for_restart(session, true))?;
+        Ok(Self(shared, session))
+    }
+}
+impl Drop for Hold<'_> {
+    fn drop(&mut self) {
+        let Self(shared, session) = *self;
+        // A failure here is one of the disk, on which `change` stops onod.
+        let _ = change(shared, |engine| engine.hold_for_restart(session, false));
+    }
 }
 
 fn all(
@@ -127,21 +154,26 @@ fn one(
     outcome.project_id = candidate.project_id;
     outcome.project_name = candidate.project_name;
     if let Some(why) = shared.engine()?.restart_refusal(session, caller) {
-        (outcome.role, outcome.error) = (Holder::Same, Some(why));
+        (outcome.role, outcome.error) = (role_now(shared, session)?, Some(why));
         return Ok(outcome);
     }
     if let Err((role, why)) = may_restart(shared, session)? {
         (outcome.role, outcome.error) = (role, Some(why));
         return Ok(outcome);
     }
-    change(shared, |engine| engine.hold_for_restart(session, true))?;
-    let closing = close(shared, stream, session, wait, &mut outcome);
-    // Nothing keeps a tab from its mail that was not closed.
-    change(shared, |engine| engine.hold_for_restart(session, false))?;
-    if closing? {
+    // Over the whole of it: a tab that Rex closes late gets nothing typed meanwhile.
+    let _hold = Hold::on(shared, session)?;
+    if close(shared, stream, caller, session, wait, &mut outcome)? {
         follow_up(shared, session, &mut outcome)?;
+    } else {
+        outcome.role = role_now(shared, session)?;
     }
     Ok(outcome)
+}
+
+/// Where the worker says the role is.
+fn role_now(shared: &Shared, session: &str) -> io::Result<Holder> {
+    Ok(ask(shared, session, false)?.map_or(Holder::Unknown, |said| said.role))
 }
 
 /// Whether the worker would restart it, as of now.
@@ -164,6 +196,7 @@ fn may_restart(shared: &Shared, session: &str) -> io::Result<Result<(), (Holder,
 fn close(
     shared: &Shared,
     stream: &UnixStream,
+    caller: Option<ProcessIdentity>,
     session: &str,
     wait: Duration,
     outcome: &mut Outcome,
@@ -186,7 +219,7 @@ fn close(
             None
         };
         if refused.is_some() {
-            (outcome.role, outcome.error) = (Holder::Same, refused);
+            outcome.error = refused;
             return Ok(false);
         }
         if !rested {
@@ -207,8 +240,16 @@ fn close(
             continue;
         }
         rested = false;
-        if let Err((role, why)) = may_restart(shared, session)? {
-            (outcome.role, outcome.error) = (role, Some(why));
+        if let Err((_, why)) = may_restart(shared, session)? {
+            outcome.error = Some(why);
+            return Ok(false);
+        }
+        // The worker may have taken a while, and much can change in that.
+        if gone(stream) {
+            continue;
+        }
+        if let Some(why) = shared.engine()?.restart_refusal(session, caller) {
+            outcome.error = Some(why);
             return Ok(false);
         }
         // The last look and the close are one step, so nothing of onod's comes between.
@@ -228,7 +269,8 @@ fn close(
                         ..
                     })
                 );
-                outcome.closed = confirmed;
+                // Or may be: Rex can have taken the close and not said so.
+                outcome.closed = true;
                 if !confirmed {
                     outcome.error = Some("Rex did not confirm that it closed the tab".into());
                 }
@@ -245,23 +287,18 @@ fn close(
 
 /// From the close to the new session.
 fn follow_up(shared: &Shared, session: &str, outcome: &mut Outcome) -> io::Result<()> {
-    let within = if outcome.closed {
-        END_WITHIN
-    } else {
-        UNCONFIRMED_END_WITHIN
-    };
-    if !until(shared, within, |engine| {
+    let told = until(shared, END_WITHIN, |engine| {
         engine.end_is_told(session).then_some(())
-    })?
-    .is_some()
-    {
+    })?;
+    if told.is_none() {
+        outcome.role = role_now(shared, session)?;
         outcome.error.get_or_insert_with(|| {
             "its end was not reported to the worker in time, see `ono ls`".into()
         });
         return Ok(());
     }
     // It has ended, so it was closed, whatever Rex said.
-    (outcome.closed, outcome.error) = (true, None);
+    outcome.error = None;
     let mut answer = ask(shared, session, true)?;
     for _ in 1..TRIES {
         if answer.is_ok() {
@@ -285,19 +322,45 @@ fn follow_up(shared: &Shared, session: &str, outcome: &mut Outcome) -> io::Resul
             .get_or_insert_with(|| "the worker did not reopen the conversation".into());
         return Ok(());
     };
+    await_successor(shared, session, &successor, outcome)
+}
+
+/// Waits for the new tab. A failed open is the worker's to know: it drops the session, and the
+/// role with it.
+fn await_successor(
+    shared: &Shared,
+    session: &str,
+    successor: &str,
+    outcome: &mut Outcome,
+) -> io::Result<()> {
+    let deadline = Instant::now() + UP_WITHIN;
     let mut state = Successor::NotYet;
-    until(shared, UP_WITHIN, |engine| {
-        state = engine.successor(&successor);
-        matches!(state, Successor::Up | Successor::Gone).then_some(())
-    })?;
+    loop {
+        until(shared, ASK_EVERY, |engine| {
+            state = engine.successor(successor);
+            matches!(state, Successor::Up | Successor::Gone).then_some(())
+        })?;
+        match ask(shared, session, false)? {
+            Ok(said) if said.successor.is_none() => {
+                (outcome.role, outcome.successor) = (said.role, None);
+                outcome.error =
+                    Some("the new tab did not open, or has ended: see onod's log".into());
+                return Ok(());
+            }
+            Ok(said) => outcome.role = said.role,
+            Err(_) => outcome.role = Holder::Unknown,
+        }
+        if state == Successor::Up || Instant::now() >= deadline {
+            break;
+        }
+        // It has ended, and the worker has yet to hear of it.
+        if state == Successor::Gone {
+            thread::sleep(AGAIN);
+        }
+    }
     let failed = match state {
         Successor::Up => None,
-        Successor::Gone => {
-            if outcome.role == Holder::New {
-                outcome.role = Holder::Vacant;
-            }
-            Some("the new tab did not open, or has ended: see onod's log".to_owned())
-        }
+        Successor::Gone => Some("the new tab has ended: see onod's log".to_owned()),
         Successor::Opening => Some(format!(
             "Rex has not said that the new tab opened: see `ono ls`, or `ono settle --no-tab {successor}`"
         )),
