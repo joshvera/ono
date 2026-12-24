@@ -18,7 +18,8 @@ export type HostFeature = "effort" | "names" | "recovery" | "adopt";
 // What ono-otp says that it knows. onod keeps the rest back, or an older ono-worker would close the connection.
 // causes: `failure_explained`.
 // settle: a person's decisions about unresolved prompts, which it takes from onod too.
-export type OwnFeature = HostFeature | "causes" | "settle";
+// activity: when the agents last wrote to their transcripts.
+export type OwnFeature = HostFeature | "causes" | "settle" | "activity";
 export type Host = { id: string; online: boolean; features?: readonly HostFeature[] };
 export type Project = {
   id: string;
@@ -77,8 +78,9 @@ export type Session = {
   // null is the main record. Retain the event ID to reject superseded releases.
   blocks: ReadonlyMap<string | null, { on: string; eventId: string }>;
   // Since when an open turn has given no event, and until when a report about that has to wait. null once it is over.
-  // Older states do not have it. Only then a reconnect fills it in.
-  silence?: { since: number; notBefore: number } | null;
+  // Older states do not have it. Only then a reconnect fills it in. written is when the agent last wrote to its
+  // transcript, if that was after since. It puts the report off, and is no event.
+  silence?: { since: number; notBefore: number; written?: number } | null;
   // The last turn, if it failed and nobody knows why. eventId is what told of the failure, and run the failures that it
   // belongs to. null once the cause is known or another turn has begun. Older states do not have it.
   unexplained?: { turn: string; eventId: string; run: string; requestId?: string } | null;

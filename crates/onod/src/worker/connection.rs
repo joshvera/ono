@@ -1,10 +1,14 @@
 //! One connection, from the handshake to its end.
 use crate::{
+    clock::SystemClock,
     config::Config,
     daemon::{Shared, carry_out, change},
     engine::{self, Engine, Told},
+    history::last_written,
     worker::{
-        WorkerStatus, drain,
+        WorkerStatus,
+        activity::Activity,
+        drain,
         link::Link,
         outgoing::Outgoing,
         wire::{HostMessage, Own, Refusal, WorkerMessage},
@@ -26,7 +30,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tungstenite::{
     Error, HandshakeError, Message, WebSocket,
@@ -480,7 +484,14 @@ pub(super) fn serve(
             }
         })
     };
-    let end = talk(&connection, &mut socket, woken, &orders, still_linked);
+    let end = talk(
+        &connection,
+        state,
+        &mut socket,
+        woken,
+        &orders,
+        still_linked,
+    );
     connection.open.store(false, Ordering::Release);
     if !matches!(end, End::Lost(_) | End::Replaced) {
         socket.close();
@@ -500,6 +511,7 @@ pub(super) fn serve(
 
 fn talk(
     connection: &Connection,
+    state: &Path,
     socket: &mut Socket,
     woken: &UnixStream,
     orders: &mpsc::Sender<Heard>,
@@ -507,13 +519,30 @@ fn talk(
 ) -> End {
     let mut pulse = Pulse::new(Instant::now());
     let mut looked = Instant::now();
+    let mut activity = Activity::default();
     loop {
         drain(woken);
         let Ok(mut engine) = connection.shared.engine() else {
             return End::Stopping;
         };
-        connection.outgoing().add_news(&mut engine);
+        let at_work = {
+            let mut outgoing = connection.outgoing();
+            outgoing.add_news(&mut engine);
+            let is_due = outgoing.tells_activity() && activity.is_due(SystemClock.since_boot_ms());
+            is_due.then(|| outgoing.at_work(engine.log()))
+        };
         drop(engine);
+        // Without the engine's lock: every hook waits for that, and a disk can be slow.
+        if let Some(at_work) = at_work
+            && let Ok(config) = Config::load(state)
+        {
+            let written = |source: &_| last_written(source, &config);
+            let news = activity.news(at_work, SystemTime::now(), written);
+            let Ok(_engine) = connection.shared.engine() else {
+                return End::Stopping;
+            };
+            connection.outgoing().add_activity(news);
+        }
         if looked.elapsed() >= LOOK_AGAIN {
             looked = Instant::now();
             if !still_linked() {

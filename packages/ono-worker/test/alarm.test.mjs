@@ -70,6 +70,21 @@ test("a worker that hangs is reported once, and again only after it has done som
   await got(boss, "silent", "blocked", "silent");
 });
 
+test("a worker that writes to its transcript is reported only once it stops, also after a restart", async t => {
+  const { worker: cloud, onod, project, boss, crew: [worker], works } = await fast(t);
+  await cloud.tool("projects_update", { projectId: project.id, silentAfterMinutes: 20 });
+  await works(worker);
+  assert.ok(onod.heard.find(({ type }) => type === "hello").features.includes("activity"));
+  for (let round = 0; round < 8; round++) {
+    await minutes(5);
+    onod.say({ type: "activity", host: "mac", sessions: [{ session: worker.session, quietSeconds: 0 }] });
+    if (round === 4) await cloud.hibernate();
+  }
+  assert.deepEqual(signals(boss), []);
+  await got(boss, "silent");
+  assert.match(boss.texts[0], /\nnothing heard for 2\d minutes in turn /);
+});
+
 test("a worker whose host has died is not reported as silent", async t => {
   const { worker: cloud, project, boss, crew: [worker], works } = await fast(t);
   await cloud.tool("projects_update", { projectId: project.id, silentAfterMinutes: 20 });

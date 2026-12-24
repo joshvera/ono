@@ -130,6 +130,8 @@ struct State {
     phase: Phase,
     active_at: Time,
     wrote_at: Time,
+    // `onod` has yet to tell of the last write.
+    unsent: Bool,
     online: Bool,
     behind: Bool,
     // The worker's session, as `ono-worker` has it.
@@ -172,12 +174,18 @@ struct State {
 }
 
 impl State {
+    // A project's limit can be higher.
+    fn longest(self) -> Int {
+        if LIMIT > LONGEST { LIMIT } else { LONGEST }
+    }
+
     action init() -> State {
         State {
             now: 0,
             phase: Idle,
             active_at: 0,
             wrote_at: 0,
+            unsent: false,
             online: true,
             behind: false,
             known: Idle,
@@ -237,8 +245,8 @@ impl State {
 
     fn silence_due(self) -> Int {
         let last = if ACTIVITY_COUNTS && self.written > self.since { self.written } else { self.since };
-        let is_long = LONGEST_COUNTS && self.since + LONGEST < last + LIMIT;
-        let due = if is_long { self.since + LONGEST } else { last + LIMIT };
+        let is_long = LONGEST_COUNTS && self.since + self.longest() < last + LIMIT;
+        let due = if is_long { self.since + self.longest() } else { last + LIMIT };
         if due > self.not_before { due } else { self.not_before }
     }
 
@@ -382,7 +390,7 @@ impl State {
         };
         let last = if self.wrote_at > self.active_at { self.wrote_at } else { self.active_at };
         let is_real = self.phase == Working
-        && (self.now - last >= LIMIT || self.now - self.active_at >= LONGEST);
+        && (self.now - last >= LIMIT || self.now - self.active_at >= self.longest());
         State {
             ..self,
             told: if ONCE_PER_STRETCH { self.told | told } else { self.told },
@@ -496,7 +504,7 @@ impl State {
 
     // An open connection sends its log at once, and what it has to say about the transcript.
     action time_passes(self) -> State {
-        require self.now < HORIZON && !(self.online && (self.behind || self.has_written()));
+        require self.now < HORIZON && !(self.online && (self.behind || self.unsent));
         Self {
             ..self,
             now: self.now + 1,
@@ -529,6 +537,7 @@ impl State {
             phase,
             active_at: self.now,
             wrote_at: if HAS_ACTIVITY { self.now } else { self.wrote_at },
+            unsent: false,
         };
         if self.online && !self.behind {
             now.hears(phase).commit(self, false)
@@ -540,24 +549,22 @@ impl State {
         }
     }
 
-    // Whether there is something to tell about the transcript.
-    fn has_written(self) -> Bool {
-        HAS_ACTIVITY && self.phase == Working && self.wrote_at > self.written
-    }
-
     // Says when, and not only that: it can come long after. It has no number, is not logged, and is no event.
     fn hears_of_activity(self) -> State {
-        let at = if REPORT_SAYS_WHEN { self.wrote_at } else { self.now };
+        let said = if REPORT_SAYS_WHEN { self.wrote_at } else { self.now };
+        let at = if said > self.written { said } else { self.written };
         if ACTIVITY_IS_NO_EVENT {
             State {
                 ..self,
                 written: at,
+                unsent: false,
             }
         } else {
             State {
                 ..self,
                 since: at,
                 written: at,
+                unsent: false,
                 told: {},
             }.sweep()
         }
@@ -569,13 +576,14 @@ impl State {
         let now = State {
             ..self,
             wrote_at: self.now,
+            unsent: true,
         };
         if self.online && !self.behind { now.hears_of_activity().commit(self, false) } else { now }
     }
 
     // After a reconnect.
     action activity_arrives(self) -> State {
-        require self.online && !self.behind && self.has_written();
+        require self.online && !self.behind && self.unsent;
         self.hears_of_activity().commit(self, false)
     }
 
@@ -1028,6 +1036,20 @@ impl State {
         }
     }
 
+    // Only what a transcript has to do with.
+    action driven_by_writes(self) -> State {
+        any {
+            self.time_passes(),
+            self.alarm_comes(),
+            self.turn_starts(),
+            self.writes(),
+            self.disconnects(),
+            self.reconnects(),
+            self.log_arrives(),
+            self.activity_arrives(),
+        }
+    }
+
     // The shorter ways to a delivery, and what can go wrong with one. Random steps seldom get there among all the others.
     action driven_to_a_delivery(self) -> State {
         let is_quiet = self.attempt == None;
@@ -1134,8 +1156,8 @@ impl State {
         && t in self.links
         && !self.deleted
         && self.reader(t) != Some(Worker)
-        && !self.has_written()
-        && (self.now >= last + LIMIT || self.now >= self.quiet_from + LONGEST)
+        && !self.unsent
+        && (self.now >= last + LIMIT || self.now >= self.quiet_from + self.longest())
         && self.now >= self.not_before
         && !(t in self.heard)
         && !self.waits(Silent(self.since, t))
@@ -1280,9 +1302,9 @@ impl State {
         )
     }
 
-    // It works again, and the message about its silence was read. A second one could only repeat it.
-    fn no_worker_goes_on_after_a_report(self) -> Bool {
-        !(self.known == Working && Role in self.heard && self.written > self.since && self.now > self.written)
+    // It writes again after the message about its silence was read. A second one could only repeat it.
+    fn no_worker_goes_on_after_a_report(self, next: State) -> Bool {
+        !(Role in self.heard && self.known == Working && next.since == self.since && next.written > self.written)
     }
 
     // It has worked for too long already when it loses the role.
@@ -1439,6 +1461,15 @@ model active_silence_is_reported {
     const HAS_ACTIVITY = true;
 }
 
+// Here a write before the connection broke matters by itself: the longest time is not over sooner.
+model late_activity_is_reported {
+    ..active_silence_is_reported;
+    const HORIZON = 4;
+    const LIMIT = 2;
+    const LONGEST = 4;
+    const GIVES_UP = 0;
+}
+
 // Also if there are two of them, or the supervisor that was named ends.
 model both_supervisors_hear {
     ..silence_is_reported;
@@ -1470,6 +1501,11 @@ model driven_silence {
 model driven_activity {
     ..active_silence;
     next = State::driven;
+}
+
+model written_activity {
+    ..driven_activity;
+    next = State::driven_by_writes;
 }
 
 model driven_timers {
@@ -1532,11 +1568,7 @@ model a_loop_is_never_reported {
 
 // The turn begins at 1, writes at 2 and hangs. The connection is back at 3.
 model a_late_report_counts_from_its_arrival {
-    ..active_silence_is_reported;
-    const HORIZON = 4;
-    const LIMIT = 2;
-    const LONGEST = 4;
-    const GIVES_UP = 0;
+    ..late_activity_is_reported;
     const REPORT_SAYS_WHEN = false;
     expect = property(State::silence_is_noticed);
 }
@@ -1807,8 +1839,8 @@ model an_active_worker_is_left_alone {
 model a_worker_goes_on_after_a_report {
     ..active_silence;
     const LIMIT = 1;
-    invariants = [State::no_worker_goes_on_after_a_report];
-    expect = invariant(State::no_worker_goes_on_after_a_report);
+    step_properties = [State::no_worker_goes_on_after_a_report];
+    expect = step_property(State::no_worker_goes_on_after_a_report);
 }
 
 model a_demoted_worker_is_reported {
@@ -1843,6 +1875,19 @@ test silence_drive {
     coverage = partial;
     disabled_every = 4;
     expect = ok;
+}
+
+test activity_drive {
+    ..silence_drive;
+    model = driven_activity;
+    args = ["driven_activity"];
+    seeds = 256;
+}
+
+test activity_writes_drive {
+    ..activity_drive;
+    model = written_activity;
+    args = ["written_activity"];
 }
 
 test timers_drive {
@@ -1889,6 +1934,34 @@ test supervisions_delivery_drive {
 test silence_is_told_again_and_again {
     ..silence_delivery_drive;
     args = ["delivered_silence", "silence_is_told_again_and_again"];
+    expect = diverges;
+}
+
+test a_busy_worker_counts_as_silent {
+    ..activity_writes_drive;
+    seeds = 512;
+    args = ["written_activity", "a_busy_worker_counts_as_silent"];
+    expect = diverges;
+}
+
+test a_loop_is_never_reported {
+    ..activity_writes_drive;
+    seeds = 512;
+    args = ["written_activity", "a_loop_is_never_reported"];
+    expect = diverges;
+}
+
+test a_late_report_counts_from_its_arrival {
+    ..activity_writes_drive;
+    seeds = 512;
+    args = ["written_activity", "a_late_report_counts_from_its_arrival"];
+    expect = diverges;
+}
+
+test activity_counts_as_an_event {
+    ..activity_writes_drive;
+    seeds = 512;
+    args = ["written_activity", "activity_counts_as_an_event"];
     expect = diverges;
 }
 

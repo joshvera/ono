@@ -206,6 +206,21 @@ fn a_refusal_is_reported_alone_and_in_a_list() {
 }
 
 #[test]
+fn activity_says_how_long_ago_and_not_when() {
+    let wire = round_trip(HostReport::Activity {
+        host: "mac".into(),
+        sessions: vec![Written {
+            session: "s".into(),
+            quiet_seconds: 12,
+        }],
+    });
+    assert_eq!(
+        wire,
+        r#"{"type":"activity","host":"mac","sessions":[{"session":"s","quietSeconds":12}]}"#
+    );
+}
+
+#[test]
 fn failed_open_names_the_new_session_and_request() {
     round_trip(HostReport::HostResult {
         request: "wake-1".into(),

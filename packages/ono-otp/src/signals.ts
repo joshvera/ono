@@ -112,6 +112,10 @@ export function describe(
 export const silent = (turn: string, worker: string, minutes: number, request?: string) =>
   `nothing heard for ${minutes} minutes in ${turnName(turn, worker)}${request === undefined ? "" : ` for ${request}`} (a long job or a hang)`;
 
+/** The agent still writes, but there has been no event for as long as a turn may take. */
+export const busy = (turn: string, worker: string, minutes: number, request?: string) =>
+  `still busy after ${minutes} minutes in ${turnName(turn, worker)}${request === undefined ? "" : ` for ${request}`} (a long job or a loop)`;
+
 const STUCK: Record<StuckCause, string> = {
   unconfirmed: "nobody knows whether the agent got it, and a person has to decide. Do not send it again",
   offline: "its host is offline",

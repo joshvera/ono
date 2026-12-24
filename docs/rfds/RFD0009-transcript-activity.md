@@ -1,6 +1,6 @@
 # RFD 0009: a busy worker is not silent
 
-- Status: Draft, for review
+- Status: Implemented. Checks with real agents are open (section 7)
 - Date: 2026-12-24
 - Model: [`specs/role-timer.spock`](../../specs/role-timer.spock), the models with `HAS_ACTIVITY`
 - Measurements: [2026-12-24-transcript-activity.md](../research/2026-12-24-transcript-activity.md)
@@ -10,7 +10,7 @@
 
 A worker that gives no event for 30 minutes in a turn is reported as `silent`. Between the start and the end of a turn there is no event, so this reports every long turn, and most of these are healthy.
 
-1. **`onod` tells when the agent's transcript was last written**, at most every 4 minutes and only during a turn. All four harnesses write it as they go. No hook is added.
+1. **`onod` tells when the agent's transcript was last written**, at most every 2 minutes and only during a turn. All four harnesses write it as they go. No hook is added.
 2. **That puts the report off.** It is due once nothing has been written for as long as the limit says.
 3. **But not for ever.** After 3 hours without an event the turn is reported all the same, or an agent that calls tools in a loop would stay hidden.
 4. **There is still one report for each silence.** The orchestrator's contract now says to set a timer for a job that it leaves running.
@@ -20,24 +20,28 @@ The rule behind 2 and 4: **activity is no event.** It can put a report off. It n
 ## 1. What `onod` tells
 
 ```json
-{ "type": "activity", "session": "4f1c…", "quietSeconds": 12 }
+{ "type": "activity", "host": "mac", "sessions": [{ "session": "4f1c…", "quietSeconds": 12 }] }
 ```
 
 This is a `HostReport`, beside `renamed` and `found`. It has no sequence number, is not in `onod`'s log, is not acknowledged and is not repeated.
 
 | | |
 |---|---|
-| **When** | `onod` looks at the file's modification time once every 4 minutes for each session that is in a turn, and at once on a new connection. It says something only if the file was written since it last did |
-| **What** | How long ago that was, by the machine's own clock, and not when. The clocks of the machine and of `ono-worker` need not agree |
+| **When** | Every 2 minutes, and at once after the `hello` of a new connection, `onod` looks at when the transcripts were last modified. It sends one report for the whole host, and none if nothing was written |
+| **Which** | Sessions in a turn that do not wait for a person. Not those whose events `ono-worker` has refused: it has an old turn of theirs, or none |
+| **What** | How long ago the write was, by the machine's own clock, and not when. The clocks of the machine and of `ono-worker` need not agree |
 | **To whom** | Only to an `ono-worker` whose `hello` names `activity` |
 | **If it cannot** | Without a transcript, or if it cannot be looked at, nothing is said. The worker is then reported as before |
 
 - **Why it says how long ago.** A report can come long after the write: the connection was broken, or `onod` was not running. If it counted from its arrival, a hang behind a bad connection would look like work.
-- **Why every 4 minutes.** The lowest limit of a project is 5, so a worker that writes all the time is never due.
-- **A write can go unnoticed for up to 4 minutes.** If a pause ends just before the report is due, it is still reported. That needs a pause of more than 26 minutes.
+- **Why every 2 minutes.** The lowest limit of a project is 5. With that limit, a worker can be reported wrongly if it pauses for more than 3 minutes and writes again just before the report is due. With 30 minutes, that takes a pause of more than 28.
+- **The 2 minutes go on while the machine sleeps**, or a short sleep would stretch them.
+- **What it costs.** Each report wakes `ono-worker`'s object, which then loads its whole state, and stores the sessions named in it. That is at most 30 times an hour for a host, and never while no agent on it is in a turn.
+- **A hook could name any file.** So the file has to be where this harness keeps its transcripts, must be a regular file and no link, as for `agents_history`. Nothing in it is read. `onod` looks without the lock that every hook waits for.
+- **Any other time counts as a write, not only a later one.** A clock that was set back would otherwise hide all writes until it has caught up. A time more than 2 seconds ahead says nothing, since nobody knows how long ago that was.
 - **Why the `hello`.** `ono-worker` closes the connection of the whole host over a message that it does not know.
 
-What is kept is one time for each session, in the memory of the connection. After a restart or a new connection `onod` may say the same again, which changes nothing.
+What is kept is the path and one time for each session, in the memory of the connection. A new connection says it again, which changes nothing.
 
 ## 2. When a worker is reported
 
@@ -52,20 +56,20 @@ due = max(notBefore, min(max(since, written) + limit, since + max(limit, 3 h)))
 - **With a limit of `null` nothing is reported**, also not after 3 hours. With one of more than 3 hours, activity changes nothing.
 - **A signal that waits is not withdrawn** if the agent writes again. It was true when it was stored. To withdraw it, it would have to count as untold, and an attempt that may have been read could then be told twice. The price is one look too many, if the orchestrator was busy when the worker went on.
 
-The text says which of the two it is:
+The text says which of the two it is. If nothing was written for the limit, it is the first one, with the minutes since the last write or event. Otherwise it is the second, with the minutes since the last event:
 
 ```text
 nothing heard for 34 minutes in turn 9a2e… (a long job or a hang)
 still busy after 180 minutes in turn 9a2e… (a long job or a loop)
 ```
 
-**3 hours is a guess.** Of about 9,600 turns in 14 days, 25 were longer, and 47 were longer than 2 hours. It is counted from the last event, so an answer to a question begins it anew. It is no setting: `silentAfterMinutes` is there, and nobody has asked for a second one.
+**3 hours is a guess.** Of about 9,600 turns in 14 days, 25 were longer than that, and 47 longer than 2 hours. It is counted from the last event, so an answer to a question begins it anew. It is no setting: `silentAfterMinutes` is there, and nobody has asked for a second one.
 
 ## 3. What the orchestrator is told to do
 
 There is no second report, so an orchestrator that looks and leaves the job running has to come back by itself. The contract gets this instruction. Claude Code's limit leaves 17 characters, so other text makes room:
 
-> "silent": a long job, a loop or a hang. Look once. If you leave it running, use projects_timer_set, as for anything to check later. "stuck": do not resend it. Tell the user, or cancel it if the host is offline. A [Timer] note goes to whoever orchestrates by then.
+> "silent": a long job, a loop or a hang. Look once. "stuck": do not resend it. Tell the user, or cancel it if the host is offline. If you leave a silent job running, or to look later, use projects_timer_set. Its [Timer] note goes to whoever orchestrates by then.
 
 Everything that was in the old text is still there, except the words "no event for long in a turn", which the signal says itself.
 
@@ -85,19 +89,20 @@ Either can go first, and either can go back. A stored `written` means nothing to
 
 | Model | States | Shows |
 |---|--:|---|
-| `active_silence` | 2,014,416 | All of RFD 0005's rules for silence hold. A report is only about a worker that has written nothing for the limit, or has been without an event for the longest time |
-| `active_silence_is_reported` | 2,941,400 | Whoever should hear of a silence does, also if the agent writes all the time, or wrote before the connection broke |
+| `active_silence` | 2,046,974 | All of RFD 0005's rules for silence hold. A report is only about a worker that has written nothing for the limit, or has been without an event for the longest time |
+| `active_silence_is_reported` | 2,980,396 | Whoever should hear of a silence does, also if the agent writes all the time |
+| `late_activity_is_reported` | 2,052,983 | The same if it wrote before the connection broke and then hung |
 
-| Rule dropped | What breaks |
-|---|---|
-| Activity counts | a busy worker is reported |
-| Not for ever | a loop is never reported |
-| A report says when | a hang behind a broken connection is reported too late |
-| Activity is no event | one turn is reported again and again |
+| Rule dropped | What breaks | In the shipped code too |
+|---|---|---|
+| Activity counts | a busy worker is reported | yes |
+| Not for ever | a loop is never reported | yes |
+| A report says when | a hang behind a broken connection is reported too late | yes |
+| Activity is no event | one turn is reported again and again | yes |
 
-Two more show that the interesting cases happen: a busy worker is left alone, and one goes on after it was reported. One model drives the shipped code.
+"In the shipped code" means that the drive of `ono-otp` notices when the rule is taken out of it. Two more models show that the interesting cases happen: a busy worker is left alone, and one writes again after it was reported.
 
-**Not modeled:** the 4 minutes, in which a write goes unnoticed; the `hello`; a file that something else writes.
+**Not modeled:** the 2 minutes in which a write goes unnoticed; the `hello`; the text; a limit above 3 hours; a file that something else writes. Tests cover the text, the limits and the `hello`.
 
 ## 6. What it does not do
 
@@ -108,7 +113,15 @@ Two more show that the interesting cases happen: a busy worker is left alone, an
 ## Alternatives
 
 - **A hook for each tool.** It starts a process for each call, needs new hooks on every machine, and says nothing during a long command either.
-- **An event with a sequence number.** Each is a write with `fsync` in `onod`, stays in `seenEvents` for good, and is sent again after a reconnect.
+- **An event with a sequence number.** Each is a write with `fsync` in `onod`, stays in `ono-worker`'s `seenEvents` for good, and is sent again after a reconnect.
 - **Activity begins a new silence.** Then each long pause of a turn is reported by itself. The project has decided against repeated notices.
 - **`onod` decides that a worker is silent.** It knows neither the limit nor the supervisors (RFD 0005).
 - **Reading the transcript.** The time of the last write is enough, and the text stays where it is.
+
+## 7. Review, and what is open
+
+A Gemini model reviewed the draft and the model against the code: `REVISE`, with two P1, five P2 and two P3 findings. All nine were checked and worked in. The larger ones: where the file may be and that no lock is held, the refused sessions, one report for a host instead of one for each session, the exact rule for the text, clocks that are set back, and a check in the model that could not fail for the right reason.
+
+- [ ] A turn of more than 30 minutes with a real agent, from `onod` to a deployed `ono-worker`: no report.
+- [ ] A real agent that runs one command for more than 30 minutes: one report.
+- [ ] Whether 3 hours is right, after some weeks of use.

@@ -7,6 +7,7 @@
 - Measurements: [2026-12-23-durable-object-alarms.md](../research/2026-12-23-durable-object-alarms.md)
 - Related: [RFD 0004](RFD0004-wake-batching.md) (batched wakes), which was built first. Section 5 says how the two fit
 - Changes RFD 0001: "Supervision", "The mailbox", and the verdict on timers in "Adding a tool"
+- Changed by [RFD 0009](RFD0009-transcript-activity.md): a worker that writes to its transcript is not silent, for up to 3 hours
 
 ## Summary
 
@@ -28,7 +29,7 @@ The rule behind 2: **a timer belongs to the role.** Whoever holds the role when 
 
 - the session's status is `working` as `agents_list` shows it: a turn is open, nothing waits for a person, and it has not ended or been archived;
 - its host is online;
-- `since` is at least the limit ago;
+- `since` is at least the limit ago, or the last write to the transcript if that was later ([RFD 0009](RFD0009-transcript-activity.md));
 - this supervision has not been told of this silence;
 - its reader is not the worker itself.
 

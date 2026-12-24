@@ -7,7 +7,7 @@ import { address } from "#src/wire";
 
 const SIGNALS = ["completed", "blocked", "failed", "silent"] as const satisfies readonly Signal[];
 /** For the descriptions of the tools that take them. */
-export const SIGNALS_NOTE = '(default: ["completed", "blocked", "failed", "silent"]). silent: the worker is in a turn and has given no event for long, 30 minutes unless its project says otherwise. That can be a long job or a hang.';
+export const SIGNALS_NOTE = '(default: ["completed", "blocked", "failed", "silent"]). silent: the worker is in a turn and nothing was heard of it for long, 30 minutes unless its project says otherwise, or it has been busy for 3 hours. That can be a long job, a hang or a loop.';
 export const signals = array(oneOf(SIGNALS), 1);
 export const signalDelivery = oneOf(["followUp", "steer"]);
 
