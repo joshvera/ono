@@ -1,7 +1,8 @@
 //! `config.json` beside onod's state: the Rex server, and each harness's
-//! configuration directory. Only `ono` writes it. onod reads it for the tabs that
-//! the worker opens.
-use ono_harnesses::event::Harness;
+//! configuration directory. `ono` writes it, except for `history`, which only a person
+//! adds. onod reads it for the tabs that the worker opens and for each transcript that
+//! somebody asks for.
+use ono_harnesses::{event::Harness, history::HistoryReader};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -54,6 +55,36 @@ pub struct Config {
     /// the linked worktrees of repositories in them, wherever those are.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trusted_roots: Vec<PathBuf>,
+    /// Who may read the transcripts of this machine's agents through the worker. No
+    /// command changes it, since an agent can run one. `ono` only keeps it.
+    #[serde(default, skip_serializing_if = "HistoryExport::is_off")]
+    pub history: HistoryExport,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryExport {
+    /// The person, in the viewer.
+    #[serde(default)]
+    pub viewer: bool,
+    /// Every agent of the account: its token does not tell a supervisor from the others.
+    #[serde(default)]
+    pub mcp: bool,
+}
+impl HistoryExport {
+    /// As the file says now. One that cannot be read allows nothing.
+    pub fn load(state: &Path) -> Self {
+        Config::load(state).map_or(Self::default(), |config| config.history)
+    }
+    pub fn is_off(&self) -> bool {
+        !self.viewer && !self.mcp
+    }
+    pub fn allows(self, reader: HistoryReader) -> bool {
+        match reader {
+            HistoryReader::Viewer => self.viewer,
+            HistoryReader::Mcp => self.mcp,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,5 +153,33 @@ mod tests {
         config.trusted_roots = vec!["/repository".into()];
         let text = serde_json::to_string(&config).unwrap();
         assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), config);
+    }
+
+    #[test]
+    fn nobody_may_read_transcripts_unless_the_file_says_so_and_ono_keeps_what_it_says() {
+        let none = HistoryExport::default();
+        let parse = |text: &str| serde_json::from_str::<Config>(text);
+        assert_eq!(parse("{}").unwrap().history, none);
+        let config = parse(r#"{"history":{"mcp":true}}"#).unwrap();
+        assert!(config.history.allows(HistoryReader::Mcp));
+        assert!(!config.history.allows(HistoryReader::Viewer));
+
+        let state = std::env::temp_dir().join(format!("onod-export-{}", std::process::id()));
+        assert_eq!(HistoryExport::load(&state), none, "there is no file");
+        // As `ono hooks` and `ono trust` do it.
+        config.save(&state).unwrap();
+        let mut kept = Config::load(&state).unwrap();
+        kept.trusted_roots = vec!["/repository".into()];
+        kept.save(&state).unwrap();
+        assert_eq!(HistoryExport::load(&state), config.history);
+        for broken in [
+            "{",
+            r#"{"history":{"everybody":true}}"#,
+            r#"{"history":true}"#,
+        ] {
+            fs::write(file(&state), broken).unwrap();
+            assert_eq!(HistoryExport::load(&state), none, "{broken}");
+        }
+        fs::remove_dir_all(state).unwrap();
     }
 }

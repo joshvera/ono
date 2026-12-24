@@ -129,8 +129,14 @@ impl Daemon {
             let shared = Arc::clone(&shared);
             thread::spawn(move || accept(&shared, &listener))
         }];
-        // Nobody waits for this one. It can be in the middle of a handshake, and once
-        // onod stops it can change nothing.
+        // Nobody waits for these two. They can be in the middle of a handshake, and once
+        // onod stops they can change nothing.
+        {
+            let (shared, settings) = (Arc::clone(&shared), settings.clone());
+            thread::spawn(move || {
+                worker::history::run(&shared, &settings.state, &settings.approvals);
+            });
+        }
         {
             let shared = Arc::clone(&shared);
             thread::spawn(move || {

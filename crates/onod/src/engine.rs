@@ -3,7 +3,7 @@ use crate::{
     caller::{self, Refusal, Roots},
     clock::SystemClock,
     config::Config,
-    delivery::{Adoption, Clock, Conversation, Injection, Place, Session, Slot},
+    delivery::{Adoption, Clock, Conversation, Injection, Place, Session, Sighting, Slot},
     ipc::{self, DaemonStatus, OpenTab, Placement, SessionView, StrayTab},
     link::{self, Ask, Link, Listing, Opened, Purpose, Queue, Said, Target, View},
     log::Log,
@@ -1639,13 +1639,25 @@ impl Engine {
             // Without the worker nobody else may answer, so the agent asks in its tab.
             self.note(&format!("session {id} asks for an approval in its tab"));
         }
+        // A subagent's hook has the conversation's ID, but nothing else of it for sure.
+        let is_own = !matches!(
+            parsed.moment,
+            Moment::SubagentStarted { .. } | Moment::SubagentStopped { .. }
+        );
+        // Before anything else, since the harness goes on writing once it has an answer.
+        let sighting = is_own
+            .then(|| {
+                let native = parsed.hook.native();
+                Sighting::new(harness, &parsed.conversation, &parsed.moment, native)
+            })
+            .flatten();
         // The prompt first: it may confirm a delivery that is about to run out.
         let mut typed = false;
         if self.catch_up(&id, CATCH_UP_MS)? {
-            typed = self.pass_on(&id, &parsed)?;
+            typed = self.pass_on(&id, &parsed, sighting.as_ref())?;
         } else {
             self.without_rex(|engine| {
-                typed = engine.pass_on(&id, &parsed)?;
+                typed = engine.pass_on(&id, &parsed, sighting.as_ref())?;
                 Ok(())
             })?;
         }
@@ -1655,11 +1667,6 @@ impl Engine {
         if shared && typed {
             self.tie(&parsed.conversation.id, &id)?;
         }
-        // A subagent's hook has the conversation's ID, but nothing else of it for sure.
-        let is_own = !matches!(
-            parsed.moment,
-            Moment::SubagentStarted { .. } | Moment::SubagentStopped { .. }
-        );
         if is_own {
             self.log
                 .converse(&id, parsed.conversation, &parsed.moment, typed)?;
@@ -1720,8 +1727,14 @@ impl Engine {
         }
     }
 
-    fn pass_on(&mut self, id: &str, parsed: &Parsed) -> io::Result<bool> {
+    fn pass_on(
+        &mut self,
+        id: &str,
+        parsed: &Parsed,
+        sighting: Option<&Sighting>,
+    ) -> io::Result<bool> {
         let (moment, prompt) = (parsed.moment.clone(), parsed.prompt.as_deref());
+        self.log.see(id, sighting)?;
         self.with_tab(id, Purpose::Look, |log, tab, clock| {
             log.hook(id, moment, prompt, tab, clock)
         })

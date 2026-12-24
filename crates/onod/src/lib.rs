@@ -8,6 +8,7 @@ pub mod config;
 pub mod daemon;
 pub mod delivery;
 pub mod engine;
+mod history;
 pub mod ipc;
 mod link;
 pub mod log;
