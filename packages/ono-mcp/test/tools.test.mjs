@@ -21,7 +21,7 @@ async function refused(otp, name, args) {
   const { code, retry } = result.structuredContent.error;
   return [code, retry];
 }
-const mutations = (otp) => otp.calls.filter(({ name }) => !/_(list|get|usage|history|models|submission|supervisions)$/.test(name));
+const mutations = (otp) => otp.calls.filter(({ name }) => !/_(adoptable|list|get|usage|history|models|submission|supervisions)$/.test(name));
 const last = (otp, name) => otp.calls.findLast((call) => call.name === name)?.args;
 
 function account() {
@@ -36,7 +36,7 @@ const ref = (id) => ({ id: `mac:${id}`, host: "mac", hostId: "mac", sessionId: i
 
 test("serves exactly the tools the RFD keeps", () => {
   assert.deepEqual(toolDefinitions.map(({ name }) => name).sort(), [
-    "agents_cancel", "agents_configure", "agents_create", "agents_delete", "agents_get", "agents_history", "agents_list",
+    "agents_adopt", "agents_adoptable", "agents_cancel", "agents_configure", "agents_create", "agents_delete", "agents_get", "agents_history", "agents_list",
     "agents_models", "agents_prompt", "agents_submission", "agents_supervise", "agents_supervisions", "agents_unsupervise",
     "agents_update", "agents_wake", "elicitation_create", "hosts_list", "projects_create", "projects_get",
     "projects_list", "projects_move", "projects_orchestrate", "projects_update", "projects_usage",
@@ -575,4 +575,54 @@ test("MCP retries use the same digest and addressed agent through the real trans
   assert.equal((await ok(otp, "agents_supervise", pair)).created, false);
   assert.deepEqual(await ok(otp, "agents_unsupervise", pair), { removed: true });
   assert.deepEqual(await ok(otp, "agents_unsupervise", pair), { removed: false });
+});
+
+// ─── Agents that a person started ────────────────────────────────────────────
+
+function found() {
+  const otp = account();
+  otp.found = [
+    { host: "mac", agents: [{ session: "s1", harness: "claude", workspace: "file://mac/work", label: "🔥 Fix login" }] },
+    { host: "linux", agents: [{ session: "s2", harness: "agy", workspace: null, label: null }] },
+  ];
+  return otp;
+}
+
+test("agents_adoptable lists what a person started by machine, named as its tab", async () => {
+  assert.deepEqual(await ok(found(), "agents_adoptable"), { hosts: [
+    { host: "mac", agents: [{ id: "mac:s1", harness: "claude-code", name: "Fix login", emoji: "🔥", workspace: "file://mac/work" }] },
+    { host: "linux", agents: [{ id: "linux:s2", harness: "agy", name: "" }] },
+  ] });
+});
+
+test("agents_adopt passes on the address and what was given, and shows the supervision", async () => {
+  const otp = found();
+  const { adopted, agent, supervision } = await ok(otp, "agents_adopt", {
+    agentId: "mac:s1", name: "lead", projectId: "p1", superviseOn: ["failed"],
+  });
+  assert.deepEqual([adopted, agent.id, agent.name], [true, "mac:s1", "lead"]);
+  assert.ok(supervision);
+  assert.deepEqual(last(otp, "agents_adopt"), { host: "mac", agentId: "s1", name: "lead", projectId: "p1", superviseOn: ["failed"] });
+  await ok(otp, "agents_adopt", { agentId: "linux:s2", supervisor: "mac:boss" });
+  assert.equal(last(otp, "agents_adopt").supervisor, "boss");
+  assert.equal((await ok(otp, "agents_adopt", { agentId: "mac:s1" })).adopted, false);
+});
+
+test("agents_adopt refuses what cannot be meant before anything is sent", async () => {
+  const otp = found();
+  const project = { agentId: "mac:s1", projectId: "p1" };
+  for (const args of [
+    { agentId: "mac:s1", name: " " }, { agentId: "mac:s1", emoji: "" }, { agentId: "mac:s1", supervisor: "mac:s1" },
+    // Nobody would supervise it.
+    { agentId: "mac:s1", superviseOnce: true }, { ...project, supervisor: null, superviseOnce: true },
+    { ...project, orchestrator: true, superviseOnce: true },
+  ]) assert.equal((await refused(otp, "agents_adopt", args))[1], "never");
+  assert.deepEqual(await refused(otp, "agents_adopt", { agentId: "s1" }), ["unknownAgent", "never"]);
+  assert.deepEqual(mutations(otp), []);
+});
+
+test("an agent that ono has already is shown as it is", async () => {
+  const otp = found();
+  const { structuredContent: { error } } = await raw(otp, "agents_adopt", { agentId: "mac:w1", name: "mine" });
+  assert.deepEqual([error.code, error.retry, error.data.agent.id, error.data.projectId], ["already_managed", "never", "mac:w1", "p1"]);
 });

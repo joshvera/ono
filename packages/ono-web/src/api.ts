@@ -12,7 +12,10 @@ export type Outcome =
 
 export type Answer = { action: "accept"; content?: Record<string, unknown> } | { action: "decline" | "cancel" };
 
-const PATIENCE_MS = 30_000;
+export type Adoption = { agentId: string; name?: string; projectId?: string; orchestrator?: true };
+
+// Longer than the worker itself waits for a machine.
+const PATIENCE_MS = 35_000;
 
 const REFUSALS = new Map([
   ["stale_attempt", "Someone was faster, or this delivery changed. The list shows how it is now."],
@@ -53,9 +56,16 @@ export class Api {
    * The revision refuses either one if projects changed since the view.
    */
   orchestrate(args: { projectId: string; session: string; mode: "assign" | "promote"; revision: number }): Promise<Outcome> {
-    return this.#post("/mcp", {
-      jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "projects_orchestrate", arguments: args },
-    }, toolOutcome);
+    return this.#call("projects_orchestrate", args);
+  }
+
+  /** Without a name the agent is called what its tab says. The role is refused if someone has it by now. */
+  adopt(args: Adoption): Promise<Outcome> {
+    return this.#call("agents_adopt", args);
+  }
+
+  #call(name: string, args: Record<string, unknown>): Promise<Outcome> {
+    return this.#post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }, toolOutcome);
   }
 
   async #post(path: string, body: unknown, read: (answer: unknown) => Outcome): Promise<Outcome> {

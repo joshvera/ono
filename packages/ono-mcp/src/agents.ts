@@ -197,7 +197,7 @@ export const agentTools = [
   define({
     name: "agents_delete",
     description:
-      "Archive or erase a managed agent. Refuses to archive or erase a project orchestrator. Pass optional projectId to refuse deletion if the agent is not a member of that project.",
+      "Archive or erase a managed agent. Refuses to archive or erase a project orchestrator, and an adopted agent that is still open: its tab is a person's. Pass optional projectId to refuse deletion if the agent is not a member of that project.",
     family: "agents",
     effect: "destroy",
     input: object({ agentId, mode: oneOf(["archive", "erase"]) }, {
@@ -215,7 +215,7 @@ export const agentTools = [
 
 // The link was made with the session. Failing to read it must not fail the create.
 // On a replay it may be gone while others watch the same worker, so never report another one's link.
-async function supervisionOf(
+export async function supervisionOf(
   account: Account, workerId: string, target: Supervision["target"],
 ): Promise<Record<string, unknown>> {
   const supervision = await optional(async () => {
@@ -247,7 +247,7 @@ export const extensionTools = [
   define({
     name: "agents_wake",
     description:
-      "Reopen an ended managed agent (<host>:<agentId>) without sending a prompt or interrupting an active turn. The returned agent may have a new ID; use it from then on. It gets the requested model and effort again. Without a requested model it keeps the conversation's own.",
+      "Reopen an ended managed agent (<host>:<agentId>) without sending a prompt or interrupting an active turn. The returned agent may have a new ID; use it from then on. It gets the requested model and effort again. Without a requested model it keeps the conversation's own. An adopted agent cannot be woken: use its own resume command.",
     family: "extension",
     effect: "write",
     input: object({ agentId }),

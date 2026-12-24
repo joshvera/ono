@@ -138,7 +138,7 @@ test("a connection starts with a hello, then each assignment and name, then what
   assert.deepEqual(account.effects, []);
   connect(account);
   assert.deepEqual(account.effects.map(({ type }) => type), ["hello", "assign", "name", "assign", "name", "host_command"]);
-  assert.deepEqual(account.effects[0], { type: "hello", host: "h", features: ["names", "recovery"], adopted: [] });
+  assert.deepEqual(account.effects[0], { type: "hello", host: "h", features: ["names", "recovery", "adopt"], adopted: [] });
   assert.deepEqual(account.sent("name").map(({ label }) => label), [`${FIRE} Meanwhile`, "Second"]);
 });
 
