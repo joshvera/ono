@@ -2,6 +2,7 @@
 mod agy;
 mod claude;
 mod codex;
+mod composer;
 mod context;
 pub mod event;
 mod hook;
@@ -14,6 +15,7 @@ pub mod trust;
 pub use agy::Agy;
 pub use claude::Claude;
 pub use codex::Codex;
+pub use composer::{Screen, Typed};
 pub use context::assignment_text;
 pub use hook::{HarnessError, Hook};
 pub use pi::Pi;

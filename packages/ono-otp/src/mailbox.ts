@@ -6,8 +6,8 @@ import {
 } from "#otp/draft";
 
 const RETAIN = 7 * DAY;
-// onod answers a new paste with Busy(typing) and pushes nothing if it gives up.
-// It has given up or been confirmed 200 ms plus two five second waits later.
+// onod answers a new paste with Busy(typing) and pushes nothing if it gives up. Unless it has to wait
+// for the agent, it has given up or been confirmed within two such times.
 const TYPING = 11_000;
 
 export const isCurrent = (state: State, pending: Pending) =>
@@ -154,12 +154,12 @@ function confirm(draft: Draft, key: Unresolved): void {
 
 /** The agent took this attempt. turn is null until a link names it. */
 export function taken(draft: Draft, key: Unresolved, turn: string | null): void {
+  confirm(draft, key);
   const pending = draft.next.inFlight.find(other => sameKey(other.key, key));
   if (!pending) {
-    if (!draft.next.unresolved.some(other => sameKey(other.key, key))) confirm(draft, key);
+    takenLate(draft, key, turn);
     return;
   }
-  confirm(draft, key);
   // After a handover the new orchestrator has not seen it. The attempt stays, so that if the role
   // returns before anyone else takes the message, onod answers from its receipt.
   if (!isCurrent(draft.next, pending)) {
@@ -171,6 +171,24 @@ export function taken(draft: Draft, key: Unresolved, turn: string | null): void 
     return;
   }
   delivered(draft, pending, turn);
+}
+
+/**
+ * onod had given up on this attempt before its prompt came. The message is delivered, whether a person
+ * still has to decide about it, it waits, or a newer attempt is out. onod reports that one as
+ * abandoned, and it is then released, since nothing waits for it any more. A message that has gone to
+ * another session stays there: that one has not seen it.
+ */
+function takenLate(draft: Draft, key: Unresolved, turn: string | null): void {
+  const { unresolved, inFlight, mailbox } = draft.next;
+  const isIt = (pending: Pending) => pending.key.message === key.message;
+  const asked = unresolved.find(isIt);
+  const mail = asked?.mail ?? mailbox.find(({ message }) => message === key.message) ?? inFlight.find(isIt)?.mail;
+  if (!mail || recipient(draft.next, mail.target) !== key.session) return;
+  draft.next.unresolved = unresolved.filter(other => other !== asked);
+  if (asked && !sameKey(asked.key, key)) sendSettle(draft, asked.key, "release");
+  const known = asked && sameKey(asked.key, key) ? asked : null;
+  delivered(draft, { mail, key, startedAt: draft.now, turn: known?.turn ?? null, outcome: known?.outcome ?? null }, turn);
 }
 
 function sendSettle(draft: Draft, key: Unresolved, action: SettleAction): void {
@@ -193,9 +211,14 @@ export function abandoned(draft: Draft, key: Unresolved): void {
   draft.submission(pending.mail, { status: "unconfirmed", key });
 }
 
-/** Moves the message. The tab stays closed until onod reports its gate open. */
-export function resolve(draft: Draft, pending: Pending, action: SettleAction): void {
-  const { key, mail } = pending;
+/**
+ * Moves the message. The tab stays closed until onod reports its gate open. `seen` is what the person was
+ * shown. Without one, what an earlier decision was based on still counts.
+ */
+export function resolve(draft: Draft, pending: Pending, action: SettleAction, seen?: number): void {
+  const { key } = pending;
+  const mail = seen === undefined ? pending.mail
+    : { ...pending.mail, seen: { session: key.session, sequence: seen } };
   draft.next.unresolved = draft.next.unresolved.filter(other => other !== pending);
   sendSettle(draft, key, action);
   if (action === "read") {
@@ -215,14 +238,13 @@ export function releaseMisdirected(draft: Draft): void {
 export function busy(draft: Draft, key: Unresolved, stillTyping: boolean): Pending | undefined {
   const pending = draft.next.inFlight.find(other => sameKey(other.key, key));
   if (!pending) return undefined;
-  if (stillTyping) {
-    draft.wakeAt = draft.now + TYPING;
-    return pending;
-  }
-  // Nothing was typed, so the attempt is as good as new.
-  draft.next.inFlight = draft.next.inFlight.map(other =>
-    other === pending ? { ...pending, startedAt: draft.now } : other);
-  return pending;
+  const { typingSince = draft.now, ...rest } = pending;
+  // If nothing was typed, the attempt is as good as new.
+  const now: Pending = stillTyping ? { ...rest, typingSince }
+    : { ...rest, startedAt: draft.now, sequence: draft.next.sessions.get(key.session)?.sequence ?? 0 };
+  draft.next.inFlight = draft.next.inFlight.map(other => other === pending ? now : other);
+  if (stillTyping) draft.wakeAt = draft.now + TYPING;
+  return now;
 }
 
 // ─── Dispatch ────────────────────────────────────────────────────────────────
@@ -235,6 +257,7 @@ export function deliver(draft: Draft, mail: Mail, session: string): void {
   if (!pending) {
     pending = {
       mail, turn: null, outcome: null, key: { message: mail.message, session, attempt: draft.id("attempt") }, startedAt: draft.now,
+      sequence: draft.next.sessions.get(session)?.sequence ?? 0,
     };
     draft.next.inFlight = [...draft.next.inFlight, pending];
     // A lost reply, Busy or a human settlement says nothing about a later link.
@@ -246,7 +269,8 @@ export function deliver(draft: Draft, mail: Mail, session: string): void {
     }
   }
   draft.session(session, { ready: false });
-  draft.send(session, { type: "deliver", delivery: { ...pending.key, text: mail.text } });
+  const seen = mail.seen?.session === session && draft.knows(session, "recovery") ? { seen: mail.seen.sequence } : {};
+  draft.send(session, { type: "deliver", delivery: { ...pending.key, text: mail.text, ...seen } });
 }
 
 const interruptsFirst = (a: Mail, b: Mail) =>

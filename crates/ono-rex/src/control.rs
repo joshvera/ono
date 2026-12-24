@@ -39,9 +39,16 @@ pub(crate) struct Control {
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const PROTOCOL: &str = "rex.control.v1";
+/// The first with which Rex keeps to the `area` of a `format` call. Before that it returns
+/// the scrollback too, and the cursor's row does not fit the rows.
+const REVISION: u32 = 37;
 
 impl Control {
     pub fn connect(path: &Path) -> Result<Self> {
+        Self::connect_with(path, REVISION)
+    }
+
+    pub fn connect_with(path: &Path, revision: u32) -> Result<Self> {
         let socket = UnixStream::connect(path)?;
         socket.set_read_timeout(Some(TIMEOUT))?;
         socket.set_write_timeout(Some(TIMEOUT))?;
@@ -61,7 +68,7 @@ impl Control {
             request: 0,
             broken: false,
         };
-        control.send(json!({"type":"hello","api_revision":31,"client":{
+        control.send(json!({"type":"hello","api_revision":revision,"client":{
             "kind":"cli","name":"ono","platform":std::env::consts::OS,"version":env!("CARGO_PKG_VERSION")
         }}))?;
         let welcome = control.receive()?.ok_or(io::ErrorKind::TimedOut)?;

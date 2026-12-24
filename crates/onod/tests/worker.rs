@@ -4,7 +4,7 @@
 mod common;
 use common::*;
 use ono_harnesses::event::*;
-use ono_rex::{Status, WindowLabel};
+use ono_rex::{Change, RecordId, Status, WindowLabel};
 use onod::process::ProcessIdentity;
 use onod::{
     daemon::Daemon,
@@ -180,7 +180,10 @@ impl Machine {
             assert_eq!(request.uri(), "/api/hosts/mac/ws");
             assert_eq!(request.headers()["authorization"], expected);
             // Without it the worker refuses to open an agent with an effort.
-            assert_eq!(request.headers()["ono-features"], "effort,names,adopt");
+            assert_eq!(
+                request.headers()["ono-features"],
+                "effort,names,recovery,adopt"
+            );
             Ok(response)
         };
         Worker(tungstenite::accept_hdr(self.knock(), check).unwrap())
@@ -197,13 +200,18 @@ impl Worker {
         serde_json::from_str(message.to_text().unwrap()).unwrap()
     }
     fn holds(&mut self) -> Vec<ActiveHold> {
-        match self.hear() {
+        let holds = match self.hear() {
             Said::Report(HostReport::TabHolds { host, holds }) => {
                 assert_eq!(host, "mac");
                 holds
             }
             other => panic!("expected the holds first: {other:?}"),
-        }
+        };
+        let host = "mac".into();
+        let sessions = vec![];
+        let refusals = HostReport::ComposerRefusals { host, sessions };
+        assert_eq!(self.hear(), Said::Report(refusals));
+        holds
     }
     fn event(&mut self) -> Event {
         match self.hear() {
@@ -227,6 +235,10 @@ impl Worker {
             session: "nobody".into(),
             attempt: "a".into(),
         };
+        self.confirm(key);
+    }
+    /// The tab's gate is closed.
+    fn confirm(&mut self, key: Unresolved) {
         self.say(&json!({"type": "confirm", "key": key}));
         let gate_open = false;
         let answer = HostReport::Confirmed { key, gate_open };
@@ -355,10 +367,7 @@ fn attempts_and_their_turns_follow_the_events_and_an_answer_follows_its_effects(
     host.report(Status::Done);
     // onod stops before this one is confirmed.
     host.send("lost");
-    let attempt = |attempt: &str| Unresolved {
-        attempt: attempt.into(),
-        ..key()
-    };
+    let attempt = key_of;
     let events = host.s().events().len();
     let turn = match host.s().links().next().unwrap() {
         HostReport::TurnLinked { turn, .. } => turn,
@@ -390,7 +399,7 @@ fn attempts_and_their_turns_follow_the_events_and_an_answer_follows_its_effects(
         message: key.message.clone(),
         session: key.session.clone(),
         attempt: key.attempt.clone(),
-        action: SettleAction::Read,
+        action: SettleAction::Release,
     };
     let gate_open = false;
     let tab = AttemptKey {
@@ -409,12 +418,72 @@ fn attempts_and_their_turns_follow_the_events_and_an_answer_follows_its_effects(
     assert_eq!(worker.holds(), [ActiveHold::Dirty { key: tab.clone() }]);
     worker.sequences(events);
     assert_eq!(worker.hear(), linked);
-    let key = Clear::Attempt(tab);
+    let key = Clear::Attempt(AttemptClear {
+        session: tab.session,
+        attempt: tab.attempt,
+        state: Some(AttemptState::Dirty),
+    });
+    // Without Rex nobody can empty the composer, so the tab stays as it is.
     worker.say(&json!({"type": "clear", "clear": key}));
-    let change = ClearState::Freed { key: key.clone() };
-    assert_eq!(worker.hear(), Said::Report(HostReport::TabHold { change }));
-    let cleared = HostReport::Cleared { key, gate_open };
-    assert_eq!(worker.hear(), Said::Report(cleared));
+    let failed = HostReport::ClearFailed { key };
+    assert_eq!(worker.hear(), Said::Report(failed));
+}
+
+#[test]
+fn a_late_prompt_and_a_refusal_are_told_on_every_connection_until_they_are_over() {
+    let mut host = given_up();
+    assert!(host.take());
+    let place = host.s().place().unwrap().clone();
+    let names = Names::opened(None, false);
+    host.log
+        .place("t", Harness::Claude, "boot", place, names)
+        .unwrap();
+    let mut other = Rex {
+        records: host.tab.records.clone(),
+        composer: "a draft".into(),
+        ..Rex::default()
+    };
+    let change = Change::Reported {
+        record: RecordId::Main,
+        report: other.records[&RecordId::Main].clone(),
+        reporter: None,
+    };
+    host.log.change("t", change).unwrap();
+    let mail = Delivery {
+        session: "t".into(),
+        ..mail("b")
+    };
+    host.log.deliver(&mail, &mut other, &host.time).unwrap();
+    let events: usize = host.log.sessions().map(|s| s.events().len()).sum();
+    let machine = Machine::linked(Some(host));
+
+    let taken = Said::Report(HostReport::Taken { key: key() });
+    for _ in 0..2 {
+        let mut worker = machine.accept(TOKEN);
+        assert!(matches!(
+            worker.hear(),
+            Said::Report(HostReport::TabHolds { .. })
+        ));
+        let refusals = HostReport::ComposerRefusals {
+            host: "mac".into(),
+            sessions: vec!["t".into()],
+        };
+        assert_eq!(worker.hear(), Said::Report(refusals));
+        worker.sequences(events);
+        assert_eq!(worker.hear(), taken);
+    }
+    let mut worker = machine.accept(TOKEN);
+    worker.hear();
+    worker.hear();
+    worker.sequences(events);
+    assert_eq!(worker.hear(), taken);
+    worker.confirm(key());
+    drop(worker);
+    let mut worker = machine.accept(TOKEN);
+    worker.hear();
+    worker.hear();
+    worker.sequences(events);
+    worker.nothing_more();
 }
 
 #[test]
@@ -802,6 +871,31 @@ fn a_hold_comes_after_the_events_of_an_agent_that_the_worker_turns_out_to_have()
     };
     let change = ClearState::Active(ActiveHold::Held { key });
     assert_eq!(worker.hear(), Said::Report(HostReport::TabHold { change }));
+    assert_eq!(worker.hear(), empty_list());
+    worker.nothing_more();
+}
+
+#[test]
+fn a_composer_with_text_in_it_is_told_of_an_agent_that_the_worker_turns_out_to_have() {
+    let mut host = adopted();
+    let session = "s".to_owned();
+    if let Some(hold) = host.s().hold().map(str::to_owned) {
+        host.clear(Clear::Hold(HoldKey { session, hold }));
+    }
+    host.tab.menu = true;
+    let composer = BusyState::Composer;
+    assert_eq!(host.send("a"), DeliveryResult::Busy { state: composer });
+    let (machine, count) = Machine::start_with(host, false);
+    let mut worker = machine.accept(TOKEN);
+    worker.holds();
+    worker.nothing_more();
+    worker.say(&hello(&[("s", false)]));
+    worker.sequences(count);
+    let told = HostReport::ComposerRefusal {
+        session: "s".into(),
+        refused: true,
+    };
+    assert_eq!(worker.hear(), Said::Report(told));
     assert_eq!(worker.hear(), empty_list());
     worker.nothing_more();
 }

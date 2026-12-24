@@ -28,6 +28,10 @@ export function project(state: Directory, by: { projectId: string } | { name: st
   return { ok: true, value: { revision: state.revision, project: found, members } };
 }
 
+/** Whether mail waits for this session, itself or as an orchestrator. */
+export const waitsFor = (state: State, session: string) =>
+  state.mailbox.some(({ target }) => recipient(state, target) === session);
+
 export type SessionStatus = "starting" | "idle" | "working" | "input_required" | "unavailable" | "archived";
 
 /** The status that agents_list filters by. */

@@ -256,11 +256,18 @@ fn nothing_of_an_agent_that_nobody_adopted_is_for_the_worker_and_little_is_kept(
     assert!(h.s().events().len() <= 64);
     assert_eq!(h.log.drain_reports(), []);
     let holds = vec![];
-    let nothing = HostReport::TabHolds {
-        host: "mac".into(),
-        holds,
-    };
-    assert_eq!(h.log.replay("mac".into()), [nothing]);
+    let host = "mac".to_owned();
+    let nothing = [
+        HostReport::TabHolds {
+            host: host.clone(),
+            holds,
+        },
+        HostReport::ComposerRefusals {
+            host: host.clone(),
+            sessions: vec![],
+        },
+    ];
+    assert_eq!(h.log.replay(host), nothing);
 }
 
 /// An older onod drops the mark when it writes the file, or never knew one.
@@ -321,4 +328,108 @@ fn an_agent_that_another_account_does_not_have_is_as_it_was_for_the_one_that_com
     assert!(!h.s().is_managed());
     h.log.rejoin("s").unwrap();
     assert_eq!(sequences(&h), (2..=301).collect::<Vec<_>>());
+}
+
+/// An agent at rest that an account has, with nothing left to tell.
+fn adopted() -> Host {
+    let mut h = by_hand(Harness::Claude, &[Status::Idle]);
+    adopt(&mut h);
+    acknowledge_all(&mut h);
+    h
+}
+/// The worker of another account does not have the agent, and then adopts it.
+fn changes_accounts(h: &mut Host) {
+    h.log.let_go("s").unwrap();
+    h.log.drain_reports();
+    adopt(h);
+}
+fn holds(h: &mut Host) -> Vec<ActiveHold> {
+    let mut reports = h.log.replay("mac".into()).into_iter();
+    reports
+        .find_map(|report| match report {
+            HostReport::TabHolds { holds, .. } => Some(holds),
+            _ => None,
+        })
+        .unwrap()
+}
+fn owes_nothing_old(h: &mut Host) {
+    assert_eq!(h.log.unresolved().next(), None);
+    assert_eq!(h.log.taken_late().next(), None);
+    let is_old = |r: &HostReport| {
+        matches!(
+            r,
+            HostReport::Taken { .. } | HostReport::Settled { .. } | HostReport::Cleared { .. }
+        )
+    };
+    let reports = h.log.drain_reports();
+    assert!(!reports.iter().any(is_old), "{reports:?}");
+}
+
+/// The next worker has never heard of the message, and could not confirm it either.
+#[test]
+fn a_prompt_that_another_account_left_in_the_tab_is_only_a_hold_for_the_next() {
+    for was_given_up in [true, false] {
+        let mut h = adopted();
+        h.tab.swallows = true;
+        assert_eq!(h.send("a"), busy(BusyState::Typing));
+        if was_given_up {
+            h.tab.blind = true;
+            h.seconds(20);
+            h.tab.blind = false;
+        }
+        let left = h.tab.pastes.last().unwrap().clone();
+        changes_accounts(&mut h);
+        let dirty = ActiveHold::Dirty {
+            key: AttemptKey {
+                session: "s".into(),
+                attempt: "a".into(),
+            },
+        };
+        owes_nothing_old(&mut h);
+        assert_eq!(holds(&mut h), [dirty], "given up: {was_given_up}");
+
+        // The person sends it after all.
+        h.tab.composer.clear();
+        h.hook(&left);
+        owes_nothing_old(&mut h);
+        h.report(Status::Working);
+        h.report(Status::Done);
+        h.seconds(5);
+        owes_nothing_old(&mut h);
+        assert_eq!(holds(&mut h), []);
+        assert!(h.s().gate_open());
+    }
+}
+
+#[test]
+fn an_answer_that_another_account_waits_for_is_not_given_to_the_next() {
+    let mut h = adopted();
+    h.tab.swallows = true;
+    h.send("a");
+    h.tab.blind = true;
+    h.seconds(20);
+    h.tab.blind = false;
+    h.tab.composer.clear();
+    // It takes a second look.
+    assert_eq!(h.settle(settle()), None);
+    changes_accounts(&mut h);
+    h.seconds(5);
+    owes_nothing_old(&mut h);
+}
+
+#[test]
+fn a_composer_that_is_not_empty_is_told_only_while_the_worker_has_the_agent() {
+    let mut h = adopted();
+    h.tab.menu = true;
+    assert_eq!(h.send("a"), busy(BusyState::Composer));
+    let refusal = |refused| HostReport::ComposerRefusal {
+        session: "s".into(),
+        refused,
+    };
+    assert_eq!(h.log.drain_reports(), [refusal(true)]);
+    h.log.let_go("s").unwrap();
+    h.tab.menu = false;
+    h.seconds(5);
+    assert!(!h.s().is_refused());
+    assert_eq!(h.log.drain_reports(), []);
 }

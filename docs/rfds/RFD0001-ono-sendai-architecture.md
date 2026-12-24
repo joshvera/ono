@@ -742,7 +742,7 @@ It never learns an agent's state from the screen. The composer can only hold `on
 
 | | Program status on 2026-12-22 | Verdict |
 |---|---|---|
-| **Rex** 1.0.1 | Events, and a call for the current state | Supported, tested |
+| **Rex** 1.0.1 | Events, and a call for the current state | Supported. Tested with 1.1.0-preview.2. The look at the composer needs API revision 37: with an older one Rex returns the scrollback too. Whether 1.0.1 has it was not checked. |
 | **Herdr**, `herdr-core` | Its documentation describes all of 1 to 3, with a snapshot on subscribing | Best second driver. Labeled a preview; not tested. |
 | **Herdr**, the terminal app | Not in 0.9.5, the latest release. On `master` it is read, beside Herdr's own screen detection. | Wait for a release, then check that a client can tell a report from a guess |
 | **tmux** | Not in 3.8a, the latest release. Announced for 3.9 as formats such as `pane_program_state`. | Possible later. Its change notifications come at most once a second, so short states can be missed. |

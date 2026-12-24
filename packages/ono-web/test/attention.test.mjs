@@ -2,9 +2,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  candidates, orchestration, countAttention, groupSessions, hasStopFailed, isStuck, needsOrchestrator, observe, settlingMs, shownProjects,
+  candidates, orchestration, countAttention, groupSessions, hasStopFailed, isOverdue, isStuck, needsOrchestrator, observe, settlingMs, shownProjects,
 } from "../src/attention.ts";
-import { project, session, stop, submitted, view } from "./support/views.mjs";
+import { project, session, stop, submitted, view, wait } from "./support/views.mjs";
 
 const SEEN_AT = 1_000_000;
 /** Some milliseconds after the first sighting, with the time of day corrected by any amount. */
@@ -43,6 +43,18 @@ test("held and dirty tabs need a person at once, but not one that also just took
   const seen = observe(new Map(), view({ uncleared: [both] }), after(0));
   assert.deepEqual([held, dirty, both].map(tab => settlingMs(tab, seen, after(0))), [0, 0, 60_000]);
   assert.equal(isStuck(held, seen, after(0)), false, "stuck is only said of submitted tabs");
+});
+
+test("mail that waits for a tab is normal for a minute, and a new wait starts again", () => {
+  const seen = observe(new Map(), view({ waits: [wait()] }), after(0));
+  assert.equal(isOverdue(wait(), seen, after(59_999)), false);
+  assert.equal(isOverdue(wait(), seen, after(60_000)), true);
+  for (const next of [wait({ since: 6 }), wait({ reason: "typing" })]) {
+    const later = observe(seen, view({ waits: [next] }), after(60_000));
+    assert.equal(isOverdue(next, later, after(60_001)), false);
+  }
+  const shown = view({ waits: [wait()] });
+  assert.deepEqual([0, 60_000].map(ms => countAttention(shown, seen, after(ms)).tabs), [0, 1]);
 });
 
 test("a stop has failed at once if nothing was pressed, otherwise after ten seconds of this viewer's clock", () => {

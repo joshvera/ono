@@ -1,9 +1,9 @@
 // A View as it arrives. The types are ono-worker's own.
 import type { Clear, Host, Placement, Unresolved } from "ono-otp/contract";
 import type {
-  AdoptableView, ApprovalView, MailView, ProjectView, QuestionView, SessionView, StopView, UnclearedView, UnresolvedView, View,
+  AdoptableView, ApprovalView, MailView, ProjectView, QuestionView, SessionView, StopView, UnclearedView, UnresolvedView, View, WaitView,
 } from "ono-worker/view";
-import { END, HARNESS, ROLE, SIGNAL, STATUS, STOP, TAB, VACANCY } from "#web/labels";
+import { END, HARNESS, ROLE, SIGNAL, STATUS, STOP, TAB, VACANCY, WAIT } from "#web/labels";
 import { fields, flag, keyOf, list, Malformed, nullable, number, record, text } from "#web/parse";
 import type { Parse } from "#web/parse";
 
@@ -88,7 +88,10 @@ const attempt: Parse<Unresolved> = (value, at) => {
 
 const unresolved: Parse<UnresolvedView> = (value, at) => {
   const get = fields(value, at);
-  return { ...mail(value, at), key: get("key", attempt), agentId: get("agentId", text), startedAt: get("startedAt", number) };
+  return {
+    ...mail(value, at), key: get("key", attempt), agentId: get("agentId", text), startedAt: get("startedAt", number),
+    seen: get("seen", number), hasTurnSince: get("hasTurnSince", flag),
+  };
 };
 
 const clear: Parse<Clear> = (value, at) => {
@@ -97,7 +100,8 @@ const clear: Parse<Clear> = (value, at) => {
   const hold = from.hold === undefined ? null : text(from.hold, `${at}.hold`);
   if (from.attempt !== undefined) {
     const attempt = text(from.attempt, `${at}.attempt`);
-    return hold === null ? { session, attempt } : { session, attempt, hold };
+    const state = from.state === undefined ? {} : { state: keyOf({ submitted: null, dirty: null })(from.state, `${at}.state`) };
+    return { session, attempt, ...state, ...(hold === null ? {} : { hold }) };
   }
   if (hold === null) throw new Malformed(`${at} must name an attempt or a hold`);
   return { session, hold };
@@ -107,7 +111,14 @@ const uncleared: Parse<UnclearedView> = (value, at) => {
   const get = fields(value, at);
   return {
     session: get("session", text), agentId: get("agentId", text), states: get("states", list(keyOf(TAB))),
-    clear: get("clear", clear), clearing: get("clearing", flag),
+    clear: get("clear", clear), clearing: get("clearing", flag), failed: get("failed", flag),
+  };
+};
+
+const wait: Parse<WaitView> = (value, at) => {
+  const get = fields(value, at);
+  return {
+    session: get("session", text), agentId: get("agentId", text), reason: get("reason", keyOf(WAIT)), since: get("since", number),
   };
 };
 
@@ -132,6 +143,7 @@ export const parseView: Parse<View> = (value, at) => {
     questions: get("questions", list(question)),
     unresolved: get("unresolved", list(unresolved)),
     uncleared: get("uncleared", list(uncleared)),
+    waits: get("waits", list(wait)),
     stops: get("stops", list(stop)),
     retained: get("retained", list((value, at) => ({ ...mail(value, at), expiresAt: fields(value, at)("expiresAt", number) }))),
   };

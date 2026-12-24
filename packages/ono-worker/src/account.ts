@@ -9,7 +9,8 @@ import { Machine } from "#worker/machine";
 import type { Applied } from "#worker/machine";
 import { handleMcp } from "#worker/mcp";
 import { AccountOtp } from "#worker/otp";
-import { json, Malformed, object, oneOf, text } from "#worker/parse";
+import { count, json, Malformed, object, oneOf, optional, text } from "#worker/parse";
+import type { Parse } from "#worker/parse";
 import { answer, clear, CLOSE, FEATURES_HEADER, featuresOf, parseHostMessage, sessionsOf, SILENCE_MS } from "#worker/protocol";
 import type { Adopt, Answer, HostMessage, WorkerMessage } from "#worker/protocol";
 import { Questions } from "#worker/questions";
@@ -23,9 +24,12 @@ type Link = { host: string; since: number; retired: boolean };
 const KEEPALIVE_MS = 25_000;
 const OPEN = 1;
 
-const settle = object<Extract<Input, { type: "settle" }>["settle"]>({
-  message: text, session: text, attempt: text, action: oneOf("read", "resend", "release"),
-});
+const settle: Parse<Extract<Input, { type: "settle" }>["settle"]> = (value, at) => {
+  const { seen, ...decision } = object({
+    message: text, session: text, attempt: text, action: oneOf("read", "resend", "release"), seen: optional(count),
+  })(value, at);
+  return seen === undefined ? decision : { ...decision, seen };
+};
 
 export class Account extends DurableObject {
   readonly #machine: Machine;
@@ -209,10 +213,12 @@ export class Account extends DurableObject {
   }
 
   #hear(socket: WebSocket, host: string, message: HostMessage): void {
+    // Anybody could be meant by a list of agents for another host, so nobody is.
+    if (message.type === "found" && message.host !== host) return;
     const isForeign = (session: string) => (this.#machine.state.sessions.get(session)?.host ?? host) !== host;
     // The session of a command can be erased before its answer, so the command says whose it is.
     const asked = message.type === "host_result" ? this.#machine.state.pendingHostCommands.get(message.request)?.host : undefined;
-    if (sessionsOf(message).some(isForeign) || (message.type === "tab_holds" && message.host !== host)
+    if (sessionsOf(message).some(isForeign) || ("host" in message && message.host !== host)
       || (asked !== undefined && asked !== host)) {
       this.#disconnect(socket, CLOSE.forbidden, "That session is on another host.");
       return;
@@ -222,8 +228,6 @@ export class Account extends DurableObject {
       if (asked?.host === host) this.#answer(message.request, message.answer);
       return;
     }
-    // Anybody could be meant by a list for another host, so nobody is.
-    if (message.type === "found" && message.host !== host) return;
     if (message.type === "adopt") {
       send(socket, { type: "adopt_result", request: message.request, error: this.#adopt(host, message) });
       return;

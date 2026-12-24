@@ -25,7 +25,7 @@ after that. A new browser makes its passkey on the page, which then shows the li
 | Projects | A project without an orchestrator, why, and who could be promoted |
 | Sessions | Every session by project, with its status, its holds, and a page of its own. Agents that a person started by hand, to adopt with a name, a project and its vacant role |
 | Deliveries | Messages that may not have arrived: `read`, `resend` or `release` |
-| Tabs | `held`, `dirty` and stuck `submitted` tabs to `clear`, and stops that did not work |
+| Tabs | `held`, `dirty` and stuck `submitted` tabs to `clear`, tabs whose composer or typing has kept mail waiting for a minute, and stops that did not work |
 | Inbox | Questions to answer, and approvals that wait in an agent's tab |
 
 `?` lists the keys. Focus is the selection, so whatever has the focus is what a letter acts on.

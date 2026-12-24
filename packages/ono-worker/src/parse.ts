@@ -23,6 +23,10 @@ export const oneOf = <const T extends string>(...allowed: readonly T[]): Parse<T
 
 export const nullable = <T>(inner: Parse<T>): Parse<T | null> => (value, at) => value === null ? null : inner(value, at);
 
+/** For a field that an older sender does not have. */
+export const optional = <T>(inner: Parse<T>): Parse<T | undefined> => (value, at) =>
+  value === undefined ? undefined : inner(value, at);
+
 export const list = <T>(item: Parse<T>): Parse<T[]> => (value, at) =>
   Array.isArray(value) ? value.map((entry: unknown, index) => item(entry, `${at}[${index}]`)) : fail(at, "a list");
 

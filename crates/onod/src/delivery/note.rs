@@ -1,6 +1,9 @@
 //! What onod's own log says about deliveries that went wrong. It never quotes a prompt:
 //! only the ids in a marker, and those of an unknown one cut short.
-use crate::delivery::{Entry, Receipt, Session, Slot};
+use crate::delivery::{
+    Session,
+    marker::{is_closed, openings, starts_with_one},
+};
 use ono_harnesses::event::*;
 use std::fmt;
 
@@ -42,17 +45,22 @@ pub enum Abandoned {
         ms: u64,
     },
     /// The check before an Enter found the agent like this.
-    Busy(BusyState),
     /// An interrupted prompt may be back in the composer.
     Held,
     /// No hook came after the last Enter.
     Unanswered,
     AnotherPrompt,
-    /// The prompt has the attempt's marker, but something else comes first.
-    MarkerNotFirst,
+    /// The composer was empty before the second Enter, and still no prompt hook came.
+    Gone,
+    /// The composer shows something else before the second Enter.
+    Changed,
+    /// The agent turned out to have an earlier attempt at the same message.
+    EarlierTaken,
     OutOfSight,
     LostRex,
     Restarted,
+    /// Another account did, while the text was still in the composer.
+    Adopted,
     Ended,
 }
 impl fmt::Display for Abandoned {
@@ -61,16 +69,16 @@ impl fmt::Display for Abandoned {
             Self::Unchecked { why, ms } => {
                 return write!(f, "the check before Enter failed after {ms} ms: {why}");
             }
-            Self::Busy(state) => {
-                return write!(f, "the check before Enter found the agent {state:?}");
-            }
             Self::Held => "an interrupted prompt may be in the composer",
             Self::Unanswered => "no prompt hook came in time after the last Enter",
-            Self::AnotherPrompt => "a prompt without its marker was submitted",
-            Self::MarkerNotFirst => "a prompt was submitted with other text before its marker",
+            Self::AnotherPrompt => "a prompt without it was submitted",
+            Self::Gone => "it left the composer, but no prompt hook came in time",
+            Self::Changed => "the composer no longer shows it as it was pasted",
+            Self::EarlierTaken => "the agent has the message from an earlier attempt",
             Self::OutOfSight => "the tab went out of sight",
             Self::LostRex => "the connection to Rex was lost",
             Self::Restarted => "onod restarted",
+            Self::Adopted => "another account has adopted the agent",
             Self::Ended => "the session ended",
         })
     }
@@ -78,20 +86,20 @@ impl fmt::Display for Abandoned {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ignored {
-    /// The attempt had been abandoned already.
-    Late,
     Repeated,
-    /// Of the attempt in progress, which only a marker at the very start confirms.
-    NotFirst,
+    /// Without its closing marker it is only quoted.
+    Quoted,
+    /// The session had ended, or the agent wrote the prompt itself.
+    NotSent,
     Unknown,
     Unreadable,
 }
 impl fmt::Display for Ignored {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Late => "the attempt was abandoned before",
             Self::Repeated => "the attempt was confirmed before",
-            Self::NotFirst => "the prompt does not start with it",
+            Self::Quoted => "the end of the text is missing",
+            Self::NotSent => "nobody sent the prompt to this agent",
             Self::Unknown => "this session has no such attempt",
             Self::Unreadable => "it cannot be read",
         })
@@ -105,6 +113,8 @@ pub enum Note {
         enters: u8,
         why: Abandoned,
     },
+    /// The prompt of an attempt that had been abandoned. It counts all the same.
+    Late { key: Unresolved },
     /// A prompt had this marker, and it changed nothing.
     Ignored {
         session: String,
@@ -126,6 +136,11 @@ impl fmt::Display for Note {
                     "session {session}: abandoned attempt {attempt} (Enters: {enters}): {why}"
                 )
             }
+            Self::Late { key } => write!(
+                f,
+                "session {}: abandoned attempt {} was taken after all",
+                key.session, key.attempt
+            ),
             Self::Ignored {
                 session,
                 attempt,
@@ -143,37 +158,15 @@ impl fmt::Display for Note {
     }
 }
 
-/// The message and attempt of each marker in a prompt, and where it starts.
-fn markers(prompt: &str) -> impl Iterator<Item = (usize, String, String)> {
-    const START: &str = "[ono ";
-    prompt.match_indices(START).filter_map(|(at, _)| {
-        let rest = &prompt[at + START.len()..];
-        let mut ids = serde_json::Deserializer::from_str(rest).into_iter::<(String, String)>();
-        let (message, attempt) = ids.next()?.ok()?;
-        rest[ids.byte_offset()..]
-            .starts_with(']')
-            .then_some((at, message, attempt))
-    })
-}
-
 /// It comes from a prompt, so it could be anything.
 fn printable(id: &str) -> String {
     id.chars().filter(|c| !c.is_control()).take(64).collect()
 }
 
 impl Session {
-    pub(super) fn has_marker_in(&self, prompt: &str) -> bool {
-        let Slot::Typing { key, .. } = &self.slot else {
-            return false;
-        };
-        markers(prompt)
-            .any(|(_, message, attempt)| message == key.message && attempt == key.attempt)
-    }
-
-    /// The markers in a prompt that change nothing. `told` leaves out the attempt in
-    /// progress, because this prompt confirms or abandons it. A marker further in that this
-    /// session does not know is only quoted.
-    pub(super) fn ignored(&self, prompt: &str, told: bool) -> Vec<Note> {
+    /// The markers in a prompt that change nothing, next to the `credited` ones. One further
+    /// in that this session does not know is only quoted.
+    pub(super) fn ignored(&self, prompt: &str, credited: &[Unresolved]) -> Vec<Note> {
         let note = |attempt, enters, why| Note::Ignored {
             session: self.id.clone(),
             attempt,
@@ -182,41 +175,32 @@ impl Session {
         };
         let mut notes = vec![];
         let mut readable = false;
-        for (at, message, attempt) in markers(prompt) {
-            readable |= at == 0;
-            let entry = self
-                .receipts
-                .iter()
-                .find(|r| r.key.message == message && r.key.attempt == attempt);
-            let found = match (entry, &self.slot) {
-                (
-                    Some(Entry { key, .. }),
-                    Slot::Typing {
-                        key: typing,
-                        enters,
-                        ..
-                    },
-                ) if key == typing => {
-                    if told {
-                        continue;
-                    }
-                    note(Some(attempt), Some(*enters), Ignored::NotFirst)
-                }
-                (Some(entry), _) => {
-                    let why = match entry.result {
-                        Receipt::Taken | Receipt::Confirmed { .. } => Ignored::Repeated,
-                        Receipt::Abandoned | Receipt::Typed => Ignored::Late,
+        for marker in openings(prompt) {
+            let first = marker.at == 0;
+            readable |= first;
+            if credited.iter().any(|key| marker.names(key)) {
+                continue;
+            }
+            let known = self.receipts.iter().find(|r| marker.names(&r.key));
+            let found = match known {
+                Some(entry) if entry.typed => {
+                    let why = if !is_closed(prompt, &marker) {
+                        Ignored::Quoted
+                    } else if entry.result.is_taken() {
+                        Ignored::Repeated
+                    } else {
+                        Ignored::NotSent
                     };
-                    note(Some(attempt), entry.enters, why)
+                    note(Some(marker.attempt), entry.enters, why)
                 }
-                (None, _) if at == 0 => note(Some(printable(&attempt)), None, Ignored::Unknown),
-                (None, _) => continue,
+                _ if first => note(Some(printable(&marker.attempt)), None, Ignored::Unknown),
+                _ => continue,
             };
             if !notes.contains(&found) {
                 notes.push(found);
             }
         }
-        if prompt.starts_with("[ono ") && !readable {
+        if starts_with_one(prompt) && !readable {
             notes.push(note(None, None, Ignored::Unreadable));
         }
         notes

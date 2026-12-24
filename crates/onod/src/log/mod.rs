@@ -132,6 +132,11 @@ impl Log {
                 self.reports.extend(state.changes_since(old));
             }
         }
+        // Nobody waits for an answer about an agent that the worker does not have.
+        let answers = std::mem::take(&mut state.answers);
+        if state.is_managed() {
+            self.reports.extend(answers);
+        }
         self.sessions.insert(state.id().to_owned(), state);
         Ok(())
     }
@@ -144,6 +149,12 @@ impl Log {
         let result = f(&mut state)?;
         self.publish(state)?;
         Ok(result)
+    }
+    /// Changes only what a restart may forget, without a write.
+    pub(crate) fn remember(&mut self, id: &str, f: impl FnOnce(&mut Session)) -> io::Result<()> {
+        self.session(id)?;
+        self.sessions.get_mut(id).map(f);
+        Ok(())
     }
     /// Takes in something about the tab's name. Most of it changes nothing in the file.
     pub fn names<T>(&mut self, id: &str, f: impl FnOnce(&mut Names) -> T) -> io::Result<T> {
@@ -187,18 +198,28 @@ impl Log {
     pub fn drain_notes(&mut self) -> Vec<Note> {
         std::mem::take(&mut self.notes)
     }
-    /// Worker reconnection replaces all live hold deltas, even with an empty list.
+    /// Worker reconnection replaces all live hold and refusal deltas, even with empty lists.
     pub fn replay(&mut self, host: String) -> Vec<HostReport> {
         self.reports.clear();
-        let mut reports = vec![HostReport::TabHolds {
-            host,
-            holds: self.managed().flat_map(Session::holds).collect(),
-        }];
+        let refused = self.managed().filter(|s| s.is_refused());
+        let mut reports = vec![
+            HostReport::TabHolds {
+                host: host.clone(),
+                holds: self.managed().flat_map(Session::holds).collect(),
+            },
+            HostReport::ComposerRefusals {
+                host,
+                sessions: refused.map(|s| s.id().to_owned()).collect(),
+            },
+        ];
         reports.extend(self.managed().flat_map(Session::links));
         reports
     }
     pub fn unresolved(&self) -> impl Iterator<Item = &Unresolved> {
         self.managed().flat_map(Session::unresolved)
+    }
+    pub fn taken_late(&self) -> impl Iterator<Item = &Unresolved> {
+        self.managed().flat_map(Session::taken_late)
     }
 }
 

@@ -6,7 +6,7 @@ import { parseRoute, pathOf } from "../src/route.ts";
 import { checkCredentials, loadCredentials, storeCredentials } from "../src/settings.ts";
 import { EventParser } from "../src/sse.ts";
 import { parseView } from "../src/wire.ts";
-import { project, session, stop, submitted, view } from "./support/views.mjs";
+import { project, session, stop, submitted, view, wait } from "./support/views.mjs";
 
 test("events are the same however the text is cut", () => {
   const text = "event: view\ndata: {\"a\":1}\n\n: still here\n\nevent: view\r\ndata: x\r\ndata: y\r\n\r\ndata:z\n\n";
@@ -30,10 +30,11 @@ const full = view({
   ],
   unresolved: [{
     message: "m", text: "t", createdAt: 1, from: { type: "signal", worker: "s", kind: "failed" }, agentId: "mac:s", startedAt: 2,
-    key: { message: "m", session: "s", attempt: "a" },
+    key: { message: "m", session: "s", attempt: "a" }, seen: 7, hasTurnSince: true,
   }],
   uncleared: [submitted("a"), submitted("b", { states: ["held"], clear: { session: "s", hold: "h" } }),
-    submitted("c", { states: ["dirty", "held"], clear: { session: "s", attempt: "c", hold: "h" } })],
+    submitted("c", { states: ["dirty", "held"], clear: { session: "s", attempt: "c", state: "dirty", hold: "h" }, failed: true })],
+  waits: [wait(), wait({ reason: "typing" })],
   stops: [stop(), stop({ result: null })],
   retained: [{ message: "m", text: "t", createdAt: 1, from: { type: "prompt" }, expiresAt: 3 }],
 });

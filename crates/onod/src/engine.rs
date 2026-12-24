@@ -448,7 +448,7 @@ impl Engine {
             let session = self.log.session(&id)?;
             let typing = matches!(session.slot(), Slot::Typing { .. });
             let repeated = session.wants_read();
-            if typing || session.may_wipe() {
+            if session.is_urgent() {
                 wait = Duration::from_millis(20);
             }
             let now = self.clock.awake_ms();
@@ -1220,14 +1220,28 @@ impl Engine {
         result
     }
 
-    /// None if the session is unknown, which settles the message just as well.
+    /// None if the answer has to wait. It comes with `drain_reports` then.
     pub fn settle(&mut self, settle: Settle) -> io::Result<Option<HostReport>> {
-        if !self.known(&settle.session) {
-            return Ok(None);
+        let session = settle.session.clone();
+        if !self.known(&session) {
+            // That settles the message just as well.
+            let key = Unresolved {
+                message: settle.message,
+                session,
+                attempt: settle.attempt,
+            };
+            let gate_open = false;
+            return Ok(Some(HostReport::Settled { key, gate_open }));
         }
-        self.log.settle(settle).map(Some)
+        if !self.catch_up(&session, CATCH_UP_MS)? {
+            return self.without_rex(|engine| engine.settle(settle));
+        }
+        self.with_tab(&session, Purpose::Type, |log, tab, clock| {
+            log.settle(settle, tab, clock)
+        })
     }
 
+    /// None if the answer has to wait. It comes with `drain_reports` then.
     pub fn clear(&mut self, clear: Clear) -> io::Result<Option<HostReport>> {
         let session = match &clear {
             Clear::Attempt(key) => &key.session,
@@ -1235,9 +1249,10 @@ impl Engine {
             Clear::Both(key) => &key.session,
         };
         if !self.known(session) {
-            return Ok(None);
+            let (key, gate_open) = (clear, false);
+            return Ok(Some(HostReport::Cleared { key, gate_open }));
         }
-        self.log.clear(clear).map(Some)
+        self.log.clear(clear)
     }
 
     pub fn confirm(&mut self, key: Unresolved) -> io::Result<Option<HostReport>> {
@@ -2220,7 +2235,8 @@ mod tests {
     #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
     fn a_delivery_whose_hook_shows_the_conversation_first_brings_its_assignment() {
         let (mut engine, _server, state) = connected();
-        let script = "#!/bin/sh\nprintf '\\033]7501;state=idle\\007'\nwhile :; do sleep 1; done\n";
+        let idle = "printf '\\033]7501;state=idle\\007'\nwhile :; do sleep 1; done";
+        let script = format!("#!/bin/sh\n{COMPOSER}{idle}\n");
         std::fs::write(state.join("agent"), script).unwrap();
         let mut finished = work(&mut engine, &command("s", "r", sleeper(&state))).run();
         // The test process stands in for the agent.
@@ -2244,6 +2260,7 @@ mod tests {
             session: "s".into(),
             attempt: "a".into(),
             text: "first".into(),
+            seen: None,
         };
         let typing = DeliveryResult::Busy {
             state: BusyState::Typing,
@@ -2264,7 +2281,7 @@ mod tests {
             answer.output.is_some()
         };
         // The start hook was missed. The delivered text has the assignment in it.
-        assert!(!prompt("[ono [\"m\",\"a\"]]\nfirst"));
+        assert!(!prompt("[ono [\"m\",\"a\"]]\nfirst\n[/ono [\"m\",\"a\"]]"));
         assert!(!prompt("second"));
         assert_eq!(
             engine.deliver(&delivery).unwrap(),
@@ -2655,11 +2672,16 @@ mod tests {
         )));
     }
 
+    /// An empty one, as Claude Code draws it.
+    const COMPOSER: &str = "\
+        rule=────────────────────────────────────────\n\
+        printf '\\033[2J\\033[H%s\\n❯\\n%s\\033[2;3H' $rule $rule\n";
+
     /// An agent that reports whatever is written to `say`, and fails once `stop` is there.
     /// It takes the file away first, or it could remove the next one unread.
     fn talker(engine: &mut Engine, state: &Path) -> TabId {
         let script = format!(
-            "#!/bin/sh\ncd '{}'\nwhile [ ! -e stop ]; do\n\
+            "#!/bin/sh\ncd '{}'\n{COMPOSER}while [ ! -e stop ]; do\n\
              if [ -e say ]; then mv say said; printf '\\033]7501;state=%s\\007' \"$(cat said)\"; fi\n\
              sleep 0.05\ndone\nexit 7\n",
             state.display()
@@ -2721,6 +2743,7 @@ mod tests {
                 session: "s".into(),
                 attempt: "a".into(),
                 text: "text".into(),
+                seen: None,
             };
             let typing = DeliveryResult::Busy {
                 state: BusyState::Typing,

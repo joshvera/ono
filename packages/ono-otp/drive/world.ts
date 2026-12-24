@@ -1,5 +1,5 @@
 import { digest } from "./digest.mjs";
-import type { CommandResponse, Command, Effect, Event, Input, Lifecycle, State } from "../src/contract";
+import type { CommandResponse, Command, Effect, Event, HostFeature, Input, Lifecycle, State } from "../src/contract";
 import { empty, transition } from "#otp/transition";
 
 type Request = Extract<Command, { name: "agents_prompt" | "agents_create" }>;
@@ -51,8 +51,9 @@ export class World {
     this.must({ type: "command", command });
   }
 
-  online(host = HOST): void {
-    this.must({ type: "connection", host: { id: host, online: true } });
+  /** Without features, an onod from before there were any. */
+  online(host = HOST, features?: readonly HostFeature[]): void {
+    this.must({ type: "connection", host: { id: host, online: true, ...(features && { features }) } });
   }
 
   project(name: string): string {

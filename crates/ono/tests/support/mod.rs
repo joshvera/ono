@@ -76,6 +76,7 @@ pub fn mail(session: &str, attempt: &str, text: &str) -> Delivery {
         session: session.into(),
         attempt: attempt.into(),
         text: text.into(),
+        seen: None,
     }
 }
 

@@ -19,6 +19,8 @@ pub(super) struct Outgoing {
     sent: BTreeMap<String, u32>,
     /// Attempts reported as unresolved, by session and attempt.
     unresolved: BTreeSet<(String, String)>,
+    /// The same for those whose prompt came late.
+    taken: BTreeSet<(String, String)>,
     /// Sessions that the worker does not have, or whose next event is gone. Their
     /// events stay in the log.
     mute: BTreeSet<String>,
@@ -43,10 +45,13 @@ impl Outgoing {
             host: link.host.to_string(),
             ..Self::default()
         };
-        let (holds, links): (Vec<_>, Vec<_>) = engine
-            .replay(link)
-            .into_iter()
-            .partition(|report| matches!(report, HostReport::TabHolds { .. }));
+        let (holds, links): (Vec<_>, Vec<_>) =
+            engine.replay(link).into_iter().partition(|report| {
+                matches!(
+                    report,
+                    HostReport::TabHolds { .. } | HostReport::ComposerRefusals { .. }
+                )
+            });
         outgoing.queue.extend(holds.into_iter().map(Into::into));
         let managed = engine.log().sessions().filter(|s| s.is_managed());
         let by_hand = managed.filter(|s| s.by_hand().is_some());
@@ -86,7 +91,11 @@ impl Outgoing {
                 let holds = session.holds().into_iter().map(|hold| HostReport::TabHold {
                     change: ClearState::Active(hold),
                 });
-                let news = holds.chain(session.links());
+                let refusal = session.is_refused().then(|| HostReport::ComposerRefusal {
+                    session: session.id().to_owned(),
+                    refused: true,
+                });
+                let news = holds.chain(refusal).chain(session.links());
                 self.queue.extend(news.map(Into::into));
             }
         }
@@ -95,6 +104,13 @@ impl Outgoing {
             if self.unresolved.insert(id) {
                 self.queue
                     .push_back(Own::Unresolved { key: key.clone() }.into());
+            }
+        }
+        for key in engine.log().taken_late() {
+            let id = (key.session.clone(), key.attempt.clone());
+            if self.taken.insert(id) {
+                self.queue
+                    .push_back(HostReport::Taken { key: key.clone() }.into());
             }
         }
         if !self.tells_found {
