@@ -1,6 +1,6 @@
 # RFD 0008: why a turn failed
 
-- Status: Draft. Revised after a first review by another model (`REVISE`: two P1, three P2, all worked in), to be reviewed again. **Nothing is built**
+- Status: Implemented. Two checks are open: the first real usage limit, and the order of the deploys
 - Date: 2026-12-24
 - Checklist: [RFD0008-implementation-checklist.md](RFD0008-implementation-checklist.md)
 - Model: [`specs/failure-causes.spock`](../../specs/failure-causes.spock)
@@ -64,11 +64,11 @@ Program status alone ends a turn, as today.
 | `error`, and none is there | `turn_ended` without `cause`, **at once**. The question stays open |
 | Evidence comes while the question is open (Claude Code, Pi, some of Codex) | A new event, `failure_explained { turn, cause }`. The question is closed |
 | Evidence for another turn, or a second one for the same | Nothing |
-| The next turn begins, the session ends, or `onod` restarts | The question is closed. The cause stays unknown |
+| The next turn begins, the session ends, `onod` restarts or loses sight of the tab | The question is closed. The cause stays unknown |
 
 - **At `error`, `onod` reads the end of the transcript once**, as it does today for the model. The read is local and limited in size, and it waits for nothing. If it finds no evidence, it tries again after 50 ms, 200 ms, 1 s and 5 s, and then gives up. The latest line that was measured came after 0.3 s.
 - **Evidence has to name its turn.** Codex: `turn_id`. Claude Code: the error line follows the prompt with this turn's `promptId`, with no other prompt between them, and is not a subagent's. `agy` and Pi: the turn that is open when the hook comes, or else the one whose question is open.
-- **`onod` keeps the harness's ID for every turn.** Today it stores `native` (`prompt_id`, `turn_id`) only in `located`, for turns that it links to a prompt of its own. A turn that a person starts in the tab, or that begins with the launch prompt, would never get a cause. So the ID is taken from `UserPromptSubmit` itself: for the open turn, or the next one if none is open. If a turn takes several prompts, the latest counts. A turn without such a hook, such as one that a background job starts, gets no cause.
+- **`onod` keeps the harness's ID for every turn.** Before, it stored `native` (`prompt_id`, `turn_id`) only in `located`, for turns that it links to a prompt of its own. A turn that a person starts in the tab, or that begins with the launch prompt, would never get a cause. So the ID is taken from `UserPromptSubmit` itself: for the open turn, or the next one if none is open. If a turn takes several prompts, the latest counts. A turn without such a hook, such as one that a background job starts, gets no cause.
 - **An attempt that was tried again is forgotten.** Transcript lines and `agy`'s hook come only for the end of the turn. Pi's events come for each attempt, so its extension needs the rules below.
 - **Claude Code's `StopFailure` hook is not installed.** It comes before the transcript line, but cannot tell a usage limit from a rate limit. With both, a turn would have two causes that contradict each other.
 
@@ -98,7 +98,7 @@ Pi reports a provider's answer in `after_provider_response`, and calls it for no
 
 ```ts
 /** The last turn, if it failed and its cause is not known. */
-unexplained?: { turn: string; eventId: string; run: string; requestId?: string };
+unexplained?: { turn: string; eventId: string; run: string; requestId?: string } | null;
 ```
 
 It is set by a `turn_ended` with `errored` and no `cause`. The first `failure_explained` for it, the next `working` or `turn_ended`, and `ended` remove it. There is at most one for each session.
@@ -116,7 +116,7 @@ It is set by a `turn_ended` with `errored` and no `cause`. The first `failure_ex
 | Was told or typed, and the cause is `other` | Nothing. The first wake said as much |
 | Never existed, since it does not supervise the worker or not for `failed` | Nothing |
 
-- "Named by a wake" is the test that `merge()` has today: any open, undecided or past wake, of any reader. If two supervisors have the same failure and only one was typed to, the other gets two signals. They wait together and are told in one wake.
+- "Named by a wake" is the test that `merge()` has today: any open, undecided or past wake, of any reader. If two supervisors have the same failure and only one was typed to, the other gets two signals. They wait together and are told in one wake. The same goes if the one was told already: its wake is a past one for as long as the other's signal waits.
 - A supervisor that is added between the failure and its cause gets the late signal alone. It names the turn, so it can be understood by itself.
 - A late signal has the ID of the `failure_explained` event and the `run` of the failure, with `isLate: true`, `repeats: 0` and one cause. It is no further failed turn: it is not counted, and nothing is folded into it. It uses up no `superviseOnce`.
 
@@ -222,11 +222,24 @@ Five more models are witnesses. They show that these can happen at all: a cause 
 
 **One property was too strong.** The limit of one wake for each kind did not hold when wakes are given up on: a second try is a wake too. RFD 0004 allows that second try, so the property is not asked of those two models, and section 3 says so.
 
+**The shipped `ono-otp` runs against it**, with 512 random runs of 40 steps for each of five models:
+
+| Drive | What it adds |
+|---|---|
+| `causes_drive` | Three turns, with evidence of older turns and second evidence, which `ono-otp` has to ignore |
+| `handovers_drive` | The role changes hands |
+| `times_drive` | Reset times |
+| `held_drive`, `held_times_drive` | Only the short ways to a failure that is held, or that ends a hold |
+
+Twelve more each break one rule in the shipped code, and the drive has to notice. Three things are left out: failed attempts, of which `ono-otp` never hears, wakes that are given up on, and a handover while a wake is open. The tests of `ono-otp` and the drives of `wake-batching.spock` have those.
+
+One difference is allowed for. If a folded signal stands for a failure with a known cause and one without, `ono-otp` adds only the known kind to `told` (section 3), and the model adds `other` too. The wake did not say "an error", so an `other` that follows is told and not held.
+
 **What it does not cover:**
 
-- **No code runs against it.** There is none yet. The checklist has the drive models.
-- Folding, and room for only some workers in a wake. The model keeps each failure as a line and opens a wake if any of them is not held. The rule for `run.causes` in section 3 is meant to give the same answer for a folded signal, but the loss of a cause in the middle cannot show up in the model. The checklist has tests for it.
-- Two supervisors of one worker at the same time. The model has one reader after another. The two steps for `failure_explained`, and the rule for a reader with two supervisions, are only in the checklist.
+- **`onod` does not run against it.** The driver plays its part. Its rules have tests (`crates/onod/tests/causes.rs`), and so has Pi's extension.
+- Folding, and room for only some workers in a wake. The model keeps each failure as a line and opens a wake if any of them is not held. The rule for `run.causes` in section 3 is meant to give the same answer for a folded signal, but the loss of a cause in the middle cannot show up in the model. The drive below runs into it, and there are tests for it.
+- Two supervisors of one worker at the same time. The model has one reader after another. The two steps for `failure_explained`, and the rule for a reader with two supervisions, only have tests.
 - How `ono-otp` remembers the failure. In the model the event is always about the last turn.
 - What is told again and what is new share a wake here. In RFD 0004 they do not.
 - How evidence is found and parsed, and the tries after 50 ms to 5 s. In the model evidence just comes, or does not.
