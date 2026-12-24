@@ -106,8 +106,9 @@ The first message on each connection is `hello { features, adopted: [{ session, 
 
 - An agent on it that is not pending is adopted, whatever the file says. An older `onod` may have lost the mark. No line is drawn, and the log goes on.
 - A pending one stays as `onod` has it, since the command follows.
-- Any other **that has not ended** is no longer adopted and goes back to `found`. So nothing special has to happen when a session is erased or the machine is linked to another account. One that has ended is not found again. Its file goes once its events are
-  acknowledged or refused.
+- Any other **that has not ended** is no longer adopted and goes back to `found`. So nothing special has to happen when a session is erased or the machine is linked to another account. One that has ended is not found again. Its file goes a minute after
+  its events are acknowledged, so that a repeated `agents_adopt` still gets its `ok`, or at once when one is refused.
+- **An agent that goes back to `found` keeps its log, and `onod` goes on writing it.** If the first account is linked again, it lists the agent, and misses nothing. For the account in between it is like any other on the list.
 
 `onod` waits for `hello` only with what depends on it: it sends no `found` before, and no event of an agent that a person started and that has no mark on file, but keeps those. **An agent with the mark is served at once**, like one that `ono` opened. So with an older `ono-worker`, which
 says no `hello`, nothing stands still.

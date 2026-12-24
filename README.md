@@ -80,8 +80,20 @@ To test all of it on this machine, with the real worker in `workerd`:
 
 ```sh
 pnpm install
-cargo test -p ono --test cloud
+cargo test -p ono --test cloud --test adoption
 ```
+
+## Adopt an agent that you started yourself
+
+`onod` finds agents that you start in a tab of its Rex server, and `ono ls` shows them as `(by hand)`. Adopting one
+puts it under `ono` as it is: the tab stays open, nothing is typed into it, and earlier turns are not reported.
+
+```sh
+target/debug/ono adopt <session> --name "Fix login"   # without a session: the agent in whose tab this runs
+```
+
+File it into a project afterwards, or do both at once with the tool `agents_adopt` or in `ono-web`, under Sessions.
+`ono` cannot close, wake or resume such an agent.
 
 ## Check the models
 
