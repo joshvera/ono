@@ -1,0 +1,998 @@
+// RFD 0008: why a turn failed, told with the failure if it is known by then and after it if not.
+//
+// One worker, whose turns fail one after the other, and a role that two sessions can hold. A failure has two traces that come in any order:
+// the program status that ends the turn, and the evidence of its cause (a hook or a line of the transcript). The evidence can be lost.
+//
+// `onod` and `ono-otp` are one state here. What `onod` logs arrives once and in order (`ono-otp.spock`), so an event that is late is the
+// same as evidence that is late.
+//
+// Runs, windows, wakes that are given up on and answers that come late are those of `wake-batching.spock`, as far as a cause touches them.
+// There is room for every line here. Time is not counted: a window can end whenever it is open.
+//
+// History, only to state properties: `has_forgotten`, `truth`, `fired`, `owed`, `settled`, `heard`, `burst` and `continued`.
+
+const TURNS: Int;
+// Whether a prompt can start a turn. Somebody waits for that one, so it begins a run.
+const HAS_PROMPTS: Bool;
+const HAS_HANDOVERS: Bool;
+const HAS_GIVING_UP: Bool;
+// Whether an attempt can fail with a cause of its own before the turn goes on. All four harnesses try again by themselves.
+const HAS_ATTEMPTS: Bool;
+// Whether the same evidence can be read twice.
+const HAS_REREADS: Bool;
+// Whether a usage limit can name one of two times. Otherwise it names none.
+const HAS_TIMES: Bool;
+// What `onod` does.
+const SIGNALS_AT_ONCE: Bool;
+const LATE_CAUSES_ARE_SENT: Bool;
+const EVIDENCE_IS_MATCHED: Bool;
+const ONLY_THE_LAST_ATTEMPT_COUNTS: Bool;
+const ONE_CAUSE_PER_TURN: Bool;
+// What `ono-otp` does.
+const TYPED_TEXT_IS_LEFT_ALONE: Bool;
+const TOLD_FAILURE_GETS_A_LINE: Bool;
+const NEW_CAUSE_BREAKS_THE_HOLD: Bool;
+const UNKNOWN_IS_NO_NEWS: Bool;
+const OTHER_IS_NO_NEWS: Bool;
+const EVERY_CAUSE_IS_REMEMBERED: Bool;
+const TIME_IS_NO_NEWS: Bool;
+const REPEATS_ARE_HELD: Bool;
+const RESET_STARTS_NOTHING: Bool;
+// More wakes than there are kinds, which is one too many.
+const MANY: Int = 5;
+
+type Turn = 1..=TURNS;
+
+type Time =
+    | Unnamed
+    | Sooner
+    | Later
+
+// `auth` and `overloaded` follow the same rules as `connection`, so one of the three stands for all.
+type Cause =
+    | Usage(Time)
+    | Connection
+    | Other
+
+type Kind =
+    | OfUsage
+    | OfConnection
+    | OfOther
+
+type Reader =
+    | R1
+    | R2
+
+// `Retrying`: an attempt has failed, and the harness has not begun the next. `Failing`: the turn has failed, and program status has not said
+// so yet.
+type Phase =
+    | Idle
+    | Working
+    | Retrying
+    | Failing
+
+struct Evidence {
+    turn: Turn,
+    cause: Cause,
+}
+
+// A failure, or what is said later about one that was told without its cause. The two have different event IDs.
+struct Id {
+    turn: Turn,
+    is_late: Bool,
+}
+
+// since is the first failure of its run.
+struct Line {
+    id: Id,
+    since: Turn,
+    cause: Option<Cause>,
+}
+
+struct Wake {
+    reader: Reader,
+    lines: Set<Line>,
+}
+
+// Until it ends, more failures of this run wake its reader only with a kind of cause that it has not been told.
+struct Window {
+    since: Turn,
+    told: Set<Cause>,
+}
+
+// None is the failure itself.
+struct Debt {
+    turn: Turn,
+    cause: Option<Cause>,
+}
+
+struct State {
+    // The harness.
+    turn: 0..=TURNS,
+    phase: Phase,
+    is_prompted: Bool,
+    under_way: Set<Evidence>,
+    // `onod`, or for Pi its extension: what it has about the turn that is open, and whether it may still say something about the one before.
+    note: Option<Cause>,
+    is_open_question: Bool,
+    // `ono-otp`.
+    run: Option<Turn>,
+    waiting: Set<Line>,
+    holder: Reader,
+    open: Option<Wake>,
+    past: Option<Wake>,
+    windows: Map<Reader, Option<Window>>,
+    // A limit whose reset is still to come.
+    is_limited: Bool,
+    // History.
+    has_forgotten: Bool,
+    truth: Map<Turn, Option<Cause>>,
+    fired: Set<Turn>,
+    owed: Set<Debt>,
+    settled: Set<Id>,
+    heard: Map<Reader, Set<Kind>>,
+    burst: Map<Reader, 0..=MANY>,
+    continued: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            turn: 0,
+            phase: Idle,
+            is_prompted: false,
+            under_way: {},
+            note: None,
+            is_open_question: false,
+            run: None,
+            waiting: {},
+            holder: R1,
+            open: None,
+            past: None,
+            windows: {r -> None for r: Reader},
+            is_limited: false,
+            has_forgotten: false,
+            truth: {t -> None for t: Turn},
+            fired: {},
+            owed: {},
+            settled: {},
+            heard: {r -> {} for r: Reader},
+            burst: {r -> 0 for r: Reader},
+            continued: false,
+        }
+    }
+
+    // ─── Causes ──────────────────────────────────────────────────────────────
+
+    fn kind(c: Cause) -> Kind {
+        match c {
+            Usage(_) => OfUsage,
+            Connection => OfConnection,
+            Other => OfOther,
+        }
+    }
+
+    // "failed with an error" is what is said of a failure without a cause, and of one with `other`.
+    fn as_told(c: Option<Cause>) -> Cause {
+        match c {
+            Some(known) => known,
+            None => Other,
+        }
+    }
+
+    fn possible(c: Cause) -> Bool {
+        match c {
+            Usage(at) => (at != Unnamed) == HAS_TIMES,
+            Connection => true,
+            Other => true,
+        }
+    }
+
+    // ─── The harness and onod ────────────────────────────────────────────────
+
+    action turn_starts(self, prompted: Bool) -> State {
+        require self.phase == Idle && self.turn < TURNS;
+        require !prompted || HAS_PROMPTS;
+        self.starts(prompted)
+    }
+
+    fn starts(self, prompted: Bool) -> State {
+        State {
+            ..self,
+            turn: self.turn + 1,
+            phase: Working,
+            is_prompted: prompted,
+            has_forgotten: false,
+            note: None,
+            is_open_question: false,
+        }
+    }
+
+    action turn_completes(self) -> State {
+        require self.phase == Working;
+        State {
+            ..self,
+            phase: Idle,
+            note: None,
+            run: None,
+        }
+    }
+
+    // An attempt fails, but not the turn. What the provider answered is noted. A connection that drops has no answer, and then nothing is.
+    action attempt_fails(self, c: Cause, leaves_evidence: Bool) -> State {
+        require HAS_ATTEMPTS && self.phase == Working && State::possible(c);
+        State {
+            ..self,
+            phase: Retrying,
+            note: if leaves_evidence { Some(c) } else { self.note },
+        }
+    }
+
+    // The harness tries again by itself. What was noted is about an attempt that did not end the turn.
+    action attempt_starts(self) -> State {
+        require self.phase == Retrying;
+        State {
+            ..self,
+            phase: Working,
+            note: if ONLY_THE_LAST_ATTEMPT_COUNTS { None } else { self.note },
+            has_forgotten:
+                self.has_forgotten || (ONLY_THE_LAST_ATTEMPT_COUNTS && self.note != None),
+        }
+    }
+
+    // Without evidence, a note of an earlier attempt would still be there.
+    action turn_fails(self, c: Cause, leaves_evidence: Bool) -> State {
+        require self.phase == Working && State::possible(c);
+        let e = Evidence { turn: self.turn, cause: c };
+        State {
+            ..self,
+            phase: Failing,
+            under_way: if leaves_evidence { self.under_way | {e} } else { self.under_way },
+            truth: {t -> if t == self.turn { Some(c) } else { self.truth[t] } for t: Turn},
+        }
+    }
+
+    // Program status says `error`. Whatever is known by now goes with it.
+    action status_fires(self) -> State {
+        require self.phase == Failing;
+        let now = State {
+            ..self,
+            phase: Idle,
+            note: None,
+            is_open_question: self.note == None,
+            fired: self.fired | {self.turn},
+        };
+        if SIGNALS_AT_ONCE || self.note != None { now.hears_failure(self.note) } else { now }
+    }
+
+    // About the open turn it is noted, and about the one that has just ended it is sent. About an older one it is too late.
+    action evidence_arrives(self, e: Evidence, again: Bool) -> State {
+        require e in self.under_way;
+        require !again || HAS_REREADS;
+        let now = State {
+            ..self,
+            under_way: if again { self.under_way } else { self.under_way - {e} },
+        };
+        if e.turn != self.turn && EVIDENCE_IS_MATCHED {
+            now
+        } else {
+            if self.phase != Idle {
+                State {
+                    ..now,
+                    note: Some(e.cause),
+                }
+            } else {
+                if (self.is_open_question || !ONE_CAUSE_PER_TURN) && self.turn in self.fired {
+                    State {
+                        ..now,
+                        is_open_question: false,
+                    }.sends_cause(e.cause)
+                } else {
+                    now
+                }
+            }
+        }
+    }
+
+    fn sends_cause(self, c: Cause) -> State {
+        let id = Id { turn: self.turn, is_late: false };
+        let is_known = id in self.settled
+        || exists l in self.waiting {
+            l.id == id
+        };
+        if is_known {
+            if LATE_CAUSES_ARE_SENT { self.hears_cause(c) } else { self }
+        } else {
+            // Only without SIGNALS_AT_ONCE.
+            self.hears_failure(Some(c))
+        }
+    }
+
+    // ─── ono-otp hears of it ─────────────────────────────────────────────────
+
+    fn hears_failure(self, c: Option<Cause>) -> State {
+        let since = match self.run {
+            Some(first) => if self.is_prompted { self.turn } else { first },
+            None => self.turn,
+        };
+        let id = Id { turn: self.turn, is_late: false };
+        State {
+            ..self,
+            run: Some(since),
+            waiting: self.waiting | {Line { id, since, cause: c }},
+            owed: self.owed | {Debt { turn: self.turn, cause: None }} | State::debts(self.turn, c),
+            is_limited: self.is_limited || State::is_limit(c),
+        }
+    }
+
+    // What nobody has been shown yet gets its cause. Otherwise the cause is a line of its own.
+    fn hears_cause(self, c: Cause) -> State {
+        let id = Id { turn: self.turn, is_late: false };
+        let own = {l for l in self.waiting if l.id == id};
+        let is_typed = id in self.named();
+        let now = State {
+            ..self,
+            is_limited: self.is_limited || State::is_limit(Some(c)),
+        };
+        if own != {} && (!is_typed || !TYPED_TEXT_IS_LEFT_ALONE) {
+            State {
+                ..now,
+                waiting:
+                    (self.waiting - own) | {
+                        Line {
+                            ..l,
+                            cause: Some(c),
+                        } for l in own
+                    },
+                owed: self.owed | State::debts(self.turn, Some(c)),
+            }
+        } else {
+            if c == Other && OTHER_IS_NO_NEWS {
+                now
+            } else {
+                let since = match self.run {
+                    Some(first) => first,
+                    None => self.turn,
+                };
+                let line = Line {
+                    id: Id { turn: self.turn, is_late: true },
+                    since,
+                    cause: Some(c),
+                };
+                State {
+                    ..now,
+                    waiting:
+                        if TOLD_FAILURE_GETS_A_LINE { self.waiting | {line} } else { self.waiting },
+                    owed: self.owed | State::debts(self.turn, Some(c)),
+                }
+            }
+        }
+    }
+
+    // `other` says nothing that the failure does not.
+    fn debts(t: Turn, c: Option<Cause>) -> Set<Debt> {
+        {Debt { turn: t, cause: c } for x in {c} if x != None && x != Some(Other)}
+    }
+
+    fn is_limit(c: Option<Cause>) -> Bool {
+        match c {
+            Some(known) => State::kind(known) == OfUsage && known != Usage(Unnamed),
+            None => false,
+        }
+    }
+
+    // In a wake that has no answer yet, or whose answer can still come.
+    fn named(self) -> Set<Id> {
+        {l.id for l in State::lines_of(self.open) | State::lines_of(self.past)}
+    }
+
+    fn lines_of(w: Option<Wake>) -> Set<Line> {
+        match w {
+            Some(wake) => wake.lines,
+            None => ({}),
+        }
+    }
+
+    // ─── Wakes ───────────────────────────────────────────────────────────────
+
+    fn is_news(told: Set<Cause>, c: Option<Cause>) -> Bool {
+        match c {
+            None => !UNKNOWN_IS_NO_NEWS,
+            Some(known) => NEW_CAUSE_BREAKS_THE_HOLD
+            && !(known in told)
+            && !(
+                TIME_IS_NO_NEWS
+                && exists other in told {
+                    State::kind(other) == State::kind(known)
+                }
+            ),
+        }
+    }
+
+    fn is_held(self, l: Line) -> Bool {
+        let is_first = l.id.turn == l.since && !l.id.is_late;
+        REPEATS_ARE_HELD
+        && !is_first
+        && match self.windows[self.holder] {
+            Some(w) => w.since == l.since && !State::is_news(w.told, l.cause),
+            None => false,
+        }
+    }
+
+    // What is held comes along, but opens none.
+    action wake_opens(self) -> State {
+        require self.open == None;
+        require exists l in self.waiting {
+            !self.is_held(l)
+        };
+        State {
+            ..self,
+            open: Some(Wake { reader: self.holder, lines: self.waiting }),
+        }
+    }
+
+    // The session has read it. That settles what is still for this session, by its ID, and opens the window anew.
+    fn is_read(self, wake: Wake) -> State {
+        if wake.reader != self.holder {
+            self
+        } else {
+            let r = wake.reader;
+            let ids = {l.id for l in wake.lines};
+            let over = {l for l in self.waiting if l.id in ids};
+            if over == {} {
+                self
+            } else {
+                let since = ({l.since for l in over}).max();
+                let now = {State::as_told(l.cause) for l in wake.lines if l.since == since};
+                let before = match self.windows[r] {
+                    Some(w) => if w.since == since { w.told } else { ({}) },
+                    None => ({}),
+                };
+                let told = if EVERY_CAUSE_IS_REMEMBERED { before | now } else { now };
+                let goes_on = match self.windows[r] {
+                    Some(w) => w.since == since,
+                    None => false,
+                };
+                let count = if goes_on { self.burst[r] + 1 } else { 1 };
+                let kinds = {State::kind(c) for c in now};
+                State {
+                    ..self,
+                    waiting: self.waiting - over,
+                    windows:
+                        {
+                            x -> if x == r {
+                                Some(Window { since, told })
+                            } else {
+                                self.windows[x]
+                            } for x: Reader
+                        },
+                    owed:
+                        self.owed - {
+                            d for d in self.owed if exists l in wake.lines {
+                                l.id.turn == d.turn && (d.cause == None || l.cause == d.cause)
+                            }
+                        },
+                    settled: self.settled | {l.id for l in over},
+                    heard:
+                        {
+                            x -> if x == r {
+                                if goes_on { self.heard[x] | kinds } else { kinds }
+                            } else {
+                                self.heard[x]
+                            } for x: Reader
+                        },
+                    burst:
+                        {
+                            x -> if x == r {
+                                if count > MANY { MANY } else { count }
+                            } else {
+                                self.burst[x]
+                            } for x: Reader
+                        },
+                }
+            }
+        }
+    }
+
+    action wake_is_confirmed(self) -> State {
+        require let Some(wake) = self.open;
+        State {
+            ..self,
+            open: None,
+        }.is_read(wake)
+    }
+
+    // Its lines are told again. The agent may have it all the same, and its answer can still come.
+    action wake_is_given_up(self) -> State {
+        require HAS_GIVING_UP && self.past == None;
+        require let Some(wake) = self.open;
+        Self {
+            ..self,
+            open: None,
+            past: Some(wake),
+        }
+    }
+
+    action late_answer_comes(self) -> State {
+        require let Some(wake) = self.past;
+        State {
+            ..self,
+            past: None,
+        }.is_read(wake)
+    }
+
+    action window_ends(self, r: Reader) -> State {
+        require self.windows[r] != None;
+        Self {
+            ..self,
+            windows: {x -> if x == r { None } else { self.windows[x] } for x: Reader},
+            heard: {x -> if x == r { ({}) } else { self.heard[x] } for x: Reader},
+            burst: {x -> if x == r { 0 } else { self.burst[x] } for x: Reader},
+        }
+    }
+
+    action role_moves(self) -> State {
+        require HAS_HANDOVERS;
+        Self {
+            ..self,
+            holder: if self.holder == R1 { R2 } else { R1 },
+        }
+    }
+
+    // The time that a usage limit named has come. Nobody but the orchestrator does anything about it.
+    action limit_resets(self) -> State {
+        require self.is_limited;
+        let now = State {
+            ..self,
+            is_limited: false,
+        };
+        if RESET_STARTS_NOTHING || self.phase != Idle || self.turn == TURNS {
+            now
+        } else {
+            State {
+                ..now.starts(false),
+                continued: true,
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any p: Bool {
+                self.turn_starts(p)
+            },
+            self.turn_completes(),
+            any c: Cause {
+                any leaves: Bool {
+                    self.attempt_fails(c, leaves)
+                }
+            },
+            self.attempt_starts(),
+            any c: Cause {
+                any leaves: Bool {
+                    self.turn_fails(c, leaves)
+                }
+            },
+            self.status_fires(),
+            any e in self.under_way {
+                any again: Bool {
+                    self.evidence_arrives(e, again)
+                }
+            },
+            self.wake_opens(),
+            self.wake_is_confirmed(),
+            self.wake_is_given_up(),
+            self.late_answer_comes(),
+            any r: Reader {
+                self.window_ends(r)
+            },
+            self.role_moves(),
+            self.limit_resets(),
+        }
+    }
+
+    // ─── What has to hold ────────────────────────────────────────────────────
+
+    // Program status is enough. No failure waits for its cause.
+    fn failures_are_known_at_once(self) -> Bool {
+        all t in self.fired {
+            Id { turn: t, is_late: false } in self.settled
+            || exists l in self.waiting {
+                l.id == Id { turn: t, is_late: false }
+            }
+        }
+    }
+
+    // A cause that is told is the one that ended this very turn.
+    fn causes_are_true(self) -> Bool {
+        all l in self.waiting | State::lines_of(self.open) | State::lines_of(self.past) {
+            l.cause == None || l.cause == self.truth[l.id.turn]
+        }
+    }
+
+    // What `ono-otp` knows waits until a reader has been shown it. An answer to an older text settles no more than that text said.
+    fn nothing_is_lost(self) -> Bool {
+        all d in self.owed {
+            exists l in self.waiting {
+                l.id.turn == d.turn && (d.cause == None || l.cause == d.cause)
+            }
+        }
+    }
+
+    // If `onod` had the evidence before the next turn began, `ono-otp` knows the cause.
+    fn late_causes_arrive(self, next: State) -> Bool {
+        let e = {
+            x for x in self.under_way - next.under_way if x.turn == self.turn && x.cause != Other
+        };
+        self.phase == Idle
+        && self.is_open_question
+        && e != {}
+        ==> all x in e {
+            Debt { turn: x.turn, cause: Some(x.cause) } in next.owed
+        }
+    }
+
+    // Only what this reader was told in this run is held from it.
+    fn news_is_never_held(self) -> Bool {
+        all l in self.waiting {
+            match l.cause {
+                Some(c) => self.is_held(l) ==> State::kind(c) in self.heard[self.holder],
+                None => true,
+            }
+        }
+    }
+
+    // While one window goes on, there is one wake for each kind of cause at most, however the causes take turns.
+    fn wakes_are_bounded(self) -> Bool {
+        all r: Reader {
+            self.burst[r] <= 3
+        }
+    }
+
+    // A failure that says nothing new wakes nobody.
+    fn repeats_wake_nobody(self, next: State) -> Bool {
+        let lines = if self.open == None { State::lines_of(next.open) } else { ({}) };
+        lines != {}
+        && self.windows[self.holder] != None
+        ==> exists l in lines {
+            l.id.turn == l.since
+            && !l.id.is_late
+            || match self.windows[self.holder] {
+                Some(w) => w.since != l.since,
+                None => true,
+            }
+            || match l.cause {
+                Some(c) => !(State::kind(c) in self.heard[self.holder]),
+                None => false,
+            }
+        }
+    }
+
+    // "It failed with an error" is no reason to write again about a failure that was told already.
+    fn late_lines_say_something(self) -> Bool {
+        all l in self.waiting {
+            l.id.is_late ==> l.cause != None && l.cause != Some(Other)
+        }
+    }
+
+    // Neither a failure nor its cause is told anew once it is settled.
+    fn nothing_comes_back(self, next: State) -> Bool {
+        all l in next.waiting - self.waiting {
+            !(l.id in self.settled)
+        }
+    }
+
+    fn resets_start_nothing(self) -> Bool {
+        !self.continued
+    }
+
+    fn all_is_told() -> Temporal {
+        leads_to(fn(s: State) { s.owed != {} }, fn(s: State) { s.owed == {} })
+    }
+
+    // ─── For fairness ────────────────────────────────────────────────────────
+
+    action any_window_ends(self) -> State {
+        any r: Reader {
+            self.window_ends(r)
+        }
+    }
+
+    // ─── Witnesses: each is false somewhere, and the counterexample is the point ─
+
+    fn causes_never_come_with_the_failure(self) -> Bool {
+        !exists l in self.waiting {
+            l.cause != None
+            && !l.id.is_late
+            && self.settled == {}
+            && self.turn == 1
+            && self.open == None
+            && self.phase == Idle
+            && !self.is_open_question
+            && self.under_way == {}
+        }
+    }
+
+    // An attempt left a note, the next one failed without evidence, and the failure is told without a cause.
+    fn forgotten_notes_leave_no_gap(self) -> Bool {
+        !(
+            self.has_forgotten && self.phase == Idle && self.under_way == {}
+            && exists l in self.waiting {
+                l.id.turn == self.turn && l.cause == None
+            }
+        )
+    }
+
+    // The failure was told, and its cause comes in a second wake.
+    fn causes_never_come_after_the_wake(self) -> Bool {
+        !exists l in State::lines_of(self.open) {
+            l.id.is_late && Id { turn: l.id.turn, is_late: false } in self.settled
+        }
+    }
+
+    // A failure of a run that goes on, in a window that is open, wakes its reader because its cause is another.
+    fn new_causes_never_break_a_hold(self, next: State) -> Bool {
+        !(
+            self.open == None && next.open != None && self.windows[self.holder] != None
+            && all l in self.waiting {
+                !l.id.is_late
+                && l.id.turn != l.since
+                && match self.windows[self.holder] {
+                    Some(w) => w.since == l.since,
+                    None => false,
+                }
+            }
+        )
+    }
+
+    fn same_causes_are_never_held(self) -> Bool {
+        !exists l in self.waiting {
+            l.cause != None && self.is_held(l)
+        }
+    }
+}
+
+// ─── The rules ───────────────────────────────────────────────────────────────
+
+// Three turns that fail, with evidence before the status, after it, after the next turn has begun, or never.
+model failure_causes {
+    const TURNS = 3;
+    const HAS_PROMPTS = true;
+    const HAS_HANDOVERS = false;
+    const HAS_GIVING_UP = false;
+    const HAS_ATTEMPTS = true;
+    const HAS_REREADS = true;
+    const HAS_TIMES = false;
+    const SIGNALS_AT_ONCE = true;
+    const LATE_CAUSES_ARE_SENT = true;
+    const EVIDENCE_IS_MATCHED = true;
+    const ONLY_THE_LAST_ATTEMPT_COUNTS = true;
+    const ONE_CAUSE_PER_TURN = true;
+    const TYPED_TEXT_IS_LEFT_ALONE = true;
+    const TOLD_FAILURE_GETS_A_LINE = true;
+    const NEW_CAUSE_BREAKS_THE_HOLD = true;
+    const UNKNOWN_IS_NO_NEWS = true;
+    const OTHER_IS_NO_NEWS = true;
+    const EVERY_CAUSE_IS_REMEMBERED = true;
+    const TIME_IS_NO_NEWS = true;
+    const REPEATS_ARE_HELD = true;
+    const RESET_STARTS_NOTHING = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::failures_are_known_at_once,
+        State::causes_are_true,
+        State::nothing_is_lost,
+        State::news_is_never_held,
+        State::wakes_are_bounded,
+        State::late_lines_say_something,
+        State::resets_start_nothing,
+    ];
+    step_properties = [
+        State::late_causes_arrive,
+        State::repeats_wake_nobody,
+        State::nothing_comes_back,
+    ];
+    deadlock = false;
+}
+
+// The role changes hands, so the next reader has been told nothing.
+model causes_and_handovers {
+    ..failure_causes;
+    const TURNS = 2;
+    const HAS_HANDOVERS = true;
+}
+
+// Wakes are given up on, told again, and answered after all. A second try is a wake of its own (RFD 0004), so the bound does not count here.
+model causes_and_giving_up {
+    ..failure_causes;
+    const TURNS = 2;
+    const HAS_GIVING_UP = true;
+    invariants = [
+        State::failures_are_known_at_once,
+        State::causes_are_true,
+        State::nothing_is_lost,
+        State::news_is_never_held,
+        State::late_lines_say_something,
+        State::resets_start_nothing,
+    ];
+}
+
+// A usage limit names the time at which it resets, and that time comes.
+model causes_with_times {
+    ..failure_causes;
+    const HAS_TIMES = true;
+}
+
+model all_of_it {
+    ..causes_and_giving_up;
+    const HAS_HANDOVERS = true;
+    const HAS_TIMES = true;
+}
+
+// If the holder stays, takes its wakes and windows end, each failure and each cause that ono-otp knows is told.
+model causes_are_told {
+    ..failure_causes;
+    const TURNS = 2;
+    invariants = [];
+    step_properties = [];
+    properties = [State::all_is_told];
+    fairness = [
+        weakly_fair(fn(s: State) { s.wake_opens() }),
+        weakly_fair(fn(s: State) { s.wake_is_confirmed() }),
+        weakly_fair(fn(s: State) { s.any_window_ends() }),
+    ];
+}
+
+// ─── Negative controls: drop one rule, break the property it protects ────────
+
+model a_failure_waits_for_its_cause {
+    ..failure_causes;
+    const SIGNALS_AT_ONCE = false;
+    invariants = [State::failures_are_known_at_once];
+    step_properties = [];
+    expect = invariant(State::failures_are_known_at_once);
+}
+
+model a_late_cause_is_dropped {
+    ..failure_causes;
+    const LATE_CAUSES_ARE_SENT = false;
+    invariants = [];
+    step_properties = [State::late_causes_arrive];
+    expect = step_property(State::late_causes_arrive);
+}
+
+model a_cause_goes_to_the_next_turn {
+    ..failure_causes;
+    const EVIDENCE_IS_MATCHED = false;
+    invariants = [State::causes_are_true];
+    step_properties = [];
+    expect = invariant(State::causes_are_true);
+}
+
+model an_attempt_counts_as_the_end {
+    ..failure_causes;
+    const ONLY_THE_LAST_ATTEMPT_COUNTS = false;
+    invariants = [State::causes_are_true];
+    step_properties = [];
+    expect = invariant(State::causes_are_true);
+}
+
+model evidence_counts_twice {
+    ..failure_causes;
+    const ONE_CAUSE_PER_TURN = false;
+    invariants = [];
+    step_properties = [State::nothing_comes_back];
+    expect = step_property(State::nothing_comes_back);
+}
+
+model a_cause_joins_a_typed_text {
+    ..failure_causes;
+    const TYPED_TEXT_IS_LEFT_ALONE = false;
+    invariants = [State::nothing_is_lost];
+    step_properties = [];
+    expect = invariant(State::nothing_is_lost);
+}
+
+model a_told_failure_stays_unexplained {
+    ..failure_causes;
+    const TOLD_FAILURE_GETS_A_LINE = false;
+    invariants = [State::nothing_is_lost];
+    step_properties = [];
+    expect = invariant(State::nothing_is_lost);
+}
+
+model a_new_cause_is_held {
+    ..failure_causes;
+    const NEW_CAUSE_BREAKS_THE_HOLD = false;
+    invariants = [State::news_is_never_held];
+    step_properties = [];
+    expect = invariant(State::news_is_never_held);
+}
+
+model an_unknown_cause_is_news {
+    ..failure_causes;
+    const UNKNOWN_IS_NO_NEWS = false;
+    invariants = [];
+    step_properties = [State::repeats_wake_nobody];
+    expect = step_property(State::repeats_wake_nobody);
+}
+
+model other_is_told_late {
+    ..failure_causes;
+    const OTHER_IS_NO_NEWS = false;
+    invariants = [State::late_lines_say_something];
+    step_properties = [];
+    expect = invariant(State::late_lines_say_something);
+}
+
+// Two causes that take turns wake the reader each time.
+model only_the_last_cause_is_remembered {
+    ..failure_causes;
+    const EVERY_CAUSE_IS_REMEMBERED = false;
+    invariants = [State::wakes_are_bounded];
+    step_properties = [];
+    expect = invariant(State::wakes_are_bounded);
+}
+
+model another_time_is_news {
+    ..causes_with_times;
+    const TIME_IS_NO_NEWS = false;
+    invariants = [State::wakes_are_bounded];
+    step_properties = [];
+    expect = invariant(State::wakes_are_bounded);
+}
+
+model every_failure_wakes {
+    ..failure_causes;
+    const REPEATS_ARE_HELD = false;
+    invariants = [];
+    step_properties = [State::repeats_wake_nobody];
+    expect = step_property(State::repeats_wake_nobody);
+}
+
+model a_reset_starts_a_turn {
+    ..causes_with_times;
+    const RESET_STARTS_NOTHING = false;
+    invariants = [State::resets_start_nothing];
+    step_properties = [];
+    expect = invariant(State::resets_start_nothing);
+}
+
+// ─── Witnesses ───────────────────────────────────────────────────────────────
+
+model a_cause_comes_with_the_failure {
+    ..failure_causes;
+    invariants = [State::causes_never_come_with_the_failure];
+    step_properties = [];
+    expect = invariant(State::causes_never_come_with_the_failure);
+}
+
+model a_cause_comes_after_the_wake {
+    ..failure_causes;
+    invariants = [State::causes_never_come_after_the_wake];
+    step_properties = [];
+    expect = invariant(State::causes_never_come_after_the_wake);
+}
+
+model a_new_cause_breaks_a_hold {
+    ..failure_causes;
+    invariants = [];
+    step_properties = [State::new_causes_never_break_a_hold];
+    expect = step_property(State::new_causes_never_break_a_hold);
+}
+
+model the_same_cause_is_held {
+    ..failure_causes;
+    invariants = [State::same_causes_are_never_held];
+    step_properties = [];
+    expect = invariant(State::same_causes_are_never_held);
+}
+
+// 429 first, then a dropped connection: the failure has no cause, rather than the wrong one.
+model an_attempt_is_forgotten {
+    ..failure_causes;
+    invariants = [State::forgotten_notes_leave_no_gap];
+    step_properties = [];
+    expect = invariant(State::forgotten_notes_leave_no_gap);
+}
