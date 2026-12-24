@@ -1,0 +1,853 @@
+// Phase 4 of RFD 0001: `agents_history` reads one agent's transcript from the machine that has it, when somebody asks.
+// Design and measurements: docs/research/2026-12-23-agents-history.md.
+//
+// There are three parts, each with its own models:
+//
+// `Transcript`: which lines belong to a turn. The turn beside each line is what really happened. `onod` does not see it.
+// `Pages`:      reading a file that grows or is rewritten, for one of several sessions in it.
+// `Sockets`:    the data socket beside the control socket, with consent, erasing and late replies.
+//
+// A read is one step in `Transcript`, since later lines do not change the answer. Time limits, sizes, clipping, `partial`,
+// redaction and an answer that is not on disk yet are not modeled. They need tests.
+
+const TURNS: Int;
+const PLACES: Int;
+const ATTEMPTS: Int;
+const NATIVE_ID: Bool;
+const ONLY_LINKED_TURNS: Bool;
+const SEARCH_FROM_THE_MARK: Bool;
+const REFUSE_ANY_COPY: Bool;
+const STOP_AT_THE_NEXT_PROMPT: Bool;
+const EVERY_PROMPT_IS_RECORDED: Bool;
+const PROMPT_COMES_BEFORE_ITS_ANSWER: Bool;
+
+type Turn = 0..=TURNS;
+
+type Place = 1..=PLACES;
+
+type Attempt = 1..=ATTEMPTS;
+
+type Text =
+// The markers of an attempt are around the whole prompt. A person can send that text again.
+    | Marked(Attempt)
+    | Quoting(Attempt)
+    | Plain
+
+type Entry =
+    | Empty
+    | Prompt(Text, Turn)
+    | Answer(Turn)
+
+struct Transcript {
+    lines: Map<Place, Entry>,
+    len: 0..=PLACES,
+    turn: Turn,
+    sent: Set<Attempt>,
+    // Saved by `onod` when a hook confirms the prompt: the turn, or 0, and how long the file was then.
+    link: Map<Attempt, Turn>,
+    mark: Map<Attempt, 0..=PLACES>,
+}
+
+impl Transcript {
+    action init() -> Transcript {
+        Transcript {
+            lines: {p -> Empty for p: Place},
+            len: 0,
+            turn: 0,
+            sent: {},
+            link: {a -> 0 for a: Attempt},
+            mark: {a -> 0 for a: Attempt},
+        }
+    }
+
+    // The hook runs before the prompt is on disk, so an interruption could come between the two. With `agy` the prompt is
+    // there first, and the mark is the line before it.
+    action onod_delivers(self, a: Attempt, recorded: Bool, confirmed: Bool) -> Transcript {
+        require !(a in self.sent) && self.turn < TURNS && self.len < PLACES;
+        require recorded || !EVERY_PROMPT_IS_RECORDED;
+        let t = self.turn + 1;
+        Self {
+            ..self,
+            turn: t,
+            sent: self.sent | {a},
+            link: if confirmed { self.link.update(a, t) } else { self.link },
+            mark: if confirmed { self.mark.update(a, self.len) } else { self.mark },
+            len: if recorded { self.len + 1 } else { self.len },
+            lines:
+                if recorded {
+                    self.lines.update(self.len + 1, Prompt(Marked(a), t))
+                } else {
+                    self.lines
+                },
+        }
+    }
+
+    fn person_sends(self, text: Text) -> Transcript {
+        Transcript {
+            ..self,
+            turn: self.turn + 1,
+            len: self.len + 1,
+            lines: self.lines.update(self.len + 1, Prompt(text, self.turn + 1)),
+        }
+    }
+
+    action person_prompts(self) -> Transcript {
+        require self.turn < TURNS && self.len < PLACES;
+        self.person_sends(Plain)
+    }
+
+    // After an interruption or a rewind the old text is back in the composer.
+    action person_sends_it_again(self, a: Attempt) -> Transcript {
+        require a in self.sent && self.turn < TURNS && self.len < PLACES;
+        self.person_sends(Marked(a))
+    }
+
+    action person_quotes(self, a: Attempt) -> Transcript {
+        require a in self.sent && self.turn < TURNS && self.len < PLACES;
+        self.person_sends(Quoting(a))
+    }
+
+    action agent_answers(self) -> Transcript {
+        require self.turn > 0 && self.len < PLACES;
+        require !PROMPT_COMES_BEFORE_ITS_ANSWER
+        || exists p: Place,
+        x: Text {
+            self.lines[p] == Prompt(x, self.turn)
+        };
+        Self {
+            ..self,
+            len: self.len + 1,
+            lines: self.lines.update(self.len + 1, Answer(self.turn)),
+        }
+    }
+
+    action next(self) -> Transcript {
+        any {
+            self.person_prompts(),
+            self.agent_answers(),
+            any a: Attempt {
+                self.onod_delivers(a, true, true),
+                self.onod_delivers(a, true, false),
+                self.onod_delivers(a, false, true),
+                self.person_sends_it_again(a),
+                self.person_quotes(a),
+            },
+        }
+    }
+
+    // ─── The reader ──────────────────────────────────────────────────────────
+
+    fn is_prompt(self, p: Place) -> Bool {
+        match self.lines[p] {
+            Prompt(_, _) => true,
+            _ => false,
+        }
+    }
+
+    // The native id is of the harness's own turn, from the hook that confirmed the prompt, and stands beside the prompt on disk.
+    fn matches(self, p: Place, a: Attempt) -> Bool {
+        match self.lines[p] {
+            Prompt(x, t) => x == Marked(a) && (!NATIVE_ID || t == self.link[a]),
+            _ => false,
+        }
+    }
+
+    // The first prompt after the mark has to match. Without the mark, the last match in the file would count.
+    fn starts(self, a: Attempt) -> Set<Place> {
+        let hits = {p for p: Place if self.matches(p, a)};
+        if REFUSE_ANY_COPY
+        && exists p in hits,
+        q in hits {
+            p != q
+        } {
+            {}
+        } else if SEARCH_FROM_THE_MARK {
+            {
+                p for p in hits if p > self.mark[a]
+                && all q: Place {
+                    q > self.mark[a] && q < p ==> !self.is_prompt(q)
+                }
+            }
+        } else {
+            {
+                p for p in hits if all q in hits {
+                    q <= p
+                }
+            }
+        }
+    }
+
+    fn tail(self) -> Set<Place> {
+        {
+            p for p: Place if p <= self.len
+            && all q: Place {
+                q > p ==> !self.is_prompt(q)
+            }
+        }
+    }
+
+    // The matching prompt and what follows, up to the next prompt. An empty set stands for `turn_unmapped`.
+    fn shown(self, t: Turn) -> Set<Place> {
+        let linked = {a for a: Attempt if self.link[a] == t};
+        if linked == {} && !ONLY_LINKED_TURNS {
+            self.tail()
+        } else {
+            {
+                p for a in linked,
+                s in self.starts(a),
+                p: Place if p >= s
+                && p <= self.len
+                && (
+                    !STOP_AT_THE_NEXT_PROMPT
+                    || all q: Place {
+                        q > s && q <= p ==> !self.is_prompt(q)
+                    }
+                )
+            }
+        }
+    }
+
+    fn belongs(self, p: Place, t: Turn) -> Bool {
+        match self.lines[p] {
+            Prompt(_, u) => u == t,
+            Answer(u) => u == t,
+            Empty => false,
+        }
+    }
+
+    fn a_turn_shows_only_its_own_text(self) -> Bool {
+        all t: Turn {
+            t == 0
+            || all p in self.shown(t) {
+                self.belongs(p, t)
+            }
+        }
+    }
+
+    // Copies and quotes do not hide a turn either.
+    fn a_linked_prompt_on_disk_is_found(self) -> Bool {
+        all a: Attempt,
+        p: Place {
+            self.link[a] != 0
+            && self.lines[p] == Prompt(Marked(a), self.link[a])
+            ==> p in self.shown(self.link[a])
+        }
+    }
+
+    // Witness: the first of several turns is still found.
+    fn no_earlier_answer_is_found(self) -> Bool {
+        all t: Turn {
+            t == 0
+            || t + 1 >= self.turn
+            || !(
+                exists p in self.shown(t) {
+                    self.lines[p] == Answer(t)
+                }
+            )
+        }
+    }
+}
+
+// Claude Code and Codex: the hook and the transcript share an id.
+// Spock needs a value for every constant in the file, so the other two parts build on this model and have theirs here too.
+model attribution {
+    const TURNS = 4;
+    const PLACES = 6;
+    const ATTEMPTS = 2;
+    const NATIVE_ID = true;
+    const ONLY_LINKED_TURNS = true;
+    const SEARCH_FROM_THE_MARK = true;
+    const REFUSE_ANY_COPY = false;
+    const STOP_AT_THE_NEXT_PROMPT = true;
+    const EVERY_PROMPT_IS_RECORDED = false;
+    const PROMPT_COMES_BEFORE_ITS_ANSWER = true;
+    const SIZE = 4;
+    const REWRITES = 2;
+    const CURSOR_NAMES_THE_FILE = true;
+    const SNAPSHOT_HAS_AN_END = true;
+    const STARTS_AT_ADOPTION = true;
+    const ENDS_WITH_THE_SESSION = true;
+    const BOUNDS_NAME_THE_FILE = true;
+    const SOCKETS = 3;
+    const REQUESTS = 3;
+    const OWN_LOOKUP = true;
+    const DATA_LOSS_IS_NOT_OFFLINE = true;
+    const LOSS_FAILS_THE_REQUEST = true;
+    const REPLY_NAMES_ITS_REQUEST = true;
+    const HOST_CHECKS_AFTER_READING = true;
+    const WORKER_CHECKS_AFTER_WAITING = true;
+    init = Transcript::init;
+    next = Transcript::next;
+    invariants = [
+        Transcript::a_turn_shows_only_its_own_text,
+        Transcript::a_linked_prompt_on_disk_is_found,
+    ];
+    deadlock = false;
+}
+
+// `agy` and Pi: only the markers and the mark.
+model attribution_by_markers {
+    ..attribution;
+    const NATIVE_ID = false;
+    const EVERY_PROMPT_IS_RECORDED = true;
+}
+
+model unlinked_turn_gets_the_tail {
+    ..attribution;
+    const ONLY_LINKED_TURNS = false;
+    expect = invariant(Transcript::a_turn_shows_only_its_own_text);
+}
+
+model the_last_copy_counts {
+    ..attribution_by_markers;
+    const SEARCH_FROM_THE_MARK = false;
+    expect = invariant(Transcript::a_turn_shows_only_its_own_text);
+}
+
+model a_copy_hides_the_turn {
+    ..attribution_by_markers;
+    const REFUSE_ANY_COPY = true;
+    expect = invariant(Transcript::a_linked_prompt_on_disk_is_found);
+}
+
+model a_turn_runs_to_the_end {
+    ..attribution;
+    const STOP_AT_THE_NEXT_PROMPT = false;
+    expect = invariant(Transcript::a_turn_shows_only_its_own_text);
+}
+
+// The limit without a native id: the only copy on disk is the person's.
+model only_the_copy_was_recorded {
+    ..attribution_by_markers;
+    const EVERY_PROMPT_IS_RECORDED = false;
+    expect = invariant(Transcript::a_turn_shows_only_its_own_text);
+}
+
+// Every harness wrote the prompt first in the probe. Otherwise an answer would stand under the prompt before it.
+model an_answer_without_its_prompt {
+    ..attribution;
+    const PROMPT_COMES_BEFORE_ITS_ANSWER = false;
+    expect = invariant(Transcript::a_turn_shows_only_its_own_text);
+}
+
+model an_earlier_turn_is_found {
+    ..attribution_by_markers;
+    invariants = [Transcript::no_earlier_answer_is_found];
+    expect = invariant(Transcript::no_earlier_answer_is_found);
+}
+
+// ─── Pages ───────────────────────────────────────────────────────────────────
+
+const SIZE: Int;
+const REWRITES: Int;
+const CURSOR_NAMES_THE_FILE: Bool;
+const SNAPSHOT_HAS_AN_END: Bool;
+const STARTS_AT_ADOPTION: Bool;
+const ENDS_WITH_THE_SESSION: Bool;
+const BOUNDS_NAME_THE_FILE: Bool;
+
+type Spot = 1..=SIZE;
+
+// Whose lines the file gets now. The reader asks for `Ours`.
+type Owner =
+    | Before
+    | Ours
+    | Resumed
+
+struct Line {
+    owner: Owner,
+    // How often the file was rewritten before this line. 0 and `Before` for a spot without a line.
+    version: 0..=REWRITES,
+}
+
+struct Cursor {
+    file: 0..=REWRITES,
+    end: 0..=SIZE,
+    read: 0..=SIZE,
+}
+
+struct Pages {
+    lines: Map<Spot, Option<Line>>,
+    len: 0..=SIZE,
+    file: 0..=REWRITES,
+    now: Owner,
+    // Kept by `onod`: which file, after which line the session begins, and with which it ends.
+    bounds_file: 0..=REWRITES,
+    from: 0..=SIZE,
+    to: Option<0..=SIZE>,
+    cursor: Option<Cursor>,
+    // The file as it was at the first page.
+    first: Map<Spot, Option<Line>>,
+    // History.
+    mixed: Bool,
+    strange: Bool,
+    turned: Bool,
+}
+
+impl Pages {
+    action init() -> Pages {
+        Pages {
+            lines: {s -> None for s: Spot},
+            len: 0,
+            file: 0,
+            now: Before,
+            bounds_file: 0,
+            from: 0,
+            to: None,
+            cursor: None,
+            first: {s -> None for s: Spot},
+            mixed: false,
+            strange: false,
+            turned: false,
+        }
+    }
+
+    action line_is_written(self) -> Pages {
+        require self.len < SIZE;
+        Self {
+            ..self,
+            len: self.len + 1,
+            lines:
+                self.lines.update(self.len + 1, Some(Line { owner: self.now, version: self.file })),
+        }
+    }
+
+    // `onod` adopts the agent, or opens it on an old conversation.
+    action session_begins(self) -> Pages {
+        require self.now == Before;
+        Self {
+            ..self,
+            now: Ours,
+            bounds_file: self.file,
+            from: if STARTS_AT_ADOPTION { self.len } else { 0 },
+        }
+    }
+
+    // Another session resumes the conversation, in the same file.
+    action session_is_followed(self) -> Pages {
+        require self.now == Ours;
+        Self {
+            ..self,
+            now: Resumed,
+            to: if ENDS_WITH_THE_SESSION { Some(self.len) } else { None },
+        }
+    }
+
+    // The file is replaced or cut. No harness was seen doing it.
+    action file_is_rewritten(self, kept: 0..=SIZE) -> Pages {
+        require self.file < REWRITES && kept < self.len;
+        Self {
+            ..self,
+            file: self.file + 1,
+            len: kept,
+            lines: {s -> if s <= kept { self.lines[s] } else { None } for s: Spot},
+        }
+    }
+
+    fn end(self) -> 0..=SIZE {
+        match self.to {
+            Some(t) => if t < self.len { t } else { self.len },
+            None => self.len,
+        }
+    }
+
+    action first_page(self) -> Pages {
+        require self.now != Before && self.cursor == None;
+        require self.bounds_file == self.file || !BOUNDS_NAME_THE_FILE;
+        require self.from <= self.end();
+        Self {
+            ..self,
+            first: self.lines,
+            cursor: Some(Cursor { file: self.file, end: self.end(), read: self.from }),
+        }
+    }
+
+    action next_page(self) -> Pages {
+        any c: Cursor {
+            require self.cursor == Some(c);
+            require c.file == self.file || !CURSOR_NAMES_THE_FILE;
+            require c.read < if SNAPSHOT_HAS_AN_END { c.end } else { self.end() };
+            require c.read < self.len;
+            let s = c.read + 1;
+            Self {
+                ..self,
+                cursor:
+                    Some(Cursor {
+                        ..c,
+                        read: s,
+                    }),
+                mixed: self.mixed || self.lines[s] != self.first[s],
+                strange:
+                    self.strange
+                    || !(
+                        exists v: 0..=REWRITES {
+                            self.lines[s] == Some(Line { owner: Ours, version: v })
+                        }
+                    ),
+                turned: self.turned || self.len > c.end,
+            }
+        }
+    }
+
+    // At the end, or with `stale_cursor`.
+    action reader_stops(self) -> Pages {
+        require self.cursor != None;
+        Self {
+            ..self,
+            cursor: None,
+            first: {s -> None for s: Spot},
+        }
+    }
+
+    action next(self) -> Pages {
+        any {
+            self.line_is_written(),
+            self.session_begins(),
+            self.session_is_followed(),
+            any k: 0..=SIZE {
+                self.file_is_rewritten(k)
+            },
+            self.first_page(),
+            self.next_page(),
+            self.reader_stops(),
+        }
+    }
+
+    fn pages_are_of_one_snapshot(self) -> Bool {
+        !self.mixed
+    }
+
+    fn only_the_sessions_own_lines(self) -> Bool {
+        !self.strange
+    }
+
+    // Witness: the agent goes on writing while somebody turns the pages.
+    fn no_page_of_a_growing_file(self) -> Bool {
+        !self.turned
+    }
+}
+
+model pages {
+    ..attribution;
+    init = Pages::init;
+    next = Pages::next;
+    invariants = [
+        Pages::pages_are_of_one_snapshot,
+        Pages::only_the_sessions_own_lines,
+    ];
+    deadlock = false;
+}
+
+model cursor_outlives_the_file {
+    ..pages;
+    const CURSOR_NAMES_THE_FILE = false;
+    invariants = [Pages::pages_are_of_one_snapshot];
+    expect = invariant(Pages::pages_are_of_one_snapshot);
+}
+
+model cursor_reads_new_lines {
+    ..pages;
+    const SNAPSHOT_HAS_AN_END = false;
+    invariants = [Pages::pages_are_of_one_snapshot];
+    expect = invariant(Pages::pages_are_of_one_snapshot);
+}
+
+model text_from_before_the_adoption {
+    ..pages;
+    const STARTS_AT_ADOPTION = false;
+    expect = invariant(Pages::only_the_sessions_own_lines);
+}
+
+model text_of_the_next_session {
+    ..pages;
+    const ENDS_WITH_THE_SESSION = false;
+    expect = invariant(Pages::only_the_sessions_own_lines);
+}
+
+model bounds_of_another_file {
+    ..pages;
+    const BOUNDS_NAME_THE_FILE = false;
+    expect = invariant(Pages::only_the_sessions_own_lines);
+}
+
+model a_growing_file_is_paged {
+    ..pages;
+    invariants = [Pages::no_page_of_a_growing_file];
+    expect = invariant(Pages::no_page_of_a_growing_file);
+}
+
+// ─── The data socket ─────────────────────────────────────────────────────────
+
+const SOCKETS: Int;
+const REQUESTS: Int;
+const OWN_LOOKUP: Bool;
+const DATA_LOSS_IS_NOT_OFFLINE: Bool;
+const LOSS_FAILS_THE_REQUEST: Bool;
+const REPLY_NAMES_ITS_REQUEST: Bool;
+const HOST_CHECKS_AFTER_READING: Bool;
+const WORKER_CHECKS_AFTER_WAITING: Bool;
+
+type Socket = 0..=SOCKETS;
+
+type Request = 1..=REQUESTS;
+
+struct Asked {
+    request: Request,
+    socket: Socket,
+}
+
+struct Sockets {
+    control: Bool,
+    // What `ono-worker` tells everyone about the host.
+    online: Bool,
+    // The data socket in use, or 0, and how many there were.
+    data: Socket,
+    opened: Socket,
+    asked: 0..=REQUESTS,
+    waiting: Option<Asked>,
+    // `onod` has the file open for it.
+    reading: Option<Asked>,
+    replies: Set<Asked>,
+    // The host's setting, and whether the agent was erased from the account.
+    exported: Bool,
+    erased: Bool,
+    // History.
+    control_hit: Bool,
+    crossed: Bool,
+    sent_after_no: Bool,
+    shown_after_erase: Bool,
+    answered_again: Bool,
+}
+
+impl Sockets {
+    action init() -> Sockets {
+        Sockets {
+            control: true,
+            online: true,
+            data: 0,
+            opened: 0,
+            asked: 0,
+            waiting: None,
+            reading: None,
+            replies: {},
+            exported: true,
+            erased: false,
+            control_hit: false,
+            crossed: false,
+            sent_after_no: false,
+            shown_after_erase: false,
+            answered_again: false,
+        }
+    }
+
+    action control_changes(self) -> Sockets {
+        Self {
+            ..self,
+            control: !self.control,
+            online: !self.control,
+        }
+    }
+
+    // A new data socket retires the old one. Without its own lookup it would retire the control socket.
+    action data_connects(self) -> Sockets {
+        require self.exported && self.opened < SOCKETS;
+        let hit = !OWN_LOOKUP && self.control;
+        Self {
+            ..self,
+            data: self.opened + 1,
+            opened: self.opened + 1,
+            waiting: if LOSS_FAILS_THE_REQUEST { None } else { self.waiting },
+            control: self.control && !hit,
+            online: self.online && !hit,
+            control_hit: self.control_hit || hit,
+        }
+    }
+
+    action data_drops(self) -> Sockets {
+        require self.data != 0;
+        Self {
+            ..self,
+            data: 0,
+            waiting: if LOSS_FAILS_THE_REQUEST { None } else { self.waiting },
+            online: self.online && DATA_LOSS_IS_NOT_OFFLINE,
+        }
+    }
+
+    action worker_asks(self) -> Sockets {
+        require self.data != 0 && self.waiting == None && !self.erased && self.asked < REQUESTS;
+        Self {
+            ..self,
+            asked: self.asked + 1,
+            waiting: Some(Asked { request: self.asked + 1, socket: self.data }),
+        }
+    }
+
+    action worker_gives_up(self) -> Sockets {
+        require self.waiting != None;
+        Self {
+            ..self,
+            waiting: None,
+        }
+    }
+
+    action onod_reads(self) -> Sockets {
+        require self.exported && self.reading == None && self.waiting != None;
+        Self {
+            ..self,
+            reading: self.waiting,
+        }
+    }
+
+    // On the socket that asked. What was sent before it closed can still arrive.
+    action onod_replies(self) -> Sockets {
+        any r: Asked {
+            require self.reading == Some(r);
+            let send = r.socket == self.data && (self.exported || !HOST_CHECKS_AFTER_READING);
+            Self {
+                ..self,
+                reading: None,
+                replies: if send { self.replies | {r} } else { self.replies },
+                sent_after_no: self.sent_after_no || (send && !self.exported),
+            }
+        }
+    }
+
+    action reply_arrives(self) -> Sockets {
+        any r in self.replies {
+            let now = Self {
+                ..self,
+                replies: self.replies - {r},
+            };
+            match self.waiting {
+                None => now,
+                Some(w) => if r != w && REPLY_NAMES_ITS_REQUEST {
+                    now
+                } else {
+                    let show = !self.erased || !WORKER_CHECKS_AFTER_WAITING;
+                    Sockets {
+                        ..now,
+                        waiting: None,
+                        crossed: self.crossed || r != w,
+                        shown_after_erase: self.shown_after_erase || (show && self.erased),
+                        answered_again: self.answered_again || (show && w.socket > 1),
+                    }
+                },
+            }
+        }
+    }
+
+    action person_stops_the_export(self) -> Sockets {
+        require self.exported;
+        Self {
+            ..self,
+            exported: false,
+        }
+    }
+
+    action person_erases_the_agent(self) -> Sockets {
+        require !self.erased;
+        Self {
+            ..self,
+            erased: true,
+        }
+    }
+
+    action next(self) -> Sockets {
+        any {
+            self.control_changes(),
+            self.data_connects(),
+            self.data_drops(),
+            self.worker_asks(),
+            self.worker_gives_up(),
+            self.onod_reads(),
+            self.onod_replies(),
+            self.reply_arrives(),
+            self.person_stops_the_export(),
+            self.person_erases_the_agent(),
+        }
+    }
+
+    fn supervision_does_not_notice(self) -> Bool {
+        self.online == self.control && !self.control_hit
+    }
+
+    fn nobody_waits_for_a_lost_socket(self) -> Bool {
+        match self.waiting {
+            Some(w) => w.socket == self.data,
+            None => true,
+        }
+    }
+
+    fn each_answer_is_for_its_question(self) -> Bool {
+        !self.crossed
+    }
+
+    fn nothing_leaves_after_the_export_stops(self) -> Bool {
+        !self.sent_after_no
+    }
+
+    fn nothing_is_shown_after_an_erase(self) -> Bool {
+        !self.shown_after_erase
+    }
+
+    // Witness: reading works again after a reconnect.
+    fn no_answer_after_a_reconnect(self) -> Bool {
+        !self.answered_again
+    }
+}
+
+model data_socket {
+    ..attribution;
+    init = Sockets::init;
+    next = Sockets::next;
+    invariants = [
+        Sockets::supervision_does_not_notice,
+        Sockets::nobody_waits_for_a_lost_socket,
+        Sockets::each_answer_is_for_its_question,
+        Sockets::nothing_leaves_after_the_export_stops,
+        Sockets::nothing_is_shown_after_an_erase,
+    ];
+    deadlock = false;
+}
+
+model data_socket_replaces_control {
+    ..data_socket;
+    const OWN_LOOKUP = false;
+    expect = invariant(Sockets::supervision_does_not_notice);
+}
+
+model data_loss_is_offline {
+    ..data_socket;
+    const DATA_LOSS_IS_NOT_OFFLINE = false;
+    expect = invariant(Sockets::supervision_does_not_notice);
+}
+
+model request_outlives_its_socket {
+    ..data_socket;
+    const LOSS_FAILS_THE_REQUEST = false;
+    expect = invariant(Sockets::nobody_waits_for_a_lost_socket);
+}
+
+model late_reply_answers_the_next_question {
+    ..data_socket;
+    const REPLY_NAMES_ITS_REQUEST = false;
+    expect = invariant(Sockets::each_answer_is_for_its_question);
+}
+
+model export_stops_during_a_read {
+    ..data_socket;
+    const HOST_CHECKS_AFTER_READING = false;
+    expect = invariant(Sockets::nothing_leaves_after_the_export_stops);
+}
+
+model agent_is_erased_during_a_read {
+    ..data_socket;
+    const WORKER_CHECKS_AFTER_WAITING = false;
+    expect = invariant(Sockets::nothing_is_shown_after_an_erase);
+}
+
+model an_answer_after_a_reconnect {
+    ..data_socket;
+    invariants = [Sockets::no_answer_after_a_reconnect];
+    expect = invariant(Sockets::no_answer_after_a_reconnect);
+}
