@@ -203,7 +203,7 @@ so `ono local run` has to give both. A computer without IPv6 on its loopback int
 **Every change needs an administrator.** RFD 0001 says that a CLI cannot stand for the person, "because an agent can run a CLI". So the lists of
 tokens and passkeys are files that only root can write, beside the approval of `ono link` and checked in the same way, and each change goes through `sudo -k`.
 A change restarts the server, so the command first says that open questions will be lost. Where `sudo` asks for no password, none of this protects
-anything, as the RFD says of `ono link`: an agent could let itself in. `init`, `allow` and `token` therefore refuse if `sudo -k -n /usr/bin/true` succeeds.
+anything, as the RFD says of `ono link`: an agent could let itself in. `init`, `allow` and `token` therefore refuse if `sudo -k -n /bin/sh -c :` succeeds.
 The person also has to compare: an agent can show a line of its own to copy.
 
 **What this does not stop.** `onod`'s own token is in `worker.json`, as today. An agent that reads it can pose as `onod`, whose messages may

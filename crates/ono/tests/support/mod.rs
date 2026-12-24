@@ -11,6 +11,7 @@ use ono_harnesses::event::{
 };
 use onod::{
     daemon::Daemon,
+    decision::Decisions,
     delivery::Session,
     engine::{Action, Engine, HostCommand, Settings},
     ipc,
@@ -450,6 +451,10 @@ impl Rig {
             placeholder: vec![ONO.into(), "placeholder".into()],
             approvals: Approvals::at(
                 self.root.0.join("approval.json"),
+                fs::metadata(&self.root.0).unwrap().uid(),
+            ),
+            decisions: Decisions::at(
+                self.root.0.join("settle.json"),
                 fs::metadata(&self.root.0).unwrap().uid(),
             ),
         }

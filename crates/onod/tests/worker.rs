@@ -10,6 +10,7 @@ use ono_harnesses::event::*;
 use ono_rex::{Change, RecordId, Status, WindowLabel};
 use onod::process::ProcessIdentity;
 use onod::{
+    decision::{Decision, Source},
     delivery::Adoption,
     ipc,
     names::{Era, Names, Now},
@@ -21,7 +22,7 @@ use std::{
     fs,
     io::Write,
     net::TcpStream,
-    os::unix::net::UnixStream,
+    os::unix::{fs::PermissionsExt, net::UnixStream},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -55,6 +56,14 @@ enum Own {
         session: String,
         name: Option<String>,
         emoji: Option<String>,
+    },
+    AskUnresolved {
+        request: String,
+        session: String,
+    },
+    Decide {
+        request: String,
+        decision: Decision,
     },
 }
 
@@ -856,15 +865,25 @@ impl Machine {
     }
     /// `ono adopt s`, which waits for its answer.
     fn ask_to_adopt(&self, name: Option<&str>) -> JoinHandle<ipc::Response> {
-        let stream = UnixStream::connect(ipc::socket(&self.state())).unwrap();
-        stream.set_read_timeout(Some(LIMIT)).unwrap();
-        let request = ipc::Request::Adopt {
+        self.ask(&ipc::Request::Adopt {
             session: Some("s".into()),
             name: name.map(str::to_owned),
             emoji: None,
-        };
-        ipc::send(&stream, &request).unwrap();
+        })
+    }
+    /// What `ono` asks, which waits for its answer.
+    fn ask(&self, request: &ipc::Request) -> JoinHandle<ipc::Response> {
+        let stream = UnixStream::connect(ipc::socket(&self.state())).unwrap();
+        // onod itself waits as long as LIMIT for a worker.
+        stream.set_read_timeout(Some(LIMIT * 2)).unwrap();
+        ipc::send(&stream, request).unwrap();
         std::thread::spawn(move || ipc::Receiver::new(&stream).receive().unwrap().unwrap())
+    }
+    /// As an administrator writes it, if `mode` lets nobody else.
+    fn decide(&self, decision: &Decision, mode: u32) {
+        let file = self.dir.0.join("settle.json");
+        fs::write(&file, serde_json::to_vec(decision).unwrap()).unwrap();
+        fs::set_permissions(file, fs::Permissions::from_mode(mode)).unwrap();
     }
 }
 fn refusal(asked: JoinHandle<ipc::Response>) -> String {
@@ -1094,4 +1113,161 @@ fn ono_adopt_of_an_adopted_agent_waits_for_the_worker_only() {
     };
     assert_eq!(worker.hear(), Said::Report(ok));
     worker.nothing_more();
+}
+
+fn decision(action: SettleAction, seen: u32) -> Decision {
+    let Unresolved {
+        message,
+        session,
+        attempt,
+    } = key();
+    Decision {
+        message,
+        session,
+        attempt,
+        action,
+        seen,
+    }
+}
+fn settling(action: SettleAction) -> ipc::Request {
+    let settle = decision(action, 0).settle();
+    ipc::Request::Settle { settle }
+}
+/// Everything a worker of today knows, without the answers to it.
+fn greet(worker: &mut Worker) {
+    worker.holds();
+    worker.hello(&["names", "recovery", "adopt", "causes", "settle"]);
+    assert_eq!(worker.hear(), empty_list());
+}
+
+/// An agent can send this request as well as a person can.
+#[test]
+fn a_decision_goes_to_the_worker_only_as_an_administrator_approved_it() {
+    let machine = Machine::linked(None);
+    let mut worker = machine.accept(TOKEN);
+    greet(&mut worker);
+    let not_approved = |action| {
+        let response = machine.ask(&settling(action)).join().unwrap();
+        assert!(
+            matches!(response, ipc::Response::NotApproved),
+            "{response:?}"
+        );
+    };
+    not_approved(SettleAction::Read);
+    // One that this user's own programs could have written.
+    machine.decide(&decision(SettleAction::Read, 7), 0o666);
+    not_approved(SettleAction::Read);
+    let approved = decision(SettleAction::Read, 7);
+    machine.decide(&approved, 0o644);
+    not_approved(SettleAction::Resend);
+    not_approved(SettleAction::Release);
+    let mut other = approved.settle();
+    other.attempt = "another".into();
+    let asked = machine.ask(&ipc::Request::Settle { settle: other });
+    assert!(matches!(asked.join().unwrap(), ipc::Response::NotApproved));
+    // The worker has heard of none of them.
+    worker.nothing_more();
+
+    for error in [
+        None,
+        Some("Nobody has to decide about this prompt any more."),
+    ] {
+        let asked = machine.ask(&settling(SettleAction::Read));
+        let Said::Own(Own::Decide { request, decision }) = worker.hear() else {
+            panic!("no decision");
+        };
+        // With what the person saw when it was approved.
+        assert_eq!(decision, approved);
+        worker.say(&json!({"type": "decide_result", "request": request, "error": error}));
+        match (asked.join().unwrap(), error) {
+            (ipc::Response::Done, None) => {}
+            (ipc::Response::Error { message }, Some(error)) => assert_eq!(message, error),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn what_there_is_to_decide_comes_from_the_worker() {
+    let machine = Machine::linked(None);
+    let mut worker = machine.accept(TOKEN);
+    greet(&mut worker);
+    let session = "s".to_owned();
+    let ask = ipc::Request::Undecided { session };
+    let entry = json!({
+        "key": key(), "agentId": "mac:s", "message": "m", "text": "go", "createdAt": 4, "startedAt": 5, "seen": 7,
+        "hasTurnSince": false, "from": {"type": "prompt"},
+    });
+    for prompts in [json!([entry]), json!([]), json!(null)] {
+        let asked = machine.ask(&ask);
+        let Said::Own(Own::AskUnresolved { request, session }) = worker.hear() else {
+            panic!("no question");
+        };
+        assert_eq!(session, "s");
+        // An answer to somebody else is not taken for this one.
+        worker.say(&json!({"type": "unresolved_list", "request": "other", "prompts": []}));
+        worker.say(&json!({"type": "unresolved_list", "request": request, "prompts": prompts}));
+        match asked.join().unwrap() {
+            ipc::Response::Undecided { prompts: found } => {
+                assert_eq!(found.len(), prompts.as_array().unwrap().len());
+                for prompt in found {
+                    assert_eq!((prompt.key, prompt.seen), (key(), 7));
+                    assert_eq!((&*prompt.text, prompt.from), ("go", Source::Prompt));
+                }
+            }
+            ipc::Response::Error { message } => {
+                assert!(prompts.is_null() && message.contains("no such session"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_worker_that_does_not_answer_leaves_nobody_waiting_and_is_not_taken_for_a_no() {
+    let machine = Machine::linked(None);
+    machine.decide(&decision(SettleAction::Read, 7), 0o644);
+    let mut worker = machine.accept(TOKEN);
+    greet(&mut worker);
+    let asked = machine.ask(&settling(SettleAction::Read));
+    assert!(matches!(worker.hear(), Said::Own(Own::Decide { .. })));
+    let refused = refusal(asked);
+    assert!(refused.contains("did not answer in time"), "{refused}");
+    assert!(refused.contains("not known whether"), "{refused}");
+}
+
+/// It would close the connection over a message that it does not know.
+#[test]
+fn an_older_worker_is_asked_nothing_and_a_lost_connection_is_no_answer() {
+    let machine = Machine::linked(None);
+    machine.decide(&decision(SettleAction::Read, 7), 0o644);
+    let session = "s".to_owned();
+    let list = ipc::Request::Undecided { session };
+    let mut worker = machine.accept(TOKEN);
+    worker.holds();
+    worker.hello(&["names", "recovery"]);
+    for request in [&list, &settling(SettleAction::Read)] {
+        assert!(refusal(machine.ask(request)).contains("too old"));
+    }
+    worker.nothing_more();
+    drop(worker);
+
+    let mut worker = machine.accept(TOKEN);
+    greet(&mut worker);
+    let asked = machine.ask(&settling(SettleAction::Read));
+    assert!(matches!(worker.hear(), Said::Own(Own::Decide { .. })));
+    drop(worker);
+    let refused = refusal(asked);
+    assert!(refused.contains("not known whether"), "{refused}");
+
+    // It is not repeated by itself, and the approval is still good for asking again.
+    let mut worker = machine.accept(TOKEN);
+    greet(&mut worker);
+    worker.nothing_more();
+    let asked = machine.ask(&settling(SettleAction::Read));
+    let Said::Own(Own::Decide { request, .. }) = worker.hear() else {
+        panic!("no decision");
+    };
+    worker.say(&json!({"type": "decide_result", "request": request, "error": null}));
+    assert!(matches!(asked.join().unwrap(), ipc::Response::Done));
 }

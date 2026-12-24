@@ -29,8 +29,10 @@ impl Client {
 
     pub fn ask(&mut self, request: &Request) -> Result<Response, String> {
         ipc::send(&self.stream, request).map_err(|e| format!("onod: {e}"))?;
-        self.next()?
-            .ok_or_else(|| "onod closed the connection".into())
+        self.next()?.ok_or_else(|| {
+            "onod closed the connection. If it is older than this `ono`, run `ono daemon restart`"
+                .into()
+        })
     }
 
     /// The next message of a request with more than one answer.
