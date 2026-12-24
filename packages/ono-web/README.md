@@ -47,11 +47,12 @@ after that. A new browser makes its passkey on the page, which then shows the li
 - **Stuck is timed here**, because the worker's state has no time for it: a minute after this page first saw the attempt as `submitted`.
   It counts elapsed time, so correcting the clock changes nothing. It goes on across reconnects, starts again with a reload, and
   cannot run out while disconnected. Only then can such a tab be cleared.
+- **A transcript is read when its session is opened**, on Refresh, and page by page into the past. It is no part of the `View` and is kept only while the session is open. If it
+  hangs or fails, the rest of the page works as before. A person has to [allow it on the agent's machine](../ono-worker/README.md#transcripts).
 - **An unknown shape is an error**, not a guess: a view that does not fit `ono-worker/view` is reported with the place.
 
 ## Not here yet
 
-- Transcripts. They need the sync of phase 4.
 - Deciding an approval. The contract has no message for it, so the inbox only shows where to answer.
 - Where each tab was placed. The view has only the project's default.
 - Push notifications.

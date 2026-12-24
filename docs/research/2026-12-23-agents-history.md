@@ -1,6 +1,6 @@
 # Reading an agent's transcript when somebody asks
 
-Phase 4 of [RFD 0001](../rfds/RFD0001-ono-sendai-architecture.md): what `agents_history` can prove on each harness, whether ATXF helps, and the design that follows. No production code exists yet.
+Phase 4 of [RFD 0001](../rfds/RFD0001-ono-sendai-architecture.md): what `agents_history` can prove on each harness, whether ATXF helps, and the design that follows. It is built as described here. What the code decided beyond that is in "Decided in the code".
 Model: [`specs/history.spock`](../../specs/history.spock).
 
 Measured on 2026-12-23 on macOS with Claude Code 2.1.357, Codex 0.180.0, `agy` 1.6.3 and Pi 1.10.0, in private Rex servers and homes with a local model.
@@ -297,6 +297,17 @@ What the model leaves out:
 2. A prompt that holds a delivery *and* a person's draft is refused too, although RFD 0001 credits its markers.
 3. MCP codes are in camel case like the others of the `agents` family, and snake case on the wire.
 4. The cursor is not signed, with the checks above on every page.
+
+## Decided in the code
+
+1. **A part begins at the length that the file has at its first hook**, or at 0 if the file is not there yet. For `agy` it also has the prompt right before that, since `agy` writes the first prompt before its first hook.
+2. **If `onod` did not see a session end**, its last part ends at the last length that `onod` saw. What the agent still wrote after that is not shown, since it could be another session's.
+3. An agent that nobody has adopted has no parts. When an account lets an adopted agent go, its parts are forgotten.
+4. A cursor's hash covers the last 4 KiB before its end, not only the last line.
+5. A prompt that a person queues in Claude Code during a turn is shown as a `user` item of that turn, which gets `partial`.
+6. A system message of `agy` after a final answer ends the turn.
+7. `submissionId` is given only if the submission is one of the agent that was asked about. One that was sent to an earlier session of the conversation cannot be looked up under the new one.
+8. `offline` has one message for a host that is away and for one where nobody has turned the export on. The worker sees only that the connection is not there.
 
 ## Method
 
