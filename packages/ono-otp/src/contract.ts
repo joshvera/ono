@@ -1,7 +1,7 @@
 // Account-local domain interface. MCP owns external schemas and result formatting.
 import type {
   ActiveHold, Assignment, AttemptKey, BusyState, Clear, Delivery, DeliveryResult, Effort, EndReason, Event, FoundAgent,
-  Harness, HostReport, Lifecycle, Outcome, Settle, Stop, StopResult, Unresolved,
+  Harness, HistoryContent, HistoryEnd, HistoryRefusal, HostReport, Lifecycle, Outcome, Settle, Stop, StopResult, Unresolved,
 } from "./generated/event";
 
 export type * from "./generated/event";
@@ -181,7 +181,11 @@ export type ContractError =
   | { code: "stale_clear"; key: Clear }
   | { code: "busy"; state: Exclude<BusyState, "unconfirmed"> }
   | { code: "invalid_argument"; field: string; reason: string }
-  | { code: "unsupported" | "unavailable"; reason: string };
+  | { code: "unsupported" | "unavailable"; reason: string }
+  | { code: "history"; reason: HistoryProblem };
+
+/** Why there is no page. offline: the host has no connection for transcripts, or lost it meanwhile. */
+export type HistoryProblem = HistoryRefusal | "offline" | "timeout";
 
 export type Result<T> = { ok: true; value: T } | { ok: false; error: ContractError };
 
@@ -189,6 +193,10 @@ type Agent = { agentId: string };
 type ProjectId = { projectId: string };
 type Page = { cursor?: string; limit?: number };
 type List<T> = { items: readonly T[]; cursor: string | null };
+/** turnId and submissionId only where it is proven. */
+export type HistoryEntry = { id: string; turnId: string | null; submissionId: string | null } & HistoryContent;
+/** partial: something is missing that no other page brings. */
+export type HistoryPage = List<HistoryEntry> & { partial: boolean };
 type MonitorFilter = { supervisor?: string; worker?: string };
 type Revision = { revision?: number };
 type ProjectFields = Partial<Pick<Project, "name" | "instructions" | "placement" | "harness" | "icon" | "pinned">>;
@@ -210,7 +218,7 @@ export type Queries = {
   projects_usage: Operation<ProjectId & { sessions?: readonly string[] }, readonly { session: string; tokens: number }[]>;
   agents_list: Operation<Page & { projectId?: string; status?: readonly string[] }, List<Session>>;
   agents_get: Operation<Agent, Session>;
-  agents_history: Operation<Agent & Page & { from?: "start" | "end"; format?: string }, List<unknown>>;
+  agents_history: Operation<Agent & Page & { turnId?: string; from?: HistoryEnd; format?: "messages" }, HistoryPage>;
   agents_models: Operation<{ agentId?: string; harness?: Harness; host?: string }, readonly { id: string; provider: string }[]>;
   agents_submission: Operation<Agent & { submissionId: string; waitMs?: number }, Submission & { record?: string }>;
   agents_supervisions: Operation<MonitorFilter, readonly Supervision[]>;

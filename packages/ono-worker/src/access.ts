@@ -69,4 +69,24 @@ export function introduce(request: Request, principal: Principal): Request {
   return inner;
 }
 
+/** On an answer with text from a transcript, from the Durable Object to the Worker in front. */
+export const RECHECK_HEADER = "ono-recheck";
+
+/**
+ * Reading a transcript takes a while, and only the Worker in front can tell whether the caller may still
+ * ask. Other answers go out as they are, or a change that was made would look refused.
+ */
+export async function recheck(
+  response: Response, asked: Principal, identify: () => Promise<Principal | Response>,
+): Promise<Response> {
+  if (!response.headers.has(RECHECK_HEADER)) return response;
+  const now = await identify();
+  if (now instanceof Response) return now;
+  if (now.account !== asked.account || now.role !== asked.role) return Response.json({ error: { code: "forbidden" } }, { status: 403 });
+  // The headers of an answer from a Durable Object cannot be changed.
+  const open = new Response(response.body, response);
+  open.headers.delete(RECHECK_HEADER);
+  return open;
+}
+
 export const introduced = (request: Request): Principal => principal(json(request.headers.get(HEADER) ?? ""), HEADER);

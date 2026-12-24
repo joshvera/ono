@@ -1,7 +1,7 @@
 // An in-memory ono-otp. It keeps enough state to refuse what the real one refuses.
 import { project, projects } from "ono-otp/queries";
 import type {
-  Adoptable, Commands, ContractError, Host, Otp, Project, Queries, Result, Session, Submission, Supervision,
+  Adoptable, Commands, ContractError, HistoryPage, Host, Otp, Project, Queries, Result, Session, Submission, Supervision,
 } from "ono-otp/contract";
 
 type Handlers<T extends Record<keyof T, { args: unknown; value: unknown }>> = {
@@ -30,7 +30,7 @@ export class Stub implements Otp {
   supervisions = new Map<string, Supervision>();
   submissions = new Map<string, Submission>();
   found: Adoptable[] = [];
-  history: unknown[] = [];
+  history: HistoryPage = { items: [], cursor: null, partial: false };
   usage = new Map<string, number>();
   revision = 0;
   mailboxLimit = 32;
@@ -112,7 +112,7 @@ export class Stub implements Otp {
       return found ? ok(found) : missing("session", agentId);
     },
     agents_adoptable: () => ok(this.found),
-    agents_history: () => ok({ items: this.history, cursor: "older" }),
+    agents_history: () => ok(this.history),
     agents_models: () => ok([{ id: "opus", provider: "anthropic" }]),
     agents_submission: ({ agentId, submissionId }) => {
       const found = this.submissions.get(JSON.stringify([agentId, submissionId]));

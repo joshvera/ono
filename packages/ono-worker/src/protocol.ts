@@ -33,7 +33,7 @@ export type WorkerMessage =
   // session does not exist here, and no repeat will change that.
   | { type: "refused"; session: string; id: string; error: ContractError };
 
-/** Why ono-worker closed a host connection. */
+/** Why ono-worker closed a host connection, for control or for transcripts (history.ts). */
 export const CLOSE = {
   /** onod said something ono-worker does not understand. The reason says what. */
   malformed: 4400,
