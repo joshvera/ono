@@ -363,6 +363,7 @@ The status is that of the code on `main`. The headers of RFDs 0001 to 0003 still
 | [0004](docs/rfds/RFD0004-wake-batching.md) | One wake for many workers | **Built** |
 | [0005](docs/rfds/RFD0005-role-timer-and-silence.md) | Silent workers, and a timer for the orchestrator role | **Built.** One check with real agents is open ([checklist](docs/rfds/RFD0005-implementation-checklist.md)) |
 | [0006](docs/rfds/RFD0006-role-notices.md) | Notices for the orchestrator role, from outside | **Draft, deferred.** Nothing is built |
+| [0007](docs/rfds/RFD0007-stuck-prompts.md) | The orchestrator hears of a stuck prompt | **Draft.** The model is reviewed, the code is not written ([checklist](docs/rfds/RFD0007-implementation-checklist.md)) |
 
 Research worth reading first. The rest is in [`docs/research/`](docs/research):
 
