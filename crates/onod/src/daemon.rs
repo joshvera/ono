@@ -252,7 +252,7 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
             let command = HostCommand {
                 request,
                 session,
-                action: Action::Open(Box::new(open)),
+                action: Action::Open(open),
             };
             let report = carry_out(shared, &command, || true)?;
             let response = match report {

@@ -394,6 +394,7 @@ mod tests {
             cwd: state.clone(),
             config_dir: state.clone(),
             resumed_from: None,
+            label: None,
             key: "key".into(),
             opened_as: OpenedAs::Tab,
             sent_ms: 0,

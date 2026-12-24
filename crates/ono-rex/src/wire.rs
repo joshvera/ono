@@ -1,5 +1,5 @@
 use crate::{
-    Agent, Launch, RecordId, Report, Reporter, Status, TabId,
+    Agent, Launch, RecordId, Report, Reporter, Status, TabId, WindowLabel,
     control::{Result, invalid},
 };
 use serde::Deserialize;
@@ -72,14 +72,14 @@ pub(crate) struct Session {
 #[derive(Deserialize)]
 struct View {
     session_id: String,
-    #[serde(rename = "revision")]
-    _revision: u64,
+    revision: u64,
     // Rex omits windows after the last block closes.
     windows: Option<Vec<Window>>,
 }
 #[derive(Deserialize)]
 struct Window {
     window_id: String,
+    label: String,
     layers: Vec<Layer>,
 }
 #[derive(Deserialize)]
@@ -100,9 +100,8 @@ struct Block {
     creator_name: String,
 }
 
-pub(crate) struct Location {
-    pub window: String,
-}
+/// The window that a tab is in.
+pub(crate) type Location = WindowLabel;
 pub(crate) type Locations = BTreeMap<TabId, Location>;
 pub(crate) fn locations(session: &str, view: Value) -> Result<Locations> {
     let view: View = serde_json::from_value(view)?;
@@ -111,16 +110,28 @@ pub(crate) fn locations(session: &str, view: Value) -> Result<Locations> {
     }
     let mut tabs = Locations::new();
     for window in view.windows.into_iter().flatten() {
+        let at = WindowLabel {
+            session: session.into(),
+            label: label(&window.window_id, window.label),
+            window: window.window_id,
+            revision: view.revision,
+        };
         for block in window.layers.into_iter().flat_map(|layer| layer.blocks) {
             if block.creator_name == TERMINAL {
-                let location = Location {
-                    window: window.window_id.clone(),
-                };
-                tabs.insert(tab(session, &block.block_id), location);
+                tabs.insert(tab(session, &block.block_id), at.clone());
             }
         }
     }
     Ok(tabs)
+}
+
+/// Without the one that Rex gives a window which nobody has named. That is made of
+/// the last eight digits of its id.
+pub(crate) fn label(window: &str, label: String) -> Option<String> {
+    let default = label
+        .strip_prefix("Window ")
+        .is_some_and(|digits| digits.len() == 8 && window.ends_with(digits));
+    (!default).then_some(label)
 }
 
 pub(crate) fn record_id(id: &str) -> RecordId {

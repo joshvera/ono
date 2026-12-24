@@ -24,6 +24,8 @@ pub(super) struct Outgoing {
     mute: BTreeSet<String>,
     /// Where each session was last started over. Every event behind a gap is refused.
     restarted: BTreeMap<String, u32>,
+    /// Whether the worker knows of renames. It says so in its `hello`.
+    tells_renames: bool,
 }
 
 impl Outgoing {
@@ -43,7 +45,10 @@ impl Outgoing {
 
     /// Adds what has happened since. A hold is lifted before the `ready` it allows.
     pub(super) fn add_news(&mut self, engine: &mut Engine) {
-        let reports = engine.drain_reports();
+        let mut reports = engine.drain_reports();
+        if !self.tells_renames {
+            reports.retain(|report| !matches!(report, HostReport::Renamed { .. }));
+        }
         self.queue.extend(reports.into_iter().map(Into::into));
         for session in engine.log().sessions() {
             if self.mute.contains(session.id()) {
@@ -69,6 +74,14 @@ impl Outgoing {
                     .push_back(Own::Unresolved { key: key.clone() }.into());
             }
         }
+    }
+
+    /// From now on, and those that the worker has not taken.
+    pub(super) fn tell_renames(&mut self, engine: &mut Engine) {
+        self.add_news(engine);
+        self.tells_renames = true;
+        self.queue
+            .extend(engine.renames().into_iter().map(Into::into));
     }
 
     pub(super) fn add(&mut self, message: impl Into<HostMessage>) {

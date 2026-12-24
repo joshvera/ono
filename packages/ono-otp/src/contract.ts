@@ -11,7 +11,8 @@ export type Placement =
   | { splitWith: string; group?: never };
 
 // What an onod says that it knows when it connects. An older one ignores the fields silently.
-export type HostFeature = "effort";
+// names: it keeps the name of an agent and the label of its tab the same.
+export type HostFeature = "effort" | "names";
 export type Host = { id: string; online: boolean; features?: readonly HostFeature[] };
 export type Project = {
   id: string;
@@ -39,6 +40,9 @@ export type Session = {
   host: string;
   name: string;
   emoji: string;
+  // How many renames of its tab have been taken over. onod numbers them and repeats the last one
+  // until it is told that it was taken.
+  renamesTaken: number;
   harness: Harness;
   workspace: string;
   resumedFrom: string | null;
@@ -248,6 +252,8 @@ export type HostCommand = {
       workspace: string;
       placement: Placement | null;
       resumedFrom: string | null;
+      // What the new tab is called, or null for Rex's default. A stored one from before that has none.
+      label?: string | null;
     }
   | { command: Extract<Command, { name: "agents_delete" | "agents_configure" }> }
 );
@@ -266,7 +272,11 @@ export type Input =
 
 // Persist the next state before dispatching these in order. Assign before delivering.
 export type Effect =
+  // First on a connection, and only to an onod that names `names`. It says nothing of its own before.
+  | { type: "hello"; host: string; features: readonly HostFeature[]; adopted: readonly { session: string; pending: boolean }[] }
   | { type: "assign"; session: string; assignment: Assignment }
+  // What the agent is called now, as the label of its tab. onod ignores one that is older than its last rename.
+  | { type: "name"; session: string; label: string | null; taken: number }
   // Interrupt requests stop first. Its mail waits at the front until ready.
   | { type: "stop"; stop: Stop }
   | { type: "deliver"; delivery: Delivery }

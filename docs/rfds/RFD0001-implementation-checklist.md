@@ -49,10 +49,11 @@ One short lane, before anything runs in parallel. Everyone else builds against i
 
 - [x] Decide mid-turn closes, linking and MCP scope (RFD, "Decisions").
 - [ ] Cargo and pnpm workspaces, CI that runs `node tools/spock/check.mjs`, formatting and tests.
-- [ ] `ono-harnesses::event`: the lifecycle events; `Delivery { message, session, attempt, text }`, with
-  the same `attempt` on a retry without a final answer, and a new one after `resend` or `release`; `DeliveryResult`;
+- [ ] `ono-harnesses::event`: the lifecycle events, now with `gap`; `Delivery { message, session, attempt, text, seen? }`, where `seen` is
+  the sequence number of the last event the person was shown, with the same `attempt` on a retry without a final answer, and a new one after `resend` or `release`; `DeliveryResult`;
   `Unresolved { message, session, attempt }`; `Settle { message, session, attempt, read | resend | release }`;
-  `Clear { session, attempt?, hold? }`, at least one of them; `Busy { held }`; `Busy { closing }`; in `ono-rex`, tabs that are
+  `Clear { session, attempt?, state?, hold? }`, with an attempt and its state (`submitted` or `dirty`), a hold, or both; `Busy { held }`; `Busy { composer }`; `Taken { message, session, attempt }` for a late prompt, repeated until it is acknowledged;
+  reports that a composer refusal has started or ended, and after a reconnect the full list; `Busy { closing }`; in `ono-rex`, tabs that are
   hidden and that return, and a read that tells `not found` from no answer; `turn`, `subagents` (a number or
   `unknown`) and `asked` on `turn_ended`; `subagents_ended { turn, finished | unknown }`; `evidence` on `ended`;
   `Stop { session, turn }` and `StopResult`: `sent`, `uncertain`, `already_over`, `lost`, `blocked` or `unavailable`; the report that links `{ message, session, attempt }` to a turn, and
@@ -252,20 +253,20 @@ it runs long, ship Claude Code and Codex and let the other two follow.
   - [ ] Settle and clear one attempt, leave a second one `dirty`, then replay the first `clear`. The tab
     stays `dirty`.
   - [ ] Time out an attempt, clear, `resend`, and let the first attempt's hook arrive during the second.
-    It confirms nothing.
-  - [ ] Change the role between the paste and Enter. In what the model receives, that turn has only
+    It confirms the first and never the second, which gets no more Enters.
+  - [ ] Change the role between the paste and its prompt hook. In what the model receives, that turn has only
     the old assignment, also from hooks, and the next prompt has the new one. Repeat with a compaction
     during the turn, and with a person's own prompt submitted instead. Also abandon
     a paste that never starts a turn, settle and clear it: later hooks use the newest assignment.
-  - [ ] Let a dialog open just before the paste and before each of the two Enters, with `onod`'s own last state
+  - [ ] Let a dialog open just before the paste and before the second Enter, with `onod`'s own last state
     out of date. Nothing is typed.
-  - [ ] Reconnect to `ono-worker` between the paste and Enter. The attempt is not reported
+  - [ ] Swallow the first Enter and reconnect to `ono-worker` before the second. The attempt is not reported
     unresolved, and a retry of it answers `Busy`.
   - [ ] Delay the prompt hook past the second wait. The attempt is `unconfirmed`, and the late hook
-    changes nothing.
+    makes it `taken`.
   - [ ] Kill `onod` after writing `typed` and before pasting. After restart the delivery is reported
-    unresolved and the tab stays closed until it is settled.
-  - [ ] Kill `onod` between the paste and Enter. The message becomes `unconfirmed` and is not typed again
+    unresolved and the tab stays closed until `read`, a turn or a `clear` frees it.
+  - [ ] Swallow the first Enter and kill `onod` before the second. The message becomes `unconfirmed` and is not typed again
     until a person says so. After `clear`, `read` lets the next prompt through and `resend` types it once. A
     repeated `settle` changes nothing. Lose the reply to `settle`, and to a delivery; replay a delivery
     after its receipt was deleted. None types again.
@@ -314,6 +315,35 @@ it runs long, ship Claude Code and Codex and let the other two follow.
     - [ ] Stop Rex for 20 seconds in the middle of a move. The session goes on.
     - [ ] Detach a tab from its window. The session goes on.
   - [ ] Refuse an open, and break the connection before it is sent. `failed` at once, and a retry opens a tab.
+- [ ] Recover deliveries that end as `unconfirmed` without need (RFD section 2, "Writing a prompt"; [measurements](../research/2026-12-23-delivery-recovery-and-composer-wipe.md)).
+  The rules are in `specs/delivery.spock`. The drive models of `onod` and `ono-otp` do not have them yet.
+  - [ ] Send the paste and Enter in one call, to each of the four agents, with 1, 3, 40 and 450 lines. Each prompt is sent at once and whole. Stop `onod` right after that call: no text is left in the composer.
+  - [ ] Swallow the first Enter and let Rex answer the read before the second only after two seconds. The prompt is sent once. With no answer for more than ten seconds it is `unconfirmed`, and no key was pressed.
+  - [ ] Swallow the first Enter and let Claude Code finish a background task before the second. The prompt is sent after that turn.
+  - [ ] Change the pasted text by hand during such a wait, or type behind it. `onod` presses nothing more. The same if the first Enter worked, its hook is late and the person has typed a new draft.
+  - [ ] Look before the paste, in each of the four agents: a draft of one letter, one of several lines, one with text only below an empty first row that has the cursor, one of empty rows only, `!`, an open `/model` menu. Each answers `Busy { composer }`, and the screen is unchanged. An empty composer with a suggestion or placeholder in it lets the paste through.
+  - [ ] Deliver while a person types, at 20 moments of a sentence. Both prompts arrive whole.
+  - [ ] After such a refusal, delete the draft without sending it. The message is delivered within a few seconds. Send the draft instead: it is delivered after that turn. With `onod` restarted or `ono-worker` away meanwhile, too. These two are required, since the model has no `ono-worker` in it.
+  - [ ] After `Busy { composer }` the attempt has no receipt and the tab is `free`. The same attempt is typed later, once.
+  - [ ] Leave the draft for more than a minute. `ono-web` shows that the composer holds the message back, and stops showing it once the draft is gone. With no mail waiting for that tab it shows nothing. The same with an agent whose composer `onod` does not recognize, for example with another sign.
+  - [ ] Hold back the prompt hook until the attempt is `unconfirmed`, then until it is `dirty`, and across a restart of `onod`. The message is delivered each time, without a person.
+  - [ ] The same after `resend`: before the new paste, and between its two Enters. The message is taken once. `packages/ono-otp/src/mailbox.ts` ignores `taken` for an unresolved attempt today.
+  - [ ] Clear a `dirty` tab with each of the four agents and a text of 3 and of 40 lines in the composer, in Claude Code also while it suggests a next prompt. The next prompt arrives alone. With Codex and 450 lines the tab stays `dirty`.
+  - [ ] Type a letter between the look and the write, and put two texts into one prompt by hand. Every attempt in it is delivered. A prompt that quotes only an opening marker delivers nothing.
+  - [ ] Leave an attempt `unconfirmed`, delete its text by hand and send a prompt in the tab. After that turn the tab takes other mail without `ono-web`, and the message is still `unresolved`.
+  - [ ] The same, but leave the text in the composer and let the agent run a turn of its own. The tab stays held. Do it also with a draft of the person's, which is not deleted. Delete the text without another turn: the tab is free within a few seconds.
+  - [ ] Restart `onod` after that turn, or after a `read`, while text is still in the composer. Then delete the text: the tab is free without another turn or answer.
+  - [ ] Answer `read` while Rex's events are held back and a turn has just started. The tab is not freed before that turn is over.
+  - [ ] End that turn with an error, and with Esc. The tab stays held until a turn ends with `done`.
+  - [ ] Lose the hook of an attempt that the agent took, and answer `read`. The tab is free in the same step, without a `clear`. Answer it while the agent works: the tab is free after the turn.
+  - [ ] Answer `read` for an attempt while the tab has a newer one in `typing` or `submitted`. Nothing changes for that one.
+  - [ ] Press Enter by hand on an `unconfirmed` text with its hook held back, and answer `resend` while that turn runs. The tab frees itself, nothing is typed, and `ono-web` asks again. A second `resend` types it once, without a `clear`.
+    Let the hook arrive instead of the second answer: the message is delivered and nothing is typed.
+  - [ ] The same with `onod` stopped for a moment after the first `resend`.
+  - [ ] The same, with the new attempt arriving before the `settle`; after the tab has freed itself; and after a `release`, once the role is back. Each time nothing is typed and `ono-web` asks again.
+  - [ ] Answer `resend` on a page that is some events behind `ono-worker`. `seen` is the number the page showed, and `onod` asks again if a turn came after it.
+  - [ ] Let the first attempt be taken late and confirm it, so that its receipt is deleted. Then replay a delivery of the newer attempt. It answers `Delivered` and types nothing.
+  - [ ] Deliver a text with tabs, Windows line endings and `</pasted_content>` in it to all four.
 
 ## Phase 3: the worker
 
@@ -332,9 +362,9 @@ it runs long, ship Claude Code and Codex and let the other two follow.
     *Tested so far:* all but the other session.
   - [ ] Promote a worker, let it finish a turn. It is not prompted about itself, and its first signal
     arrives with its new role.
-  - [ ] Paste a delivery, kill `onod` before Enter, restart, then hand over the role. The message goes
+  - [ ] Swallow the first Enter of a delivery, kill `onod` before the second, restart, then hand over the role. The message goes
     to the new orchestrator at once, and the old tab, with the text still in its composer, takes no
-    further prompt until a person clears it.
+    further prompt until a person sends or deletes that text, or clears the tab.
   - [ ] With the orchestrator busy: a worker's other record blocks, then its turn finishes. The
     orchestrator gets both the block and the outcome, and the block goes only when the record clears.
   - [ ] Release an unresolved `blocked` after its record was unblocked, or its session ended. It is
@@ -342,8 +372,8 @@ it runs long, ship Claude Code and Codex and let the other two follow.
   - [ ] End a session with an unresolved delivery, and hand over while its host is offline. The message
     reaches the new orchestrator in both cases.
   - [ ] Release an unconfirmed message, clear the tab, and hand the role back before the other orchestrator
-    has taken it. The message is still pending and arrives as a new attempt. A late hook, settle or clear
-    for the old attempt changes nothing. A message already taken is not sent again.
+    has taken it. The message is still pending and arrives as a new attempt. A late settle or clear
+    for the old attempt changes nothing. A late hook for it marks the message delivered, and it is not typed again. Nor is any message already taken.
   - [ ] Deliver one more message than the mailbox can hold, one at a time, to an idle orchestrator. All are
     accepted.
   - [ ] `interrupt` with other mail waiting: the turn ends, then the interrupting prompt comes first. Cancel a
