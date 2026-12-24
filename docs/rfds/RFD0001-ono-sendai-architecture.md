@@ -890,7 +890,7 @@ closing a worker's tab mid-turn leaves the orchestrator waiting for a result tha
 This extends the original brief and was confirmed on 2026-12-22.
 
 [RFD 0002](RFD0002-supervision-and-model-selection.md) adds a signal for an agent that rests while its background jobs run on, and says which
-completed turns do not signal. [RFD 0004](RFD0004-role-timer-and-silence.md) proposes a signal for a worker that has been silent for 30 minutes.
+completed turns do not signal. [RFD 0005](RFD0005-role-timer-and-silence.md) proposes a signal for a worker that has been silent for 30 minutes.
 
 A signal is stored before the session is shown as ended, so nobody sees a dead worker with no
 explanation.
@@ -991,7 +991,7 @@ Without a submission it stops the turn that is open when `ono-worker` handles th
 
 | Axo tool | Verdict | Why |
 |---|---|---|
-| Timers | First candidate, in a narrower form | Supervision reports what happened, never that a worker has been silent for an hour. An agent's own timer belongs to its session; this one must outlive a change of orchestrator. So: a message to the role with a due time, in the same mailbox. Designed in [RFD 0004](RFD0004-role-timer-and-silence.md), with a signal for silent workers. |
+| Timers | First candidate, in a narrower form | Supervision reports what happened, never that a worker has been silent for an hour. An agent's own timer belongs to its session; this one must outlive a change of orchestrator. So: a message to the role with a due time, in the same mailbox. Designed in [RFD 0005](RFD0005-role-timer-and-silence.md), with a signal for silent workers. |
 | Files | Not yet | Git moves code. The possible gap is screenshots and logs between machines. |
 | Terminals | No | `rex -S HOST` reaches other machines. A remote shell over MCP adds much more risk than use. |
 | Computer use | No | It acts on an application, not on agents. Claude Code and Codex bring their own. |
@@ -1101,8 +1101,8 @@ RFD0102 and are not listed. `AxoDaemonManager` (1,802 lines, a separate package)
 
 ## 7. What the models check
 
-`node tools/spock/check.mjs` runs 310 models with Spock v0.18.0. Twenty-nine of them belong to
-[RFD 0002](RFD0002-supervision-and-model-selection.md), forty-four to [RFD 0003](RFD0003-tab-adoption-and-rename-sync.md) and thirty-seven to [RFD 0004](RFD0004-role-timer-and-silence.md), and are described there. Of the other 200, twenty-five are searched in full and hold:
+`node tools/spock/check.mjs` runs 318 models with Spock v0.18.0. Twenty-nine of them belong to
+[RFD 0002](RFD0002-supervision-and-model-selection.md), forty-four to [RFD 0003](RFD0003-tab-adoption-and-rename-sync.md) and forty-five to [RFD 0005](RFD0005-role-timer-and-silence.md), and are described there. Of the other 200, twenty-five are searched in full and hold:
 
 | Model | States | Shows |
 |---|--:|---|

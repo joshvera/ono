@@ -19,7 +19,7 @@ later deadline is later than that, so the earliest time never changes and `setAl
 limits on attempts, receipts and kept mail.
 
 This is read from the code and the measurement above. It was not reproduced with `ono-worker`, and no case of it is known: `alarm()` has to fail for two and a half minutes first.
-[RFD 0004](../rfds/RFD0004-role-timer-and-silence.md) has the rule that repairs it.
+[RFD 0005](../rfds/RFD0005-role-timer-and-silence.md) has the rule that repairs it.
 
 ## Not measured
 
