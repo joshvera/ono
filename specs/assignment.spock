@@ -8,10 +8,11 @@
 // hook shows. In Claude Code and Codex a start hook comes alone, in Pi and `agy` it can be the prompt hook as well.
 //
 // Not modeled: whether a prompt arrives at all, which is `delivery.spock`, and that `agy` finds the assignment by
-// its tag, so that a bare prompt must not have one. A rewind is a compaction whose start hook is lost.
+// its tag, so that a bare prompt must not have one. A rewind is a compaction whose start hook is lost. Nor that `onod`
+// forgets which conversation of Codex's shared daemon is whose when it restarts, and so `injected` of those as well.
 
 const REVISIONS: Int;
-// Bare prompts that may be confirmed before a full one. `onod` has 9.
+// Bare prompts that may be confirmed before a full one. `onod` has 50.
 const EVERY: Int;
 // Change 1: a bare prompt proves nothing, and its hook works as for a person's prompt.
 const BARE_CONFIRMS_NOTHING: Bool;
@@ -25,6 +26,9 @@ const INTERRUPTION_FORGETS: Bool;
 // Change 4.
 const REFRESH: Bool;
 const ONLY_CONFIRMING_RESTARTS_THE_COUNT: Bool;
+// Pi asks again until a hook has had an answer, and `agy`'s transcript shows a compaction at every hook. So `onod`
+// hears of each one, sooner or later, and does without REFRESH. Claude Code and Codex tell only once.
+const STARTS_COME_AGAIN: Bool;
 
 type Revision = 0..=REVISIONS;
 
@@ -257,7 +261,7 @@ impl Talk {
     }
 
     action start_hook_is_missed(self) -> Talk {
-        require self.start_due;
+        require self.start_due && !STARTS_COME_AGAIN;
         Self {
             ..self,
             start_due: false,
@@ -362,12 +366,11 @@ impl Talk {
         }
     }
 
+    // `injected` and `count` are on file. A hook that comes while `onod` is down is one that it never hears of.
     action onod_restarts(self) -> Talk {
         require self.slot == Free && self.offer == 0;
         Self {
             ..self,
-            injected: 0,
-            count: 0,
             sent: 0,
             late: 0,
         }
@@ -425,7 +428,7 @@ impl Talk {
 
 model assignment {
     const REVISIONS = 2;
-    const EVERY = 9;
+    const EVERY = 50;
     const BARE_CONFIRMS_NOTHING = true;
     const BARE_GETS_CONTEXT = true;
     const BARE_SHOWS_A_NEW_CONVERSATION = true;
@@ -435,6 +438,7 @@ model assignment {
     const INTERRUPTION_FORGETS = true;
     const REFRESH = true;
     const ONLY_CONFIRMING_RESTARTS_THE_COUNT = true;
+    const STARTS_COME_AGAIN = false;
     init = Talk::init;
     next = Talk::next;
     invariants = [
@@ -443,6 +447,14 @@ model assignment {
         Talk::a_full_prompt_follows_an_unanswered_hook,
     ];
     deadlock = false;
+}
+
+// Pi and `agy`.
+model a_repeated_start_needs_no_refresh {
+    ..assignment;
+    const EVERY = 1;
+    const REFRESH = false;
+    const STARTS_COME_AGAIN = true;
 }
 
 model a_bare_prompt_counts_as_full {

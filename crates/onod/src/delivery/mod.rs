@@ -231,10 +231,10 @@ impl Injection {
     }
 }
 
-/// How many prompts without the assignment can be confirmed before one has it again.
-/// Claude Code and Codex keep the conversation's ID when they compact it, so if that
+/// How many prompts without the assignment can be confirmed before one has it again, in
+/// Claude Code and Codex. They keep the conversation's ID when they compact it, so if that
 /// hook is lost, nothing else tells that the assignment is gone.
-const MOST_BARE: u8 = 9;
+const MOST_BARE: u8 = 50;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Session {
@@ -305,7 +305,7 @@ pub struct Session {
     assignment: Option<Assignment>,
     pasted: Option<Assignment>,
     /// The assignment revision that the conversation is known to hold.
-    #[serde(skip)]
+    #[serde(default)]
     injected: Option<u32>,
     /// How often the conversation may have lost it. An answer from before the last time
     /// proves nothing.
@@ -315,7 +315,7 @@ pub struct Session {
     #[serde(skip)]
     full: bool,
     /// Prompts confirmed without it since the last one that had it.
-    #[serde(skip)]
+    #[serde(default)]
     bare: u8,
     stops: BTreeMap<String, StopResult>,
     lost: BTreeSet<String>,
@@ -504,7 +504,15 @@ impl Session {
     fn types_in_full(&self) -> bool {
         self.assignment
             .as_ref()
-            .is_some_and(|a| self.injected != Some(a.revision) || self.bare >= MOST_BARE)
+            .is_some_and(|a| self.injected != Some(a.revision) || self.is_refresh_due())
+    }
+    /// Pi asks again until onod has heard of a compaction, and `agy`'s transcript shows it
+    /// at every hook.
+    fn is_refresh_due(&self) -> bool {
+        match self.harness {
+            Harness::Claude | Harness::Codex => self.bare >= MOST_BARE,
+            Harness::Agy | Harness::Pi => false,
+        }
     }
     /// The conversation may not hold the assignment any more.
     fn forget_injected(&mut self) {

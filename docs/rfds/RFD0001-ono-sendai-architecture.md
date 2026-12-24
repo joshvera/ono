@@ -776,15 +776,17 @@ new orchestrator learns its role with its first signal. `onod` stores the assign
 `last_injected_revision`.
 
 `onod` forgets `last_injected_revision` whenever it cannot be sure the conversation still holds the
-text: when `onod` starts, when the harness's conversation id changes, at every start hook, and when a Codex
-conversation is resumed in another tab. It does so before it answers the hook, since the answer may never arrive. After a
+text: when the harness's conversation id changes, at every start hook, and when a Codex
+conversation is resumed in another tab. It does so before it answers the hook, since the answer may never arrive. A restart of
+`onod` alone is no such reason, so `last_injected_revision` is on file, or each restart would repeat the assignment in every tab.
+Only for a Codex that a person started is it forgotten then: `onod` no longer knows which conversation of the shared daemon is in that tab. After a
 restart, `ono-worker` sends the assignments of the host's sessions before any delivery.
 
 | Moment | `onod` adds |
 |---|---|
 | The conversation starts, resumes, is cleared or is compacted | the assignment, always |
 | `onod` types a prompt, `last_injected_revision` is current | nothing, and the text does not have it either |
-| `onod` types a prompt, otherwise, or after nine confirmed prompts without it | nothing; the text has it |
+| `onod` types a prompt, otherwise, or in Claude Code and Codex after fifty confirmed prompts without it | nothing; the text has it |
 | A person submits a prompt, `last_injected_revision` is current | nothing |
 | A person submits a prompt, otherwise | the assignment, saying it replaces any earlier one |
 
@@ -795,11 +797,14 @@ restart, `ono-worker` sends the assignments of the host's sessions before any de
 - **A prompt that `onod` types has the assignment in it only if the conversation may lack it.** Each signal to an
   orchestrator is such a prompt, so repeating it every time would fill the conversation with copies. Otherwise nothing of
   the block is typed, not even its tag, which `agy`'s transcript check looks for.
-- **After nine confirmed prompts without it, the next one has it again.** Claude Code and Codex keep the
+- **In Claude Code and Codex, after fifty confirmed prompts without it, the next one has it again.** Claude Code and Codex keep the
   conversation's id when they compact it, so if `onod` never hears of that start hook, nothing else tells that the text is gone.
-  Up to nine typed prompts then run without it, and so do those a person types in between. The count starts again
+  The same goes for a compaction while `onod` is down.
+  Up to fifty typed prompts then run without it, and so do those a person types in between. The count is on file too, and starts again
   only when a hook confirms a prompt that had it, not at the paste, which may never be taken. A person who rewinds the
   conversation to before the assignment has the same effect. `specs/assignment.spock` checks these rules.
+- **Pi and `agy` need no such count.** Pi's extension asks again until a hook has had an answer, and `agy`'s transcript shows a
+  compaction at every hook. A rewind in Pi is the exception: `onod` does not hear of it, and the assignment comes back only with the next start or revision.
 - **The cutoff is the paste**: the prompt goes by the newest revision `onod` knew at that moment. A handover or
   update after it does not recall the prompt, which runs under the old assignment, and the next prompt
   brings the new one. For that one turn, a replaced orchestrator may still act like one. A prompt a
@@ -815,7 +820,8 @@ restart, `ono-worker` sends the assignments of the host's sessions before any de
   twice, which is harmless. It is not set if `onod` had a reason to forget it in the meantime. `onod` forgets it when a turn ends `interrupted` or `unknown`, because Esc kills a
   running hook and its text with it. It also does when a person clears a prompt that was taken but whose turn was never seen to start.
 - **Offline, nothing is added.** A turn a person starts while `onod` is down, including one right after
-  a resume, runs with whatever the conversation still holds. The next prompt with `onod` up catches up.
+  a resume, runs with whatever the conversation still holds. The next prompt with `onod` up brings a new revision, but a
+  compaction missed in Claude Code or Codex shows only as above.
 - A session that leaves its project is told so. One that never had a project gets nothing.
 - A change made during a turn is seen at the next prompt.
 - The project's name and instructions are marked as text from the user, not system rules.
@@ -1054,9 +1060,9 @@ with `launchctl bootstrap`. The agents are Rex's children and not `onod`'s, so a
 
 ## 7. What the models check
 
-`node tools/spock/check.mjs` runs 401 models with Spock v0.18.0. Twenty-nine of them belong to
+`node tools/spock/check.mjs` runs 402 models with Spock v0.18.0. Twenty-nine of them belong to
 [RFD 0002](RFD0002-supervision-and-model-selection.md), forty-four to [RFD 0003](RFD0003-tab-adoption-and-rename-sync.md), forty-three to [RFD 0004](RFD0004-wake-batching.md), fifty-three to [RFD 0005](RFD0005-role-timer-and-silence.md)
-and thirty-two to [`agents_history`](../research/2026-12-23-agents-history.md), and are described there. Of the other 200, twenty-five are searched in full and hold:
+and thirty-two to [`agents_history`](../research/2026-12-23-agents-history.md), and are described there. Of the other 201, twenty-six are searched in full and hold:
 
 | Model | States | Shows |
 |---|--:|---|
@@ -1083,7 +1089,8 @@ and thirty-two to [`agents_history`](../research/2026-12-23-agents-history.md), 
 | `closing` | 787,999 | One tab with up to four turns that a person closes, brings back and moves between two Rex sessions, and whose program can end between turns, with late events, `onod` restarts and broken streams: an ended session has no open tab, except one that Rex keeps after its program exited; once `onod` has caught up, it knows where every open tab is and its current turn, and a resting one can take a prompt and has said `ready`; a turn that began in view and was cut off is stranded, and a tab at rest that was watched throughout is not; a program whose exit Rex sent since the last gap is not reported as a closed tab; and a tab that is gone is always noticed. A tab moves again only once `onod` has handled the last move, and what its agent reports during a move counts as lost until `onod` reads it, although Rex lost none. It takes for granted that `onod` waits longer than Rex keeps a tab or takes to move it, that a moving tab arrives within ten seconds in which Rex keeps answering, that it can tell when it has caught up, which is what `seq` is for, and that Rex's status events arrive in order with its others |
 | `open_without_answer` | 278,932 | One open whose answer can be lost, while a person renames, moves, closes and brings back its tab, another tab has its label, and `onod` and Rex restart: after `failed` its tab is not there, not even hidden, and none appears later; `onod` follows no other tab and no placeholder; and an outcome never changes. It does not open the second tab itself: `failed` stands for it. It takes for granted the three assumptions named in section 2, that a person who settles an open is right, that Rex names a tab's program correctly and never uses a block id twice, that no line in the file is lost, and that `onod` can tell when a block is gone for good |
 | `lost_answers_are_settled` | 6,094 | The same in time and without restarts: every lost answer is settled. That needs a repeated request to be answered at some point, each placeholder to write its id or go away, and `onod` to look at a tab while it is shown, even if a person keeps hiding it |
-| `assignment` | 172,943 | One conversation with two revisions of the assignment, compactions, clears, lost hooks, lost and late answers, failed attempts, Esc, use in another tab and `onod` restarts: at most nine confirmed prompts run after the conversation has lost the assignment, however many hooks are lost; none does unless `onod` never heard of a compaction or the prompt's own hook got no answer; and after a hook that got no answer the next prompt has it, unless there was a compaction before that `onod` never heard of. A rewind counts as such a compaction. It leaves out how `agy` finds the assignment in its transcript |
+| `assignment` | 3,621,666 | One conversation with two revisions of the assignment, compactions, clears, lost hooks, lost and late answers, failed attempts, Esc, use in another tab and `onod` restarts: at most fifty confirmed prompts run after the conversation has lost the assignment, however many hooks are lost; none does unless `onod` never heard of a compaction or the prompt's own hook got no answer; and after a hook that got no answer the next prompt has it, unless there was a compaction before that `onod` never heard of. A rewind counts as such a compaction. It leaves out how `agy` finds the assignment in its transcript |
+| `a_repeated_start_needs_no_refresh` | 3,579 | The same for Pi and `agy`, whose compactions `onod` always hears of in the end: without a count, at most one confirmed prompt in a row runs without the assignment |
 | `placement` | 35 | Ownership and placement change independently; an explicit placement is honored, then the project's default, then its name |
 
 A hundred and forty-nine more each remove one rule, or one assumption about the agents or the person, and must fail in the stated way:
@@ -1228,7 +1235,7 @@ A hundred and forty-nine more each remove one rule, or one assumption about the 
 | An answer from before that proves nothing | the same |
 | `onod` forgets when the conversation is used in another tab | a prompt runs without the assignment, although no hook was lost |
 | It forgets when a turn is interrupted | the same |
-| After nine prompts without the assignment, one has it | more than nine in a row run without it |
+| After fifty prompts without the assignment, one has it | more than fifty in a row run without it |
 | Only a confirmed prompt starts the count again | the same |
 | Comparing revisions is not enough: most of the rules above at once | a prompt runs without the assignment, although no hook was lost |
 | Refiling leaves the tab alone | the tab moves |

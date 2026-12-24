@@ -233,9 +233,9 @@ it runs long, ship Claude Code and Codex and let the other two follow.
     screen is unchanged.
   - [ ] Project context, for each harness: added once at the start; nothing added on a second prompt;
     added again after a new revision, after compaction and after clearing; caught up after `onod` was
-    down for a prompt; added after `onod` was down during a clear or compaction, with the revision
+    down for a prompt; not repeated by a restart of `onod` alone; added after `onod` was down during a clear, and in Pi and `agy` a compaction, with the revision
     unchanged; on resume, and after demotion, the new role; in a delivered prompt only if the conversation may lack it; back
-    after at most nine prompts when a compaction hook was missed with `onod` up. For `agy`, a compaction inside a turn may cost
+    after at most fifty prompts in Claude Code and Codex when a compaction hook was missed. For `agy`, a compaction inside a turn may cost
     one model call, and the next one has the assignment again. Esc during the prompt hook: the next prompt has it.
     *Tested so far:* for each harness, everything up to the missed compaction hook. Not a compaction inside a turn, a rewind, or Esc during the hook.
   - [x] Close, crash and `kill -9` a tab. Each reports its reason.

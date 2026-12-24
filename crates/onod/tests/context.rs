@@ -4,7 +4,13 @@ mod common;
 use common::*;
 use ono_harnesses::{Moment, event::*};
 use ono_rex::*;
-use onod::delivery::{Conversation, Injection, Slot};
+use onod::{
+    delivery::{Conversation, Injection, Slot},
+    names::Names,
+    process::ProcessIdentity,
+};
+use serde_json::Value;
+use std::fs;
 
 /// An agent at rest, and the conversation in its tab.
 struct Chat {
@@ -15,7 +21,9 @@ struct Chat {
 impl Chat {
     /// The conversation holds nothing yet.
     fn new(harness: Harness) -> Self {
-        let mut h = Host::new(harness);
+        Self::with(Host::new(harness))
+    }
+    fn with(mut h: Host) -> Self {
         h.report(Status::Idle);
         let mut chat = Self {
             h,
@@ -53,6 +61,11 @@ impl Chat {
         let session = log.session("s").unwrap();
         let assignment = session.context(&moment, typed)?;
         Some(session.injection(assignment))
+    }
+    fn restart(mut self) -> Self {
+        self.h = self.h.reopen();
+        self.h.read();
+        self
     }
     fn answered(&mut self, injection: &Injection) {
         self.h.log.injected(injection).unwrap();
@@ -125,11 +138,89 @@ fn a_prompt_is_full_only_if_the_conversation_may_lack_the_assignment() {
     let cleared = chat.hook(Moment::Clear, None).unwrap();
     chat.answered(&cleared);
     assert!(!chat.prompt());
+}
 
-    // onod may have missed either.
-    chat.h = chat.h.reopen();
-    chat.h.read();
-    assert!(chat.prompt(), "after a restart");
+const HARNESSES: [Harness; 4] = [Harness::Claude, Harness::Codex, Harness::Agy, Harness::Pi];
+
+#[test]
+fn a_restart_of_onod_does_not_repeat_the_assignment() {
+    for harness in HARNESSES {
+        let mut chat = Chat::told(harness).restart();
+        assert!(!chat.prompt(), "{harness:?} has it");
+        let mut chat = chat.restart();
+        chat.assign(2);
+        assert!(chat.prompt(), "{harness:?}: a new revision");
+        assert!(!chat.prompt());
+    }
+}
+
+/// The hook that lost it may never have had its answer.
+#[test]
+fn what_onod_has_forgotten_stays_forgotten_after_a_restart() {
+    type Loss = fn(&mut Chat);
+    let losses: [(&str, Loss); 4] = [
+        ("compacted", |chat| {
+            assert!(chat.hook(Moment::Start, None).is_some());
+        }),
+        ("cleared", |chat| {
+            assert!(chat.hook(Moment::Clear, None).is_some());
+        }),
+        ("another conversation", |chat| {
+            chat.conversation = "two";
+            assert_eq!(chat.hook(Moment::Other, None), None);
+        }),
+        ("in another tab", |chat| chat.h.log.untie("s").unwrap()),
+    ];
+    for harness in HARNESSES {
+        for (what, lose) in losses {
+            let mut chat = Chat::told(harness);
+            lose(&mut chat);
+            let mut chat = chat.restart();
+            assert!(chat.prompt(), "{harness:?}: {what}");
+            assert!(!chat.prompt());
+        }
+    }
+}
+
+/// After a restart onod does not know whose a conversation of Codex's shared daemon is,
+/// so it hears neither of a compaction nor of a resume in another tab.
+#[test]
+fn a_restart_forgets_what_a_codex_that_a_person_started_holds() {
+    for (harness, repeats) in [(Harness::Codex, true), (Harness::Claude, false)] {
+        let agent = ProcessIdentity {
+            pid: 4711,
+            started: 0,
+        };
+        let mut h = Host::with_agent(harness, Some(agent));
+        h.tab.reporter = Some(agent.pid);
+        h.report(Status::Idle);
+        let names = Names::adopted(Some("Mine".into()), None);
+        h.log.adopt("s", names).unwrap();
+        let mut chat = Chat::with(h);
+        assert!(chat.prompt());
+        assert!(!chat.prompt());
+        let mut chat = chat.restart();
+        assert_eq!(chat.prompt(), repeats, "{harness:?}");
+        assert!(!chat.prompt());
+    }
+}
+
+#[test]
+fn a_file_that_does_not_say_what_the_conversation_holds_can_be_read() {
+    let mut chat = Chat::told(Harness::Claude);
+    let files = fs::read_dir(&chat.h.dir.0).unwrap();
+    let mut files = files.map(|file| file.unwrap().path());
+    let file = files
+        .find(|file| file.extension().is_some_and(|x| x == "session"))
+        .unwrap();
+    let mut old: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    for field in ["injected", "bare"] {
+        assert!(old.as_object_mut().unwrap().remove(field).is_some());
+    }
+    fs::write(&file, old.to_string()).unwrap();
+    chat = chat.restart();
+    assert!(chat.prompt());
+    assert!(!chat.prompt());
 }
 
 #[test]
@@ -256,13 +347,34 @@ fn a_full_prompt_that_is_cleared_before_its_turn_proves_nothing() {
 
 /// If the start hook of a compaction never reaches onod, nothing else tells of it.
 #[test]
-fn after_nine_prompts_without_the_assignment_one_has_it_again() {
-    let mut chat = Chat::told(Harness::Claude);
-    for round in 0..3 {
-        for n in 1..=9 {
-            assert!(!chat.prompt(), "prompt {n} of round {round}");
+fn after_fifty_prompts_without_the_assignment_claude_and_codex_have_it_again() {
+    for harness in [Harness::Claude, Harness::Codex] {
+        let mut chat = Chat::told(harness);
+        for n in 1..=50 {
+            assert!(!chat.prompt(), "{harness:?}: prompt {n}");
+            if n == 25 {
+                // The count goes on after it.
+                chat = chat.restart();
+            }
         }
-        assert!(chat.prompt(), "round {round}");
+        assert!(chat.prompt(), "{harness:?}");
+        assert!(!chat.prompt(), "{harness:?}: the count starts again");
+    }
+}
+
+/// They tell of a compaction until onod has heard of it.
+#[test]
+fn agy_and_pi_have_the_assignment_again_only_after_a_start() {
+    for harness in [Harness::Agy, Harness::Pi] {
+        let mut chat = Chat::told(harness);
+        for n in 1..=60 {
+            assert!(!chat.prompt(), "{harness:?}: prompt {n}");
+        }
+        assert!(!chat.paste());
+        let added = chat.take(Moment::Start).expect("its own hook adds it");
+        chat.answered(&added);
+        chat.turn(Status::Done);
+        assert!(!chat.prompt());
     }
 }
 
@@ -273,7 +385,7 @@ fn only_a_confirmed_prompt_counts() {
         assert!(!chat.prompt());
         assert!(!chat.fail(), "a bare one that was never taken");
     }
-    for _ in 0..5 {
+    for _ in 0..46 {
         assert!(!chat.prompt());
     }
     // As long as no full one is confirmed, the next one is full as well.

@@ -186,10 +186,10 @@ fn a_delivery_has_the_assignment_only_if_the_conversation_may_lack_it() {
     assert!(!rig.out_of_reach(|| says("/clear")));
     assert_eq!(delivered(), added);
     assert!(!rig.out_of_reach(|| says("/compact")));
-    for _ in count.get()..10 {
+    for _ in count.get()..51 {
         assert_eq!(delivered(), bare);
     }
-    assert_eq!(delivered(), full, "after nine without it");
+    assert_eq!(delivered(), full, "after fifty without it");
     assert_eq!(delivered(), bare);
 }
 
