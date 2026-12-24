@@ -83,7 +83,7 @@ The slowest took 4.8 seconds, and one round never more than 2.5. Meanwhile the c
 
 | | Sign | Dim text in an empty composer |
 |---|---|---|
-| Claude Code | `❯`, between two rules | `Try "how do I log an error?"` at the start; a suggested next prompt after a turn or two. The first letter is under the cursor and not dim. In the light themes **gray and not dim**, see [below](#the-suggestion-of-claude-code) |
+| Claude Code | `❯`, between two rules | `Try "how do I log an error?"` at the start; a suggested next prompt after a turn or two. The first letter is under the cursor and was not dim in 2.1.357. In the light themes **gray and not dim**, see [below](#the-suggestion-of-claude-code) |
 | Codex | `›` | `Ask Codex to do anything` |
 | `agy` | `>`, between two rules | its mode, such as `Auto mode: edits & safe commands auto-approved (shift+tab to cycle)`. **Not dim**, see [below](#the-hint-of-agy) |
 | Pi | none, between two rules | none seen |
@@ -116,7 +116,7 @@ Added on 2026-12-24, after `onod` refused an idle tab that showed `❯ check CI 
 | `light`, `light-daltonized` | `38;2;95;95;95`, not dim | `38;5;240`, not dim |
 | `light-ansi` | `38;5;8`, not dim | the same |
 
-- **The whole suggestion has that one style,** here with its first letter too, and the cursor is on that letter. The hint at the start, `Try "…"`, looks the same. In 24 columns its end is cut off, and it stays one row.
+- **The whole suggestion has that one style,** in 2.1.358 with its first letter too, also after a report that the terminal has the focus. The cursor is on that letter. If a light theme drew it in another style, `onod` would refuse. The hint at the start, `Try "…"`, looks the same. In 24 columns its end is cut off, and it stays one row.
 - **Typed text has no colour,** also with the words of a suggestion, and also after Tab or → has accepted one. A known command is blue, and keywords such as `ultrathink` have bright colours. Nothing typed was gray.
 - **Deleting does not remove a suggestion,** since there is no text. A paste replaces it, and only the paste is sent (2 of 2).
 - **In the `!` mode it stays,** but the sign is `!`, so the row does not count as empty.

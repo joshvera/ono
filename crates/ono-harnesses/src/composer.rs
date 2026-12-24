@@ -624,8 +624,13 @@ mod tests {
         );
         assert!(!menu.is_empty_composer(Harness::Claude));
         // These colours are Claude Code's alone.
-        for harness in [Harness::Codex, Harness::Agy, Harness::Pi] {
-            assert!(!claude(CLAUDE_GHOST, 3).is_empty_composer(harness));
+        let gray = "\x1b[38;2;95;95;95mdraft\x1b[0m";
+        for (harness, screen) in [
+            (Harness::Codex, ruled_not(&format!("› {gray}"))),
+            (Harness::Agy, ruled(&format!("> {gray}"), 3)),
+            (Harness::Pi, ruled(gray, 1)),
+        ] {
+            assert!(!screen.is_empty_composer(harness), "{harness:?}");
         }
     }
 
