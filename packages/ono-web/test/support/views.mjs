@@ -8,7 +8,7 @@ export const project = (id, more = {}) => ({
   orchestrator: null, vacancyReason: null, waiting: 0, ...more,
 });
 export const view = (more = {}) => ({
-  revision: 1, hosts: [{ id: "mac", online: true }], projects: [], sessions: [], approvals: [], questions: [],
+  revision: 1, hosts: [{ id: "mac", online: true }], projects: [], sessions: [], adoptable: [], approvals: [], questions: [],
   unresolved: [], uncleared: [], stops: [], retained: [], ...more,
 });
 export const submitted = (attempt, more = {}) => ({

@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { SessionView } from "ono-worker/view";
+import { ByHand } from "#ui/by-hand";
 import { useLive } from "#ui/live";
 import { duration, Empty, folder, Status } from "#ui/parts";
 import { Link } from "#ui/router";
@@ -18,6 +19,7 @@ export function Sessions({ agentId }: { agentId: string | null }) {
         <input data-filter type="search" value={filter} onChange={event => setFilter(event.currentTarget.value)}
           placeholder="Filter by name, status, machine or folder" aria-label="Filter sessions" />
         {groups.length === 0 && <Empty>{view.sessions.length === 0 ? "No sessions yet." : "No session matches."}</Empty>}
+        <ByHand />
         {groups.map(({ id, project, placement, sessions }) => (
           <section key={id} aria-label={[project?.name ?? "No project", placementLabel(placement)].filter(Boolean).join(", ")}>
             <h2>{project?.name ?? "No project"}{project?.archived && " (archived)"}

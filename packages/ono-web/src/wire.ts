@@ -1,7 +1,7 @@
 // A View as it arrives. The types are ono-worker's own.
 import type { Clear, Host, Placement, Unresolved } from "ono-otp/contract";
 import type {
-  ApprovalView, MailView, ProjectView, QuestionView, SessionView, StopView, UnclearedView, UnresolvedView, View,
+  AdoptableView, ApprovalView, MailView, ProjectView, QuestionView, SessionView, StopView, UnclearedView, UnresolvedView, View,
 } from "ono-worker/view";
 import { END, HARNESS, ROLE, SIGNAL, STATUS, STOP, TAB, VACANCY } from "#web/labels";
 import { fields, flag, keyOf, list, Malformed, nullable, number, record, text } from "#web/parse";
@@ -41,6 +41,14 @@ const session: Parse<SessionView> = (value, at) => {
     status: get("status", keyOf(STATUS)), role: get("role", keyOf(ROLE)), projectId: get("projectId", nullable(text)),
     createdAt: get("createdAt", number), resumedFrom: get("resumedFrom", nullable(text)), turn: get("turn", nullable(text)),
     subagents: get("subagents", number), ended: get("ended", nullable(ended)), waiting: get("waiting", number),
+  };
+};
+
+const adoptable: Parse<AdoptableView> = (value, at) => {
+  const get = fields(value, at);
+  return {
+    agentId: get("agentId", text), host: get("host", text), harness: get("harness", keyOf(HARNESS)),
+    workspace: get("workspace", nullable(text)), name: get("name", text), emoji: get("emoji", text),
   };
 };
 
@@ -118,6 +126,8 @@ export const parseView: Parse<View> = (value, at) => {
     hosts: get("hosts", list(host)),
     projects: get("projects", list(project)),
     sessions: get("sessions", list(session)),
+    // An older worker has none.
+    adoptable: get("adoptable", (value, at) => value === undefined ? [] : list(adoptable)(value, at)),
     approvals: get("approvals", list(approval)),
     questions: get("questions", list(question)),
     unresolved: get("unresolved", list(unresolved)),
