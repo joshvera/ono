@@ -8,6 +8,7 @@ import { hostTools } from "#src/hosts";
 import { projectTools } from "#src/projects";
 import { isRecord } from "#src/schema";
 import { supervisionTools } from "#src/supervision";
+import { timerTools } from "#src/timers";
 import type { Tool, ToolDefinition } from "#src/tool";
 
 export { adoptionIssue, explainAdoption } from "#src/adoption";
@@ -15,7 +16,7 @@ export type { ToolError, ToolResult } from "#src/errors";
 export type { ToolDefinition } from "#src/tool";
 
 const tools: ReadonlyMap<string, Tool> = new Map(
-  [...hostTools, ...agentTools, ...supervisionTools, ...projectTools, ...elicitationTools, ...extensionTools, ...adoptionTools]
+  [...hostTools, ...agentTools, ...supervisionTools, ...projectTools, ...timerTools, ...elicitationTools, ...extensionTools, ...adoptionTools]
     .map((tool) => [tool.definition.name, tool]),
 );
 

@@ -6,6 +6,7 @@ import { submissionKey, invalid, notFound, recipient, type Draft, type Mail, typ
 import { erase, requestStop, understands } from "#otp/host";
 import { deliver, forget, isFull, place } from "#otp/mailbox";
 import { isOrchestrator, supervise, superviseByRole, unsupervise } from "#otp/roles";
+import * as silence from "#otp/silence";
 
 type Args<K extends keyof Commands> = Commands[K]["args"];
 
@@ -160,6 +161,7 @@ export function remove(draft: Draft, request: Extract<Command, { name: "agents_d
   if (!draft.online(agentId)) return { code: "host_offline", session: agentId };
   // It ends when onod says so. Its last signals still arrive.
   draft.session(agentId, { archived: true });
+  silence.over(draft, agentId);
   command(draft, {
     type: "host_command", request: draft.id("request"), host: session.host, session: agentId, command: request,
   });

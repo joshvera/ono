@@ -1,9 +1,11 @@
 import type { Adoptable, CancelResult, ProjectSnapshot, Queries, Result, Session, State, Submission, Supervision } from "./contract";
-import { submissionKey, invalid, notFound, recipient } from "#otp/draft";
+import { submissionKey, invalid, nameKey, notFound, recipient } from "#otp/draft";
+import { timersOf } from "#otp/timers";
 
 type Lookup<T> = Result<T>;
 
 type Directory = Pick<State, "revision" | "sessions" | "projects">;
+type Schedule = Pick<State, "timers" | "mailbox" | "inFlight" | "unresolved">;
 
 export function projects(state: Directory, { includeArchived = true }: Queries["projects_list"]["args"]) {
   const byProject = new Map<string, Session[]>();
@@ -19,13 +21,12 @@ export function projects(state: Directory, { includeArchived = true }: Queries["
   return { revision: state.revision, projects };
 }
 
-export function project(state: Directory, by: { projectId: string } | { name: string }): Lookup<ProjectSnapshot> {
-  const key = (name: string) => name.normalize("NFC").toLowerCase();
+export function project(state: Directory & Schedule, by: { projectId: string } | { name: string }): Lookup<ProjectSnapshot> {
   const found = "projectId" in by ? state.projects.get(by.projectId)
-    : [...state.projects.values()].find(({ name }) => key(name) === key(by.name));
+    : [...state.projects.values()].find(({ name }) => nameKey(name) === nameKey(by.name));
   if (!found) return { ok: false, error: notFound("project", "projectId" in by ? by.projectId : by.name) };
   const members = [...state.sessions.values()].filter(s => !s.archived && s.assignment.projectId === found.id);
-  return { ok: true, value: { revision: state.revision, project: found, members } };
+  return { ok: true, value: { revision: state.revision, project: found, members, timers: timersOf(state, found.id) } };
 }
 
 /** Whether mail waits for this session, itself or as an orchestrator. */
@@ -33,6 +34,9 @@ export const waitsFor = (state: State, session: string) =>
   state.mailbox.some(({ target }) => recipient(state, target) === session);
 
 export type SessionStatus = "starting" | "idle" | "working" | "input_required" | "unavailable" | "archived";
+
+/** Without a setting of its project, and for a worker in none. */
+export const SILENT_AFTER_MINUTES = 30;
 
 /** The status that agents_list filters by. */
 export function sessionStatus(session: Session): SessionStatus {

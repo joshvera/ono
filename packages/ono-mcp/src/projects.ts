@@ -23,6 +23,8 @@ const revision = describe(
 const name = string({ min: 1, max: 80, notBlank: true });
 const icon = describe(oneOf(["folder", "orbit", "bolt", "cube", "layers", "cloud"]), "Project icon identifier.");
 const instructions = string({ max: 32_768 });
+const silentAfterMinutes = describe(nullable(integer(5, 1440)),
+  "After how many minutes without an event a worker in a turn is reported to its supervisors as silent, or null for never (default: 30).");
 
 function parseSelector(raw: Selector, path: string): { host: string; id: string } {
   if (typeof raw !== "string") return { host: raw.hostId, id: raw.sessionId };
@@ -54,6 +56,10 @@ function snapshot({ project, members, revision }: ProjectSnapshot) {
   return { revision, project: wireProject(project, members) };
 }
 
+function withTimers(found: ProjectSnapshot) {
+  return { ...snapshot(found), timers: found.timers };
+}
+
 function readProject(account: Account, projectId: string) {
   return readBack(async () => snapshot(await account.query("projects_get", { projectId })));
 }
@@ -72,21 +78,21 @@ export const projectTools = [
   }),
   define({
     name: "projects_get",
-    description: "Fetch one project by projectId or case-insensitive name, including its current member sessions and orchestrator.",
+    description: "Fetch one project by projectId or case-insensitive name, including its current member sessions, orchestrator and timers. A timer is running, waiting (due, and not delivered yet) or unconfirmed (somebody may have it).",
     family: "projects",
     effect: "read",
     input: object({}, { projectId, name: describe(name, "Case-insensitive project name.") }),
     async run(account, args) {
       if (args.projectId === undefined) {
         if (args.name === undefined) throw invalid("projectId", "or name is required");
-        return snapshot(await account.query("projects_get", { name: args.name.trim() }));
+        return withTimers(await account.query("projects_get", { name: args.name.trim() }));
       }
       const found = await account.query("projects_get", { projectId: args.projectId });
       // With both given, both must match.
       if (args.name !== undefined && fold(args.name) !== fold(found.project.name)) {
         throw new ToolFailure({ type: "contract", error: { code: "not_found", resource: "project", id: args.projectId } });
       }
-      return snapshot(found);
+      return withTimers(found);
     },
   }),
   define({
@@ -95,7 +101,7 @@ export const projectTools = [
     family: "projects",
     effect: "write",
     input: object({ name }, {
-      icon, instructions, pinned: boolean, revision,
+      icon, instructions, pinned: boolean, revision, silentAfterMinutes,
       sessions: describe(array(selector, 0, MAX_SESSIONS), "Optional initial sessions to file into the new project."),
     }),
     async run(account, { sessions = [], ...fields }) {
@@ -108,10 +114,10 @@ export const projectTools = [
   }),
   define({
     name: "projects_update",
-    description: "Update a project's name, icon, instructions, pinned state, or archived state.",
+    description: "Update a project's name, icon, instructions, pinned state, archived state, or how long a worker can be silent. Archiving removes its timers.",
     family: "projects",
     effect: "write",
-    input: object({ projectId }, { name, icon, instructions, pinned: boolean, archived: boolean, revision }),
+    input: object({ projectId }, { name, icon, instructions, pinned: boolean, archived: boolean, revision, silentAfterMinutes }),
     async run(account, args) {
       const { projectId: _project, revision: _revision, ...changes } = args;
       if (Object.keys(changes).length === 0) throw invalid("", "must include at least one field to update");

@@ -10,10 +10,14 @@ import { Miniflare, Response } from "miniflare";
 import { CF_ACCESS, Signer, TEAM } from "./cloudflare-access.mjs";
 import { Onod } from "./onod.ts";
 
-const { outputFiles: [bundle] } = await build({
-  entryPoints: [fileURLToPath(new URL("../../src/index.ts", import.meta.url))],
-  bundle: true, format: "esm", target: "es2023", write: false, external: ["cloudflare:workers"],
-});
+async function bundled(entry) {
+  const { outputFiles: [{ text }] } = await build({
+    entryPoints: [fileURLToPath(new URL(entry, import.meta.url))],
+    bundle: true, format: "esm", target: "es2023", write: false, external: ["cloudflare:workers"],
+  });
+  return text;
+}
+const shipped = await bundled("../../src/index.ts");
 
 const URL_BASE = "http://worker.test";
 export const WEB = "https://web.test";
@@ -52,9 +56,14 @@ export class Worker {
   /** Every address that the worker itself asked. */
   asked = [];
 
-  static async start(t, { cfAccess = CF_ACCESS } = {}) {
+  /** speed: how many seconds pass for the worker in each real one. See fast.mjs. */
+  static async start(t, { cfAccess = CF_ACCESS, speed = null } = {}) {
     const worker = new Worker();
     worker.#cfAccess = cfAccess;
+    if (speed !== null) {
+      worker.#script = await bundled("./fast.mjs");
+      worker.#clock = JSON.stringify({ start: Date.now(), speed });
+    }
     worker.directory = await mkdtemp(join(tmpdir(), "ono-worker-"));
     await worker.#boot();
     t.after(async () => {
@@ -66,6 +75,8 @@ export class Worker {
 
   #flare;
   #cfAccess;
+  #script = shipped;
+  #clock = null;
   #calls = 0;
 
   async #boot() {
@@ -74,11 +85,12 @@ export class Worker {
       unsafeInspectDurableObjects: true,
       workers: [{ config: {
         name: "ono", compatibilityDate: "2026-12-01",
-        manifest: { mainModule: "index.js", modulesRoot: "/", modules: { "index.js": { type: "esm", contents: bundle.text } } },
+        manifest: { mainModule: "index.js", modulesRoot: "/", modules: { "index.js": { type: "esm", contents: this.#script } } },
         env: {
           ACCOUNTS: { type: "durable-object", worker: "ono", exportName: "Account" },
           ONO_ACCESS: { type: "text", value: ACCESS },
           WEB_ORIGIN: { type: "text", value: WEB },
+          ...(this.#clock === null ? {} : { CLOCK: { type: "text", value: this.#clock } }),
           ...(this.#cfAccess === null ? {} : { CF_ACCESS: { type: "text", value: this.#cfAccess } }),
         },
         exports: { Account: { type: "durable-object", storage: "sqlite" } },
@@ -104,6 +116,11 @@ export class Worker {
   hibernate(account = "vera") {
     return this.#flare.unsafeEvictDurableObject("ono", "Account", { name: account, webSockets: "hibernate" });
   }
+
+  /** What the runtime does once it has given up on an alarm: nothing more. Only with a speed. */
+  loseAlarm() { return this.fetch("/test/loseAlarm/0"); }
+  /** The next so many alarms fail. Only with a speed. */
+  failAlarms(count) { return this.fetch(`/test/failAlarms/${count}`); }
 
   /** One field of the stored State, as its rows' JSON. */
   async stored(field, account = "vera") {
@@ -187,8 +204,8 @@ export class Worker {
 }
 
 /** A project with an orchestrator and workers, all at rest on one host. */
-export async function team(t, workers = 1) {
-  const worker = await Worker.start(t);
+export async function team(t, workers = 1, options = {}) {
+  const worker = await Worker.start(t, options);
   const onod = await worker.host();
   const { project } = await worker.tool("projects_create", { name: "Ono", instructions: "Keep builds green." });
   const open = async name => {

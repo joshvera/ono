@@ -1,5 +1,5 @@
 // Words for the contract's values. Every table is complete, and the parser reads the allowed values from it.
-import type { EndReason, Harness, Role, SettleAction, StopResult } from "ono-otp/contract";
+import type { EndReason, Harness, Role, SettleAction, Signal, StopResult } from "ono-otp/contract";
 import type { SessionStatus } from "ono-otp/queries";
 import type { ProjectView, UnclearedView, WaitView } from "ono-worker/view";
 
@@ -65,6 +65,6 @@ export const SETTLE: Record<SettleAction, { label: string; when: string; does: s
   },
 };
 
-export const SIGNAL: Record<"completed" | "failed" | "blocked", string> = {
-  completed: "completed", failed: "failed", blocked: "is blocked",
+export const SIGNAL: Record<Signal, string> = {
+  completed: "completed", failed: "failed", blocked: "is blocked", silent: "is silent",
 };

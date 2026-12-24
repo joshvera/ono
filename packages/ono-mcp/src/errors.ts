@@ -147,6 +147,11 @@ function contractError(tool: string, family: Family, error: ContractError): Tool
       // Axo's extensions do not route to an offline machine, so its agents are unknown to them.
       if (family === "extension") return { code: codes.agent, message: "No such agent on an online machine.", retry: "never" };
       return { code: codes.unavailable, message: "The agent's machine is currently offline.", retry: codes.later };
+    case "too_many_timers":
+      return {
+        code: error.code, retry: "never",
+        message: `This project has ${error.limit} timers, which is the most. Cancel one with projects_timer_cancel first.`,
+      };
     case "mailbox_full":
       return { code: codes.busy, message: "Agent queue is full.", retry: codes.later };
     case "revision_conflict":

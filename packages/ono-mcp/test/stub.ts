@@ -1,7 +1,7 @@
 // An in-memory ono-otp. It keeps enough state to refuse what the real one refuses.
 import { project, projects } from "ono-otp/queries";
 import type {
-  Adoptable, Commands, ContractError, HistoryPage, Host, Otp, Project, Queries, Result, Session, Submission, Supervision,
+  Adoptable, Commands, ContractError, HistoryPage, Host, Otp, Project, Queries, Result, Session, State, Submission, Supervision,
 } from "ono-otp/contract";
 
 type Handlers<T extends Record<keyof T, { args: unknown; value: unknown }>> = {
@@ -32,6 +32,10 @@ export class Stub implements Otp {
   found: Adoptable[] = [];
   history: HistoryPage = { items: [], cursor: null, partial: false };
   usage = new Map<string, number>();
+  timers = new Map<string, State["timers"] extends ReadonlyMap<string, infer T> ? T : never>();
+  readonly mailbox: State["mailbox"] = [];
+  readonly inFlight: State["inFlight"] = [];
+  readonly unresolved: State["unresolved"] = [];
   revision = 0;
   mailboxLimit = 32;
   pageSize = 100;
@@ -177,6 +181,17 @@ export class Stub implements Otp {
         id: agentId, host, name: name ?? found.label ?? "", emoji: emoji ?? "", harness: found.harness,
         workspace: found.workspace ?? `file://${host}/`, sequence: 0, ready: false, adoption: "done",
       }, projectId) });
+    },
+    projects_timer_set: ({ projectId, name, minutes, note }) => {
+      if (!this.projects.has(projectId)) return missing("project", projectId);
+      const timer = { name, note, dueAt: minutes * 60_000 };
+      const replaced = this.timers.has(name);
+      this.timers.set(name, { ...timer, id: name, projectId, setAt: 0 });
+      return ok({ timer, replaced });
+    },
+    projects_timer_cancel: ({ projectId, name }) => {
+      if (!this.projects.has(projectId)) return missing("project", projectId);
+      return ok({ status: this.timers.delete(name) ? "cancelled" : "not_found" });
     },
     agents_update: ({ agentId, ...fields }) => this.#update(agentId, fields),
     agents_configure: ({ agentId }) => this.#update(agentId, {}),

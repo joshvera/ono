@@ -16,6 +16,32 @@ export class Account extends World {
     return Object.assign(account, { projectId: project, orchestrator, worker });
   }
 
+  /** When the runtime would call. Kept as ono-worker does: the earliest that was asked for, until it comes. */
+  alarmAt = Infinity;
+  /** The texts of everything that was given to a host, in order. */
+  given = [];
+  send(input) {
+    const isDone = super.send(input);
+    if (!isDone) return false;
+    const asked = this.sent("alarm").map(({ at }) => at);
+    this.alarmAt = Math.min(...asked, input.type === "alarm" ? Infinity : this.alarmAt);
+    this.given.push(...this.sent("deliver").map(({ delivery }) => delivery.text));
+    return true;
+  }
+  /** Time goes by, and alarms come when they are due. What one handles must not be due afterwards. */
+  pass(minutes) {
+    const { tick } = this;
+    const end = this.clock + minutes * 60_000;
+    this.tick = 0;
+    while (this.alarmAt <= end) {
+      this.clock = Math.max(this.clock, this.alarmAt);
+      this.must({ type: "alarm" });
+      if (this.alarmAt <= this.clock) throw new Error("the alarm comes again at once");
+    }
+    this.clock = end;
+    this.tick = tick;
+  }
+
   events = 0;
   tell(session, event) {
     const id = `ev${++this.events}`;

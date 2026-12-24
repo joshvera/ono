@@ -34,6 +34,7 @@ type History = { kind: "history"; host: string; since: number; retired: boolean;
 const historyTag = (host: string) => `history:${host}`;
 
 const KEEPALIVE_MS = 25_000;
+const ALARM_RETRY_MS = 60_000;
 const OPEN = 1;
 
 const settle: Parse<Extract<Input, { type: "settle" }>["settle"]> = (value, at) => {
@@ -365,9 +366,15 @@ export class Account extends DurableObject {
 
   // ─── Inputs and effects ────────────────────────────────────────────────────
 
-  alarm(): void {
-    this.#dropSilent();
-    this.#apply({ type: "alarm" });
+  /** The runtime gives up after a few failures, and an account that nothing else happens in would have no alarm again. */
+  async alarm(): Promise<void> {
+    try {
+      this.#dropSilent();
+      this.#apply({ type: "alarm" });
+    } catch (error) {
+      console.error("The alarm failed and is set again.", error);
+      await this.ctx.storage.setAlarm(Date.now() + ALARM_RETRY_MS);
+    }
   }
 
   #apply(input: Input, from?: WebSocket): Result<Applied> {

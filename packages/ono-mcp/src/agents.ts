@@ -6,7 +6,7 @@ import { invalid, ToolFailure } from "#src/errors";
 import { onlineHost, parseWorkspace, stillOnline } from "#src/hosts";
 import { projectId } from "#src/projects";
 import { agentId, array, boolean, describe, either, id, integer, key, nullable, object, oneOf, string } from "#src/schema";
-import { signalDelivery, signals, wireSupervision } from "#src/supervision";
+import { signalDelivery, signals, SIGNALS_NOTE, wireSupervision } from "#src/supervision";
 import { define } from "#src/tool";
 import { address, EFFORTS, fromHarness, HARNESSES, parseAddress, toHarness, wireAgent, wireSubmission } from "#src/wire";
 
@@ -102,9 +102,9 @@ export const agentTools = [
       projectId: describe(id, "Optional project ID. Files the new session into that project atomically."),
       supervisor: describe(nullable(agentId),
         "Optional supervisor agent ID (<host>:<sessionId>). Defaults to the project's orchestrator role when projectId is set; pass null to opt out."),
-      superviseOn: describe(signals, 'Optional events for supervisor (default: ["completed", "blocked", "failed"]).'),
+      superviseOn: describe(signals, `Optional events for supervisor ${SIGNALS_NOTE}`),
       superviseDelivery: describe(signalDelivery, 'Optional delivery mode for supervision signals (default: "followUp").'),
-      superviseOnce: describe(boolean, "Remove after the first plain completion known not to be quiet. Blocks, failures and rests keep it. If `superviseOn` omits completed, it lasts until the worker's session ends."),
+      superviseOnce: describe(boolean, "Remove after the first plain completion known not to be quiet. Blocks, failures, rests and silence keep it. If `superviseOn` omits completed, it lasts until the worker's session ends."),
     }),
     async run(account, args) {
       const { harness: chosen, sessionId, workspace, placement: place, supervisor, ...rest } = args;

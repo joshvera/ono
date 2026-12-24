@@ -72,6 +72,7 @@ function From({ from }: { from: UnresolvedView["from"] }) {
   };
   switch (from.type) {
     case "prompt": return <span>a prompt</span>;
+    case "timer": return <span>the timer {from.name}</span>;
     case "signal": return <span>a signal: {nameOf(from.worker)} {SIGNAL[from.kind]}</span>;
     case "wake": return <span>signals of {from.workers.map((worker, at) => <Fragment key={worker}>{at > 0 && ", "}{nameOf(worker)}</Fragment>)}</span>;
   }

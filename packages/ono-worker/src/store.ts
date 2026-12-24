@@ -119,13 +119,16 @@ export class Store {
   commit(before: State, next: State, alarm: { fired: boolean; asked: readonly number[] }): void {
     const due = Math.min(...alarm.asked, alarm.fired ? Infinity : this.#alarm ?? Infinity);
     const at = due === Infinity ? null : due;
+    const now = Date.now();
+    // The runtime gives up on an alarm that fails too often, and tells nobody. One that is overdue may be gone.
+    const isOverdue = at !== null && at <= now;
     this.#storage.transactionSync(() => {
       this.#write(before, next);
-      if (at === this.#alarm && !alarm.fired) return;
+      if (at === this.#alarm && !alarm.fired && !isOverdue) return;
       this.#storage.sql.exec("DELETE FROM meta WHERE key = ?", ALARM);
       if (at === null) return;
       this.#storage.sql.exec("INSERT INTO meta (key, value) VALUES (?, ?)", ALARM, String(at));
-      void this.#storage.setAlarm(at);
+      void this.#storage.setAlarm(Math.max(at, now));
     });
     this.#alarm = at;
   }

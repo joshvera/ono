@@ -39,7 +39,8 @@ test("serves exactly the tools the RFD keeps", () => {
     "agents_adopt", "agents_adoptable", "agents_cancel", "agents_configure", "agents_create", "agents_delete", "agents_get", "agents_history", "agents_list",
     "agents_models", "agents_prompt", "agents_submission", "agents_supervise", "agents_supervisions", "agents_unsupervise",
     "agents_update", "agents_wake", "elicitation_create", "hosts_list", "projects_create", "projects_get",
-    "projects_list", "projects_move", "projects_orchestrate", "projects_update", "projects_usage",
+    "projects_list", "projects_move", "projects_orchestrate", "projects_timer_cancel", "projects_timer_set",
+    "projects_update", "projects_usage",
   ]);
 });
 
@@ -166,7 +167,7 @@ test("agents_create passes prompt and placement on, and reports the role's super
   const created = await ok(otp, "agents_create", args);
   assert.deepEqual(created, {
     created: true, agent: { createdAt: 1, id: "mac:new-1", sessionId: "mac:new-1", name: "lane", harness: "claude-code", status: "starting", workspace: "file://mac/work/x", requested: { model: null, effort: null } },
-    supervision: { createdAt: 1, updatedAt: 1, id: "sup-new-1", supervisor: "mac:boss", worker: "mac:new-1", on: ["completed", "blocked", "failed"], delivery: "followUp", once: false },
+    supervision: { createdAt: 1, updatedAt: 1, id: "sup-new-1", supervisor: "mac:boss", worker: "mac:new-1", on: ["completed", "blocked", "failed", "silent"], delivery: "followUp", once: false },
     projectId: "p1", projectFiled: true,
   });
   assert.deepEqual(last(otp, "agents_create"), await withDigest({ ...args, harness: "claude", workspace: "file://mac/work/x", placement: { splitWith: "boss" } }));
@@ -328,7 +329,7 @@ test("agents_delete protects the orchestrator, then archives or erases others", 
 test("supervision links round-trip, and unknown agents match nothing", async () => {
   const otp = account();
   const { supervision } = await ok(otp, "agents_supervise", { supervisor: "mac:boss", worker: "mac:w1", once: true });
-  assert.deepEqual(supervision, { createdAt: 1, updatedAt: 1, id: "sup-1", supervisor: "mac:boss", worker: "mac:w1", on: ["completed", "blocked", "failed"], delivery: "followUp", once: true });
+  assert.deepEqual(supervision, { createdAt: 1, updatedAt: 1, id: "sup-1", supervisor: "mac:boss", worker: "mac:w1", on: ["completed", "blocked", "failed", "silent"], delivery: "followUp", once: true });
   assert.deepEqual(await ok(otp, "agents_supervisions", { supervisor: "mac:boss" }), { supervisions: [supervision] });
   assert.deepEqual(await ok(otp, "agents_supervisions", { worker: "mac:nobody" }), { supervisions: [] });
   assert.deepEqual(await ok(otp, "agents_unsupervise", { supervisor: "mac:nobody", worker: "mac:w1" }), { removed: false });
@@ -347,12 +348,12 @@ test("a project has Axo's shape, with a vacant role spelled out", async () => {
   const otp = account();
   otp.project({ id: "p2", archived: true });
   otp.intercept = name => { if (name === "agents_list") throw new Error("split snapshot"); return null; };
-  const ono = { id: "p1", name: "Ono", icon: "orbit", instructions: "Keep builds green.", pinned: true, archived: false, orchestrator: ref("boss"), sessions: [ref("boss"), ref("w1")] };
-  const empty = { id: "p2", name: "p2", icon: "folder", instructions: "", pinned: false, archived: true, orchestrator: "vacant", sessions: [] };
+  const ono = { id: "p1", name: "Ono", icon: "orbit", instructions: "Keep builds green.", pinned: true, archived: false, silentAfterMinutes: 30, orchestrator: ref("boss"), sessions: [ref("boss"), ref("w1")] };
+  const empty = { id: "p2", name: "p2", icon: "folder", instructions: "", pinned: false, archived: true, silentAfterMinutes: 30, orchestrator: "vacant", sessions: [] };
   assert.deepEqual(await ok(otp, "projects_list"), { revision: 0, projects: [ono, empty] });
   assert.deepEqual(await ok(otp, "projects_list", { includeArchived: false }), { revision: 0, projects: [ono] });
-  assert.deepEqual(await ok(otp, "projects_get", { name: " ono " }), { revision: 0, project: ono });
-  assert.deepEqual(await ok(otp, "projects_get", { projectId: "p1", name: "ONO" }), { revision: 0, project: ono });
+  assert.deepEqual(await ok(otp, "projects_get", { name: " ono " }), { revision: 0, project: ono, timers: [] });
+  assert.deepEqual(await ok(otp, "projects_get", { projectId: "p1", name: "ONO" }), { revision: 0, project: ono, timers: [] });
   assert.deepEqual(await refused(otp, "projects_get", { projectId: "p1", name: "other" }), ["not_found", "never"]);
 });
 
@@ -367,6 +368,37 @@ test("projects_create, move, orchestrate and update resolve every selector form"
   assert.deepEqual(led.project.orchestrator, ref("w1"));
   assert.equal((await ok(otp, "projects_update", { projectId: project.id, archived: true })).project.archived, true);
   assert.deepEqual(await ok(otp, "projects_move", { projectId: null, sessions: ["mac:loose"] }), { project: null, moved: [ref("loose")] });
+});
+
+test("a project says after how long a worker counts as silent, or never", async () => {
+  const otp = account();
+  const { project } = await ok(otp, "projects_create", { name: "New", silentAfterMinutes: 5 });
+  assert.equal(project.silentAfterMinutes, 5);
+  const update = silentAfterMinutes => ok(otp, "projects_update", { projectId: project.id, silentAfterMinutes });
+  assert.equal((await update(1440)).project.silentAfterMinutes, 1440);
+  assert.equal((await update(null)).project.silentAfterMinutes, null);
+  for (const silentAfterMinutes of [4, 1441, 7.5, "30"]) {
+    assert.deepEqual(await refused(otp, "projects_update", { projectId: project.id, silentAfterMinutes }), ["invalid_argument", "never"]);
+  }
+});
+
+test("a timer is set, shown and cancelled by its name", async () => {
+  const otp = account();
+  const timer = { projectId: "p1", name: "ci", minutes: 10_080, note: "Look at the build.\nThen merge." };
+  const shown = { name: "ci", note: timer.note, dueAt: 10_080 * 60_000 };
+  assert.deepEqual(await ok(otp, "projects_timer_set", timer), { timer: shown, replaced: false });
+  assert.deepEqual((await ok(otp, "projects_get", { projectId: "p1" })).timers, [{ ...shown, state: "running" }]);
+  assert.equal((await ok(otp, "projects_timer_set", { ...timer, minutes: 1 })).replaced, true);
+  assert.deepEqual(await ok(otp, "projects_timer_cancel", { projectId: "p1", name: "ci" }), { status: "cancelled" });
+  assert.deepEqual(await ok(otp, "projects_timer_cancel", { projectId: "p1", name: "ci" }), { status: "not_found" });
+  assert.deepEqual(await refused(otp, "projects_timer_cancel", { projectId: "nobody", name: "ci" }), ["not_found", "never"]);
+  const calls = otp.calls.length;
+  for (const wrong of [
+    { minutes: 0 }, { minutes: 1.5 }, { minutes: 10_081 }, { note: "" }, { note: " \n" }, { note: "x".repeat(2001) }, { name: "" }, { name: " " },
+  ]) {
+    assert.deepEqual(await refused(otp, "projects_timer_set", { ...timer, ...wrong }), ["invalid_argument", "never"], JSON.stringify(wrong));
+  }
+  assert.equal(otp.calls.length, calls, "nothing was sent");
 });
 
 test("a stale revision is a conflict that names the current one", async () => {
@@ -427,6 +459,7 @@ test("every ono-otp error has a code and retry hint in each tool family", async 
     [{ code: "orchestrator_protected", session: "s" }, ["forbidden", "never"], ["forbidden", "never"], ["forbidden", "never"]],
     [{ code: "session_ended", session: "s" }, ["agentUnavailable", "never"], ["unavailable", "never"], ["agentUnavailable", "never"]],
     [{ code: "host_offline", session: "s" }, ["agentUnavailable", "safe"], ["unavailable", "safe"], ["unknownAgent", "never"]],
+    [{ code: "too_many_timers", limit: 20 }, ...Array(3).fill(["too_many_timers", "never"])],
     [{ code: "mailbox_full", target: { session: "s" } }, ["busy", "safe"], ["unavailable", "safe"], ["agentUnavailable", "afterBackoff"]],
     [{ code: "revision_conflict", current: 1 }, ["busy", "safe"], ["conflict", "safe"], ["agentUnavailable", "afterBackoff"]],
     [{ code: "busy", state: "held" }, ["busy", "safe"], ["unavailable", "safe"], ["agentUnavailable", "afterBackoff"]],

@@ -72,10 +72,11 @@ const question: Parse<QuestionView> = (value, at) => {
 
 const from: Parse<MailView["from"]> = (value, at) => {
   const get = fields(value, at);
-  const type = get("type", keyOf({ prompt: null, signal: null, wake: null }));
+  const type = get("type", keyOf({ prompt: null, signal: null, wake: null, timer: null }));
   switch (type) {
     case "prompt": return { type };
     case "signal": return { type, worker: get("worker", text), kind: get("kind", keyOf(SIGNAL)) };
+    case "timer": return { type, name: get("name", text) };
     case "wake": return { type, workers: get("workers", list(text)) };
   }
 };

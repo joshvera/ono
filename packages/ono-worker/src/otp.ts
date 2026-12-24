@@ -88,6 +88,18 @@ export class AccountOtp implements Otp {
       if (!applied.ok) return applied;
       return ok(args.sessions.flatMap(id => applied.value.state.sessions.get(id) ?? []));
     },
+    projects_timer_set: args => {
+      const applied = this.#run({ name: "projects_timer_set", args });
+      if (!applied.ok) return applied;
+      const { response } = applied.value;
+      return response && "timer" in response ? ok(response) : no({ code: "unavailable", reason: "The timer was not stored." });
+    },
+    projects_timer_cancel: args => {
+      const applied = this.#run({ name: "projects_timer_cancel", args });
+      if (!applied.ok) return applied;
+      const { response } = applied.value;
+      return response && "status" in response ? ok(response) : no({ code: "unavailable", reason: "The timer was not looked at." });
+    },
 
     agents_create: async args => {
       const applied = this.#run({ name: "agents_create", args });

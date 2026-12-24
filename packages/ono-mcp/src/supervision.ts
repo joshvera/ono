@@ -1,11 +1,13 @@
-import type { Supervision } from "ono-otp/contract";
+import type { Signal, Supervision } from "ono-otp/contract";
 import type { Account } from "#src/account";
 import { invalid, ToolFailure } from "#src/errors";
 import { agentId, array, boolean, describe, id, object, oneOf } from "#src/schema";
 import { define } from "#src/tool";
 import { address } from "#src/wire";
 
-const SIGNALS = ["completed", "blocked", "failed"] as const;
+const SIGNALS = ["completed", "blocked", "failed", "silent"] as const satisfies readonly Signal[];
+/** For the descriptions of the tools that take them. */
+export const SIGNALS_NOTE = '(default: ["completed", "blocked", "failed", "silent"]). silent: the worker is in a turn and has given no event for long, 30 minutes unless its project says otherwise. That can be a long job or a hang.';
 export const signals = array(oneOf(SIGNALS), 1);
 export const signalDelivery = oneOf(["followUp", "steer"]);
 
@@ -68,13 +70,13 @@ export const supervisionTools = [
   define({
     name: "agents_supervise",
     description:
-      "Register or update a durable supervision link so a supervisor agent (<host>:<sessionId>) receives signals when a worker agent completes, gets blocked waiting for input, or fails.",
+      "Register or update a durable supervision link so a supervisor agent (<host>:<sessionId>) receives signals when a worker agent completes, gets blocked waiting for input, fails, or has been silent for long.",
     family: "agents",
     effect: "write",
     input: object({ supervisor, worker }, {
-      on: describe(signals, 'Events to deliver (default: ["completed", "blocked", "failed"]).'),
+      on: describe(signals, `Events to deliver ${SIGNALS_NOTE}`),
       delivery: describe(signalDelivery, 'Delivery mode for signals (default: "followUp").'),
-      once: describe(boolean, "Remove after the first plain completion known not to be quiet. Blocks, failures and rests keep it. If `on` omits completed, it lasts until the worker's session ends."),
+      once: describe(boolean, "Remove after the first plain completion known not to be quiet. Blocks, failures, rests and silence keep it. If `on` omits completed, it lasts until the worker's session ends."),
     }),
     async run(account, args) {
       const [from, to] = await Promise.all([account.session(args.supervisor), account.session(args.worker)]);
