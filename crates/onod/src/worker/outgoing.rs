@@ -9,7 +9,7 @@ use crate::{
         wire::{HostMessage, Own, Refusal},
     },
 };
-use ono_harnesses::event::HostReport;
+use ono_harnesses::event::{ClearState, FoundAgent, HostReport};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Default)]
@@ -26,18 +26,33 @@ pub(super) struct Outgoing {
     restarted: BTreeMap<String, u32>,
     /// Whether the worker knows of renames. It says so in its `hello`.
     tells_renames: bool,
+    /// The same for adoptions.
+    tells_found: bool,
+    /// The last list of agents that nobody has adopted.
+    found: Option<Vec<FoundAgent>>,
+    host: String,
+    /// Where the log of each agent that a person started began when it was last sent.
+    lines: BTreeMap<String, u64>,
 }
 
 impl Outgoing {
     /// What onod says first on every connection: the holds, also if there are none,
     /// then whatever nobody has acknowledged, then which turns took which message.
     pub(super) fn begin(engine: &mut Engine, link: &Link) -> Self {
-        let mut outgoing = Self::default();
+        let mut outgoing = Self {
+            host: link.host.to_string(),
+            ..Self::default()
+        };
         let (holds, links): (Vec<_>, Vec<_>) = engine
             .replay(link)
             .into_iter()
             .partition(|report| matches!(report, HostReport::TabHolds { .. }));
         outgoing.queue.extend(holds.into_iter().map(Into::into));
+        let managed = engine.log().sessions().filter(|s| s.is_managed());
+        let by_hand = managed.filter(|s| s.by_hand().is_some());
+        outgoing
+            .lines
+            .extend(by_hand.map(|s| (s.id().to_owned(), s.line())));
         outgoing.add_news(engine);
         outgoing.queue.extend(links.into_iter().map(Into::into));
         outgoing
@@ -50,7 +65,8 @@ impl Outgoing {
             reports.retain(|report| !matches!(report, HostReport::Renamed { .. }));
         }
         self.queue.extend(reports.into_iter().map(Into::into));
-        for session in engine.log().sessions() {
+        for session in engine.log().sessions().filter(|s| s.is_managed()) {
+            let is_new = self.begins(session);
             if self.mute.contains(session.id()) {
                 continue;
             }
@@ -66,6 +82,13 @@ impl Outgoing {
             if let Some(event) = session.events().back().filter(|e| e.sequence > last) {
                 self.sent.insert(session.id().to_owned(), event.sequence);
             }
+            if is_new {
+                let holds = session.holds().into_iter().map(|hold| HostReport::TabHold {
+                    change: ClearState::Active(hold),
+                });
+                let news = holds.chain(session.links());
+                self.queue.extend(news.map(Into::into));
+            }
         }
         for key in engine.log().unresolved() {
             let id = (key.session.clone(), key.attempt.clone());
@@ -74,6 +97,49 @@ impl Outgoing {
                     .push_back(Own::Unresolved { key: key.clone() }.into());
             }
         }
+        if !self.tells_found {
+            return;
+        }
+        let found = engine.found(&self.host);
+        if self.found.as_ref() != Some(&found) {
+            self.found = Some(found.clone());
+            let report = HostReport::Found {
+                host: self.host.clone(),
+                agents: found,
+            };
+            self.queue.push_back(report.into());
+        }
+        for ask in engine.drain_asks() {
+            let (request, session) = (ask.request, ask.session);
+            let (name, emoji) = (ask.name, ask.emoji);
+            let ask = Own::Adopt {
+                request,
+                session,
+                name,
+                emoji,
+            };
+            self.queue.push_back(ask.into());
+        }
+    }
+
+    /// Whether the worker has this agent since the last time, or its log has started over.
+    /// Then nothing counts that was said of it before on this connection.
+    fn begins(&mut self, session: &Session) -> bool {
+        let id = session.id();
+        if session.by_hand().is_none() || self.lines.get(id) == Some(&session.line()) {
+            return false;
+        }
+        self.lines.insert(id.to_owned(), session.line());
+        self.sent.remove(id);
+        self.mute.remove(id);
+        self.restarted.remove(id);
+        true
+    }
+
+    /// The whole list, now and after each change.
+    pub(super) fn tell_found(&mut self, engine: &mut Engine) {
+        self.tells_found = true;
+        self.add_news(engine);
     }
 
     /// From now on, and those that the worker has not taken.

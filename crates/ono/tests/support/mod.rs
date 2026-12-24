@@ -2,16 +2,17 @@
 //! Agents on a Rex server of their own, with private homes and a model
 //! that runs here. Nothing reaches the default Rex server or anyone's settings.
 pub mod cloud;
+pub mod team;
 
 use ono_harnesses::Moment;
 use ono_harnesses::event::{
-    Assignment, BusyState, Delivery, DeliveryResult, Event, Harness, HostReport, Lifecycle,
-    Outcome, Role,
+    Assignment, BusyState, Delivery, DeliveryResult, Event, Harness, HostReport, HostResult,
+    Lifecycle, Outcome, Role,
 };
 use onod::{
     daemon::Daemon,
     delivery::Session,
-    engine::{Engine, HostCommand, Settings},
+    engine::{Action, Engine, HostCommand, Settings},
     ipc,
     worker::link::Approvals,
 };
@@ -480,6 +481,19 @@ impl Rig {
         report.expect("Rex answers")
     }
 
+    /// What `agents_adopt` does here. The worker assigns nothing to an agent before that.
+    pub fn adopt(&self, id: &str) {
+        let command = HostCommand {
+            request: format!("adopt {id}"),
+            session: id.into(),
+            action: Action::Adopt { label: None },
+        };
+        let HostReport::HostResult { result, .. } = self.command_from_worker(&command) else {
+            panic!("no result");
+        };
+        assert_eq!(result, HostResult::Ok, "{}", self.explain(id));
+    }
+
     /// A file in the folder that the agent works in.
     pub fn file(&self, name: &str) -> PathBuf {
         self.root.0.join("work").join(name)
@@ -751,6 +765,15 @@ impl Rig {
         let pid = process["child"]["pid"].as_u64().expect("a root process");
         let kill = Command::new("/bin/kill")
             .args([signal, &pid.to_string()])
+            .status();
+        assert!(kill.unwrap().success());
+    }
+
+    /// Sends a signal to an agent that a person started, and not to its shell.
+    pub fn signal_agent(&self, id: &str, signal: &str) {
+        let agent = self.session(id, |s| s.by_hand()).unwrap();
+        let kill = Command::new("/bin/kill")
+            .args([signal, &agent.pid.to_string()])
             .status();
         assert!(kill.unwrap().success());
     }

@@ -163,6 +163,18 @@ impl Names {
         })
     }
 
+    /// Of an agent that a person started, from its adoption on. `agreed` is the label that
+    /// it was adopted with, and `early` what the worker has called it since. If the tab
+    /// has another label by now, a person has renamed it.
+    pub fn adopted(agreed: Label, early: Option<Label>) -> Self {
+        Self::from(Stored {
+            stage: Stage::Known,
+            wanted: early.unwrap_or_else(|| agreed.clone()),
+            agreed,
+            ..Stored::default()
+        })
+    }
+
     /// What has to be on disk.
     pub fn stored(&self) -> &Stored {
         &self.stored
@@ -460,6 +472,52 @@ impl Names {
             }
             Stage::Known => {}
         }
+    }
+}
+
+/// What the tab of an agent is called that nobody has adopted. It is read and never
+/// written, and not on file.
+#[derive(Debug, Default)]
+pub struct Seen {
+    at: Option<WindowLabel>,
+    /// Whether `at` is from a read, which can say that the tab is in no window.
+    known: bool,
+    fresh: bool,
+    /// A label came during the read, perhaps this tab's.
+    again: bool,
+}
+impl Seen {
+    pub fn wants_read(&self) -> bool {
+        !self.fresh
+    }
+
+    /// The tab may be in another window, or the connection to Rex is gone.
+    pub fn moved(&mut self) {
+        self.fresh = false;
+    }
+
+    pub fn found(&mut self, at: Option<WindowLabel>) {
+        self.fresh = !mem::take(&mut self.again);
+        self.known = true;
+        self.at = at.or(self.at.take());
+    }
+
+    pub fn labeled(&mut self, label: &WindowLabel) {
+        if !self.fresh {
+            self.again = true;
+            return;
+        }
+        if let Some(at) = &mut self.at
+            && (&at.window, &at.session) == (&label.window, &label.session)
+            && label.revision > at.revision
+        {
+            *at = label.clone();
+        }
+    }
+
+    /// None before the first read.
+    pub fn label(&self) -> Option<Label> {
+        self.known.then(|| self.at.as_ref()?.label.clone())
     }
 }
 

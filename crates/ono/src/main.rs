@@ -1,4 +1,5 @@
 //! The `ono` command. Everything but `hooks`, `trust`, `link` and `daemon` asks a running onod.
+mod adopt;
 mod args;
 mod client;
 mod config;
@@ -19,6 +20,7 @@ usage: ono <command>
 
   open     start an agent in a new tab, or go to an open one
   ls       list the sessions on this machine
+  adopt    put an agent that you started yourself under ono
   watch    follow what the sessions report
   settle   say that an open which Rex never answered has no tab
   hooks    install, check or remove ono's hooks for a harness
@@ -42,6 +44,7 @@ fn main() -> ExitCode {
         Some("placeholder") => return onod::placeholder::run(),
         Some("open") => sessions::open(args),
         Some("ls") => sessions::list(args),
+        Some("adopt") => adopt::run(args),
         Some("watch") => sessions::watch(args),
         Some("settle") => settle::run(args),
         Some("hooks") => hooks::run(args),

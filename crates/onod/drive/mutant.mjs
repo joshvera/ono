@@ -30,7 +30,7 @@ const rules = {
   old_clear_after_an_unseen_turn: ["status", "self.hold = Some(id.clone());", "self.hold.get_or_insert(id.clone());"],
   pasting_on_old_reports: ["input", "if s.records == records", "if true"],
   restart_forgets_the_text: ["status", "if held {", "if held && !gap {"],
-  reconnect_tells_nothing: ["log", "self.sessions().flat_map(Session::holds).collect()", "Vec::new()"],
+  reconnect_tells_nothing: ["log", "self.managed().flat_map(Session::holds).collect()", "Vec::new()"],
   lifting_is_not_told: ["mod", "out.push(HostReport::TabHold {\n                change: ClearState::Freed { key },\n            });", "();"],
   hold_is_told_only_to_mail: ["mod", "out.push(HostReport::TabHold {\n                change: ClearState::Active(h),\n            });", "();"],
   link_from_a_late_read: ["input", "s.confirmation(report, false)", "s.confirmation(report, true)"],

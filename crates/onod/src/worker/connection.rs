@@ -7,7 +7,7 @@ use crate::{
         WorkerStatus, drain,
         link::Link,
         outgoing::Outgoing,
-        wire::{HostMessage, Own, WorkerMessage},
+        wire::{HostMessage, Own, Refusal, WorkerMessage},
     },
 };
 use ono_harnesses::event::{Clear, DeliveryResult, HostReport, Unresolved};
@@ -50,7 +50,7 @@ const REPLACED: u16 = 4409;
 
 /// What this onod knows that an older one would ignore without a word. It is in the
 /// handshake, since the worker repeats its commands before onod has said anything.
-const FEATURES: (&str, &str) = ("ono-features", "effort,names");
+const FEATURES: (&str, &str) = ("ono-features", "effort,names,adopt");
 
 type Tls = MaybeTlsStream<TcpStream>;
 pub(super) struct Socket {
@@ -158,10 +158,20 @@ impl Connection {
     /// An error stops the daemon, see `change`.
     fn obey(self: &Arc<Self>, state: &Path, message: WorkerMessage) -> io::Result<()> {
         match message {
-            WorkerMessage::Hello { features } => change(&self.shared, |engine| {
-                if features.iter().any(|feature| feature == "names") {
+            WorkerMessage::Hello { features, adopted } => change(&self.shared, |engine| {
+                let knows = |name: &str| features.iter().any(|feature| feature == name);
+                // First, since it says whose renames are to be told.
+                if knows("adopt") {
+                    engine.follow_hello(&adopted)?;
+                    self.outgoing().tell_found(engine);
+                }
+                if knows("names") {
                     self.outgoing().tell_renames(engine);
                 }
+                Ok(())
+            }),
+            WorkerMessage::AdoptResult { request, error } => change(&self.shared, |engine| {
+                engine.adopt_result(&request, error);
                 Ok(())
             }),
             WorkerMessage::Name {
@@ -224,6 +234,9 @@ impl Connection {
                 let note = self.outgoing().refused(&session, &error, found);
                 if let Some(note) = note {
                     engine.note(&note);
+                }
+                if matches!(error, Refusal::NotFound) {
+                    engine.refused_ended(&session)?;
                 }
                 Ok(())
             }),
@@ -380,6 +393,10 @@ pub(super) fn serve(
     // daemon that stops, since nothing can be changed any more.
     if !matches!(end, End::Stopping) {
         let _ = hands.join();
+        let _ = change(shared, |engine| {
+            engine.worker_gone();
+            Ok(())
+        });
     }
     end
 }

@@ -3,11 +3,11 @@ use crate::{
     caller::{self, Refusal, Roots},
     clock::SystemClock,
     config::Config,
-    delivery::{Clock, Conversation, Injection, Place, Session, Slot},
+    delivery::{Adoption, Clock, Conversation, Injection, Place, Session, Slot},
     ipc::{self, DaemonStatus, OpenTab, Placement, SessionView, StrayTab},
     link::{self, Ask, Link, Listing, Opened, Purpose, Queue, Said, Target, View},
     log::Log,
-    names::{self, Era, Label, Names},
+    names::{self, Era, Label, Names, Seen},
     opens::{self, Mux, Now, Opens, Reply, Verdict},
     placeholder,
     process::ProcessIdentity,
@@ -24,6 +24,7 @@ use ono_harnesses::{
 use ono_rex::{
     Change, Launch, MuxDriver, OpenError, OpenedAs, Program, RexDriver, TabId, WindowChange,
 };
+use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
@@ -35,6 +36,9 @@ use std::{
     thread,
     time::Duration,
 };
+
+mod adoption;
+pub(crate) use adoption::Adopted;
 
 const NOT_CONNECTED: &str = "Rex is not connected";
 const RECONNECT_MS: u64 = 1000;
@@ -103,6 +107,10 @@ pub enum Action {
     Open(Box<OpenTab>),
     Delete {
         erase: bool,
+    },
+    /// Takes over an agent that a person started. `label` is what its tab was called.
+    Adopt {
+        label: Label,
     },
     /// This machine cannot do it, unless this very request was carried out before.
     Refuse {
@@ -302,6 +310,11 @@ pub struct Engine {
     early: BTreeMap<String, Assignment>,
     /// Names of such sessions, with the count of renames that the worker has taken.
     early_names: BTreeMap<String, (Label, u32)>,
+    /// What the tabs of agents are called that nobody has adopted, by session.
+    seen: BTreeMap<String, Seen>,
+    /// When to forget those that have ended.
+    forget_at: BTreeMap<String, u64>,
+    asks: adoption::Asks,
     /// When to read a window's label again that Rex did not tell.
     label_at: BTreeMap<String, u64>,
     /// The link that they came over. It has the token's hash only.
@@ -374,13 +387,20 @@ impl Engine {
             retry_at: BTreeMap::new(),
             early: BTreeMap::new(),
             early_names: BTreeMap::new(),
+            seen: BTreeMap::new(),
+            forget_at: BTreeMap::new(),
+            asks: adoption::Asks::default(),
             label_at: BTreeMap::new(),
             early_from: None,
             worker: WorkerStatus::default(),
         };
-        for id in engine.tabs.values() {
-            let now = engine.clock.awake_ms();
-            engine.log.names(id, |names| names.gap(now))?;
+        let now = engine.clock.awake_ms();
+        for id in engine.tabs.values().cloned().collect::<Vec<_>>() {
+            if engine.is_managed(&id) {
+                engine.log.names(&id, |names| names.gap(now))?;
+            } else {
+                engine.watch_label(&id);
+            }
         }
         engine.note("started");
         engine.write_notes();
@@ -420,6 +440,7 @@ impl Engine {
         // It may have found exits.
         self.pump()?;
         self.keep_names()?;
+        self.forget_the_ended(self.clock.awake_ms())?;
         let labels = self.link.as_ref().is_some_and(Link::asks_any);
         let asked = labels || self.connecting.is_some() || self.looking.is_some();
         let mut wait = Duration::from_millis(if asked { 20 } else { 200 });
@@ -647,6 +668,7 @@ impl Engine {
             .place(&id, harness, &self.boot, place, Names::default())?;
         self.tabs.insert(block.to_owned(), id.clone());
         self.roots.insert(id.clone(), agent);
+        self.watch_label(&id);
         self.note(&format!("a person started {harness:?}: session {id}"));
         if let Some(link) = &mut self.link {
             link.adopt(opened);
@@ -794,6 +816,7 @@ impl Engine {
         self.rex_error = Some(error.to_string());
         self.connect_at = self.clock.awake_ms();
         self.label_at.clear();
+        self.seen.values_mut().for_each(Seen::moved);
         for id in self.tabs.values() {
             self.log.gap(id)?;
             self.log.names(id, |names| names.gap(self.connect_at))?;
@@ -829,7 +852,11 @@ impl Engine {
             link.moved(id);
         }
         self.label_at.remove(id);
-        self.log.names(id, Names::moved)
+        match self.seen.get_mut(id) {
+            Some(seen) => seen.moved(),
+            None => self.log.names(id, Names::moved)?,
+        }
+        Ok(())
     }
 
     /// The agent whose name a window had is in it no longer. Another one takes over.
@@ -858,6 +885,7 @@ impl Engine {
                 }
             }
             WindowChange::Labeled(at) => {
+                self.seen.values_mut().for_each(|seen| seen.labeled(at));
                 for id in self.tabs.values().cloned().collect::<Vec<_>>() {
                     if self.has_names(&id) {
                         self.log.names(&id, |names| names.labeled(at, now))?;
@@ -884,12 +912,15 @@ impl Engine {
             let now = self.clock.awake_ms();
             let waits = self.label_at.get(&id).is_some_and(|at| now < *at);
             let asked = self.link.as_ref().is_none_or(|link| link.asks(&id));
-            let Some(names) = self.log.session(&id)?.names().filter(|_| !asked && !waits) else {
+            if asked || waits {
                 continue;
-            };
-            let ask = if names.wants_read() {
+            }
+            let names = self.log.session(&id)?.names();
+            let seen = self.seen.get(&id);
+            let ask = if names.is_some_and(Names::wants_read) || seen.is_some_and(Seen::wants_read)
+            {
                 self.tab(&id)?.map(Ask::Read)
-            } else if names.wants_write() {
+            } else if names.is_some_and(Names::wants_write) {
                 let write = self.log.names(&id, |names| names.write(&era))?;
                 self.note_bad(&id, false)?;
                 write.map(Ask::Write)
@@ -907,6 +938,11 @@ impl Engine {
         let awake_ms = self.clock.awake_ms();
         let now = names::Now { awake_ms, era };
         match said {
+            Said::Read(Ok(at)) if self.seen.contains_key(id) => {
+                if let Some(seen) = self.seen.get_mut(id) {
+                    seen.found(at);
+                }
+            }
             Said::Read(Ok(at)) => {
                 let window = at.as_ref().map(|at| at.window.clone());
                 let there = window.as_deref().map(|window| self.last_in_window(window));
@@ -962,10 +998,11 @@ impl Engine {
 
     /// What the worker calls an agent, and how many renames of its tab it has taken.
     pub(crate) fn name(&mut self, id: &str, label: Label, taken: u32) -> io::Result<()> {
-        if !self.known(id) {
-            self.early_names.insert(id.to_owned(), (label, taken));
-        } else if self.has_names(id) {
+        if self.is_managed(id) {
             self.log.names(id, |names| names.told(label, taken))?;
+        } else {
+            // Its tab opens later, or its adoption follows.
+            self.early_names.insert(id.to_owned(), (label, taken));
         }
         Ok(())
     }
@@ -1000,7 +1037,7 @@ impl Engine {
                 continue;
             };
             // Closed or not, it can be in another window by now, or in none.
-            if matches!(change, Change::Hidden | Change::Returned) && self.has_names(&id) {
+            if matches!(change, Change::Hidden | Change::Returned) {
                 self.tab_moved(&id)?;
             }
             if held {
@@ -1076,6 +1113,7 @@ impl Engine {
                 self.vacate(&window)?;
             }
             self.label_at.remove(id);
+            self.seen.remove(id);
             self.roots.remove(id);
             self.ties.retain(|_, session| session != id);
             self.gone.remove(id);
@@ -1092,7 +1130,7 @@ impl Engine {
     }
 
     pub fn assign(&mut self, id: &str, assignment: Assignment) -> io::Result<()> {
-        if self.known(id) {
+        if self.is_managed(id) {
             return self.log.assign(id, assignment);
         }
         self.early.insert(id.to_owned(), assignment);
@@ -1114,13 +1152,14 @@ impl Engine {
             self.early_names.clear();
             self.early_from = Some(from);
         }
+        self.worker_begins();
         self.log.replay(link.host.to_string())
     }
 
     /// The worker hears how a command went. If its session has no tab after that, it
     /// needs no assignment. Until then a repeated open could still use it.
     pub(crate) fn answered_command(&mut self, session: &str) {
-        if !self.known(session) {
+        if !self.is_managed(session) {
             self.early.remove(session);
             self.early_names.remove(session);
         }
@@ -1277,6 +1316,12 @@ impl Engine {
                 }
                 let tab = self.tab(session)?.ok_or(io::ErrorKind::NotFound)?;
                 (Call::Close { tab, erase: *erase }, false)
+            }
+            Action::Adopt { label } => {
+                return Ok(match self.adopt(session, label)? {
+                    Some(result) => done(request, session, result),
+                    None => Next::Unknown,
+                });
             }
         };
         let Some(link) = &self.link else {
@@ -1720,6 +1765,7 @@ impl Engine {
                 ended: false,
                 unanswered: true,
                 by_hand: false,
+                adopted: false,
             })
         });
         self.log.sessions().map(view).chain(unanswered).collect()
@@ -1843,6 +1889,7 @@ fn view(session: &Session) -> SessionView {
         ended: session.ended(),
         unanswered: false,
         by_hand: session.by_hand().is_some(),
+        adopted: session.adoption() == Some(Adoption::Adopted),
     }
 }
 
@@ -1873,6 +1920,8 @@ impl Private for std::fs::DirBuilder {
     }
 }
 
+#[cfg(test)]
+mod adopting;
 #[cfg(test)]
 mod labels;
 

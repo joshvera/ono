@@ -12,6 +12,9 @@ const MOVE_MS: u64 = 10_000;
 /// How often to read a tab that may be moving, and any other missing one.
 const POLL_MS: u64 = 1_000;
 const RETRY_MS: u64 = 5_000;
+/// How many events there are for `ono watch` of an agent that nobody has adopted. They
+/// are never sent.
+const RECENT: usize = 64;
 
 // Rex's types deliberately have no storage format.
 pub(super) mod records {
@@ -110,11 +113,81 @@ impl Session {
             sequence: self.sequence,
             event,
         });
+        self.forget_old_events();
         Ok(())
+    }
+    fn forget_old_events(&mut self) {
+        if self.adoption() == Some(Adoption::Found) {
+            let old = self.events.len().saturating_sub(RECENT);
+            self.events.drain(..old);
+        }
     }
     pub(super) fn emit(&mut self, event: Lifecycle) -> io::Result<()> {
         let id = self.fresh()?;
         self.append(id, event)
+    }
+    /// Somebody has adopted it. The log starts over with what is true now, and what was
+    /// before is not reported. Every ID is new: the worker may know the old ones from an
+    /// adoption that failed.
+    pub(super) fn draw_line(&mut self, names: Names) -> io::Result<()> {
+        self.fresh()?;
+        self.line = self.next_id;
+        self.adoption = Adoption::Adopted;
+        self.names = names;
+        self.sequence = 0;
+        self.events.clear();
+        self.owed.clear();
+        self.links.clear();
+        self.lost.clear();
+        self.stops.clear();
+        self.expecting = None;
+        self.assignment = None;
+        self.forget_injected();
+        // What another account has left in the tab. This one can only clear it.
+        self.receipts
+            .iter_mut()
+            .filter(|r| r.result == Receipt::Abandoned)
+            .for_each(|r| r.ack = true);
+        if let Slot::Unconfirmed(key) = &self.slot {
+            self.slot = Slot::Dirty(key.clone());
+        }
+        if let Some(mut turn) = self.turn.take() {
+            let id = self.fresh()?;
+            if self.sent.as_ref() == Some(&turn.id) {
+                self.sent = Some(id.clone());
+            }
+            turn.id = id.clone();
+            let (published, rests) = (turn.published, turn.rest_told);
+            self.turn = Some(turn);
+            if published {
+                self.append(id.clone(), Lifecycle::Working)?;
+                if rests {
+                    self.emit(Lifecycle::Resting { turn: id })?;
+                }
+            }
+        }
+        for event in harness::open_blocks(&self.records) {
+            self.emit(event)?;
+        }
+        if self.gate {
+            self.emit(Lifecycle::Ready)?;
+        }
+        Ok(())
+    }
+    /// The worker has it although the file does not say so.
+    pub(super) fn rejoin(&mut self) {
+        self.adoption = Adoption::Adopted;
+    }
+    /// The worker does not have it. Whatever that one had to say about it is void.
+    pub(super) fn let_go(&mut self) {
+        self.adoption = match self.adoption {
+            Adoption::Adopted | Adoption::LetGo => Adoption::LetGo,
+            Adoption::Unsaid | Adoption::Found => Adoption::Found,
+        };
+        self.assignment = None;
+        self.marked = false;
+        self.forget_injected();
+        self.forget_old_events();
     }
     fn settle_notices(&mut self) -> io::Result<()> {
         for turn in std::mem::take(&mut self.owed).into_keys() {
@@ -552,6 +625,22 @@ fn transition(
 }
 
 impl Log {
+    /// One write: that it is adopted, and the log from there on.
+    pub fn adopt(&mut self, id: &str, names: Names) -> io::Result<()> {
+        self.update(id, |s| s.draw_line(names))
+    }
+    pub fn rejoin(&mut self, id: &str) -> io::Result<()> {
+        self.update(id, |s| {
+            s.rejoin();
+            Ok(())
+        })
+    }
+    pub fn let_go(&mut self, id: &str) -> io::Result<()> {
+        self.update(id, |s| {
+            s.let_go();
+            Ok(())
+        })
+    }
     pub fn gap(&mut self, id: &str) -> io::Result<()> {
         if self.session(id)?.ended {
             return Ok(());

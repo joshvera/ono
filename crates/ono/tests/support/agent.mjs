@@ -7,6 +7,8 @@
 //   LATE    the first prompt hook waits for the file `go`, once `got` says so
 //   (a file `swallow` makes it ignore the next Enter once; Ctrl+U empties the line)
 //   NESTED  the agent runs another copy of itself in a shell
+//   APPROVE it asks for an approval, and has it once the file `finish` exists
+//   RUN     the agent runs the rest of the prompt in a shell
 // `/compact` and `/clear` start the conversation again, the second one with a new ID.
 import { spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -48,6 +50,13 @@ async function turn(prompt) {
   if (prompt.includes("NESTED")) {
     spawnSync("/bin/sh", ["-c", `"${process.argv[1]}" --print; :`]);
   }
+  const [, command] = prompt.split("RUN ");
+  if (command) spawnSync("/bin/sh", ["-c", command]);
+  if (prompt.includes("APPROVE")) {
+    state("blocked:kind=approval");
+    while (!existsSync("finish")) await sleep(20);
+    state("working");
+  }
   while (prompt.includes("ASK") && !existsSync("finish")) {
     const start = performance.now();
     hook("UserPromptSubmit", { prompt: "again" });
@@ -72,6 +81,8 @@ if (print) {
 }
 
 process.stdin.setRawMode(true);
+// The shell sets the terminal back while the agent is stopped.
+process.on("SIGCONT", () => process.stdin.setRawMode(false).setRawMode(true));
 process.stdout.write("\x1b[?2004h");
 appendFileSync("started.txt", hook("SessionStart", { source: "startup" }));
 state("idle");
