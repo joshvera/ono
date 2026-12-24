@@ -306,11 +306,13 @@ impl Engine {
     pub(super) fn worker_begins(&mut self) {
         let since = self.clock.awake_ms();
         self.asks.worker = Reach::Silent { since };
+        self.end_questions();
     }
 
     /// The connection is over. Nothing is kept for the next one.
     pub(crate) fn worker_gone(&mut self) {
         self.asks.worker = Reach::NotConnected;
+        self.end_questions();
         for asked in self.asks.asked.values_mut() {
             asked.failed.get_or_insert_with(|| {
                 "the connection to the worker broke, so it is not known whether the agent was adopted: see `ono ls`".into()

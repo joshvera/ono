@@ -2,6 +2,7 @@
 //! is `packages/ono-worker/src/protocol.ts`.
 use crate::{
     config::{self, Config, DEFAULT_GROUP},
+    decision::{Decision, Undecided},
     engine::{self, Action},
     ipc::{OpenTab, Placement},
 };
@@ -38,6 +39,16 @@ pub(super) enum Own {
         name: Option<String>,
         emoji: Option<String>,
     },
+    /// `ono settle`: what there is to decide about a session.
+    AskUnresolved {
+        request: String,
+        session: String,
+    },
+    /// The decision, which an administrator has approved.
+    Decide {
+        request: String,
+        decision: Decision,
+    },
 }
 impl From<HostReport> for HostMessage {
     fn from(report: HostReport) -> Self {
@@ -63,6 +74,15 @@ pub(super) enum WorkerMessage {
     AdoptResult {
         request: String,
         /// None if the agent is registered.
+        error: Option<String>,
+    },
+    UnresolvedList {
+        request: String,
+        /// None if this host has no such session.
+        prompts: Option<Vec<Undecided>>,
+    },
+    DecideResult {
+        request: String,
         error: Option<String>,
     },
     /// What an agent is called, and how many renames of its tab the worker has taken.

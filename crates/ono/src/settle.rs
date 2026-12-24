@@ -1,4 +1,6 @@
-//! `ono settle`: a person settles an open that onod cannot.
+//! `ono settle`: a person settles what onod cannot, an open or a prompt.
+mod prompt;
+
 use crate::{Outcome, args::Args, client::Client, config::State};
 use onod::ipc::{Request, Response, StrayTab};
 use std::{
@@ -8,9 +10,24 @@ use std::{
 };
 
 const USAGE: &str = "\
-usage: ono settle SESSION --no-tab
+usage: ono settle SESSION --read|--retry|--release [--attempt ID] [--no-sudo]
+       ono settle SESSION --no-tab
 
-For a session that `ono ls` keeps showing as `unanswered`. Rex never said whether
+The first is for a prompt that was sent to SESSION when nothing shows whether the
+agent got it. Look at its tab, then say what is to happen:
+
+  --read         the agent has it. It is not sent again
+  --retry        send it again to the same session
+  --release      give up this attempt. The prompt goes back to the mailbox, for whoever
+                 is to get it now. That can be the same session, and then it is sent
+                 there again. To have it sent to nobody, use --read
+  --attempt ID   which one, if there are several
+  --no-sudo      print the command that approves it, for another terminal, and exit with 2
+
+It shows the prompt and asks for an administrator's password, since an agent could
+run this too. The password approves this one decision about this one attempt.
+
+--no-tab is for a session that `ono ls` keeps showing as `unanswered`. Rex never said whether
 its tab opened, and onod can no longer find out. This shows every tab that belongs
 to no session, twice, two minutes apart: a closed tab can come back for a minute.
 If none of them is the agent, the open has failed.
@@ -27,14 +44,28 @@ pub fn run(mut args: Args) -> Outcome {
     }
     let state = State::from(&mut args)?;
     let no_tab = args.flag("--no-tab");
+    let actions: Vec<_> = prompt::ACTIONS
+        .into_iter()
+        .filter(|action| args.flag(prompt::flag(*action)))
+        .collect();
+    let attempt = args.option("--attempt")?;
+    let no_sudo = args.flag("--no-sudo");
     let words = args.rest()?;
-    let ([session], true) = (&words[..], no_tab) else {
+    let [session] = &words[..] else {
         return Err(USAGE.into());
     };
-    show(&strays(&state, session)?);
+    match (no_tab, &actions[..]) {
+        (true, []) if attempt.is_none() && !no_sudo => without_tab(&state, session),
+        (false, [action]) => prompt::settle(&state, session, *action, attempt.as_deref(), no_sudo),
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn without_tab(state: &State, session: &str) -> Outcome {
+    show(&strays(state, session)?);
     println!("\nLooking again in two minutes, in case one of them was just closed.");
     std::thread::sleep(WAIT);
-    let shown = strays(&state, session)?;
+    let shown = strays(state, session)?;
     show(&shown);
     print!("\nIs the agent of {session} in none of these tabs? Type yes: ");
     io::stdout().flush().map_err(|e| e.to_string())?;
@@ -44,8 +75,8 @@ pub fn run(mut args: Args) -> Outcome {
     if answer.trim() != "yes" {
         return Err("nothing was settled".into());
     }
-    let session = session.clone();
-    match Client::connect(&state)?.ask(&Request::NoTab { session, shown })? {
+    let session = session.to_owned();
+    match Client::connect(state)?.ask(&Request::NoTab { session, shown })? {
         Response::Done => {
             println!("settled: the open has failed");
             Ok(ExitCode::SUCCESS)

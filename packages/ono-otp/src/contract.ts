@@ -17,7 +17,8 @@ export type Placement =
 export type HostFeature = "effort" | "names" | "recovery" | "adopt";
 // What ono-otp says that it knows. onod keeps the rest back, or an older ono-worker would close the connection.
 // causes: `failure_explained`.
-export type OwnFeature = HostFeature | "causes";
+// settle: a person's decisions about unresolved prompts, which it takes from onod too.
+export type OwnFeature = HostFeature | "causes" | "settle";
 export type Host = { id: string; online: boolean; features?: readonly HostFeature[] };
 export type Project = {
   id: string;

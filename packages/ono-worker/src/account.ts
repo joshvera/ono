@@ -12,14 +12,13 @@ import { Machine } from "#worker/machine";
 import type { Applied } from "#worker/machine";
 import { handleMcp } from "#worker/mcp";
 import { AccountOtp } from "#worker/otp";
-import { count, json, Malformed, object, oneOf, optional, text } from "#worker/parse";
-import type { Parse } from "#worker/parse";
-import { answer, clear, CLOSE, FEATURES_HEADER, featuresOf, parseHostMessage, sessionsOf, SILENCE_MS } from "#worker/protocol";
-import type { Adopt, Answer, HostMessage, WorkerMessage } from "#worker/protocol";
+import { json, Malformed } from "#worker/parse";
+import { answer, clear, CLOSE, decision, FEATURES_HEADER, featuresOf, parseHostMessage, sessionsOf, SILENCE_MS } from "#worker/protocol";
+import type { Adopt, Answer, Decision, HostMessage, WorkerMessage } from "#worker/protocol";
 import { Questions } from "#worker/questions";
 import type { Question } from "#worker/questions";
 import { Store } from "#worker/store";
-import { view } from "#worker/view";
+import { unresolvedOf, view } from "#worker/view";
 
 /**
  * Kept with the socket, so it survives hibernation. A host has one socket for control, and one for
@@ -36,13 +35,6 @@ const historyTag = (host: string) => `history:${host}`;
 const KEEPALIVE_MS = 25_000;
 const ALARM_RETRY_MS = 60_000;
 const OPEN = 1;
-
-const settle: Parse<Extract<Input, { type: "settle" }>["settle"]> = (value, at) => {
-  const { seen, ...decision } = object({
-    message: text, session: text, attempt: text, action: oneOf("read", "resend", "release"), seen: optional(count),
-  })(value, at);
-  return seen === undefined ? decision : { ...decision, seen };
-};
 
 export class Account extends DurableObject {
   readonly #machine: Machine;
@@ -92,7 +84,7 @@ export class Account extends DurableObject {
     switch (`${request.method} ${question === undefined ? pathname : "/api/questions"}`) {
       case "GET /api/view": return Response.json(this.#view(), { headers: { "cache-control": "no-store" } });
       case "GET /api/view/stream": return this.#stream();
-      case "POST /api/settle": return this.#decide({ type: "settle", settle: settle(await body(request), "body") });
+      case "POST /api/settle": return this.#decide({ type: "settle", settle: decision(await body(request), "body") });
       case "POST /api/clear": return this.#decide({ type: "clear", clear: clear(await body(request), "body") });
       case "POST /api/questions": {
         const given = answer(await body(request), "body");
@@ -258,6 +250,15 @@ export class Account extends DurableObject {
       send(socket, { type: "adopt_result", request: message.request, error: this.#adopt(host, message) });
       return;
     }
+    if (message.type === "ask_unresolved") {
+      const prompts = this.#isOn(host, message.session) ? unresolvedOf(this.#machine.state, message.session) : null;
+      send(socket, { type: "unresolved_list", request: message.request, prompts });
+      return;
+    }
+    if (message.type === "decide") {
+      send(socket, { type: "decide_result", request: message.request, error: this.#settle(host, message.decision) });
+      return;
+    }
     const result = this.#apply(message, socket);
     // Reports are never refused, only events are.
     if (!result.ok && message.type === "event") {
@@ -272,6 +273,19 @@ export class Account extends DurableObject {
     if (issue !== null) return issue;
     const result = this.#apply({ type: "command", command: { name: "agents_adopt", args: { host, agentId: session, ...names } } });
     return result.ok ? null : explainAdoption(result.error);
+  }
+
+  /**
+   * For `ono settle`. That a person decided is for onod to check, as it is for the answer to a question. A host
+   * decides only about its own sessions, and an `mcp` token has no way here.
+   */
+  #settle(host: string, settle: Decision): string | null {
+    if (!this.#isOn(host, settle.session)) return "There is no such session on this machine.";
+    return this.#apply({ type: "settle", settle }).ok ? null : "Nobody has to decide about this prompt any more.";
+  }
+
+  #isOn(host: string, session: string): boolean {
+    return this.#machine.state.sessions.get(session)?.host === host;
   }
 
   #socket(host: string): WebSocket | undefined {

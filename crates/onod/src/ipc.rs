@@ -1,11 +1,11 @@
 //! What `ono` and onod say to each other: one JSON line per message over a Unix
 //! socket that only its owner can open.
 //!
-//! There is no request to deliver, clear, stop or approve, or to settle a message.
-//! Those come from the worker, which knows the person. An agent can run `ono` too
-//! (RFD 0001, section 6).
-use crate::worker::WorkerStatus;
-use ono_harnesses::event::{BusyState, Effort, Event, Harness, HostResult};
+//! There is no request to deliver, clear, stop or approve. Those come from the worker,
+//! which knows the person. An agent can run `ono` too (RFD 0001, section 6). So `Settle`
+//! does nothing unless an administrator has approved the same decision.
+use crate::{decision::Undecided, worker::WorkerStatus};
+use ono_harnesses::event::{BusyState, Effort, Event, Harness, HostResult, Settle};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::BTreeMap,
@@ -45,6 +45,14 @@ pub enum Request {
         session: String,
         shown: Vec<StrayTab>,
     },
+    /// The prompts to this session that a person has to decide about.
+    Undecided {
+        session: String,
+    },
+    /// The person's decision about one of them.
+    Settle {
+        settle: Settle,
+    },
     /// Events as they are logged, after the ones that nobody has acknowledged if
     /// `all` is set. The connection stays open.
     Watch {
@@ -83,6 +91,11 @@ pub enum Response {
     Strays {
         tabs: Vec<StrayTab>,
     },
+    Undecided {
+        prompts: Vec<Undecided>,
+    },
+    /// No administrator has approved this decision, so nothing was done.
+    NotApproved,
     Event {
         event: Event,
     },

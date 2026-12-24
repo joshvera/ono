@@ -474,8 +474,8 @@ that `onod` logged for the session while the tab was `typing`, `unconfirmed` or 
   - `onod` does not paste `b` if an earlier attempt at the same message in this session is `taken`. It answers `Delivered`.
   - If `b` is pasted already, `onod` presses no more Enters and gives up on it. `ono-worker` settles `b` by itself, since its message is delivered. The text of `b` is still in the composer, so the tab is held until it is gone.
   - If `b` was entered already, the agent has the message twice. That cannot be prevented, only seen: both attempts are `taken`. It takes a person who chose `resend` although `ono-web` showed the turn.
-- **There is no `ono clear` or other local command** for a held tab or an unresolved message. The worker keeps `mcp`, which agents have, apart from `viewer`, which a person gets by signing in to `ono-web` through Cloudflare Access. Any agent on the host could run a local
-  command, and so answer for the person. With the single write, `unconfirmed` is left for rare cases such as a crash of `onod` in the middle of a delivery, and the tab then frees itself or on one `read`.
+- **There is no `ono clear`** or other local command for a held tab. The worker keeps `mcp`, which agents have, apart from `viewer`, which a person gets by signing in to `ono-web` through Cloudflare Access. Any agent on the host could run a local
+  command, and so answer for the person. For an unresolved message there is `ono settle`, which needs an administrator for each decision ([section 6](#6-what-only-a-person-may-do)). With the single write, `unconfirmed` is left for rare cases such as a crash of `onod` in the middle of a delivery, and the tab then frees itself or on one `read`.
 - **`clear` is for text that is still there.** `onod` then empties the composer of a `dirty` tab, and frees it only if that worked. A person who only says so can be wrong, and the next prompt then joins the old one.
   1. The agent must rest, with every event up to the read handled.
   2. `onod` sends Ctrl+K 64 times, Ctrl+U 64 times and Backspace in one call. These only delete. In no agent do they stop a turn, quit or send anything, as Ctrl+C and Esc can
@@ -1032,13 +1032,32 @@ a CLI.
   which only its owner can read. `ono link` takes it on stdin and shows it nowhere.
 - **Signing in on one machine:** with [`ono local`](../research/2026-12-23-local-stack.md) there is no account, so an administrator also says which
   passkeys and tokens the local worker accepts. The list is `/etc/ono-sendai/<uid>.local.json`, under the same rules.
+- **Settling an unresolved message:** in `ono-web`, or with `ono settle SESSION --read|--retry|--release`, which are `read`, `resend` and `release`.
+  An agent can run that command too, so by itself it decides nothing:
+  1. `ono` asks `onod`, and `onod` asks `ono-worker` over the host's connection, what there is to decide about the session (`ask_unresolved`). `ono` shows the
+     prompt. If there are several, it takes none without `--attempt`.
+  2. One step under `sudo -k` writes the decision to `/etc/ono-sendai/<uid>.settle.json`, under the same rules: the message, the session, the attempt, the
+     answer, and `seen`. The password is the confirmation. There is no question on stdin, which an agent could answer, and no `--yes`.
+     Without a terminal, `--no-sudo` prints the step for a person to run in another one, and exits with 2 since nothing is settled.
+     An agent may have written the prompt, so `ono` quotes each row of it, fits it to the terminal and shows invisible characters by number.
+  3. `onod` reads the file itself and sends `decide` only if it names exactly this decision. It sends the `seen` of the file, which is what the person was shown.
+  4. `ono-worker` takes it only for a session of that host, and then does what it does for `ono-web`.
+
+  An attempt is settled once, and a `resend` makes a new one. So an approval cannot be used for anything else, and nothing has to delete it. One that was
+  not used yet stays good until that attempt is settled or another approval takes its place.
+  The `mcp` token gets no new tool or route, and neither it nor the `host` token can use `/api/settle`. The `host` token can send `decide` over its connection, for its own sessions
+  only. Whoever takes that token from `onod`'s files needs no approval. They could already report a prompt as taken. It works the same with `ono local` and on Cloudflare, since `onod` speaks the
+  same protocol to both. `onod` sends these messages only to a worker whose `hello` has `settle`, so either side can be updated first.
+  Where `sudo` asks for no password, `ono settle` refuses and points to `ono-web`, also if there is an approval already. `onod` does not check this, so it is a warning to the person and no protection (see below).
 
 **What this does not stop.** `onod`, its plist and its files belong to the user, and so does every
 agent. An agent that sets out to replace the binary, edit the plist or fake its status can. So
 could any program the user runs. These rules stop an agent from approving its own request or
-re-linking the machine through the tools it is given. They are not a sandbox, and on a machine where
-`sudo` asks for no password, the link step protects nothing. A signed app would be stronger here,
-which is the real price of not having one.
+re-linking the machine through the tools it is given. They are not a sandbox. On a machine where
+`sudo` asks for no password, `ono link`, `ono local` and `ono settle` protect nothing: an agent can use `sudo`
+itself to write any of these files, and `onod` cannot tell who did. The same is true if `sudo` has such a rule only for
+a program that can write files. `ono local` and `ono settle` refuse if it is the shell that they use, and cannot
+know of others. A signed app would be stronger here, which is the real price of not having one.
 
 For everything else, `onod` trusts process ancestry from the tab's
 root process, never `REX_BLOCK` or another environment variable.
