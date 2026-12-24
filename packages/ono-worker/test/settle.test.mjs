@@ -93,7 +93,7 @@ test("the messages of a decision are read strictly", () => {
     { type: "ask_unresolved", request: "r" },
     { type: "decide", request: "r" },
     { type: "decide", decision },
-    { type: "decide", request: "r", decision: { ...decision, action: "drop" } },
+    { type: "decide", request: "r", decision: { ...decision, action: "retry" } },
     { type: "decide", request: "r", decision: { ...decision, seen: -1 } },
     { type: "decide", request: "r", decision: { ...decision, attempt: null } },
   ]) assert.throws(() => read(message), JSON.stringify(message));

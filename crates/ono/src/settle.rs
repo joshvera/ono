@@ -10,7 +10,7 @@ use std::{
 };
 
 const USAGE: &str = "\
-usage: ono settle SESSION --read|--retry|--drop [--attempt ID] [--no-sudo]
+usage: ono settle SESSION --read|--retry|--release [--attempt ID] [--no-sudo]
        ono settle SESSION --no-tab
 
 The first is for a prompt that was sent to SESSION when nothing shows whether the
@@ -18,7 +18,7 @@ agent got it. Look at its tab, then say what is to happen:
 
   --read         the agent has it. It is not sent again
   --retry        send it again to the same session
-  --drop         give up this attempt. The prompt goes back to the mailbox, for whoever
+  --release      give up this attempt. The prompt goes back to the mailbox, for whoever
                  is to get it now. That can be the same session, and then it is sent
                  there again. To have it sent to nobody, use --read
   --attempt ID   which one, if there are several

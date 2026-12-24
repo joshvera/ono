@@ -186,7 +186,7 @@ When the worker has news, `onod` types a wake into the orchestrator's tab, the f
 | `ono trust add\|remove\|list` | Repositories in which new agents do not ask whether to trust the folder, linked worktrees included |
 | `ono hooks install\|status\|remove` | The hooks of each harness |
 | `ono link`, `ono local` | Which worker this machine belongs to, and running one here |
-| `ono settle SESSION --read\|--retry\|--drop` | Decide about a prompt that may not have arrived. Shows it, and asks for an administrator's password |
+| `ono settle SESSION --read\|--retry\|--release` | Decide about a prompt that may not have arrived. Shows it, and asks for an administrator's password |
 | `ono settle SESSION --no-tab` | For the rare open that Rex never answered: say that it has no tab |
 
 `ono <command> --help` has the options.

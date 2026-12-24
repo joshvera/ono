@@ -1,4 +1,4 @@
-//! `ono settle --read|--retry|--drop`: a person decides about a prompt that nobody could
+//! `ono settle --read|--retry|--release`: a person decides about a prompt that nobody could
 //! confirm, with an administrator's word that it is a person.
 use crate::{Outcome, admin, client::Client, config::State};
 use ono_harnesses::event::{Settle, SettleAction};
@@ -26,7 +26,7 @@ pub fn flag(action: SettleAction) -> &'static str {
     match action {
         SettleAction::Read => "--read",
         SettleAction::Resend => "--retry",
-        SettleAction::Release => "--drop",
+        SettleAction::Release => "--release",
     }
 }
 
@@ -384,7 +384,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dropped_prompt_is_said_to_come_back() {
+    fn a_released_prompt_is_said_to_come_back() {
         let of = |from| meaning(SettleAction::Release, from);
         assert!(of(&Source::Prompt).contains("SENT HERE AGAIN"));
         assert!(of(&Source::Wake { workers: vec![] }).contains("whoever has the role"));

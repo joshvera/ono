@@ -87,7 +87,7 @@ fn commands_that_need_onod_say_that_it_is_missing() {
         &["settle", "some-session", "--no-tab"],
         &["settle", "some-session", "--read"],
         &["settle", "some-session", "--retry", "--attempt", "a"],
-        &["settle", "some-session", "--drop", "--no-sudo"],
+        &["settle", "some-session", "--release", "--no-sudo"],
     ] {
         let output = ono(args);
         assert_eq!(output.status.code(), Some(1), "{args:?}");
@@ -103,7 +103,7 @@ fn a_settle_needs_one_session_and_one_decision() {
         &["settle", "s"],
         &["settle", "--read"],
         &["settle", "s", "t", "--read"],
-        &["settle", "s", "--read", "--drop"],
+        &["settle", "s", "--read", "--release"],
         &["settle", "s", "--read", "--no-tab"],
         &["settle", "s", "--no-tab", "--attempt", "a"],
         &["settle", "s", "--no-tab", "--no-sudo"],
@@ -114,10 +114,19 @@ fn a_settle_needs_one_session_and_one_decision() {
         let error = String::from_utf8(output.stderr).unwrap();
         assert!(error.starts_with("usage: ono settle"), "{args:?}: {error}");
     }
-    // Nothing skips the password.
-    let output = ono(&["settle", "s", "--read", "--yes"]);
-    let error = String::from_utf8(output.stderr).unwrap();
-    assert!(error.contains("unknown option --yes"), "{error}");
+    // Nothing skips the password, and nothing discards a prompt.
+    for (args, unknown) in [
+        (&["settle", "s", "--read", "--yes"][..], "--yes"),
+        (&["settle", "s", "--drop"], "--drop"),
+    ] {
+        let output = ono(args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            error.contains(&format!("unknown option {unknown}")),
+            "{error}"
+        );
+    }
 }
 
 /// None of these gets as far as the password, or to the files of this machine.

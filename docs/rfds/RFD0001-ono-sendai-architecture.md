@@ -1032,7 +1032,7 @@ a CLI.
   which only its owner can read. `ono link` takes it on stdin and shows it nowhere.
 - **Signing in on one machine:** with [`ono local`](../research/2026-12-23-local-stack.md) there is no account, so an administrator also says which
   passkeys and tokens the local worker accepts. The list is `/etc/ono-sendai/<uid>.local.json`, under the same rules.
-- **Settling an unresolved message:** in `ono-web`, or with `ono settle SESSION --read|--retry|--drop`, which are `read`, `resend` and `release`.
+- **Settling an unresolved message:** in `ono-web`, or with `ono settle SESSION --read|--retry|--release`, which are `read`, `resend` and `release`.
   An agent can run that command too, so by itself it decides nothing:
   1. `ono` asks `onod`, and `onod` asks `ono-worker` over the host's connection, what there is to decide about the session (`ask_unresolved`). `ono` shows the
      prompt. If there are several, it takes none without `--attempt`.
