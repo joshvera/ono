@@ -1,6 +1,7 @@
 //! The host daemon. `log` and `delivery` decide and remember, one session at a
 //! time. `engine` connects them to Rex, the harnesses and the worker's commands,
 //! and `daemon` runs it. `worker` is the connection to `ono-worker`.
+pub mod admin;
 mod caller;
 mod clock;
 pub mod config;

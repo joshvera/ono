@@ -93,6 +93,24 @@ fn commands_that_need_onod_say_that_it_is_missing() {
     }
 }
 
+/// None of these gets as far as the password, or to the files of this machine.
+#[test]
+fn a_passkey_that_was_not_copied_whole_is_refused() {
+    let env = TempEnv::new();
+    for (args, expected) in [
+        (&["laptop", "47800:ES256:abc"][..], "Copy the whole line"),
+        (&["laptop", "47800:ES256:YWJj:YWJj"], "Copy the whole line"),
+        (&["lap top", "47800:ES256:YWJj:YWJj"], "a name is up to 64"),
+        (&["laptop"], "usage: ono local allow NAME PASSKEY"),
+    ] {
+        let output = env.run(&[&["local", "allow"], args].concat());
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains(expected), "{args:?}: {error}");
+    }
+    assert!(!env.state.join("local").exists());
+}
+
 #[test]
 fn the_default_rex_server_is_refused() {
     let home = std::env::home_dir().unwrap();

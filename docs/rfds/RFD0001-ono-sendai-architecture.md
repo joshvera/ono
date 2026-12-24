@@ -1008,6 +1008,8 @@ over, because an agent can run a CLI.
   write to them. The hash stands for the account, which only the token
   names. `onod` connects nowhere else. The token itself is in `worker.json` in `onod`'s state directory,
   which only its owner can read. `ono link` takes it on stdin and shows it nowhere.
+- **Signing in on one machine:** with [`ono local`](../research/2026-12-23-local-stack.md) there is no account, so an administrator also says which
+  passkeys and tokens the local worker accepts. The list is `/etc/ono-sendai/<uid>.local.json`, under the same rules.
 
 **What this does not stop.** `onod`, its plist and its files belong to the user, and so does every
 agent. An agent that sets out to replace the binary, edit the plist or fake its status can. So

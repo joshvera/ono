@@ -154,6 +154,19 @@ test("when the worker restarts, what was shown goes away and one tap brings it b
   await page.shows("Kept");
 });
 
+test("signing out after an ended session does not say that it ended", async t => {
+  const { local, signIn } = await setUp(t);
+  const page = await signIn();
+  await restart(local);
+  await page.shows("Your session has ended.");
+  await page.press(SIGN_IN);
+  await page.shows("Live");
+  // The person signs out on another tab.
+  page.hears(SESSION, null);
+  await page.shows("Sign in to ono");
+  assert.ok(!page.text.includes("has ended"));
+});
+
 test("a session that ended under an open stream is noticed at the next decision", async t => {
   const { browser, local, signIn } = await setUp(t);
   const onod = await local.connect();
@@ -215,6 +228,34 @@ test("a cancelled dialog changes nothing", async t => {
   browser.cancels = false;
   await page.press(SIGN_IN);
   await page.shows("Live");
+});
+
+test("a browser without passkeys says so, and the button still works", async t => {
+  const { open } = await setUp(t);
+  const page = await open();
+  delete page.dom.window.PublicKeyCredential;
+  await page.press(SIGN_IN);
+  await page.shows("This browser cannot use passkeys.");
+  await page.press(SIGN_IN);
+  await page.shows("This browser cannot use passkeys.");
+  assert.equal(page.find(SIGN_IN).disabled, false);
+});
+
+test("a mistake in the list is shown also while a passkey waits, which goes on once it is mended", async t => {
+  const local = await Local.start(t);
+  const page = await LocalPage.open(t, local, new Browser());
+  await page.press("Make a passkey");
+  await page.shows("Now allow this passkey");
+  const command = line(page);
+  local.passkeys = JSON.stringify([{ ...new Authenticator(local.origin).entry, publicKey: "AAAA" }]);
+  await restart(local);
+  await page.shows("the worker’s list of passkeys has a mistake");
+  local.passkeys = "[]";
+  await restart(local);
+  await page.shows("Now allow this passkey");
+  assert.equal(line(page), command);
+  await allow(local, command);
+  await page.shows("This browser is allowed now.");
 });
 
 test("a worker that cannot be reached, or has a mistake in its list, is no reason to make a passkey", async t => {
