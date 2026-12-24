@@ -84,8 +84,10 @@ and no implementation yet (section 2, "Multiplexers").
 The Rust event types are the source of truth; `ts-rs` generates the TypeScript ones.
 
 **Control and data are separate planes.** Lifecycle events drive supervision. Transcripts are only
-for reading: `onod` reads a page when a person or an agent asks for it (`agents_history`), on a connection of its own, and only where a person
-has allowed it. If that breaks, supervision must not notice. [The design](../research/2026-12-23-agents-history.md).
+for reading: `onod` reads a page when a person or an agent asks for it (`agents_history`), on a connection of its own, unless a person
+has turned that off on the machine. If that breaks, supervision must not notice. [The design](../research/2026-12-23-agents-history.md).
+
+It is on by default since v0.1.0, for `ono-web` and for MCP. **So any agent with the account's token can read the transcripts of the agents on every linked machine**, and secrets are taken out by their pattern only.
 
 ## 2. `ono` and `onod`: the host
 

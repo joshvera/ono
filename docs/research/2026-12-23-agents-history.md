@@ -235,10 +235,15 @@ host   → worker   refuse { id, reason }
 
 The worker sees plain text, and an MCP reader can put it into a model request.
 
-1. **Off by default.** The host decides, separately for the viewer and for MCP: `"history": { "viewer": true, "mcp": true }` in `onod`'s `config.json`. A person edits the file. `ono` gets no command for it, since an agent can run a CLI, and only keeps the key when it writes the file.
-   A file that cannot be read means off. `Config` refuses unknown keys, so an older `onod` that finds this one can no longer open agents for the worker. The key has to go before a downgrade.
+1. **On by default**, for the viewer and for MCP. This was off until the user decided otherwise on 2026-12-24, for v0.1.0. It also counts for machines that were linked before, once they are upgraded.
+   The host decides, separately for the two: `"history": { "viewer": false, "mcp": false }` in `onod`'s `config.json` turns both off. A person edits the file. `ono` gets no command for it, since an agent can run a CLI. `ono link` and `ono local init` say who can read, and how to change it.
+   - A reader that the key does not name keeps the default, so `{ "mcp": false }` leaves the viewer on.
+   - **A file that cannot be read means off**, also one with an unknown key, or with `null` or text for a value. So does a missing one: `ono link` writes the file, so it was lost, perhaps with a no in it.
+   - `ono` writes the key back when it writes the file, also when both are off. It adds none: `Config` refuses unknown keys, so an `onod` from before this one can no longer open agents for the worker when it finds it. The key has to go before a downgrade to that.
+   - Three limits. An `ono` from before v0.1.0 leaves the key out if no reader is `true` in it, so a no from then, or from after a downgrade, can be lost (`an_older_ono_drops_a_no`).
+     A deleted file takes its no along once `ono` writes a new one (`a_lost_file_takes_its_no_along`). And `ono` reads, changes and writes the file without a lock, so an edit in those milliseconds is lost.
    `onod` looks at the setting before and after each read, and every 5 s for a new `hello`. As RFD 0001 §6 says of all of `onod`'s files, this does not stop an agent that sets out to edit it: both belong to the same user.
-   For MCP, the setting covers every agent of the account, since the `mcp` token does not tell a supervisor from another agent. The documentation of the key has to say so.
+   For MCP, the setting covers every agent of the account, since the `mcp` token does not tell a supervisor from another agent. So by default any of them can read the agents on every linked machine. The documentation of the key has to say so.
 2. `/mcp` passes on whether the caller is `viewer` or `mcp`. Today `handleMcp` does not get the role.
 3. **Checked again after the read**, in three places:
    - `onod`: the export to this kind of reader is still on, and the session is still there.
@@ -257,7 +262,7 @@ The worker sees plain text, and an MCP reader can put it into a model request.
 
 ## Model
 
-`node tools/spock/check.mjs specs/history.spock`: 32 expectations matched, 4 models checked in full and 28 expected counterexamples.
+`node tools/spock/check.mjs specs/history.spock`: 40 expectations matched, 5 models checked in full and 35 expected counterexamples.
 
 | Model | States | Shows |
 |---|---|---|
@@ -265,8 +270,9 @@ The worker sees plain text, and an MCP reader can put it into a model request.
 | `attribution_by_markers` | 174,961 | the same with markers and length only, if every confirmed prompt is written |
 | `pages` | 649,261 | in both directions, pages are of one snapshot and only of the session's own lines, across new lines, a rewrite, a resume and a move to another file |
 | `data_socket` | 367,712 | supervision does not notice the data socket, replies fit their request, the flags of `hello` outlast a sleep, viewer and MCP are switched separately, and nothing is shown after an erase or an expired sign-in, or sent after the export stops |
+| `setting` | 27 | a person's no lasts through every rewrite of `config.json` by `ono`, only a whole file lets anybody read, a reader that nobody named is on, and `ono` never adds the key |
 
-Each rule above that the model covers has a counterexample without it. Two more state limits: `only_the_copy_was_recorded` and `token_is_taken_out_during_a_read`.
+Each rule above that the model covers has a counterexample without it. Four more state limits: `only_the_copy_was_recorded`, `token_is_taken_out_during_a_read`, `an_older_ono_drops_a_no` and `a_lost_file_takes_its_no_along`.
 
 What the model leaves out:
 
@@ -307,7 +313,7 @@ What the model leaves out:
 5. A prompt that a person queues in Claude Code during a turn is shown as a `user` item of that turn, which gets `partial`.
 6. A system message of `agy` after a final answer ends the turn.
 7. `submissionId` is given only if the submission is one of the agent that was asked about. One that was sent to an earlier session of the conversation cannot be looked up under the new one.
-8. `offline` has one message for a host that is away and for one where nobody has turned the export on. The worker sees only that the connection is not there.
+8. `offline` has one message for a host that is away and for one where a person has turned the export off. The worker sees only that the connection is not there.
 
 ## Method
 

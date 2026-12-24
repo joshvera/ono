@@ -7,7 +7,7 @@ The Cloudflare Worker of RFD 0001: one Durable Object per account runs `ono-otp`
 |---|---|---|
 | `POST /mcp` | `mcp`, `viewer` | `ono-mcp`'s tools over MCP's Streamable HTTP, one JSON answer per request |
 | `GET /api/hosts/<host>/ws` | `host`, for that host only | The connection of `onod` |
-| `GET /api/hosts/<host>/history` | `host`, for that host only | A second connection of `onod`, for transcripts, if a person has allowed them there |
+| `GET /api/hosts/<host>/history` | `host`, for that host only | A second connection of `onod`, for transcripts, unless a person has turned them off there |
 | `GET /api/view` | `viewer` | Everything `ono-web` shows, as one `View` |
 | `GET /api/view/stream` | `viewer` | The same as server-sent events: a whole `View` at once and after every change |
 | `POST /api/settle` | `viewer` | `{ message, session, attempt, action }`, action `read`, `resend` or `release` |
@@ -187,16 +187,19 @@ and `Effect` wherever there is one.
 `agents_history` reads the agent's own transcript on its machine, for one answer. The worker passes the page on and keeps nothing of it: not in storage, not in the `View`, not in a log.
 [The design](../../docs/research/2026-12-23-agents-history.md) says which text belongs to a turn, and has the limits and errors.
 
-**It is off until a person turns it on**, in `config.json` in the state directory of `onod` (`~/Library/Application Support/ono` on macOS):
+**It is on until a person turns it off**, in `config.json` in the state directory of `onod` (`~/Library/Application Support/ono` on macOS). `ono link` prints the path and who can read now:
 
 ```json
-"history": { "viewer": true, "mcp": true }
+"history": { "viewer": false, "mcp": false }
 ```
 
-- `viewer` is for a person in `ono-web`, `mcp` for agents. **`mcp` lets every agent of the account read every agent on that machine**, not only its supervisor, since all of them have the same token.
-- The text can hold whatever the agent and the person wrote. `onod` takes out what looks like a secret, reasoning, and the arguments and results of tools. No such rule finds everything.
-- It counts for the next read, and `onod` needs no restart. A file that cannot be read means off.
-- **Take the key out before you go back to an older `onod`.** That one refuses a configuration with a key that it does not know, and then opens no agents.
+- `viewer` is for a person in `ono-web`, `mcp` for agents. A reader that the key does not name is on, so `{ "mcp": false }` leaves `ono-web` on.
+- **While `mcp` is on, any agent with the account's token can read the transcripts of the agents on that machine**, wherever it runs itself. All agents have the same token, so it is not only their supervisor. With the default, that is so for every linked machine.
+- The text can hold whatever the agent and the person wrote. `onod` leaves out reasoning, and the arguments and results of tools. **It takes secrets out by their pattern only**, and no such rule finds everything.
+- It counts for the next read, and `onod` needs no restart. A file that is missing or cannot be read means off, and so does a key with a mistake in it.
+- `ono` keeps the key when it writes the file, and never adds it. If you delete the file, your no is gone with it: the next `ono` command writes one without the key, which means on.
+- **Upgrading from before v0.1.0**, where it was off by default: without the key it is now on. If you had written the key, look at it again. That `ono` left it out whenever it wrote the file and no reader was `true` in it.
+- **Going back to an older version:** one that knows the key has it off by default, and can drop your no as above. One from before transcripts refuses a configuration with the key, and then opens no agents, so take the key out first.
 - An agent that a person started with another configuration directory is `unsupported`, and so is a compressed transcript. `onod` forgets an adopted agent a minute after its end, and then it is `unsupported` too.
 
 `onod` opens the connection only while one of the two is on. The messages are `HistoryReply` (from `onod`) and `HistoryRequest` (to it), and the code is in [`src/history.ts`](src/history.ts).
