@@ -1,0 +1,38 @@
+#!/usr/bin/env node
+// Find the drive tests and specs, and group them into shards for CI.
+// Prints `drives` and `specs` as GitHub step outputs when run directly.
+import { globSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+const find = pattern => globSync(pattern, { cwd: root }).sort();
+
+// Each mutant of a Rust drive compiles onod again, so these files are slow.
+const rustDrives = find("crates/*/drive/*.spock");
+export const drives = [
+  ...find("tools/spock/drive/*.spock"),
+  "specs/supervision-v2.spock",
+  ...rustDrives,
+  ...find("packages/*/drive/*.spock"),
+];
+
+// These take minutes each. All others together take less than one.
+const largeSpecs = ["specs/delivery.spock", "specs/ono-otp.spock"];
+
+/** One shard for each file in `alone`, and one named `rest` for the others. */
+function shards(files, alone) {
+  const rest = files.filter(file => !alone.includes(file));
+  return [
+    ...files.filter(file => alone.includes(file)).map(file => ({
+      name: file.startsWith("crates/") ? `${file.split("/")[1]}-${basename(file, ".spock")}` : basename(file, ".spock"),
+      files: file,
+    })),
+    ...(rest.length ? [{ name: "rest", files: rest.join(" ") }] : []),
+  ];
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  console.log(`drives=${JSON.stringify(shards(drives, rustDrives))}`);
+  console.log(`specs=${JSON.stringify(shards(find("specs/**/*.spock"), largeSpecs))}`);
+}
