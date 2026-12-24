@@ -1,0 +1,12 @@
+{
+  "name": "ono-pr-watch",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#pr-watch/*": "./src/*.ts"
+  },
+  "scripts": {
+    "start": "node src/main.ts",
+    "test": "node --test test/*.test.mjs"
+  }
+}

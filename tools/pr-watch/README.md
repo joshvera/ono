@@ -1,0 +1,135 @@
+# pr-watch
+
+Tells a project's orchestrator when one of its pull requests has news, so that nobody has to keep a timer for CI.
+
+It is a small program on your own machine. It asks GitHub through `gh`, and prompts the orchestrator through the public MCP
+endpoint of `ono-worker` (`projects_get` and `agents_prompt`). `ono-sendai` itself knows nothing about it or about GitHub.
+It is also a probe: after a week, [its log](#is-it-worth-it) shows whether such wakes are worth having.
+
+## Set it up
+
+You need Node 24 and a `gh` that is signed in. There is nothing to build, and no package to install.
+
+Write `~/.config/ono-pr-watch/config.json`:
+
+```json
+{
+  "workerUrl": "https://ono-worker.example.workers.dev",
+  "repos": {
+    "joshvera/ono-sendai": { "projectId": "<from projects_list>", "trustedActors": ["joshvera"] }
+  }
+}
+```
+
+| Key | Default | What |
+|---|---|---|
+| `workerUrl` | | `https`, or `http` on this machine, such as `http://127.0.0.1:47800` |
+| `mcpTokenFile` | `~/.config/ono/tokens.json` | A JSON file with the token under `mcp` |
+| `mcpTokenEnv` | | The environment variable that has the token, instead of a file |
+| `intervalSeconds` | 60 | The pause between two looks |
+| `maxWakesPerHour` | 30 | For each project, over all its repositories |
+| `repos.*.projectId` | | Whose orchestrator to tell. Several repositories can share one |
+| `repos.*.trustedActors` | nobody | GitHub logins. Everybody else is an outsider, bots too |
+
+Then try it, from the root of this repository:
+
+```sh
+node tools/pr-watch/src/main.ts --once      # the first look: writes down how things are, and wakes nobody
+node tools/pr-watch/src/main.ts --dry-run   # what it would send now. Sends and writes nothing
+node tools/pr-watch/src/main.ts             # until it is stopped
+```
+
+All open pull requests of a repository are watched, and those that were merged or closed since the last look. None has to be registered.
+
+## What is news
+
+| Event | When |
+|---|---|
+| `checks-pass` | Every check has passed or was skipped, for at least 30 seconds. Once for each head commit |
+| `checks-fail-<set>` | A check has failed. Once for each head commit and set of failed checks, without waiting for the others |
+| `checks-pass-after-<set>` | They pass after a failure on the same commit |
+| `conflicting` | It begins to conflict with its base |
+| `activity-<set>` | There are more comments or reviews than before |
+| `merged`, `closed` | It ended. Nothing else about it is told any more |
+
+- **A growing failure is told more than once.** A job that sums up the others, such as `check` here, fails after them and makes a new set.
+- **Agents that share your GitHub login count as you**, so their comments wake the orchestrator too. The hourly cap limits what that can cost.
+- Inline comments count as the one review that they belong to. A single answer in a thread is a review of its own for GitHub.
+- Runs of one workflow and job name on the same commit count as one, the latest. If a push and a pull request both start it, look with `gh`.
+- **The same news about the same commit is told once.** If a check fails, passes and fails again, or a conflict goes away and comes back, the second time is silent until
+  the next push.
+- Only the newest 200 open pull requests of a repository are watched.
+
+A notice is one line:
+
+> joshvera/ono-sendai#47 at 1a2b3c4: checks passed (15/15 passed). Mergeable: yes. Notice from pr-watch — verify live state with `gh` before acting.
+
+**It has nothing in it that a stranger can write**: no titles, branches, names of checks, logins or comments. An orchestrator reads a prompt as your
+words, and it can start other agents. What it then reads with `gh` is still a stranger's text.
+
+## Delivery
+
+- The orchestrator is looked up right before each prompt. While the role is vacant, at the cap, or if anything fails, the news waits
+  for the next look, and is then told **as it is by then**. So a week of vacancy is not a week of messages.
+- The request ID is `pr-watch:<owner>:<repo>:<number>:<short SHA>:<event>`. `ono-worker` takes no `/` or `#` in it. A second try with the same ID
+  is not a second prompt.
+- That holds for one orchestrator. If an answer is lost and the role changes hands before the next look, both can be told. If it changes hands between
+  lookup and prompt, the old one is told. Only `ono-sendai` could prevent that, by taking a prompt for the role itself.
+- The token can do whatever an agent can, also start agents on your machines. **Do not put pr-watch and its token on a CI machine.**
+
+`state.json` and `wakes.jsonl` are beside the configuration. Without `state.json` the next look is a baseline again. If it cannot be read, pr-watch stops,
+because starting over would lose what happened meanwhile without a word.
+
+## Is it worth it?
+
+`wakes.jsonl` has a line for each notice, with `result`: `delivered`, `duplicate` or `conflict` (it was known already), `vacant`, `capped` or `failed`. What did
+not go out is tried at each look, and logged once until pr-watch restarts.
+
+```sh
+jq -r '[.result, (.event | sub("-[0-9a-f]{8}$"; ""))] | @tsv' ~/.config/ono-pr-watch/wakes.jsonl | sort | uniq -c
+```
+
+The log cannot know whether the orchestrator did anything about it. For that, look at the turn of each `delivered` line, for example with `agents_submission`, which
+takes its `orchestrator` and `requestId`. If fewer than about one in three led to something, stop.
+
+## At every login, on macOS
+
+Save this as `~/Library/LaunchAgents/dev.ono-sendai.pr-watch.plist`, with your own paths. `launchd` expands neither `~` nor variables, and knows no version
+managers: take what `node -p process.execPath` prints. Use a checkout that stays, not a worktree of a branch.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.ono-sendai.pr-watch</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/path/to/node</string>
+    <string>/path/to/ono-sendai/tools/pr-watch/src/main.ts</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>/opt/homebrew/bin:/usr/bin:/bin</string></dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>60</integer>
+  <key>StandardErrorPath</key><string>/Users/you/.config/ono-pr-watch/pr-watch.log</string>
+</dict>
+</plist>
+```
+
+`PATH` has to lead to `gh`. Do not put the token in this file: use `mcpTokenFile`.
+
+```sh
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.ono-sendai.pr-watch.plist
+launchctl kickstart -k gui/$(id -u)/dev.ono-sendai.pr-watch    # after a change of the configuration
+launchctl bootout gui/$(id -u)/dev.ono-sendai.pr-watch         # stop it
+```
+
+## Test it
+
+```sh
+node --test tools/pr-watch/test/*.test.mjs
+```
+
+`test/delivery.test.mjs` runs the real `ono-worker` in `workerd`, so run `pnpm install` first.

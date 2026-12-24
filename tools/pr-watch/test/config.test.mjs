@@ -1,0 +1,54 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { parseConfig, readToken } from "../src/config.ts";
+import { loadState, parseState } from "../src/state.ts";
+
+const config = (fields = {}) => ({ workerUrl: "https://worker.test", repos: { "o/r": { projectId: "p1" } }, ...fields });
+
+test("the defaults", () => {
+  const { workerUrl, intervalSeconds, maxWakesPerHour, repos, token } = parseConfig(config());
+  assert.deepEqual([workerUrl.href, intervalSeconds, maxWakesPerHour], ["https://worker.test/mcp", 60, 30]);
+  assert.equal(repos.get("o/r").trustedActors.size, 0);
+  assert.match(token.file, /^\/.*\/\.config\/ono\/tokens\.json$/);
+  assert.equal(parseConfig(config({ workerUrl: "http://127.0.0.1:47800" })).workerUrl.href, "http://127.0.0.1:47800/mcp");
+});
+
+test("a wrong configuration is refused, and the error names the place", () => {
+  for (const [fields, message] of [
+    [{ workerUrl: "http://worker.test" }, /workerUrl/], [{ workerUrl: "worker" }, /workerUrl/],
+    [{ intervalSeconds: 1 }, /intervalSeconds/], [{ maxWakesPerHour: 0 }, /maxWakesPerHour/], [{ interval: 5 }, /interval is not known/],
+    [{ repos: { "--web": { projectId: "p" } } }, /repos\.--web/], [{ repos: { ["o/" + "r".repeat(77)]: { projectId: "p" } } }, /at most 78/],
+    [{ repos: { "o/r": {} } }, /repos\.o\/r\.projectId/], [{ repos: { "o/r": { projectId: "p", trusted: [] } } }, /trusted is not known/],
+  ]) assert.throws(() => parseConfig(config(fields)), message);
+});
+
+test("the token comes from ono's file or a variable, and never appears in an error", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "pr-watch-"));
+  t.after(() => rm(directory, { recursive: true }));
+  const file = join(directory, "tokens.json");
+  await writeFile(file, '{"host":"h-secret","mcp":"m-secret"}');
+  assert.equal(await readToken({ file }), "m-secret");
+  process.env.PR_WATCH_TEST = "from-env";
+  t.after(() => { delete process.env.PR_WATCH_TEST; });
+  assert.equal(await readToken({ env: "PR_WATCH_TEST" }), "from-env");
+  await assert.rejects(readToken({ env: "PR_WATCH_NONE" }), /PR_WATCH_NONE/);
+  for (const broken of ['{"mcp":"two secret words"}', '{"mcp":"secret', '["secret"]']) {
+    await writeFile(file, broken);
+    await assert.rejects(readToken({ file }), error => !error.message.includes("secret"));
+  }
+});
+
+test("no state is a new start, but a broken one is refused", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "pr-watch-"));
+  t.after(() => rm(directory, { recursive: true }));
+  const file = join(directory, "state.json");
+  assert.equal((await loadState(file)).repos.size, 0);
+  await writeFile(file, '{"version":1,"repos":');
+  await assert.rejects(loadState(file), /state\.json is not JSON/);
+  for (const broken of ["", "{}", '{"version":2,"repos":{},"wakes":{}}', '{"version":1,"repos":{"o/r":{"baselinedAt":1,"prs":{"7":{}}}},"wakes":{}}']) {
+    assert.throws(() => parseState(broken, "state.json"), /state\.json/);
+  }
+});

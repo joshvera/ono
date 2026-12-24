@@ -9,5 +9,5 @@
     "verbatimModuleSyntax": true,
     "noEmit": true
   },
-  "include": ["packages/**/*.ts", "tools/spock/drive/*.mts"]
+  "include": ["packages/**/*.ts", "tools/spock/drive/*.mts", "tools/pr-watch/src/*.ts"]
 }
