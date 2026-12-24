@@ -1,10 +1,19 @@
 name: CI
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+# A new push to a pull request cancels its older run. Each push to main has a
+# group of its own, because a shared one would drop runs that are still queued.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 permissions:
   contents: read
 jobs:
-  check:
+  rust-and-js:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -18,6 +27,36 @@ jobs:
       - run: cargo test --workspace --locked
       - run: pnpm typecheck
       - run: pnpm test
+
+  # Finds the .spock files, so that a new one needs no change here.
+  discover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      drives: ${{ steps.shards.outputs.drives }}
+      specs: ${{ steps.shards.outputs.specs }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - id: shards
+        run: node tools/spock/discover.mjs | tee -a "$GITHUB_OUTPUT"
+
+  spock-specs:
+    name: spock-specs (${{ matrix.shard.name }})
+    needs: discover
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.discover.outputs.specs) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
       - name: Prepare swap for Spock
         run: |
           # ono_otp peaks around 17 GiB. Reclaim cold pages before Spock reaches
@@ -26,15 +65,50 @@ jobs:
           sudo chmod 600 /spock.swap
           sudo mkswap /spock.swap
           sudo swapon /spock.swap
-      - name: Run Spock drive tests
-        timeout-minutes: 25
+      - name: Check specs
+        env:
+          SPECS: ${{ matrix.shard.files }}
         run: |
-          sudo systemd-run --scope -p MemoryHigh=10G -p MemoryMax=11G \
-            sudo -u "$USER" env "PATH=$PATH" node tools/spock/check.mjs --drives-only
-      - name: Check every spec
-        run: |
-          shopt -s globstar
-          for spec in specs/**/*.spock; do
+          for spec in $SPECS; do
             sudo systemd-run --scope -p MemoryHigh=10G -p MemoryMax=11G \
               sudo -u "$USER" env "PATH=$PATH" node tools/spock/check.mjs "$spec"
           done
+
+  spock-drives:
+    name: spock-drives (${{ matrix.shard.name }})
+    needs: discover
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.discover.outputs.drives) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # Mutants of the Rust drives build with --offline.
+      - run: cargo fetch --locked
+      - name: Run drive tests
+        env:
+          DRIVES: ${{ matrix.shard.files }}
+        run: |
+          # Unquoted, to pass each file as an argument.
+          # shellcheck disable=SC2086
+          node tools/spock/check.mjs --drives-only $DRIVES
+
+  # One status for branch protection. A skipped or cancelled job fails it too.
+  check:
+    if: always()
+    needs: [rust-and-js, discover, spock-specs, spock-drives]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every job to succeed
+        env:
+          NEEDS: ${{ toJson(needs) }}
+        run: jq -e 'all(.[]; .result == "success")' <<< "$NEEDS"

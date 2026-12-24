@@ -16,6 +16,10 @@ the worker's address and a `viewer` token (`pnpm --filter ono-worker token <acco
 Behind [Cloudflare Access](../ono-worker/README.md#cloudflare-access) nobody needs a token: leave it empty. Where `WORKERS` in
 `src/settings.ts` names the worker for an address, as for `https://ono.joshvera.dev`, there is nothing to enter at all.
 
+[Without Cloudflare](../ono-worker/README.md#on-one-machine-without-cloudflare), `ono-worker`'s `build:local` bundles this viewer with another start page,
+`src/ui/main-local.tsx`. There a person signs in with a passkey, and the worker is always the one that serves the page. The two bundles share everything
+after that. A new browser makes its passkey on the page, which then shows the line `ono local allow <name> <port>:<alg>:<id>:<public key>` and waits until it was run.
+
 | Section | What needs a person |
 |---|---|
 | Projects | A project without an orchestrator, why, and who could be promoted |
@@ -33,6 +37,9 @@ Behind [Cloudflare Access](../ono-worker/README.md#cloudflare-access) nobody nee
   it asks its own address, which is behind Access too.
 - **The token** is in `sessionStorage` and in the `Authorization` header, nowhere else. It is sent only over https or to localhost, never
   along a redirect, and forgotten when the worker refuses it.
+- **The key of a passkey's session** is in `localStorage` and in the `ono-session-key` header, and is sent only to the page's own origin. Alone it is worth nothing: the other
+  half is a cookie that no script can read. All tabs share the cookie, so they share the key as well. When the worker refuses it, also for a decision, what was
+  shown goes away and the page asks to sign in again. Signing out ends the session at the worker, too.
 - **Nothing is decided on an old view.** While the connection is down, the last view stays with its time, and every decision is
   disabled. The first event after a reconnect replaces everything.
 - **Nothing is assumed from an answer.** A decision counts as made once a view shows it. Without an answer, the viewer says that it does not know.
@@ -54,3 +61,5 @@ Behind [Cloudflare Access](../ono-worker/README.md#cloudflare-access) nobody nee
 `test/viewer.test.mjs` runs the built bundle in jsdom against the built worker in `workerd`, with the simulated `onod` from
 `ono-worker`'s tests, and with the browser's cross-origin rules. The others test one module each, with the clock and the network
 in their hands. No test covers layout.
+
+`test/local.test.mjs` does the same with what `build:local` makes: the local bundle against the local worker, in a browser with cookies and passkeys in software.
