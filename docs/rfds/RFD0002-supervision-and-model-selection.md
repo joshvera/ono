@@ -16,7 +16,8 @@ An orchestrator is woken for turns it does not care about, and for turns it has 
 3. **`agents_create` takes `effort`** next to `model`. Both are stored as requested and passed again on a wake.
 
 The rule behind 1 and 2: **a completed turn signals unless there is a recorded reason that it need not.** Anything forgotten, late or lost causes one signal
-too many, never one too few. `failed` and `blocked` are never silenced, merged or struck.
+too many, never one too few. `failed` and `blocked` are never silenced or struck, and only failures that repeat each other are merged
+([RFD 0004](RFD0004-wake-batching.md)).
 
 ## 1. Which turns signal
 
@@ -241,4 +242,4 @@ explicit supervisors; crashes; how a record is compared, and that the hook and t
 - **A cursor: everything up to the last read turn is read.** Simpler to store, and loses the unread turn before it.
 - **Count a read when the answer is sent.** Needs no hooks, and loses the turn if the answer is lost or somebody else asked.
 - **Hold signals back for a while, to merge more.** Delays every signal for the sake of a few. An orchestrator that is ready gets its message at once, as today.
-- **One digest of all workers.** Fewer prompts still, but one unconfirmed delivery would then hold up news of every worker. Worth another look if merging by worker is not enough.
+- **One digest of all workers.** Fewer prompts still, but one unconfirmed delivery would then hold up news of every worker. [RFD 0004](RFD0004-wake-batching.md) does it after all, without that: its signals are told again without a person.

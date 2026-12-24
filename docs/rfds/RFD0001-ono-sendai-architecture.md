@@ -430,6 +430,9 @@ that `onod` logged for the session while the tab was `typing`, `unconfirmed` or 
 - On every connection `onod` reports each `unconfirmed` attempt as `unresolved { message, session,
   attempt }` until `ono-worker` acknowledges it. Attempts still in `typing` are not reported; a retry
   of one gets `Busy`.
+- **A wake is released the first time**, and its signals are told once more in a new message. Reading a signal twice costs a line, and
+  acting on a prompt twice costs the work. Only if that wake is unconfirmed too does a person decide, as below
+  ([RFD 0004](RFD0004-wake-batching.md)).
 - `ono-worker` keeps unresolved deliveries apart from the mailbox, and the message goes to no one else
   while one is open.
 - `ono-web` lists them and asks about the message. Only if the tab is still held after that, or its turn was never seen, does it also ask about the tab. The person's answer sends
@@ -908,14 +911,16 @@ when the target is `Busy`, its host is offline or the role is vacant.
 - **Dedup** by event id when a signal arrives. A resent event is acknowledged and not stored again.
 - **Coalesce** only `blocked`, which a later event about the same record replaces: its `unblocked`, a
   new block on it, or, for the main record, the end of the turn. A block on another record stays until
-  the session ends, which replaces all its blocks. An unresolved delivery is not in the mailbox and is
-  never coalesced. `failed` is never dropped or merged away. Waiting `completed` signals of one worker are merged, and
+  the session ends, which replaces all its blocks. An unresolved prompt is not in the mailbox and is
+  never coalesced. `failed` is never dropped. Failures of one worker that repeat each other fold into one line with their number
+  ([RFD 0004](RFD0004-wake-batching.md)). Waiting `completed` signals of one worker are merged, and
   those the reader has read are struck ([RFD 0002](RFD0002-supervision-and-model-selection.md)).
+- **Wake:** a ready orchestrator gets all waiting signals in one message, up to a limit ([RFD 0004](RFD0004-wake-batching.md)).
+  The message only names them. They stay in the mailbox until it is `Delivered`, also while a person decides about it.
 - **Settle** only on `Delivered`. `Busy` leaves the message where it is.
-- **Before a message returns** to the mailbox, by `release` or `resend`, `ono-otp` checks that nothing
-  has replaced it since. A released `blocked` whose record has since been unblocked, or whose session
-  has ended, is dropped.
-- **Retry** on the target's next `ready`, not on a timer. `onod` also sends one when a composer that held a prompt back is empty. When a settle reports the gate open, retry at once. An unconfirmed message waits for `read`, `resend` or `release` (section 2).
+- **A signal that is over is not told again.** A `blocked` whose record has been unblocked, or whose session has ended,
+  leaves the mailbox at once, whatever becomes of a wake that named it.
+- **Retry** on the target's next `ready`, not on a timer. `onod` also sends one when a composer that held a prompt back is empty. When a settle reports the gate open, retry at once. An unconfirmed prompt waits for `read`, `resend` or `release` (section 2), and so does a wake whose signals were told twice.
 - **When full**, refuse new `agents_prompt` messages with an error. Signals are always stored. Only
   messages still in the mailbox count. A delivered or settled one frees its place in the same
   transaction, so there is no second list that can disagree. Axo kept one, and on 2026-12-22 it refused

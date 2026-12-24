@@ -1,6 +1,6 @@
 # RFD 0004: one wake for many workers
 
-- Status: Draft, for review. No code before it is accepted.
+- Status: Accepted, implemented in `packages/ono-otp`
 - Date: 2026-12-23
 - Model: [`specs/wake-batching.spock`](../../specs/wake-batching.spock)
 - Changes [RFD 0001](RFD0001-ono-sendai-architecture.md) ("The mailbox") and [RFD 0002](RFD0002-supervision-and-model-selection.md) (sections 2 and 5). Section 7 lists the sentences.
@@ -73,7 +73,7 @@ A steady stream of new failures from more than eight workers can keep completion
 | The same, **for a wake that tells again** | **stays in `unresolved`, no `release`** | wait for a person, all together |
 | A late prompt of a wake that was given up on | forgotten. If a person was to decide about it, that is over | as for `Delivered` |
 | The role moves, or its holder ends | stays with the old session until answered | those for the role go to the next holder. **Those for the session by name stay**, and its answer settles them |
-| The role comes back | asked about first; `onod` answers from its receipt | those still waiting are settled |
+| The role comes back | asked about first, if it had no answer; `onod` answers from its receipt | those still waiting are settled, at once if the answer had come before |
 
 - **Never lost:** a signal leaves the mailbox only by being settled, or because it is no longer news: a block that is over, a turn that a receipt covers, or a completion of a deleted worker (section 5).
 - **Never settled twice:** a wake only names signals, it does not own them. Giving up on it puts nothing back, so what the next holder has settled cannot return.
@@ -220,18 +220,20 @@ Four witnesses show that the interesting cases happen: a wake with all three kin
 - Folding, which the model has as single lines; receipts together with wakes; characters; and time, so a window just ends.
 - All faults with three workers, and repeats with handovers and given-up wakes at once (each pair is). Vacancies are only in the two models that say so. Blocks together with repeats are only in the one for liveness, and that one has no wakes that are given up on, since those can wait for a person.
 
-## 7. If accepted
+The shipped `transition` is driven through the first eleven of these models, by the `test` blocks at the end of the spec. Twenty-six more break one
+rule each in the code and must be noticed.
 
-Sentences that change:
+## 7. What changed with it
 
-- RFD 0001, "The mailbox": "`failed` is never dropped or merged away". Repeats of a run fold, with their number.
-- RFD 0001, "Writing a prompt": an unconfirmed delivery waits for a person. A signal does so only the second time.
-- RFD 0002, summary: "`failed` and `blocked` are never silenced, merged or struck". As above.
+Sentences:
+
+- RFD 0001, "The mailbox": `failed` was never merged. Repeats of a run fold, with their number.
+- RFD 0001, "Writing a prompt": an unconfirmed delivery waited for a person. A signal does so only the second time.
+- RFD 0002, summary: `failed` and `blocked` were never merged. As above.
 - RFD 0002, section 5: "One digest of all workers" points here.
 
-Tests that the code needs beyond the model:
+Tests beyond the model, in `packages/ono-otp/test/wakes.test.mjs` and `upgrade.test.mjs`:
 
-- Drive the real `transition` from this spec, as `supervision-v2.spock` does.
 - A prompt behind a held failure and behind an undecided wake, which goes at once; one between signals that are due.
 - A second try that is not confirmed: `onod` gets no `release`, `read` frees the tab, and `resend` has the same ID and text, with `seen`.
 - A merge and a receipt while a wake shows the signal, and a handover with a wake over a role and a named session.
