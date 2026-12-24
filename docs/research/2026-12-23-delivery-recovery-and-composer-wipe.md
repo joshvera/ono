@@ -85,12 +85,26 @@ The slowest took 4.8 seconds, and one round never more than 2.5. Meanwhile the c
 |---|---|---|
 | Claude Code | `❯`, between two rules | `Try "how do I log an error?"` at the start; a suggested next prompt after two turns. The first letter is under the cursor and not dim. |
 | Codex | `›` | `Ask Codex to do anything` |
-| `agy` | `>`, between two rules | none seen |
+| `agy` | `>`, between two rules | its mode, such as `Auto mode: edits & safe commands auto-approved (shift+tab to cycle)`. **Not dim**, see [below](#the-hint-of-agy) |
 | Pi | none, between two rules | none seen |
 
 - **Plain text is not enough.** Without the styles, Claude Code's suggestion looks like a draft, and a tab would never count as empty.
 - 280 readings, 70 for each agent, were all right: at the start, after one to three turns, with 11 kinds of draft, and after emptying. One draft had the very words of a suggestion.
 - A draft of nothing but spaces counts as empty in Claude Code, `agy` and Pi, which does no harm.
+
+#### The hint of `agy`
+
+Added after `onod` refused three idle tabs of `agy` 1.6.3, whose hint the readings above had missed. Read again with the same call, in a private Rex server.
+
+- **When:** from the start or a change of mode until someone types, so also after a turn that came from `--prompt-interactive`. The default mode has none. The program has three:
+  `Auto mode: …`, `Accept-edits mode: …` and `Plan mode: …`. In a narrow tab `agy` cuts the end off and writes `...`.
+- **Style:** never dim, but one colour for the whole hint, with the cursor on its first letter. The colour depends on the scheme: `38;5;8` in `terminal`,
+  `38;2;131;148;150` in `solarized dark`. It is the colour of the rules only in `terminal`.
+- **Typed text has no colour,** also with the very words of the hint. A known command such as `/help` is the exception: it has the colour of the `>`. So a colour alone does not make a hint.
+- **With `NO_COLOR`** the hint and the same words typed look alike. `onod` then takes the hint for a draft and refuses.
+
+So the hint counts as empty if it reads `<name> mode: …`, all in one colour that is not the colour of the `>`. All 39 screens, from the nine schemes, 16 colours,
+`NO_COLOR`, after a turn and in Auto mode, read as they should: the hint, `/help` and typed words, the last two with the cursor at the start.
 
 **That row alone is not enough.** A draft of several lines can have the cursor on an empty first row. Four kinds were tried in each agent: text one row below, text twelve rows below, empty rows only, and spaces, the last with the cursor at the end and at the start.
 
