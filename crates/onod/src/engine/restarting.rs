@@ -201,13 +201,16 @@ fn moved_away(session: &Session) -> Option<String> {
     let is_running = |pid| ProcessIdentity::of(pid).is_some();
     match parked::parked(config_dir, conversation, is_running) {
         Ok(None) => None,
-        Ok(Some(Parked { job })) => Some(format!(
-            "Claude Code moved its conversation to the background session {job}, which a \
+        Ok(Some(Parked { job })) => {
+            let job = job.as_deref().unwrap_or("<id>");
+            Some(format!(
+                "Claude Code moved its conversation to the background session {job}, which a \
              restart would leave running and not resume. To restart it by hand, run `claude \
              stop {job}`, resume that session's conversation in a new tab with `claude \
              --resume` (`claude agents --json --all` has its full ID), and give the new \
              session the role"
-        )),
+            ))
+        }
         Err(e) => Some(format!("cannot tell whether its conversation moved: {e}")),
     }
 }

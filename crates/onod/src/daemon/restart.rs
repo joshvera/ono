@@ -249,7 +249,8 @@ fn close(
         if gone(stream) {
             continue;
         }
-        if let Some(why) = shared.engine()?.restart_refusal(session, caller) {
+        let refusal = shared.engine()?.restart_refusal(session, caller);
+        if let Some(why) = refusal {
             outcome.error = Some(why);
             return Ok(false);
         }

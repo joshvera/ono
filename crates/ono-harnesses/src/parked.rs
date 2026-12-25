@@ -9,8 +9,8 @@ use std::{fs, io, path::Path};
 /// The background session that has a conversation now.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Parked {
-    /// What `claude stop` and `claude attach` take.
-    pub job: String,
+    /// What `claude stop` and `claude attach` take. None if it is not safe to print.
+    pub job: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -48,9 +48,11 @@ pub fn parked(
         if record.session_id != conversation || !is_running(record.pid) {
             continue;
         }
-        // It is told to a person, to be typed into a shell.
-        let is_plain = |job: &String| job.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-        if let Some(job) = record.parked_job_id.filter(is_plain) {
+        if let Some(job) = record.parked_job_id {
+            // It is told to a person, to be typed into a shell. Whatever it says, it has moved.
+            let is_plain =
+                !job.is_empty() && job.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+            let job = is_plain.then_some(job);
             return Ok(Some(Parked { job }));
         }
     }
@@ -74,10 +76,18 @@ mod tests {
         assert_eq!(parked(&config, "a", all).unwrap(), None);
         let moved = r#"{"pid":3,"sessionId":"a","parkedJobId":"3342c65f"}"#;
         fs::write(records.join("3.json"), moved).unwrap();
-        let job = "3342c65f".into();
+        let job = Some("3342c65f".into());
         assert_eq!(parked(&config, "a", all).unwrap(), Some(Parked { job }));
         assert_eq!(parked(&config, "a", none).unwrap(), None);
         assert_eq!(parked(&config, "b", all).unwrap(), None);
+        for odd in ["", "a b; rm", "a_b"] {
+            let moved = format!(r#"{{"pid":3,"sessionId":"a","parkedJobId":"{odd}"}}"#);
+            fs::write(records.join("3.json"), moved).unwrap();
+            assert_eq!(
+                parked(&config, "a", all).unwrap(),
+                Some(Parked { job: None })
+            );
+        }
         fs::remove_dir_all(config).unwrap();
     }
 }

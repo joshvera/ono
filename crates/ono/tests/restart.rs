@@ -354,6 +354,19 @@ fn a_real_claude_keeps_its_conversation_and_is_left_alone_while_a_shell_runs() {
     assert!(!team.rig.session(&new, |s| s.ended()));
 }
 
+/// Writes what Claude Code writes of a process that moved its conversation away. Any running
+/// process will do for the number.
+fn park(team: &Team, id: &str) {
+    let conversation = team
+        .rig
+        .session(id, |s| s.conversation().unwrap().id.clone());
+    let records = team.rig.config().join("sessions");
+    fs::create_dir_all(&records).unwrap();
+    let pid = std::process::id();
+    let record = json!({"pid": pid, "sessionId": conversation, "parkedJobId": "3342c65f"});
+    fs::write(records.join(format!("{pid}.json")), record.to_string()).unwrap();
+}
+
 #[test]
 #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
 fn a_conversation_parked_in_a_background_session_is_not_restarted() {
@@ -362,16 +375,7 @@ fn a_conversation_parked_in_a_background_session_is_not_restarted() {
     let id = session(&boss).to_owned();
     team.until_status(&boss, "idle");
     team.until_acknowledged();
-    let conversation = team
-        .rig
-        .session(&id, |s| s.conversation().unwrap().id.clone());
-    // As Claude Code writes of a process that moved its conversation away. Any running
-    // process will do for the number.
-    let records = team.rig.config().join("sessions");
-    fs::create_dir_all(&records).unwrap();
-    let pid = std::process::id();
-    let record = json!({"pid": pid, "sessionId": conversation, "parkedJobId": "3342c65f"});
-    fs::write(records.join(format!("{pid}.json")), record.to_string()).unwrap();
+    park(&team, &id);
 
     let candidates = plan(&team);
     let why = candidates[0].refusal.clone().unwrap();
@@ -430,4 +434,16 @@ fn a_real_claude_that_was_sent_to_the_background_is_not_restarted() {
     assert!(why.contains("claude stop"), "{left:?}");
     assert_eq!((left.role, left.closed), (Holder::Same, false));
     assert!(!team.rig.session(&id, |s| s.ended()));
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_conversation_that_moves_during_the_wait_keeps_the_tab_open() {
+    let team = Team::new();
+    let boss = team.orchestrator();
+    let left = while_it_waits(&team, &boss, || park(&team, session(&boss)));
+    let why = left.error.clone().unwrap();
+    assert!(why.contains("claude stop 3342c65f"), "{why}");
+    assert_eq!((left.role, left.closed), (Holder::Same, false));
+    assert!(!team.rig.session(session(&boss), |s| s.ended()));
 }
