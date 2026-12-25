@@ -77,7 +77,7 @@ A conversation resumed by hand (`claude --resume` in a tab) is a session that `o
 
 | Harness | Background work | Seen by |
 |---|---|---|
-| Claude Code | shells, subagents | it reports `working` with a record for each (measured, 2.1.358) |
+| Claude Code | shells, subagents | it reports `working` with a record for each (measured, 2.1.358). The gate can be open beside shells ([RFD 0001](RFD0001-ono-sendai-architecture.md#a-turn-that-rests-beside-its-shells)), but the tab is not at rest |
 | Codex | background terminals | **it reports `done`** (measured). `onod` reads the line "N background terminal(s) running" in the few rows above its composer |
 | `agy` | `fullyIdle: false` | the last `Stop` hook, which `onod` now keeps. Not measured here |
 | Pi | none known | not measured |
