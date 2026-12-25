@@ -38,6 +38,18 @@ pub fn signal(pid: i32, signal: i32) {
     );
 }
 
+/// Are killed with the test, also if nothing else of the job is left to do it.
+pub struct Ends(pub Vec<heavy::system::Identity>);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        use heavy::system::{Real, System};
+        for one in &self.0 {
+            let _ = Real::new().signal(*one, libc::SIGKILL);
+        }
+    }
+}
+
 /// A shell command that keeps so many MB, and then waits.
 pub fn eat(mb: u32) -> String {
     format!("perl -e 'my $x = \"\"; $x .= \"a\" x (1 << 20) for 1..{mb}; sleep 300'")

@@ -150,17 +150,17 @@ fn a_bystander_is_never_stopped() {
     let place = Place::new();
     let mut opens_all = std::process::Command::new("perl")
         .arg("-e")
-        .arg("$| = 1; while (1) { opendir D, $ARGV[0]; for (readdir D) { open $h{$_}, \"<\", \"$ARGV[0]/$_\" } closedir D; select undef, undef, undef, 0.001 }")
+        .arg("while (1) { opendir D, $ARGV[0]; for (readdir D) { open my $h, \"<\", \"$ARGV[0]/$_\"; $h{$_} = $h if $h } closedir D }")
         .arg(place.state())
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
     let pid = i32::try_from(opens_all.id()).unwrap();
-    for _ in 0..3 {
+    for _ in 0..10 {
         let output = place.start(&["--memory", "0.03"], &eat(80)).end();
         assert_eq!(output.status.code(), Some(88), "{}", errors(&output));
+        assert!(runs(pid), "{}", errors(&output));
     }
-    assert!(runs(pid));
     opens_all.kill().unwrap();
     opens_all.wait().unwrap();
 }

@@ -10,6 +10,8 @@ pub mod journal;
 pub mod keeper;
 pub mod lock;
 pub mod low;
+#[cfg(test)]
+mod made_up;
 pub mod nested;
 pub mod others;
 pub mod project;

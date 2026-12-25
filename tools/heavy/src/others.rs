@@ -35,6 +35,11 @@ impl Others {
         self.taken.get(&id).map(Keeper::members).unwrap_or_default()
     }
 
+    /// For one that could not write into the folder. Then the others cannot either, and that they say nothing new means nothing.
+    pub fn start_over(&mut self) {
+        self.watch.start_over();
+    }
+
     /// One look at these jobs, without the caller's own. True if it is not done with one, and should look again soon.
     pub fn look(
         &mut self,

@@ -13,6 +13,7 @@ use crate::signals::{self, Arrived, Signals};
 use crate::system::{Identity, MARK, Mark, Real, System};
 use crate::variables::{self, Machine};
 use crate::waiter::{Asked, Turn, Waiter, too_much};
+use crate::watch::Awake;
 use crate::{clock, journal, nested};
 use std::collections::BTreeMap;
 use std::env;
@@ -324,6 +325,7 @@ impl<'a> Runner<'a> {
     fn run(mut self) -> Result<i32, Failed> {
         const PATIENCE: Duration = Duration::from_secs(5);
         let mut fails_since = None;
+        let mut awake = Awake::default();
         let (told, job) = loop {
             self.children.reap();
             let now = clock::now();
@@ -334,6 +336,7 @@ impl<'a> Runner<'a> {
                 Ok(Step::Leave(told, job)) => break (told, job),
                 Ok(Step::GoOn) => fails_since = None,
                 Err(error) => {
+                    let now = awake.at(now);
                     let since = *fails_since.get_or_insert(now);
                     if now.saturating_sub(since) > PATIENCE {
                         self.children.kill_command();
@@ -394,7 +397,8 @@ impl<'a> Runner<'a> {
             Told::ItsOwnEnd => {}
         }
         let Some(job) = job else { return };
-        let stopped: Vec<_> = job.guards.iter().flat_map(|guard| &guard.stopped).collect();
+        let by_guards = job.guards.iter().flat_map(|guard| &guard.stopped);
+        let stopped: Vec<_> = by_guards.chain(&self.front.stopped).collect();
         let is_left = matches!(told, Told::ItsOwnEnd);
         for one in stopped.iter().take(MOST) {
             let why = if is_left {

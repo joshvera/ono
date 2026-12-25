@@ -76,6 +76,11 @@ impl Family {
         is_new
     }
 
+    /// Never by its process ID, which another one can have by now.
+    fn is_member(&self, process: &Process) -> bool {
+        self.members.contains_key(&process.id.unique)
+    }
+
     fn was_started_by_one(&self, process: &Process) -> bool {
         self.members.contains_key(&process.parent)
             || self.adopter == Some(process.parent)
@@ -93,7 +98,7 @@ impl Family {
         let mut new = Vec::new();
         for process in list {
             let unique = process.id.unique;
-            if self.members.contains_key(&unique) {
+            if self.is_member(process) {
                 self.learn(&Member::from(*process));
             } else if !self.never.contains(&unique)
                 && self.unmarked.get(&unique) != Some(&process.version)
@@ -110,8 +115,7 @@ impl Family {
         loop {
             let before = new.len();
             for process in list {
-                let is_known = self.members.contains_key(&process.id.unique);
-                if !is_known
+                if !self.is_member(process)
                     && self.was_started_by_one(process)
                     && self.learn(&Member::from(*process))
                 {
@@ -122,23 +126,30 @@ impl Family {
                 break;
             }
         }
-        let is_one = |process: &&Process| self.members.contains_key(&process.id.unique);
-        let live: Vec<Process> = list.iter().filter(is_one).copied().collect();
+        let live = list.iter().filter(|process| self.is_member(process));
+        let live: Vec<Process> = live.copied().collect();
         self.forget(list, &live);
         (live, new)
     }
 
-    /// The kernel tells of processes one by one, so whoever is not among them can still run.
+    /// The kernel tells of processes one by one, so whoever is not among them can still run. They come in any order, and a
+    /// parent that is told of after its child can be the only one that explains it.
     pub fn hear(&mut self, news: &[Process]) -> Vec<Identity> {
         let mut new = Vec::new();
-        for process in news {
-            let is_known = self.members.contains_key(&process.id.unique);
-            if (is_known || self.was_started_by_one(process)) && self.learn(&Member::from(*process))
-            {
-                new.push(process.id);
+        let mut unexplained = news.to_vec();
+        loop {
+            let before = unexplained.len();
+            unexplained.retain(|process| {
+                let is_one = self.is_member(process) || self.was_started_by_one(process);
+                if is_one && self.learn(&Member::from(*process)) {
+                    new.push(process.id);
+                }
+                !is_one
+            });
+            if unexplained.len() == before {
+                return new;
             }
         }
-        new
     }
 
     fn forget(&mut self, list: &[Process], live: &[Process]) {
@@ -227,6 +238,43 @@ mod tests {
         assert_eq!(found(&mut family, &[process(21, 1, 215, 201)]), [21]);
         // One that names a version that nobody has seen is a stranger.
         assert_eq!(found(&mut family, &[process(22, 1, 220, 202)]), [0_u64; 0]);
+    }
+
+    #[test]
+    fn what_the_kernel_tells_is_understood_in_any_order() {
+        // 20 became another program, started 21 and ended. So did 21 with 22, and 22 became two programs.
+        let news = [
+            process(20, 10, 201, 100),
+            process(21, 1, 211, 201),
+            process(22, 1, 221, 211),
+            process(22, 1, 222, 211),
+            process(30, 1, 300, 50),
+        ];
+        for first in 0..news.len() {
+            for is_reversed in [false, true] {
+                let mut news = news;
+                news.rotate_left(first);
+                if is_reversed {
+                    news.reverse();
+                }
+                let mut family = family();
+                let mut new: Vec<u64> = family.hear(&news).iter().map(|id| id.unique).collect();
+                new.sort_unstable();
+                assert_eq!(new, [21, 22], "{news:?}");
+                // Whatever 22 started, as either program.
+                let list = [process(23, 1, 230, 221), process(24, 1, 240, 222)];
+                assert_eq!(found(&mut family, &list), [23, 24], "{news:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stranger_with_the_process_id_of_one_that_has_ended_stays_a_stranger() {
+        let mut family = family();
+        let mut stranger = process(90, 1, 900, 50);
+        stranger.id.pid = 20;
+        assert!(family.hear(&[stranger]).is_empty());
+        assert_eq!(found(&mut family, &[stranger]), [0_u64; 0]);
     }
 
     #[test]

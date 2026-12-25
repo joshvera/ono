@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Place, Running, eat, errors, runs, signal, until, wait_for};
+use common::{Ends, Place, Running, eat, errors, runs, signal, until, wait_for};
 use heavy::files::Job;
 use heavy::system::Mark;
 use std::fs;
@@ -171,6 +171,9 @@ fn a_front_whose_guards_all_fail_stops_the_job_itself() {
         "{}",
         errors(&output)
     );
+    let line = format!("stopped sleep (process {}, ", place.pid("helper"));
+    assert!(errors(&output).contains(&line), "{}", errors(&output));
+    assert!(place.log().contains(&line), "{}", place.log());
     assert!(is_gone(&place) && place.is_empty());
 }
 
@@ -205,8 +208,67 @@ fn a_job_whose_files_are_deleted_is_stopped() {
     fs::remove_dir_all(place.state()).unwrap();
     let output = running.end();
     assert_eq!(output.status.code(), Some(86), "{}", errors(&output));
+    assert_eq!(
+        errors(&output),
+        "heavy: its files are gone, so its job was stopped\n"
+    );
     assert!(is_gone(&place));
     assert!(!place.state().exists(), "nobody writes them again");
+}
+
+#[test]
+fn a_job_whose_files_are_deleted_is_stopped_also_if_its_guard_is_halted() {
+    let place = Place::new();
+    let (running, job) = start(&place);
+    let mut all: Vec<_> = job.known().map(|member| member.id).collect();
+    all.extend(job.file.guard_is);
+    let _ends = Ends(all);
+    signal(guard(&job), libc::SIGSTOP);
+    fs::remove_dir_all(place.state()).unwrap();
+    let output = running.end();
+    assert_eq!(output.status.code(), Some(86), "{}", errors(&output));
+    assert!(is_gone(&place) && !runs(guard(&job)));
+}
+
+fn allow_writes(place: &Place, may_write: bool) {
+    let mode = if may_write { 0o700 } else { 0o500 };
+    fs::set_permissions(place.state(), fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// As with a full disk: no guard can show that it looks, but all of them do.
+#[test]
+fn a_folder_that_cannot_be_written_for_a_while_stops_no_job() {
+    let place = Place::new();
+    let (mut running, job) = start(&place);
+    let mut other = another(&place);
+    let guards = || -> Vec<i32> { place.jobs().iter().map(guard).collect() };
+    let before = guards();
+    allow_writes(&place, false);
+    // Longer than a front waits for its guard, and than others wait for both.
+    std::thread::sleep(Duration::from_secs(8));
+    allow_writes(&place, true);
+    assert!(!running.has_ended() && !other.has_ended());
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!is_gone(&place) && runs(place.pid("another")));
+    assert_eq!(guards(), before, "no guard was replaced");
+    signal(place.pid("main"), libc::SIGTERM);
+    let output = running.end();
+    assert_eq!(output.status.signal(), Some(libc::SIGTERM));
+    assert!(is_gone(&place) && only_the_other_is_left(&place));
+    drop(job);
+}
+
+/// No other guard can be started then, and no job runs on without one.
+#[test]
+fn a_job_that_loses_its_guard_while_the_folder_cannot_be_written_is_stopped() {
+    let place = Place::new();
+    let (running, job) = start(&place);
+    allow_writes(&place, false);
+    signal(guard(&job), libc::SIGKILL);
+    let output = running.end();
+    allow_writes(&place, true);
+    assert_eq!(output.status.code(), Some(86), "{}", errors(&output));
+    assert!(is_gone(&place));
 }
 
 #[test]

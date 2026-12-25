@@ -3,6 +3,7 @@
 use crate::family::{Family, Member};
 use crate::files::{Job, Stopped};
 use crate::system::{Identity, Mark, Process, System};
+use crate::watch::Awake;
 use std::collections::HashSet;
 use std::io;
 use std::time::Duration;
@@ -17,8 +18,11 @@ const KILL_AFTER: Duration = Duration::from_secs(5);
 pub struct Keeper {
     family: Family,
     mark: Mark,
+    /// The kernel tells of its processes. Each piece of news is told once, so only the guard of a job may ask for it.
+    hears: bool,
     empty: u32,
     noted: HashSet<u64>,
+    awake: Awake,
     /// Since when only what the command left behind runs, and whether that was asked to end.
     left: Option<(Duration, bool)>,
 }
@@ -32,14 +36,26 @@ impl Keeper {
         Keeper {
             family,
             mark: job.file.mark.clone(),
+            hears: false,
             empty: 0,
             noted: HashSet::new(),
+            awake: Awake::default(),
             left: None,
         }
     }
 
+    /// For the guard of the job.
+    pub fn that_hears(job: &Job, own: Identity, system: &mut impl System) -> Keeper {
+        let mut keeper = Keeper::new(job, own);
+        keeper.hears = true;
+        for member in keeper.members() {
+            system.follow(member.id);
+        }
+        keeper
+    }
+
     pub fn learn(&mut self, member: &Member, system: &mut impl System) {
-        if self.family.learn(member) {
+        if self.family.learn(member) && self.hears {
             system.follow(member.id);
         }
     }
@@ -50,15 +66,21 @@ impl Keeper {
 
     fn find(&mut self, system: &mut impl System) -> io::Result<Vec<Process>> {
         // What the kernel told of first, because the list can lack a parent that has ended.
-        let news = system.news();
+        let news = if self.hears {
+            system.news()
+        } else {
+            Vec::new()
+        };
         let told = self.family.hear(&news);
         let list = system.processes()?;
         let mark = &self.mark;
         let (live, new) = self
             .family
             .look(&list, |process| system.shows(process, mark));
-        for process in told.into_iter().chain(new) {
-            system.follow(process);
+        if self.hears {
+            for process in told.into_iter().chain(new) {
+                system.follow(process);
+            }
         }
         Ok(live)
     }
@@ -122,6 +144,7 @@ impl Keeper {
         system: &mut impl System,
         now: Duration,
     ) -> io::Result<Vec<Stopped>> {
+        let now = self.awake.at(now);
         if live.is_empty() {
             return Ok(Vec::new());
         }
@@ -151,5 +174,40 @@ impl Keeper {
             .filter(|found| !matches!(found, Ok(false)))
             .count()
             > 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::made_up::{MadeUp, job, process};
+
+    #[test]
+    fn what_is_left_behind_is_not_killed_sooner_because_the_machine_slept() {
+        const HOUR: u64 = 3_600;
+        let left = process(20, 200, 1);
+        let mut job = job(1, 0, 1, 1);
+        job.file.known = vec![Member::from(left)];
+        let mut system = MadeUp {
+            list: vec![left],
+            ..MadeUp::default()
+        };
+        let own = process(10, 100, 1).id;
+        let mut keeper = Keeper::new(&job, own);
+        let mut signals_after = |seconds: u64| {
+            let live = keeper.look(&mut system).unwrap();
+            let now = Duration::from_secs(seconds);
+            keeper.stop_gently(live, &mut system, now).unwrap();
+            system.signals.clone()
+        };
+        assert_eq!(signals_after(HOUR), []);
+        // It sleeps for an hour between these looks.
+        assert_eq!(signals_after(2 * HOUR), []);
+        assert_eq!(signals_after(3 * HOUR), [(20, libc::SIGTERM)]);
+        assert_eq!(signals_after(4 * HOUR), [(20, libc::SIGTERM)]);
+        signals_after(4 * HOUR + 1);
+        let last = signals_after(4 * HOUR + 2);
+        assert_eq!(last.last(), Some(&(20, libc::SIGKILL)));
     }
 }

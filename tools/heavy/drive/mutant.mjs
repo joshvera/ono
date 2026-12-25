@@ -20,7 +20,10 @@ const rules = {
   keeps_what_can_never_fit: ["waiter", "if let Some(why) = too_much(self.file.need, settings) {", "if let Some(why) = too_much(self.file.need, settings).filter(|_| false) {"],
   a_released_job_counts: ["files", "self.file.stage == Stage::Running && !self.is_released()", "self.file.stage == Stage::Running"],
   low_stops_several_at_a_time: ["low", "if has_to_wait || used < spare_below {", "if used < spare_below {"],
-  low_waits_for_ever: ["low", "now.saturating_sub(*since) < PATIENCE", "true"],
+  low_waits_for_ever: ["low", "!has_passed(*since, PATIENCE)", "true"],
+  low_leaves_no_pause: ["low", " || !has_passed(self.gone_at, PAUSE)", ""],
+  low_counts_the_time_of_sleep: ["low", "self.now = self.awake.at(now);", "self.now = now;"],
+  low_forgets_one_between_two_guards: ["low", ".filter(|job| !self.guards.is_late(&key(job), LATE))", ".filter(|job| job.guard().is_some() && !self.guards.is_late(&key(job), LATE))"],
   // One job and its guards.
   starts_the_job_before_the_guard_knows_it: ["front", "known.iter().any(|member| Some(member.id) == main)", "main.is_some()"],
   a_dead_guard_is_not_replaced: ["front", "self.failures = if was_at_once { self.failures + 1 } else { 0 };", "self.failures = 0;\n                    if !was_at_once { return Ok(()); }"],
@@ -37,6 +40,14 @@ const rules = {
   one_look_is_enough: ["keeper", "self.empty >= EMPTY_LOOKS", "self.empty > 0"],
   a_new_guard_knows_nothing: ["keeper", "for member in job.known() {", "for member in &job.file.main {"],
   forgets_the_mark: ["family", "if shows_mark(process) {", "if false && shows_mark(process) {"],
+  goes_by_the_process_id: ["family", "self.members.contains_key(&process.id.unique)", "self.members.values().any(|kept| kept.member.id.pid == process.id.pid)"],
+  hears_a_child_only_after_its_parent: ["family", "if unexplained.len() == before {", "if unexplained.len() <= before {"],
+  follows_nobody_new: ["keeper", "told.into_iter().chain(new)", "Vec::<Identity>::new()"],
+  a_new_guard_follows_nobody: ["keeper", "for member in keeper.members() {", "for member in Vec::<Member>::new() {"],
+  takes_the_news_of_another_job: ["keeper", "let news = if self.hears {", "let news = if true {"],
+  takes_a_full_disk_for_a_stuck_guard: ["front", " && self.save(folder).is_err() {", " && false {"],
+  takes_a_full_disk_for_a_stuck_job: ["guard", "if std::mem::take(&mut self.could_not_write) {", "if false {"],
+  waits_for_the_folder: ["front", "if self.awake_for.saturating_sub(since) >= PATIENCE {\n                self.failures", "if false {\n                self.failures"],
   a_guard_that_was_replaced_writes_again: ["files", 'self.root.join(format!("{id}.guard-{number}"))', 'self.root.join(format!("{id}.guard-{}", number.min(1)))'],
 };
 

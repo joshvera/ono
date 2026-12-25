@@ -30,7 +30,31 @@ impl<K: Eq + Hash> Default for Watch<K> {
     }
 }
 
+/// The time that one reader has spent looking. While the machine sleeps, nobody else gets on either, so a gap counts as little.
+#[derive(Debug, Default)]
+pub struct Awake {
+    last: Option<Duration>,
+    time: Duration,
+}
+
+impl Awake {
+    /// To be asked at each look.
+    pub fn at(&mut self, now: Duration) -> Duration {
+        let gap = self
+            .last
+            .map_or(Duration::ZERO, |last| now.saturating_sub(last));
+        self.last = Some(now);
+        self.time += gap.min(STEADY);
+        self.time
+    }
+}
+
 impl<K: Eq + Hash> Watch<K> {
+    /// Forgets how long the counts have stood still.
+    pub fn start_over(&mut self) {
+        self.seen.clear();
+    }
+
     /// One look at all that there is now.
     pub fn look(&mut self, now: Duration, counts: impl IntoIterator<Item = (K, u64)>) {
         let is_steady = self
@@ -89,6 +113,29 @@ mod tests {
         assert!(!watch.is_late(&"unknown", LIMIT));
         watch.look(at(21), [("hangs", 8)]);
         assert!(!watch.is_late(&"hangs", LIMIT));
+    }
+
+    #[test]
+    fn a_gap_counts_as_little() {
+        let mut awake = Awake::default();
+        assert_eq!(awake.at(at(7)), at(0));
+        assert_eq!(awake.at(at(12)), at(5));
+        // The machine slept for an hour.
+        assert_eq!(awake.at(at(36_012)), at(15));
+        assert_eq!(awake.at(at(36_013)), at(16));
+    }
+
+    #[test]
+    fn a_reader_that_starts_over_has_seen_nothing_before() {
+        let mut watch = Watch::default();
+        for tenths in 0..=20 {
+            watch.look(at(tenths), [("a", 7)]);
+        }
+        assert!(watch.is_late(&"a", LIMIT));
+        watch.start_over();
+        assert!(!watch.is_late(&"a", LIMIT));
+        watch.look(at(21), [("a", 7)]);
+        assert!(!watch.is_late(&"a", LIMIT));
     }
 
     #[test]

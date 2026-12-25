@@ -31,6 +31,7 @@ const EARLIEST_THAT_MAY: Bool;
 const PASSES_ONE_THAT_DOES_NOT_LOOK: Bool;
 const RELEASED_WHEN_NOTHING_IS_LEFT: Bool;
 const LOW_STOPS_ONE_AT_A_TIME: Bool;
+const LEAVES_A_PAUSE: Bool;
 const REFUSES_WHAT_CANNOT_FIT: Bool;
 const WAITS_FOR_ONE_THAT_DOES_NOT_DIE: Bool;
 
@@ -52,6 +53,8 @@ struct Queue {
     stopping: Set<Job>,
     // Of those, who does not die.
     hanging: Set<Job>,
+    // A job has gone a moment ago. What it used is not yet to be seen in the memory of the machine.
+    settling: Bool,
     // History: who started while the present first was the first.
     passed: Set<Job>,
 }
@@ -93,6 +96,7 @@ impl Queue {
             low: false,
             stopping: {},
             hanging: {},
+            settling: false,
             passed: {},
         }
     }
@@ -300,6 +304,7 @@ impl Queue {
             reserved: self.reserved - {j},
             stopping: self.stopping - {j},
             hanging: self.hanging - {j},
+            settling: self.low,
             passed: self.passed - {j},
         }
     }
@@ -317,6 +322,16 @@ impl Queue {
         Queue {
             ..self,
             low: false,
+            settling: false,
+        }
+    }
+
+    // Of which the machine is awake.
+    action a_moment_passes(self) -> Queue {
+        require self.settling;
+        Queue {
+            ..self,
+            settling: false,
         }
     }
 
@@ -328,6 +343,7 @@ impl Queue {
     action stop_for_memory(self, j: Job) -> Queue {
         require self.low && j in self.reserved && j in self.alive && !(j in self.stopping);
         require LOW_STOPS_ONE_AT_A_TIME ==> self.waits_for().len() == 0;
+        require LEAVES_A_PAUSE ==> !self.settling;
         Queue {
             ..self,
             stopping: self.stopping | {j},
@@ -339,6 +355,7 @@ impl Queue {
         Queue {
             ..self,
             hanging: self.hanging | {j},
+            settling: false,
         }
     }
 
@@ -359,11 +376,16 @@ impl Queue {
             self.lower_the_limit(),
             self.memory_runs_low(),
             self.memory_is_back(),
+            self.a_moment_passes(),
         }
     }
 
     action next_without_the_lock(self) -> Queue {
         any { self.next(), any j: Job { self.look(j), self.start_after_look(j), }, }
+    }
+
+    action next_without_trouble(self) -> Queue {
+        any { any j: Job { self.ask(j), self.start(j), self.end(j), self.release(j), }, }
     }
 
     // For a drive test that has to come far.
@@ -379,6 +401,7 @@ impl Queue {
             },
             self.memory_runs_low(),
             self.memory_is_back(),
+            self.a_moment_passes(),
         }
     }
 
@@ -411,6 +434,11 @@ impl Queue {
 
     fn only_one_is_stopped_at_a_time(self) -> Bool {
         (self.stopping - self.hanging).len() <= 1
+    }
+
+    // The job that has gone may have been enough.
+    fn nobody_is_stopped_too_soon(self, next: Queue) -> Bool {
+        self.settling ==> (next.stopping - self.stopping).len() == 0
     }
 
     // Witness: somebody does pass.
@@ -472,6 +500,7 @@ model queue {
     const PASSES_ONE_THAT_DOES_NOT_LOOK = true;
     const RELEASED_WHEN_NOTHING_IS_LEFT = true;
     const LOW_STOPS_ONE_AT_A_TIME = true;
+    const LEAVES_A_PAUSE = true;
     const LOWERED_TO = 4;
     const SOME_DO_NOT_DIE = false;
     const REFUSES_WHAT_CANNOT_FIT = true;
@@ -483,7 +512,10 @@ model queue {
         Queue::the_first_waits_for_nobody_later,
         Queue::only_one_is_stopped_at_a_time,
     ];
-    step_properties = [Queue::starts_in_order];
+    step_properties = [
+        Queue::starts_in_order,
+        Queue::nobody_is_stopped_too_soon,
+    ];
     deadlock = false;
 }
 
@@ -554,6 +586,7 @@ model one_does_not_die {
         all j: Job {
             strongly_fair(fn(q: Queue) { q.stop_for_memory(j) })
         },
+        weakly_fair(fn(q: Queue) { q.a_moment_passes() }),
     ];
 }
 
@@ -631,6 +664,12 @@ model stops_all_when_memory_is_low {
     expect = invariant(Queue::only_one_is_stopped_at_a_time);
 }
 
+model stops_the_next_one_too_soon {
+    ..queue;
+    const LEAVES_A_PAUSE = false;
+    expect = step_property(Queue::nobody_is_stopped_too_soon);
+}
+
 model waits_for_what_can_never_fit {
     ..the_limit_is_lowered;
     const REFUSES_WHAT_CANNOT_FIT = false;
@@ -654,8 +693,30 @@ model driven {
     ];
 }
 
-model low_memory {
+// Where one often passes the first, and where that would often delay it. For drive tests that come to it soon.
+model passing {
     ..driven;
+    const NEEDS = {
+        Need { memory: 1, cores: 1 },
+        Need { memory: 1, cores: 3 },
+        Need { memory: 3, cores: 2 },
+    };
+    next = Queue::next_without_trouble;
+}
+
+model not_passing {
+    ..passing;
+    const NEEDS = {Need { memory: 1, cores: 1 }, Need { memory: 4, cores: 1 },};
+}
+
+// With one kind of job, the drive tests also try most of what may not happen.
+model small_jobs {
+    ..driven;
+    const NEEDS = {Need { memory: 1, cores: 1 },};
+}
+
+model low_memory {
+    ..small_jobs;
     next = Queue::next_for_low_memory;
 }
 
@@ -675,8 +736,22 @@ test queue_drive {
 
 test queue_drive_of_small_jobs {
     ..queue_drive;
+    model = small_jobs;
     args = ["run", "-q", "--locked", "-p", "heavy", "--example", "drive_queue", "--", "0"];
     coverage = partial;
+}
+
+test passing_drive {
+    ..queue_drive;
+    model = passing;
+    args = ["run", "-q", "--locked", "-p", "heavy", "--example", "drive_queue", "--", "0,2,3"];
+    coverage = partial;
+}
+
+test not_passing_drive {
+    ..passing_drive;
+    model = not_passing;
+    args = ["run", "-q", "--locked", "-p", "heavy", "--example", "drive_queue", "--", "0,4"];
 }
 
 test low_memory_drive {
@@ -698,20 +773,20 @@ test admits_by_what_is_free_now {
 }
 
 test whoever_fits_may_pass {
-    ..queue_drive;
+    ..not_passing_drive;
     runtime = node;
     entry = "tools/heavy/drive/mutant.mjs";
-    args = ["drive_queue", "whoever_fits_may_pass"];
+    args = ["drive_queue", "whoever_fits_may_pass", "0,4"];
     coverage = partial;
     shrink = false;
     expect = diverges;
 }
 
 test nobody_passes {
-    ..queue_drive;
+    ..passing_drive;
     runtime = node;
     entry = "tools/heavy/drive/mutant.mjs";
-    args = ["drive_queue", "nobody_passes"];
+    args = ["drive_queue", "nobody_passes", "0,2,3"];
     coverage = partial;
     shrink = false;
     expect = refused_enabled;
@@ -808,10 +883,40 @@ test low_stops_several_at_a_time {
 }
 
 test forgets_the_cores {
-    ..queue_drive_of_small_jobs;
+    ..queue_drive;
     runtime = node;
     entry = "tools/heavy/drive/mutant.mjs";
     args = ["drive_queue", "forgets_the_cores", "2"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test low_leaves_no_pause {
+    ..low_memory_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_queue", "low_leaves_no_pause", "0"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test low_counts_the_time_of_sleep {
+    ..low_memory_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_queue", "low_counts_the_time_of_sleep", "0"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test low_forgets_one_between_two_guards {
+    ..low_memory_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_queue", "low_forgets_one_between_two_guards", "0"];
     coverage = partial;
     shrink = false;
     expect = diverges;

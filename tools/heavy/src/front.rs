@@ -1,11 +1,11 @@
 //! The program that the caller started, while its job runs. It keeps a guard alive, starts the command, and leaves last.
 
 use crate::family::Member;
-use crate::files::{Folder, Job, JobFile, Reason};
+use crate::files::{Folder, Job, JobFile, Reason, Stopped};
 use crate::journal;
 use crate::keeper::Keeper;
 use crate::system::{Identity, System};
-use crate::watch::Watch;
+use crate::watch::{Awake, Watch};
 use std::io;
 use std::time::Duration;
 
@@ -15,6 +15,8 @@ const LATE: Duration = Duration::from_secs(2);
 const AT_ONCE: Duration = Duration::from_secs(2);
 /// After so many of those in a row, no other is started.
 const MOST_FAILURES: u32 = 3;
+/// A job goes on for so long without a guard, or with one that has lost its files. Then the front stops it.
+const PATIENCE: Duration = Duration::from_secs(5);
 
 /// How a child of the front is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -72,17 +74,26 @@ enum Command {
 #[derive(Debug)]
 pub struct Front {
     pub file: JobFile,
+    /// That could not be written yet.
+    is_unsaved: bool,
     /// When the present guard was started.
     guard: Option<Duration>,
+    /// Since when none can be started, because the folder cannot be written.
+    unguarded: Option<Duration>,
     failures: u32,
+    awake: Awake,
+    /// Until this step. What has to pass before a job is stopped is measured by it.
+    awake_for: Duration,
     watch: Watch<u32>,
     command: Command,
     /// It was let go, so it can have started others.
     has_run: bool,
     /// It does the work of a guard itself.
     alone: Option<Keeper>,
-    /// Somebody deleted its files.
-    is_lost: bool,
+    /// What it has stopped then.
+    pub stopped: Vec<Stopped>,
+    /// Since when its files are gone, because somebody deleted them.
+    lost: Option<Duration>,
     last: Option<Job>,
 }
 
@@ -90,13 +101,18 @@ impl Front {
     pub fn new(file: JobFile) -> Front {
         Front {
             file,
+            is_unsaved: false,
             guard: None,
+            unguarded: None,
             failures: 0,
+            awake: Awake::default(),
+            awake_for: Duration::ZERO,
             watch: Watch::default(),
             command: Command::NotStarted,
             has_run: false,
             alone: None,
-            is_lost: false,
+            stopped: Vec::new(),
+            lost: None,
             last: None,
         }
     }
@@ -116,7 +132,8 @@ impl Front {
         children: &mut impl Children,
         now: Duration,
     ) -> io::Result<Step> {
-        self.see_the_command(folder, children);
+        self.awake_for = self.awake.at(now);
+        self.see_the_command(children);
         if self.alone.is_some() {
             return self.act_alone(folder, system);
         }
@@ -131,6 +148,13 @@ impl Front {
             children.end_guard();
             folder.remove(self.file.id)?;
             return Ok(self.leave(Some(job)));
+        }
+        if self.is_unsaved {
+            let result = self.save(folder);
+            // A job that runs already goes on with the guard that it has.
+            if !self.has_run {
+                result?;
+            }
         }
         self.keep_a_guard(folder, children, &job, now)?;
         if self.failures >= MOST_FAILURES {
@@ -148,20 +172,11 @@ impl Front {
         Ok(Step::GoOn)
     }
 
-    fn see_the_command(&mut self, folder: &Folder, children: &mut impl Children) {
+    fn see_the_command(&mut self, children: &mut impl Children) {
         if self.command_is_there() && children.command() == Child::Ended(()) {
             self.command = Command::Ended;
             self.file.main_has_ended = true;
-        }
-        // Again if it could not be written.
-        if self.file.main_has_ended && self.alone.is_none() {
-            let is_written = self
-                .last
-                .as_ref()
-                .is_some_and(|job| job.file.main_has_ended);
-            if !is_written {
-                self.save_again(folder);
-            }
+            self.is_unsaved = true;
         }
     }
 
@@ -169,11 +184,11 @@ impl Front {
         matches!(self.command, Command::IsHalted | Command::Runs)
     }
 
-    /// Not if somebody has deleted the file. A full disk does not matter either.
-    fn save_again(&self, folder: &Folder) {
-        if let Ok(Some(_)) = folder.job_file(self.file.id) {
-            let _ = folder.save_job(&self.file);
-        }
+    /// Only after a look that has found the file: if somebody has deleted it, nobody writes it again.
+    fn save(&mut self, folder: &Folder) -> io::Result<()> {
+        let result = folder.save_job(&self.file);
+        self.is_unsaved = result.is_err();
+        result
     }
 
     fn keep_a_guard(
@@ -186,6 +201,11 @@ impl Front {
         if let Some(since) = self.guard {
             let count = job.guard().map_or(0, |guard| guard.count);
             self.watch.look(now, [(self.file.guard, count)]);
+            // While nobody can write into the folder, no guard can show that it looks. Found out in time, so that a guard
+            // that can write again has done so before it is late.
+            if self.watch.is_late(&self.file.guard, LATE / 2) && self.save(folder).is_err() {
+                self.watch.start_over();
+            }
             match children.guard() {
                 Child::Runs if self.watch.is_late(&self.file.guard, LATE) => {
                     // The next step starts another.
@@ -206,13 +226,26 @@ impl Front {
         if self.failures >= MOST_FAILURES {
             return Ok(());
         }
-        // The number first, so that an older guard knows that it was replaced.
+        // The number first, so that an older guard knows that it was replaced. Without that, none may start.
         self.file.guard += 1;
         self.file.guard_is = None;
+        if let Err(error) = self.save(folder) {
+            self.file.guard -= 1;
+            if !self.has_run {
+                return Err(error);
+            }
+            let since = *self.unguarded.get_or_insert(self.awake_for);
+            if self.awake_for.saturating_sub(since) >= PATIENCE {
+                self.failures = MOST_FAILURES;
+            }
+            return Ok(());
+        }
+        self.unguarded = None;
         self.guard = Some(now);
-        folder.save_job(&self.file)?;
         self.file.guard_is = Some(children.start_guard(&self.file)?);
-        folder.save_job(&self.file)
+        // The next step tries again.
+        let _ = self.save(folder);
+        Ok(())
     }
 
     fn start_the_command(
@@ -233,7 +266,7 @@ impl Front {
                         self.command = Command::Failed(code);
                     }
                 }
-                folder.save_job(&self.file)
+                self.save(folder)
             }
             Command::IsHalted => {
                 let main = self.file.main.as_ref().map(|main| main.id);
@@ -280,18 +313,22 @@ impl Front {
         // Shows the others that somebody does the work. The reason is written before anything is stopped.
         self.file.count += 1;
         self.file.known = keeper.members();
-        self.save_again(folder);
+        // A full disk does not keep it from stopping the job.
+        if let Ok(Some(_)) = folder.job_file(self.file.id) {
+            let _ = self.save(folder);
+        }
         let has_ended = !self.command_is_there();
         let Some(keeper) = &mut self.alone else {
             return Ok(Step::GoOn);
         };
         match found.and_then(|live| keeper.stop_at_once(live, system)) {
             Ok(stopped) => {
-                for one in stopped {
+                for one in &stopped {
                     let id = self.file.id;
-                    let one = journal::stopped(&one);
+                    let one = journal::stopped(one);
                     journal::note(folder, &format!("job {id}: {one}: it had no guard"));
                 }
+                self.stopped.extend(stopped);
                 if !has_ended || !keeper.has_nothing_left() {
                     return Ok(Step::GoOn);
                 }
@@ -315,15 +352,19 @@ impl Front {
     }
 
     /// The guard stops a job whose files are gone, and then ends. The front looks again, because that guard may have been killed.
+    /// One that is halted cannot say so, now that it has no file.
     fn without_files(
         &mut self,
         folder: &Folder,
         system: &mut impl System,
         children: &mut impl Children,
     ) -> io::Result<Step> {
-        self.is_lost = true;
+        let since = *self.lost.get_or_insert(self.awake_for);
         if self.guard.is_some() && children.guard() == Child::Runs {
-            return Ok(Step::GoOn);
+            if self.awake_for.saturating_sub(since) < PATIENCE {
+                return Ok(Step::GoOn);
+            }
+            children.end_guard();
         }
         let Some(job) = &self.last else {
             return Ok(Step::Leave(Told::Lost, None));
@@ -340,10 +381,79 @@ impl Front {
         let reason = job.as_ref().and_then(Job::reason).or(self.file.reason);
         let told = match (reason, &self.command) {
             (_, Command::Failed(code)) => Told::NotStarted(*code),
-            _ if self.is_lost => Told::Lost,
+            _ if self.lost.is_some() => Told::Lost,
             (Some(reason), _) => Told::Stopped(reason),
             (None, _) => Told::ItsOwnEnd,
         };
         Step::Leave(told, job.map(Box::new))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::files::GuardFile;
+    use crate::made_up::{MadeUp, job, process};
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    #[derive(Default)]
+    struct MadeUpChildren {
+        command_goes: bool,
+    }
+
+    impl Children for MadeUpChildren {
+        fn start_guard(&mut self, _job: &JobFile) -> io::Result<Identity> {
+            Ok(process(10, 100, 1).id)
+        }
+        fn guard(&mut self) -> Child<bool> {
+            Child::Runs
+        }
+        fn end_guard(&mut self) {}
+        fn start_command(&mut self) -> Result<Member, NotStarted> {
+            Ok(Member::from(process(20, 200, 1)))
+        }
+        fn let_command_go(&mut self) {
+            self.command_goes = true;
+        }
+        fn command(&mut self) -> Child<()> {
+            Child::Runs
+        }
+    }
+
+    #[test]
+    fn a_command_that_could_not_be_written_down_at_once_starts_later() {
+        let root = std::env::temp_dir().join(format!("heavy-front-{}", std::process::id()));
+        let folder = Folder::open(root.clone()).unwrap();
+        let mut file = job(1, 0, 1, 0).file;
+        folder.boot().clone_into(&mut file.boot);
+        file.guard = 0;
+        folder.save_job(&file).unwrap();
+        let mut front = Front::new(file);
+        let (mut system, mut children) = (MadeUp::default(), MadeUpChildren::default());
+        let mut step = |children: &mut MadeUpChildren, tenth: u64| {
+            let now = Duration::from_millis(tenth * 100);
+            front.step(&folder, &mut system, children, now).is_ok()
+        };
+        let mut guard = GuardFile {
+            number: 1,
+            count: 1,
+            ..GuardFile::default()
+        };
+        assert!(step(&mut children, 0));
+        folder.save_guard(1, &guard).unwrap();
+        // The command is started, halted, and cannot be written down.
+        fs::set_permissions(&root, Permissions::from_mode(0o500)).unwrap();
+        assert!(!step(&mut children, 1));
+        fs::set_permissions(&root, Permissions::from_mode(0o700)).unwrap();
+        assert!(step(&mut children, 2));
+        let main = folder.job_file(1).unwrap().unwrap().main;
+        // Its guard knows it now.
+        guard.known = main.into_iter().collect();
+        folder.save_guard(1, &guard).unwrap();
+        assert!(step(&mut children, 3));
+        fs::remove_dir_all(&root).unwrap();
+        assert!(children.command_goes);
     }
 }

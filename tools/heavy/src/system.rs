@@ -51,7 +51,7 @@ pub const MARK: &str = "HEAVY_JOB";
 pub trait System {
     /// All processes that may be asked about.
     fn processes(&mut self) -> io::Result<Vec<Process>>;
-    /// Those that the kernel told of since the last call, as they were then.
+    /// Those that the kernel told of since the last call, as they were then. In any order: a child can come before its parent.
     fn news(&mut self) -> Vec<Process>;
     /// Asks the kernel to tell of what this one starts.
     fn follow(&mut self, process: Identity);
