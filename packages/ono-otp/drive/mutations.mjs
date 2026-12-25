@@ -166,6 +166,7 @@ Object.assign(mutations, {
   an_open_session_is_restored: ["restart", 'if (!old.ended || old.assignment.role', "if (old.assignment.role"],
   restored_orchestrator_supervises_itself: ["restart", "unsupervise(draft, ({ worker, target }) => worker === successor.id && sameTarget(target, role));", ""],
   a_refused_role_is_told_as_restored: ["restart", 'if (holder === successor) return answer("new", null);', 'return answer("new", null);'],
+  an_undecided_prompt_is_overlooked: ["restart", "state.unresolved.some(({ key }) => key.session === id)", "false"],
   restore_forgets_the_role: ["restart", "promote(draft, project.id, successor.id);", ""],
   a_session_without_the_role_is_restartable: ["restart", 'const error = role !== "same" ? "It is not the orchestrator of its project."\n    :', "const error ="],
 });

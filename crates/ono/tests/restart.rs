@@ -4,7 +4,7 @@
 #![cfg(unix)]
 mod support;
 
-use ono_harnesses::event::Harness;
+use ono_harnesses::event::{BusyState, Harness};
 use onod::{
     decision::{RESTART_WITHIN_MS, RestartApproval},
     ipc::{self, Candidate, Holder, Outcome, Receiver, Request, Response, Targets},
@@ -79,6 +79,36 @@ fn outcome(mut answers: Vec<Response>) -> Outcome {
         Some(Response::Restarted { outcome }) => *outcome,
         other => panic!("{other:?}"),
     }
+}
+
+/// An `ono` that waits for its answer. Once it is dropped, onod sees what it sees of one that
+/// was stopped.
+fn caller(team: &Team, approval: &str) -> UnixStream {
+    let stream = UnixStream::connect(ipc::socket(&team.rig.settings().state)).unwrap();
+    let approval = approval.into();
+    ipc::send(&stream, &Request::Restart { approval }).unwrap();
+    stream
+}
+
+/// What onod notes of a restart that is over. Nobody else is told if `ono` is gone.
+fn noted(team: &Team, id: &str) -> String {
+    let start = format!("restart of {id}: ");
+    until("the restart to be over", Duration::from_secs(90), || {
+        let journal = team.rig.journal();
+        let line = journal.lines().find(|line| line.contains(&start))?;
+        Some(line.to_owned())
+    })
+}
+
+/// The session is as it was: open, with the role, and it gets its mail.
+fn is_left_alone(team: &Team, boss: &str) {
+    let id = session(boss);
+    assert!(!team.rig.session(id, |s| s.ended()));
+    assert!(holder(team).contains(id), "{}", holder(team));
+    team.prompt(boss, "after", "still here");
+    team.until_state(boss, "after", "completed");
+    assert_eq!(team.given("still here"), 1);
+    assert!(!team.rig.session(id, |s| s.ended()));
 }
 
 /// Who the worker says has the role.
@@ -571,5 +601,101 @@ fn a_wait_of_no_time_still_looks_at_the_tab() {
 
     approve_for(&team, "at-once", &[&id], 0);
     let done = outcome(restart(&team, "at-once"));
+    assert_eq!((done.role, done.error.as_deref()), (Holder::New, None));
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_caller_that_leaves_during_the_wait_stops_the_restart() {
+    let team = Team::new();
+    let boss = team.orchestrator();
+    let id = session(&boss).to_owned();
+    team.until_status(&boss, "idle");
+    team.prompt(&boss, "long", "HOLD on");
+    team.until_status(&boss, "working");
+
+    approve(&team, "left", &[&id]);
+    let ono = caller(&team, "left");
+    // onod waits for the turn to end by now.
+    thread::sleep(Duration::from_secs(2));
+    drop(ono);
+    // Nothing else keeps the tab open from here on.
+    team.finish();
+
+    let noted = noted(&team, &id);
+    assert!(noted.contains("ono went away"), "{noted}");
+    is_left_alone(&team, &boss);
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_caller_that_leaves_while_the_worker_is_asked_stops_the_restart() {
+    let team = Team::new();
+    let boss = team.orchestrator();
+    let id = session(&boss).to_owned();
+    team.until_status(&boss, "idle");
+    team.prompt(&boss, "long", "HOLD on");
+    team.until_status(&boss, "working");
+
+    approve(&team, "asked", &[&id]);
+    let ono = caller(&team, "asked");
+    thread::sleep(Duration::from_secs(2));
+    // The last question before the close stays on its way.
+    team.cloud.hold_answers();
+    team.finish();
+    team.rig.until_status(&id, "done");
+    // By then onod has looked twice and has asked. It waits ten seconds for the answer.
+    thread::sleep(Duration::from_secs(4));
+    drop(ono);
+    team.cloud.let_answers_through();
+
+    let noted = noted(&team, &id);
+    assert!(noted.contains("ono went away"), "{noted}");
+    is_left_alone(&team, &boss);
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_closed_tab_is_followed_up_after_its_caller_has_left() {
+    let team = Team::new();
+    let boss = team.orchestrator();
+    let id = session(&boss).to_owned();
+    team.prompt(&boss, "first", "build it");
+    team.until_state(&boss, "first", "completed");
+    team.until_acknowledged();
+
+    approve(&team, "closed", &[&id]);
+    let ono = caller(&team, "closed");
+    until("the tab to be closed", PATIENCE, || {
+        let is_closed =
+            |s: &onod::delivery::Session| s.ended() || s.waiting_for() == Some(BusyState::Closing);
+        team.rig.session(&id, is_closed).then_some(())
+    });
+    // The worker is not to hear of the end while `ono` is still there.
+    team.cloud.hold_answers();
+    assert!(holder(&team).contains(&id), "{}", holder(&team));
+    drop(ono);
+    // Time for onod to see that, if it looked.
+    thread::sleep(Duration::from_secs(1));
+    assert!(holder(&team).contains(&id), "{}", holder(&team));
+    team.cloud.let_answers_through();
+
+    let noted = noted(&team, &id);
+    assert!(noted.contains("done (role: New)"), "{noted}");
+    let sessions = team.rig.with(|e| Ok(e.sessions()));
+    let mut resumed = sessions
+        .iter()
+        .filter(|s| s.resumed_from.as_deref() == Some(id.as_str()));
+    let new = resumed.next().unwrap();
+    assert!(resumed.next().is_none() && !new.ended, "{sessions:?}");
+    assert!(holder(&team).contains(&new.id), "{}", holder(&team));
+
+    // It is over, so another one can start.
+    let agent = format!("mac:{}", new.id);
+    team.prompt(&agent, "second", "and again");
+    team.until_state(&agent, "second", "completed");
+    team.until_acknowledged();
+    approve(&team, "next", &[&new.id]);
+    let done = outcome(restart(&team, "next"));
     assert_eq!((done.role, done.error.as_deref()), (Holder::New, None));
 }

@@ -682,6 +682,21 @@ function restart(): Fixture {
       if (session !== undefined) world.send({ type: "host_result", request, session, result: { type: "ok" } });
     }
   };
+  const undecided = () => world.state.unresolved.find(({ mail }) => mail.source.type === "prompt");
+  const prompt = () => {
+    if (!world.state.submissions.size) return "Unsent";
+    if (undecided()) return "Undecided";
+    return world.state.mailbox.some(({ source }) => source.type === "prompt") ? "WaitsAgain" : "Read";
+  };
+  /** onod types it, and gives up before a hook says that the agent has it. */
+  const giveUpOnPrompt = () => {
+    world.hears(old, `ready${tries}`, { type: "ready" });
+    world.command({ name: "agents_prompt", args: { agentId: old, requestId: "prompt", text: "go" } });
+    const [sent] = world.effects.flatMap(effect => effect.type === "deliver" ? [effect.delivery] : []);
+    if (!sent) throw new Error("the prompt was not sent");
+    const { message, session, attempt } = sent;
+    world.must({ type: "unresolved", key: { message, session, attempt } });
+  };
   const end = (session: string) =>
     world.must({ type: "event", event: world.event(session, `${session}/end${tries}`, ended("normal", false)) });
   const named = { same: "Same", other: "Other", vacant: "NoHolder", new: "New", unknown: "Nothing" } as const;
@@ -691,6 +706,7 @@ function restart(): Fixture {
       tries += 1;
       const open = world.state.sessions.get(old)?.ended === null;
       const is = role();
+      const asked = undecided();
       let next: [string, boolean] = ["Nothing", false];
       if (action === "tab_ends" && open) end(old);
       else if (action === "someone_else_takes_the_role" && (is === "Old" || is === "Vacant")) world.promote(project, other);
@@ -698,6 +714,8 @@ function restart(): Fixture {
         world.command({ name: "agents_wake", args: { agentId: old } });
         opens();
       } else if (action === "the_new_tab_ends" && resumers().length === 1) end(resumers()[0]!);
+      else if (action === "a_prompt_is_unconfirmed" && is === "Old" && prompt() === "Unsent") giveUpOnPrompt();
+      else if (action === "a_person_decides" && asked) world.must({ type: "settle", settle: { ...asked.key, action: "read" } });
       else if (action === "ask") {
         const said = restartable(world.state, old);
         next = [named[said.role], said.error !== null];
@@ -719,6 +737,7 @@ function restart(): Fixture {
         resumed: sessions.length,
         supervises_itself: [...world.state.supervisions.values()]
           .some(({ worker }) => sessions.includes(worker) && worker === holder()),
+        prompt: prompt(),
         answer,
         refused,
       };

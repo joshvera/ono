@@ -27,7 +27,7 @@ const ACCESS: &str = r#"[
 {"account":"vera","role":"mcp","sha256":"AGENTS"}
 ]"#;
 
-/// Between onod and the worker. It can be cut, or lose what onod says.
+/// Between onod and the worker. It can be cut, or lose what onod says, or hold it back.
 #[derive(Default)]
 struct Line {
     to: AtomicU16,
@@ -37,6 +37,7 @@ struct Line {
 struct State {
     cut: bool,
     deaf: bool,
+    held: bool,
     open: Vec<TcpStream>,
 }
 impl Line {
@@ -56,6 +57,9 @@ impl Line {
             thread::spawn(move || {
                 let mut bytes = [0; 16 * 1024];
                 while let Ok(count @ 1..) = from.read(&mut bytes) {
+                    while is_up && line.state.lock().unwrap().held {
+                        thread::sleep(Duration::from_millis(5));
+                    }
                     let lost = is_up && line.state.lock().unwrap().deaf;
                     if !lost && to.write_all(&bytes[..count]).is_err() {
                         break;
@@ -181,6 +185,14 @@ impl Cloud {
     /// The worker is still heard, but nothing that onod says arrives.
     pub fn lose_answers(&self) {
         self.line.state.lock().unwrap().deaf = true;
+    }
+
+    /// What onod says from now on arrives only once it is let through.
+    pub fn hold_answers(&self) {
+        self.line.state.lock().unwrap().held = true;
+    }
+    pub fn let_answers_through(&self) {
+        self.line.state.lock().unwrap().held = false;
     }
 
     pub fn until_online(&self, online: bool) {
