@@ -3,7 +3,10 @@
 use ono_rex::{LabelError, WindowLabel};
 use onod::names::{Era, Holds, Label, Names, Now, Stage, Write};
 use serde::{Deserialize, Serialize};
-use std::io::{self, BufRead};
+use std::{
+    io::{self, BufRead},
+    mem,
+};
 
 const MINUTE: u64 = 60_000;
 
@@ -28,7 +31,7 @@ struct View {
     other_first: bool,
     news: u8,
     news_label: u8,
-    news_old: bool,
+    news_age: u8,
     request: u8,
     asked: u8,
     stray: bool,
@@ -40,6 +43,7 @@ struct View {
     wanted: u8,
     renames: u32,
     untaken: bool,
+    theirs: bool,
     repeats: u8,
     waits: bool,
     lost_none: bool,
@@ -59,10 +63,22 @@ fn number(label: &Label) -> u8 {
     NAMES.iter().position(|n| *n == name).unwrap() as u8
 }
 
+/// How the label that somebody else gave stands to onod's writes.
+#[derive(Clone, Copy, PartialEq)]
+enum Age {
+    Newer,
+    /// The one without an answer went over it.
+    Covered,
+    TooLate,
+    /// Nobody asked for the write that went over it.
+    Buried,
+}
+
 /// A label that somebody else gave.
 struct News {
     at: WindowLabel,
     heard: bool,
+    age: Age,
 }
 struct Asked {
     write: Write,
@@ -84,10 +100,10 @@ struct Driver {
     other_first: bool,
     news: Option<News>,
     asked: Option<Asked>,
+    /// Events of onod's own writes, which come after the older `news`.
+    late: Vec<WindowLabel>,
     stray: Option<Label>,
     refused: bool,
-    /// The revision of the last answer.
-    covered: u64,
     acts: u8,
 }
 
@@ -108,9 +124,9 @@ impl Driver {
             other_first: beside,
             news: None,
             asked: None,
+            late: Vec::new(),
             stray: None,
             refused: false,
-            covered: 0,
             acts: 0,
         };
         driver.read();
@@ -158,6 +174,7 @@ impl Driver {
             self.news = Some(News {
                 at: self.at(),
                 heard: false,
+                age: Age::Newer,
             });
         }
     }
@@ -167,10 +184,25 @@ impl Driver {
             awake_ms: self.awake,
             era: &self.era,
         };
+        if answer.is_ok()
+            && let Some(news) = &mut self.news
+            && matches!(news.age, Age::Covered | Age::Buried)
+        {
+            let is_theirs = self.names.stored().is_theirs;
+            news.age = if is_theirs { Age::Buried } else { Age::TooLate };
+        }
         self.names.answered(answer, now);
         self.news = self.news.take().filter(|news| !news.heard);
-        if let Some(late) = self.asked.take().and_then(|asked| asked.late) {
-            self.hear(&late);
+        self.late
+            .extend(self.asked.take().and_then(|asked| asked.late));
+        self.hear_what_is_late();
+    }
+
+    fn hear_what_is_late(&mut self) {
+        if self.news.as_ref().is_none_or(|news| news.heard) {
+            for at in mem::take(&mut self.late) {
+                self.hear(&at);
+            }
         }
     }
 
@@ -178,6 +210,7 @@ impl Driver {
         self.rex = false;
         self.refused = false;
         self.news = None;
+        self.late.clear();
         if let Some(asked) = self.asked.take()
             && asked.revision.is_none()
         {
@@ -194,7 +227,6 @@ impl Driver {
                 can_come && lost.label == label(number)
             })
         };
-        let covered = self.asked.as_ref().and_then(|asked| asked.revision);
         let window = self.names.window();
         View {
             rex: self.rex,
@@ -207,10 +239,7 @@ impl Driver {
                 Some(news) => 1 + u8::from(news.heard),
             },
             news_label: self.news.as_ref().map_or(0, |news| number(&news.at.label)),
-            news_old: self
-                .news
-                .as_ref()
-                .is_some_and(|news| news.at.revision <= covered.unwrap_or(self.covered)),
+            news_age: self.news.as_ref().map_or(0, |news| news.age as u8),
             request: match &self.asked {
                 None => 0,
                 Some(asked) => 1 + u8::from(asked.revision.is_some()),
@@ -239,6 +268,7 @@ impl Driver {
             wanted: number(&stored.wanted),
             renames: stored.renames.min(6),
             untaken: stored.untaken,
+            theirs: stored.is_theirs,
             repeats: self.names.untaken().map_or(5, |(_, label)| number(label)),
             waits: self.refused,
             lost_none: lost(0),
@@ -280,19 +310,26 @@ impl Driver {
             "window_moves_to_another_session" if may_move && v.group == 1 => {
                 self.group = 2;
                 self.revision = 1;
-                self.covered = 0;
                 self.moved();
             }
             "first_agent_leaves" if v.other_first && may_move => {
                 self.other_first = false;
                 self.moved();
             }
+            // Rex sends its events in order.
+            "rex_carries_it_out" if v.news == 1 => return "refused",
             "rex_carries_it_out" | "rex_carries_it_out_and_the_event_is_late" if v.request == 1 => {
                 if self.label != v.asked {
                     self.label = v.asked;
                     self.revision += 1;
                 }
                 let event = self.at();
+                if let Some(news) = &mut self.news
+                    && news.age == Age::Newer
+                {
+                    let is_same = news.at.revision == event.revision;
+                    news.age = if is_same { Age::TooLate } else { Age::Covered };
+                }
                 let is_late = action != "rex_carries_it_out";
                 if let Some(asked) = &mut self.asked {
                     asked.revision = Some(event.revision);
@@ -304,8 +341,7 @@ impl Driver {
             }
             "rex_answers" if v.request == 2 => {
                 let revision = self.asked.as_ref().and_then(|asked| asked.revision);
-                self.covered = revision.unwrap();
-                self.answer(Ok(self.covered));
+                self.answer(Ok(revision.unwrap()));
             }
             "rex_refuses" if v.request == 1 => {
                 self.refused = true;
@@ -333,6 +369,7 @@ impl Driver {
                     news.heard = true;
                     self.news = Some(news);
                 }
+                self.hear_what_is_late();
             }
             "write" => match self.names.write(&self.era) {
                 Some(write) if v.rex => {

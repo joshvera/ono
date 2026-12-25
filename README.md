@@ -241,6 +241,10 @@ It is a probe to find out whether such wakes are worth having, and `ono-sendai` 
 node tools/pr-watch/src/main.ts --dry-run   # what it would send. Needs its configuration first
 ```
 
+### Memory and disk: `host-watch`, optional
+
+[`tools/host-watch`](tools/host-watch/README.md) runs on your Mac, records which programs use its memory, and prompts one orchestrator when the disk or the memory runs out, or when Rex or ono is not usable. It stops nothing.
+
 ### When something waits for you
 
 `ono-web` shows what needs a person: a vacant role, a delivery that may not have arrived, a tab whose composer holds mail back, and questions from agents. Permission prompts are shown there too, but you answer them in the agent's own tab.

@@ -45,6 +45,13 @@ For [RFD 0003](RFD0003-tab-adoption-and-rename-sync.md). Nothing starts before t
 - [x] Test: both sides are renamed while `onod` is down. Then the same with only one of them.
 - [ ] With the four real agents: titles and `/rename` leave the agent's name alone. Measured in Rex, and tested with a scripted agent that sets its title all the time.
 - [x] Tool descriptions: `agents_update` renames the tab too.
+- [x] `ono-otp`: a rename without an emoji keeps the agent's, and the answer has it. Clearing the label clears both. The label of what a rename makes of an agent reads as the same label, however long it is.
+- [x] `onod`: a rename that such a correction went over is reported. Tests: before and after the answer, two writes in a row, after a restart, and not for `agents_update`.
+- [x] A drive of the spec's `Tab` through `onod` and `ono-otp` together, with older versions of either, and a control for each new rule.
+- [x] Tests with a real Rex: a person's second rename beside the correction, sixty times with other delays; a restart before and after the answer; one correction is one write; from `ono-worker` to the tab and back.
+- [x] `ono-otp`: the agent's emoji is known in front of a name also if it is no `RGI_Emoji`, such as a bare gear or a word. Test: a label that shows it is left alone, for each of these.
+- [x] `onod`: every rename that has waited for an answer is told, not only the last. Tests: with the log on disk, and with a real Rex, a label that is cleared and typed again beside a correction.
+- [ ] The same by hand in the Rex app.
 
 ## B. Adoption
 

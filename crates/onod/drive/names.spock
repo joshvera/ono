@@ -3,13 +3,15 @@
 //
 // Labels and names: 0 none, 1 and 2 are given in ono, 3 by a person, 4 is another window's. `repeats` is 5 if there is no rename to repeat.
 // `news`: the event of a label that somebody else gave. 0 none, 1 on its way, 2 heard, and waiting for the answer to a write.
-// `news_old`: that answer is about a later moment. `request`: 0 none, 1 on its way, 2 carried out.
+// `news_age`: 0 it is newer than every write, 1 the write without an answer went over it, 2 an answered one did, or gave the same label, and it is
+// too late, 3 the same, but nobody asked for that write, so it still counts. `request`: 0 none, 1 on its way, 2 carried out.
+// `theirs`: the name that `onod` wants is a person's last rename, or what `ono-worker` has made of it.
 // `stage`, of a file without names: 0 nothing known, 1 the tab was read, 2 the name came, 3 it came second, 4 both are known.
 // `holds`: 0 the window shows the name, 1 it had one of its own, 2 another agent was there first.
 struct Tab {
     rex: Bool, label: 0..=4, window: 1..=2, group: 1..=2, other_first: Bool,
-    news: 0..=2, news_label: 0..=4, news_old: Bool, request: 0..=2, asked: 0..=4, stray: Bool, stray_label: 0..=4,
-    stage: 0..=4, known_window: 0..=2, holds: 0..=2, agreed: 0..=4, wanted: 0..=4, renames: 0..=6, untaken: Bool, repeats: 0..=5,
+    news: 0..=2, news_label: 0..=4, news_age: 0..=3, request: 0..=2, asked: 0..=4, stray: Bool, stray_label: 0..=4,
+    stage: 0..=4, known_window: 0..=2, holds: 0..=2, agreed: 0..=4, wanted: 0..=4, renames: 0..=6, untaken: Bool, theirs: Bool, repeats: 0..=5,
     waits: Bool, lost_none: Bool, lost_1: Bool, lost_2: Bool, lost_3: Bool, lost_4: Bool,
     acts: 0..=3,
 }
@@ -17,8 +19,8 @@ impl Tab {
     fn first_state() -> Tab {
         Tab {
             rex: true, label: 1, window: 1, group: 1, other_first: false,
-            news: 0, news_label: 0, news_old: false, request: 0, asked: 0, stray: false, stray_label: 0,
-            stage: 4, known_window: 1, holds: 0, agreed: 1, wanted: 1, renames: 0, untaken: false, repeats: 5,
+            news: 0, news_label: 0, news_age: 0, request: 0, asked: 0, stray: false, stray_label: 0,
+            stage: 4, known_window: 1, holds: 0, agreed: 1, wanted: 1, renames: 0, untaken: false, theirs: false, repeats: 5,
             waits: false, lost_none: false, lost_1: false, lost_2: false, lost_3: false, lost_4: false,
             acts: 0,
         }
@@ -35,10 +37,14 @@ impl Tab {
         }
     }
     fn forgets(self) -> Tab { Self { ..self, lost_none: false, lost_1: false, lost_2: false, lost_3: false, lost_4: false } }
-    fn no_news(self) -> Tab { Self { ..self, news: 0, news_label: 0, news_old: false } }
+    fn no_news(self) -> Tab { Self { ..self, news: 0, news_label: 0, news_age: 0 } }
 
     fn report(self, name: 0..=4) -> Tab {
-        Self { ..self, agreed: name, wanted: name, renames: if self.renames < 6 { self.renames + 1 } else { 6 }, untaken: true, repeats: name, holds: 0 }
+        Self { ..self, agreed: name, wanted: name, renames: if self.renames < 6 { self.renames + 1 } else { 6 }, untaken: true, theirs: true, repeats: name, holds: 0 }
+    }
+    // The tab does not show it any more.
+    fn dig_up(self, name: 0..=4) -> Tab {
+        if self.is_lost(name) || self.holds == 2 { self } else { Self { ..self.report(name), agreed: self.agreed } }
     }
     fn look(self, name: 0..=4) -> Tab {
         if name == self.agreed { self }
@@ -69,7 +75,7 @@ impl Tab {
     // ─── People ───
     fn labeled(self, name: 0..=4) -> Tab {
         if self.label == name { self }
-        else if self.rex { Self { ..self, label: name, news: 1, news_label: name, news_old: false } }
+        else if self.rex { Self { ..self, label: name, news: 1, news_label: name, news_age: 0 } }
         else { Self { ..self, label: name } }
     }
     fn person_gives(self, name: 0..=4) -> Tab { Self { ..self.labeled(name), acts: if self.acts < 3 { self.acts + 1 } else { 3 } } }
@@ -99,16 +105,29 @@ impl Tab {
 
     // ─── Rex ───
     // It answers with the revision of now, which covers all that came before.
-    fn carried_out(self) -> Tab { Self { ..self, label: self.asked, request: 2, news_old: self.news != 0 } }
-    action rex_carries_it_out(self) -> Tab { require self.request == 1; self.carried_out() }
-    action rex_carries_it_out_and_the_event_is_late(self) -> Tab { require self.request == 1; self.carried_out() }
-    fn hears_what_waited(self) -> Tab {
-        let now = if self.news == 2 { self.no_news() } else { self };
-        if self.news == 2 && !self.news_old { now.look(self.news_label) } else { now }
+    fn carried_out(self) -> Tab {
+        let covers = self.news != 0 && self.news_age == 0;
+        Self {
+            ..self, label: self.asked, request: 2,
+            news_age: if !covers { self.news_age } else if self.news_label == self.asked { 2 } else { 1 },
+        }
     }
+    // Events come in order, so an older one has come before.
+    action rex_carries_it_out(self) -> Tab { require self.request == 1 && self.news != 1; self.carried_out() }
+    action rex_carries_it_out_and_the_event_is_late(self) -> Tab { require self.request == 1; self.carried_out() }
+    fn hears(self) -> Tab {
+        if self.news_age == 0 { self.no_news().look(self.news_label) }
+        else if self.news_age == 3 { self.no_news().dig_up(self.news_label) }
+        else { self.no_news() }
+    }
+    fn hears_what_waited(self) -> Tab { if self.news == 2 { self.hears() } else { self } }
     action rex_answers(self) -> Tab {
         require self.request == 2;
-        Self { ..self, agreed: self.asked, request: 0, asked: 0 }.hears_what_waited()
+        let is_over = self.news_age == 1 || self.news_age == 3;
+        Self {
+            ..self, agreed: self.asked, request: 0, asked: 0,
+            news_age: if !is_over { self.news_age } else if self.theirs { 3 } else { 2 },
+        }.hears_what_waited()
     }
     action rex_refuses(self) -> Tab {
         require self.request == 1;
@@ -133,8 +152,8 @@ impl Tab {
     action hear_the_event(self) -> Tab {
         require self.rex && self.news == 1;
         if self.request != 0 { Self { ..self, news: 2 } }
-        else if self.stage != 4 || self.news_old { self.no_news() }
-        else { self.no_news().look(self.news_label) }
+        else if self.stage != 4 { self.no_news() }
+        else { self.hears() }
     }
     action write(self) -> Tab {
         require self.rex && self.stage == 4 && self.holds == 0 && self.request == 0 && !self.untaken && !self.waits && self.wanted != self.agreed;
@@ -145,14 +164,14 @@ impl Tab {
         require !self.stray && self.request == 0 && !self.other_first;
         Self {
             ..self.forgets().no_news(), rex: false, waits: false, stage: 0, known_window: 0, holds: 0, agreed: 0, wanted: 0, renames: 0,
-            untaken: false, repeats: 5,
+            untaken: false, theirs: false, repeats: 5,
         }
     }
 
     // ─── ono-worker ───
     fn told(self, name: 0..=4) -> Tab {
         let now = Self {
-            ..self, wanted: name, untaken: false, repeats: 5, renames: if self.stage < 2 { 1 } else { self.renames },
+            ..self, wanted: name, untaken: false, theirs: self.theirs && (self.untaken || name == self.wanted), repeats: 5, renames: if self.stage < 2 { 1 } else { self.renames },
             stage: if self.stage < 2 { self.stage + 2 } else { self.stage },
             holds: if self.stage == 4 && self.holds == 1 && name != self.wanted { 0 } else { self.holds },
         };
@@ -207,6 +226,14 @@ impl Tab {
         }
     }
 
+    // Nor does a person often rename a tab twice around a write that puts the emoji back. Here 2 is what `ono-worker` makes of the first name.
+    action with_corrections(self) -> Tab {
+        any {
+            self.person_gives_it_a_name(), self.person_clears_it(), self.hear_the_event(), self.ono_calls_it_2(), self.ono_takes_the_rename(),
+            self.write(), self.rex_carries_it_out(), self.rex_carries_it_out_and_the_event_is_late(), self.rex_answers(), self.another_tab_opens(),
+        }
+    }
+
     // A rename that nobody has taken yet is what the tab showed last, as far as onod knows, unless the pane has moved.
     fn a_rename_is_not_written_over(self) -> Bool { self.untaken ==> self.request == 0 || self.asked != self.wanted }
     fn a_guest_reports_nothing(self) -> Bool { self.holds == 2 ==> self.request == 0 }
@@ -218,6 +245,7 @@ model names {
 model lost_writes { ..names; next = Tab::with_lost_writes; }
 model moves { ..names; next = Tab::with_moves; }
 model refusals { ..names; next = Tab::with_refusals; }
+model corrections { ..names; next = Tab::with_corrections; }
 test names_drive {
     model = names;
     mode = drive;
@@ -268,6 +296,27 @@ test refusals_drive {
     seeds = 128;
     steps = 60;
     expect = ok;
+}
+
+test corrections_drive {
+    ..names_drive;
+    model = corrections;
+}
+
+test correction_buries_a_rename {
+    ..corrections_drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["names", "correction_buries_a_rename"];
+    expect = diverges;
+}
+
+test agents_update_gives_way {
+    ..corrections_drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["names", "agents_update_gives_way"];
+    expect = diverges;
 }
 
 test own_event_is_a_rename {

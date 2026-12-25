@@ -1,7 +1,7 @@
 // One name for an agent and its tab: how a label is made and read, and who hears of a change.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { labelOf, readLabel } from "#otp/label";
+import { labelOf, readLabel, readRename } from "#otp/label";
 import { Account } from "./helpers.mjs";
 
 const points = (...codes) => String.fromCodePoint(...codes);
@@ -53,6 +53,69 @@ test("the label of what was read is the same label", () => {
   for (const label of ["x".repeat(128), `${FIRE} ${"x".repeat(126)}`, FIRE.repeat(128)]) assert.equal(labelOf(readLabel(label)), label);
 });
 
+test("a rename without an emoji keeps the agent's, and its tab gets that back", () => {
+  const agent = { name: "Fix login", emoji: FIRE };
+  for (const [typed, name, emoji, label] of [
+    ["ono", "ono", FIRE, `${FIRE} ono`],
+    // Another emoji replaces it, also if the space is forgotten or there are two.
+    [`${HEART} ono`, "ono", HEART, `${HEART} ono`],
+    [`${HEART}ono`, "ono", HEART, `${HEART} ono`],
+    [`${FAMILY}  ono`, "ono", FAMILY, `${FAMILY} ono`],
+    [`${FIRE}ono`, "ono", FIRE, `${FIRE} ono`],
+    // Whoever leaves only an emoji has cleared the name.
+    [FIRE, "", FIRE, FIRE],
+    [HEART, "", HEART, HEART],
+    ["1 one", "1 one", FIRE, `${FIRE} 1 one`],
+    ["ono 🚀", "ono 🚀", FIRE, `${FIRE} ono 🚀`],
+  ]) {
+    const read = readRename(typed, agent);
+    assert.deepEqual(read, { name, emoji }, typed);
+    assert.equal(labelOf(read), label, typed);
+    // So a label that ono has corrected is never corrected again.
+    assert.deepEqual(readRename(label, read), read, typed);
+  }
+  assert.deepEqual(readRename(null, agent), { name: "", emoji: "" });
+});
+
+test("an agent's emoji is known in front of its name, whatever text it is", () => {
+  const GEAR = points(0x2699);
+  const PLAIN = points(0x2764);
+  // The tools take any text of up to 16 code points for one.
+  for (const emoji of [GEAR, PLAIN, "★", "✓", "WIP", "a b", FIRE + FIRE, FIRE + GEAR, HEART, " ", ` ${FIRE} `, "\t"]) {
+    const agent = { name: "Old", emoji };
+    const shown = labelOf({ name: "ono", emoji });
+    assert.equal(labelOf(readRename(shown, agent)), shown, `${JSON.stringify(emoji)} was left alone`);
+    assert.equal(readRename(shown, agent).name, "ono", JSON.stringify(emoji));
+    for (const typed of ["ono", `${GEAR} ono`, `${GEAR}ono`, "WIPe", `${HEART} ono`, FIRE, GEAR, `${FIRE}  ono`]) {
+      const read = readRename(typed, agent);
+      const label = labelOf(read);
+      assert.equal(labelOf(readRename(label, read)), label, JSON.stringify([emoji, typed]));
+    }
+  }
+  assert.deepEqual(readRename(GEAR, { name: "Old", emoji: GEAR }), { name: "", emoji: GEAR });
+  assert.deepEqual(readRename("WIPe", { name: "Old", emoji: "WIP" }), { name: "WIPe", emoji: "WIP" });
+  // The same emoji, drawn as text or in color. The agent's stays, unless the other one is an emoji of its own.
+  assert.deepEqual(readRename(`${PLAIN} ono`, { name: "Old", emoji: HEART }), { name: "ono", emoji: HEART });
+  assert.deepEqual(readRename(`${HEART} ono`, { name: "Old", emoji: PLAIN }), { name: "ono", emoji: HEART });
+  assert.equal(readRename(`${PLAIN} ono ${HEART}`, { name: "Old", emoji: HEART }).name, `ono ${HEART}`, "the name stays as typed");
+  // One that shows nothing is none.
+  assert.deepEqual(readRename(FIRE, { name: "Old", emoji: " " }), readLabel(FIRE));
+});
+
+test("an agent without an emoji is called what its tab says, as at an adoption", () => {
+  for (const label of [null, "ono", FIRE, `${FIRE} ono`, `${FIRE}ono`, `${FIRE}  ono`]) {
+    assert.deepEqual(readRename(label, { name: "Fix login", emoji: "" }), readLabel(label));
+  }
+});
+
+test("the label that a rename ends with is read as the same label, however long", () => {
+  for (const typed of ["x".repeat(128), `${"x".repeat(125)} yy`, FAMILY.repeat(18), `${HEART}${"x".repeat(126)}`, `a${points(0x301).repeat(127)}`]) {
+    const label = labelOf(readRename(typed, { name: "", emoji: FIRE }));
+    assert.ok(length(label) <= 128, typed);
+    assert.equal(labelOf(readRename(label, { name: "", emoji: FIRE })), label);
+  }
+});
+
 test("a label that is too long is cut between two graphemes, and has at most 128 code points", () => {
   assert.equal(labelOf({ name: "x".repeat(129), emoji: "" }), `${"x".repeat(127)}…`);
   // A family has 7 code points, so 18 of them are 126 and the next would not fit.
@@ -93,7 +156,7 @@ test("a new tab is asked for with the agent's label, and a wake with the one it 
   renamed(1, "Theirs");
   account.end(session);
   assert.ok(account.run("agents_wake", { agentId: session }));
-  assert.equal(account.sent("host_command")[0].label, "Theirs");
+  assert.equal(account.sent("host_command")[0].label, `${FIRE} Theirs`);
   const woken = [...account.state.sessions.values()].at(-1);
   assert.equal(woken.renamesTaken, 0, "onod counts from the start in the new session");
 });
@@ -120,6 +183,42 @@ test("a person's rename is taken once, with its emoji, and always answered", () 
   renamed(3, null);
   assert.deepEqual(agent(), { name: "", emoji: "", renamesTaken: 3 });
   assert.deepEqual(account.effects, [{ type: "name", session, label: null, taken: 3 }]);
+});
+
+test("a person's rename without an emoji is answered with the label that the tab gets", () => {
+  const { account, session, agent, renamed } = running();
+  const answered = label => assert.deepEqual(account.effects, [{ type: "name", session, label, taken: agent().renamesTaken }]);
+  renamed(1, "ono");
+  assert.deepEqual(agent(), { name: "ono", emoji: FIRE, renamesTaken: 1 });
+  answered(`${FIRE} ono`);
+  // The answer was lost.
+  renamed(1, "ono");
+  assert.deepEqual(agent(), { name: "ono", emoji: FIRE, renamesTaken: 1 });
+  answered(`${FIRE} ono`);
+  // agents_update came first, so its emoji is the one that stays.
+  assert.ok(account.run("agents_update", { agentId: session, name: "Ours", emoji: HEART }));
+  renamed(2, "Theirs");
+  assert.deepEqual(agent(), { name: "Theirs", emoji: HEART, renamesTaken: 2 });
+  answered(`${HEART} Theirs`);
+  // The emoji goes with the whole label, and does not come back by itself.
+  renamed(3, null);
+  answered(null);
+  renamed(4, "ono");
+  assert.deepEqual(agent(), { name: "ono", emoji: "", renamesTaken: 4 });
+  answered("ono");
+});
+
+test("a rename since the list keeps the emoji that the adoption gave", () => {
+  const account = new Account();
+  connect(account, ["names", "adopt"]);
+  account.must({ type: "found", host: "h", agents: [{ session: "s", harness: "claude", workspace: null, label: `${FIRE} Old` }] });
+  assert.ok(account.run("agents_adopt", { host: "h", agentId: "s", emoji: HEART }));
+  const [{ request }] = account.sent("host_command");
+  account.must({ type: "host_result", request, session: "s", result: { type: "ok" } });
+  account.must({ type: "renamed", session: "s", count: 1, label: "ono" });
+  const { name, emoji } = account.state.sessions.get("s");
+  assert.deepEqual({ name, emoji }, { name: "ono", emoji: HEART });
+  assert.deepEqual(account.sent("name").map(({ label }) => label), [`${HEART} ono`]);
 });
 
 test("a rename of a session that is gone changes nothing", () => {

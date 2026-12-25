@@ -204,6 +204,32 @@ fn an_agent_and_its_tab_have_one_name_whoever_gives_it() {
         Some("🧪 Test logout")
     );
 
+    // Without an emoji it is a new name for the same agent, which keeps its own.
+    let revision = |tab: &TabId| app.window(tab).unwrap().unwrap().revision;
+    let tab = team
+        .rig
+        .session(id, |s| TabId(s.place().unwrap().tab.clone()));
+    let before = revision(&tab);
+    app.label(&at.session, &at.window, Some("ono")).unwrap();
+    until_label(id, "🧪 ono");
+    let found = team.cloud.tool("agents_get", &json!({"agentId": agent}))["agent"].clone();
+    assert_eq!(
+        (&found["name"], &found["emoji"]),
+        (&json!("ono"), &json!("🧪"))
+    );
+    until("the rename to be taken", PATIENCE, || {
+        let is_done = |s: &onod::delivery::Session| {
+            let names = s.names().unwrap();
+            names.untaken().is_none() && names.stored().writing.is_none()
+        };
+        team.rig.session(id, is_done).then_some(())
+    });
+    assert_eq!(
+        revision(&tab),
+        before + 2,
+        "the person's rename and one write"
+    );
+
     // The next agent of the conversation goes on with that name.
     team.prompt(&agent, "first", "build it");
     team.until_state(&agent, "first", "completed");
@@ -218,7 +244,7 @@ fn an_agent_and_its_tab_have_one_name_whoever_gives_it() {
     let woken = woken["agent"]["id"].as_str().unwrap().to_owned();
     assert_ne!(woken, agent);
     let label = tab_label(&app, &team.rig, session(&woken));
-    assert_eq!(label.as_deref(), Some("🧪 Test logout"));
+    assert_eq!(label.as_deref(), Some("🧪 ono"));
 }
 
 /// ono-otp has the limit, onod adds the frame and the contract, and Claude Code cuts off what is too long.

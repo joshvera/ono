@@ -15,6 +15,7 @@ declare module "node:fs/promises" {
   export function writeFile(path: string, text: string, options: { mode: number }): Promise<void>;
   export function appendFile(path: string, text: string, options: { mode: number }): Promise<void>;
   export function rename(from: string, to: string): Promise<void>;
+  export function stat(path: string): Promise<{ mtimeMs: number }>;
 }
 declare module "node:os" {
   export function homedir(): string;

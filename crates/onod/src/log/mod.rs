@@ -126,10 +126,12 @@ impl Log {
         replace(&self.directory, &file, &serde_json::to_vec(&state)?)?;
         self.poisoned = false;
         self.notes.append(&mut state.notes);
+        let renames = state.take_renames();
         if let Some(old) = self.sessions.get(state.id()) {
             // At an adoption there is no before. The connection tells of the holds then.
             if state.is_managed() && old.is_managed() {
                 self.reports.extend(state.changes_since(old));
+                self.reports.extend(renames);
             }
         }
         // Nobody waits for an answer about an agent that the worker does not have.

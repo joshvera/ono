@@ -11,9 +11,13 @@ export type State = {
   wakes: Map<string, readonly number[]>;
   /** By repository, the commits of its default branch that need no notice any more. Missing until its baseline. */
   told: Map<string, readonly string[]>;
+  /** The last heartbeat of host-watch that was told to be too old, or 0 if the file was missing. Null once it beats again. */
+  silence: number | null;
+  /** Since when its file is missing, in milliseconds since 1970. Saved, because a notice about that is named after it. */
+  missingSince: number | null;
 };
 
-export const empty = (): State => ({ repos: new Map(), wakes: new Map(), told: new Map() });
+export const empty = (): State => ({ repos: new Map(), wakes: new Map(), told: new Map(), silence: null, missingSince: null });
 
 const count = integer(0);
 
@@ -40,21 +44,25 @@ const repoState: Parse<RepoState> = (value, at) => {
 };
 
 export function parseState(source: string, at: string): State {
-  // A file from before there was `told` does not have it.
-  const { version, repos, wakes, told = {} } = fields(json(source, at), at);
+  // A file from before there were `told`, `silence` and `missingSince` does not have them.
+  const { version, repos, wakes, told = {}, silence = null, missingSince = null } = fields(json(source, at), at);
   integer(1, 1)(version, `${at}: version`);
   return {
     repos: map(repoState)(repos, `${at}: repos`),
     wakes: map(list(count))(wakes, `${at}: wakes`),
     told: map(list(matching(/^[0-9a-f]{40,64}$/)))(told, `${at}: told`),
+    silence: silence === null ? null : count(silence, `${at}: silence`),
+    missingSince: missingSince === null ? null : count(missingSince, `${at}: missingSince`),
   };
 }
 
-export const writeState = ({ repos, wakes, told }: State): string => `${JSON.stringify({
+export const writeState = ({ repos, wakes, told, silence, missingSince }: State): string => `${JSON.stringify({
   version: 1,
   repos: Object.fromEntries([...repos].map(([name, { baselinedAt, prs }]) => [name, { baselinedAt, prs: Object.fromEntries(prs) }])),
   wakes: Object.fromEntries(wakes),
   told: Object.fromEntries(told),
+  silence,
+  missingSince,
 }, null, 1)}\n`;
 
 /** Empty if there is no file. Any other trouble is thrown: to start over would silently lose what happened meanwhile. */
