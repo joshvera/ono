@@ -113,6 +113,11 @@ impl Session {
             self.notes.push(Note::Late { key: key.clone() });
         }
     }
+    /// The agent works in the open turn, but maybe for a prompt that has ended it: the hook
+    /// is still to come, or one came while Rex did not answer.
+    fn may_work_for_another(&self) -> bool {
+        self.went_on || self.doubt == Some(Doubt::Any)
+    }
     pub fn stop_answer(&self, turn: &str) -> Option<StopResult> {
         if self.lost.contains(turn) {
             return Some(self.stops.get(turn).copied().unwrap_or(StopResult::Lost));
@@ -722,13 +727,15 @@ impl Log {
             Some(StopResult::Unavailable)
         } else if blocked(&s.records) || s.approval {
             Some(StopResult::Blocked)
-        } else if !matches!(
-            read,
-            Ok(Report {
-                status: Status::Working,
-                ..
-            })
-        ) {
+        } else if s.may_work_for_another()
+            || !matches!(
+                read,
+                Ok(Report {
+                    status: Status::Working,
+                    ..
+                })
+            )
+        {
             Some(StopResult::Unavailable)
         } else {
             None

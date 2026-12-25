@@ -24,6 +24,9 @@ type Answer =
     | Silence
     | Typed
     | Busy
+    // Esc, for a stop.
+    | Pressed
+    | Refused
 
 struct Tab {
     // The last report that onod has handled, and one on its way.
@@ -36,6 +39,8 @@ struct Tab {
     // A hook has named a prompt since onod started.
     heard: Bool,
     turn: Bool,
+    // It has got an Esc.
+    stopped: Bool,
     gate: Bool,
     slot: Slot,
     // What the last step did.
@@ -51,8 +56,8 @@ struct Tab {
 impl Tab {
     action init() -> Tab {
         Tab {
-            view: Idle, late: None, doubt: Nothing, went_on: false, expecting: false, heard: false, turn: false, gate: true,
-            slot: Free, answer: Silence, began: false, goes_on: false, ended: false, ready: false, linked: false,
+            view: Idle, late: None, doubt: Nothing, went_on: false, expecting: false, heard: false, turn: false, stopped: false,
+            gate: true, slot: Free, answer: Silence, began: false, goes_on: false, ended: false, ready: false, linked: false,
             keeps_the_tab: false,
         }
     }
@@ -75,13 +80,13 @@ impl Tab {
 
     fn begin(self) -> Tab {
         Self {
-            ..self, turn: true, went_on: false, gate: false, began: true, linked: self.linked || self.expecting,
-            expecting: false,
+            ..self, turn: true, stopped: false, went_on: false, gate: false, began: true,
+            linked: self.linked || self.expecting, expecting: false,
         }
     }
 
     fn end(self) -> Tab {
-        Self { ..self, turn: false, went_on: false, gate: false, ended: true }
+        Self { ..self, turn: false, stopped: false, went_on: false, gate: false, ended: true }
     }
 
     // Any later `working` is the turn of a prompt that was taken.
@@ -218,6 +223,17 @@ impl Tab {
         }
     }
 
+    // For the turn that is open when it is sent. If the agent went on and no hook has said why, or a hook came unread, what runs
+    // can be the turn of a prompt that nobody means.
+    action stop_comes(self) -> Tab {
+        require self.turn;
+        // Once is enough, so the tab is not even read.
+        let now = if self.stopped { self.after() } else { self.after().reads() };
+        let is_known = !now.went_on && now.doubt != Any;
+        let presses = now.turn && !now.stopped && now.view == Works && is_known;
+        Self { ..now, stopped: now.stopped || presses, answer: if presses { Pressed } else { Refused } }
+    }
+
     // What Rex says after that long holds, whatever a hook has said.
     action five_seconds(self) -> Tab {
         require self.slot != Sent;
@@ -262,7 +278,8 @@ impl Tab {
     action next(self) -> Tab {
         any {
             self.the_report_comes(), self.person_clears(), self.persons_prompt_is_kept(), self.deliver(),
-            self.five_seconds(), self.onod_loses_rex(), self.onod_starts_again(), self.looks_whether_to_close(),
+            self.stop_comes(), self.five_seconds(), self.onod_loses_rex(), self.onod_starts_again(),
+            self.looks_whether_to_close(),
             any says: Says { self.rex_says(says), self.rex_will_say(says) },
             any is_read: Bool {
                 self.person_prompts(is_read), self.a_job_prompts(is_read), self.prompt_is_taken(is_read),
@@ -282,12 +299,19 @@ impl Tab {
     fn a_link_names_a_new_turn(self) -> Bool {
         self.linked ==> self.turn
     }
+
+    fn esc_follows_no_unexplained_work(self) -> Bool {
+        self.answer == Pressed ==> self.view == Works && !self.went_on && self.doubt != Any
+    }
 }
 
 model resting {
     init = Tab::init;
     next = Tab::next;
-    invariants = [Tab::nothing_is_typed_during_work, Tab::an_open_gate_is_told, Tab::a_link_names_a_new_turn];
+    invariants = [
+        Tab::nothing_is_typed_during_work, Tab::an_open_gate_is_told, Tab::a_link_names_a_new_turn,
+        Tab::esc_follows_no_unexplained_work,
+    ];
     deadlock = false;
 }
 
@@ -375,4 +399,14 @@ test the_same_report_stays_as_it_was_read {
 test a_tab_with_shells_is_closed {
     ..a_rest_counts_as_work;
     args = ["resting", "a_tab_with_shells_is_closed"];
+}
+
+test a_stop_does_not_wait_for_the_hook {
+    ..a_rest_counts_as_work;
+    args = ["resting", "a_stop_does_not_wait_for_the_hook"];
+}
+
+test a_stop_does_not_wait_after_a_failed_read {
+    ..a_rest_counts_as_work;
+    args = ["resting", "a_stop_does_not_wait_after_a_failed_read"];
 }

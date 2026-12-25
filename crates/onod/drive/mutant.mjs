@@ -208,6 +208,8 @@ const rules = {
   ready_is_not_said_again: ["status", "self.gate &= !takes_back_ready(&events);", "();"],
   the_same_report_stays_as_it_was_read: ["status", "&& !harness::is_same(r, old)", ""],
   a_tab_with_shells_is_closed: ["rest", "if s.rests() {", "if false {"],
+  a_stop_does_not_wait_for_the_hook: ["input", "self.went_on || self.doubt == Some(Doubt::Any)", "self.doubt == Some(Doubt::Any)"],
+  a_stop_does_not_wait_after_a_failed_read: ["input", "self.went_on || self.doubt == Some(Doubt::Any)", "self.went_on"],
 };
 
 process.chdir(resolve(import.meta.dirname, "../../.."));

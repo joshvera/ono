@@ -332,6 +332,61 @@ fn a_stop_presses_nothing_at_rest() {
 }
 
 #[test]
+fn a_stop_for_the_turn_at_rest_never_reaches_a_prompt_that_a_person_sends_then() {
+    for status_first in [true, false] {
+        let (mut h, turn) = beside_a_shell();
+        if status_first {
+            h.queue(RecordId::Main, Status::Working);
+            // The hook is still to come. It looks as if the agent had gone on by itself.
+            assert_eq!(h.stop(&turn), StopResult::Unavailable);
+            prompted(&mut h, "p2", "a person's");
+        } else {
+            prompted(&mut h, "p2", "a person's");
+            assert_eq!(h.stop(&turn), StopResult::AlreadyOver);
+            h.report(Status::Working);
+        }
+        assert!(h.s().turn().is_some());
+        assert_eq!(h.stop(&turn), StopResult::AlreadyOver);
+        assert_eq!(h.tab.escapes, 0);
+    }
+}
+
+#[test]
+fn a_turn_that_goes_on_can_be_stopped_once_a_hook_has_said_why_or_five_seconds_later() {
+    for is_lost in [false, true] {
+        let (mut h, turn) = beside_a_shell();
+        h.report(Status::Working);
+        if is_lost {
+            h.tick(4_999);
+        }
+        assert_eq!(h.stop(&turn), StopResult::Unavailable);
+        assert_eq!(h.tab.escapes, 0);
+        if is_lost {
+            h.tick(1);
+        } else {
+            notified(&mut h, "n1");
+        }
+        assert_eq!(h.stop(&turn), StopResult::Sent);
+        assert_eq!(h.tab.escapes, 1);
+    }
+}
+
+#[test]
+fn a_hook_that_came_unread_keeps_a_stop_away_from_the_next_prompt() {
+    let (mut h, turn) = beside_a_shell();
+    // Rex does not answer when the job's hook comes, so that no rest counts for a while.
+    h.tab.timeout = true;
+    notified(&mut h, "n1");
+    h.tab.timeout = false;
+    h.report(Status::Working);
+    h.report(Status::Resting);
+    // A person's prompt. Its hook is still to come.
+    h.report(Status::Working);
+    assert_eq!(h.stop(&turn), StopResult::Unavailable);
+    assert_eq!(h.tab.escapes, 0);
+}
+
+#[test]
 fn a_shell_keeps_a_tab_from_being_closed_although_a_prompt_could_be_typed() {
     let (mut h, _) = beside_a_shell();
     assert!(h.s().gate_open());

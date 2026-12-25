@@ -57,6 +57,8 @@ enum Answer {
     Silence,
     Typed,
     Busy,
+    Pressed,
+    Refused,
 }
 
 #[derive(Serialize, Clone)]
@@ -71,6 +73,7 @@ struct View {
     ready: bool,
     linked: bool,
     keeps_the_tab: bool,
+    stopped: bool,
 }
 
 struct Driver {
@@ -105,6 +108,7 @@ impl Driver {
                 ready: false,
                 linked: false,
                 keeps_the_tab: false,
+                stopped: false,
             },
         };
         driver.look(Answer::Silence, false, driver.events(), driver.links());
@@ -139,6 +143,7 @@ impl Driver {
             ready: news().any(|e| matches!(e, Lifecycle::Ready)),
             linked: self.links() > links,
             keeps_the_tab,
+            stopped: s.turn().and_then(|turn| s.stop_answer(turn)) == Some(StopResult::Sent),
         };
     }
 
@@ -232,6 +237,19 @@ impl Driver {
                     Answer::Typed
                 } else {
                     Answer::Busy
+                };
+            }
+            ("stop_comes", []) => {
+                let Some(turn) = self.host.s().turn().map(str::to_owned) else {
+                    return Ok(false);
+                };
+                let h = &mut self.host;
+                let escapes = h.tab.escapes;
+                h.log.stop(&stop(&turn), &mut h.tab, &h.time)?;
+                answer = if h.tab.escapes > escapes {
+                    Answer::Pressed
+                } else {
+                    Answer::Refused
                 };
             }
             ("five_seconds", []) if !is_sent => self.host.tick(5_000),
