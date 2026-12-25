@@ -15,11 +15,16 @@ const LONGEST = 180 * MINUTE;
 
 // ─── The clock ───────────────────────────────────────────────────────────────
 
-/** What was said about the silence before is over, whatever comes now. */
-function set(draft: Draft, worker: string, silence: NonNullable<Session["silence"]> | null): void {
+/** Nobody has to hear of it any more. A worker that is being deleted is not reported, but its clock runs on: that can fail. */
+export function withdraw(draft: Draft, worker: string): void {
   for (const { message, source } of draft.next.mailbox) {
     if (source.type === "signal" && source.kind === "silent" && source.worker === worker) forget(draft, message);
   }
+}
+
+/** What was said about the silence before is over, whatever comes now. */
+function set(draft: Draft, worker: string, silence: NonNullable<Session["silence"]> | null): void {
+  withdraw(draft, worker);
   draft.session(worker, { silence });
 }
 

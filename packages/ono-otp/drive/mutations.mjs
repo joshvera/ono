@@ -110,7 +110,7 @@ export const mutations = {
   an_old_silence_stays: ["silence", 'source.kind === "silent" && source.worker === worker', "false"],
   a_silence_that_nobody_got_counts_as_told: ["silence", " || recipient(state, target) === worker) return null", ") return null"],
   a_new_supervisor_is_not_told: ["roles", "...(old?.toldSilence !== undefined && { toldSilence: old.toldSilence })", "toldSilence: draft.next.sessions.get(worker)?.silence?.since"],
-  a_failed_delete_hides_the_silence: ["host", "{ archived: false });\n        silence.begin(draft, session);", "{ archived: false });"],
+  a_failed_delete_hides_the_silence: ["host", "{ archived: false });\n        silence.renew(draft, session);", "{ archived: false });"],
   one_reader_with_two_supervisions: ["silence", "mine.includes(supervision)", "mine[0] === supervision"],
   the_role_counts_as_told_with_its_new_supervision: ["roles", "toldSilence: _told, ...options", "...options"],
   a_dropped_silence_counts_as_told: ["roles", "[id, isUntold ? rest : supervision]", "[id, supervision]"],

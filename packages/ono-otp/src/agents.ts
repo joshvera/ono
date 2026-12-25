@@ -162,7 +162,7 @@ export function remove(draft: Draft, request: Extract<Command, { name: "agents_d
   if (!draft.online(agentId)) return { code: "host_offline", session: agentId };
   // It ends when onod says so. Its last signals still arrive.
   draft.session(agentId, { archived: true });
-  silence.renew(draft, agentId);
+  silence.withdraw(draft, agentId);
   command(draft, {
     type: "host_command", request: draft.id("request"), host: session.host, session: agentId, command: request,
   });
