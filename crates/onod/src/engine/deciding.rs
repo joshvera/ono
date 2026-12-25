@@ -69,7 +69,7 @@ impl Engine {
 
     /// Returns the request, to ask for the answer with.
     pub(crate) fn pose(&mut self, question: Question) -> io::Result<Result<String, String>> {
-        if !matches!(self.worker, WorkerStatus::Connected { .. }) {
+        if !self.has_connection() {
             let refusal = "onod is not connected to a worker, see `ono daemon status`";
             return Ok(Err(refusal.into()));
         }
@@ -150,16 +150,35 @@ mod tests {
         let state = std::env::temp_dir().join(format!("onod-deciding-{}", std::process::id()));
         std::fs::create_dir(&state).unwrap();
         let mut engine = Engine::open(settings(&state, &state.join("no-rex.sock"))).unwrap();
-        engine.worker = WorkerStatus::Connected {
-            worker: "https://ono.example".into(),
-            host: "mac".into(),
-        };
+        engine.worker_begins();
         engine.worker_takes_decisions(true);
         let session = "s".to_owned();
         let request = engine.pose(Question::Prompts { session }).unwrap().unwrap();
         engine.worker_gone();
         assert_eq!(engine.drain_questions(), []);
         assert!(matches!(engine.told(&request), Some(Err(_))));
+        drop(engine);
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    /// `Engine::worker` still says that there is one, until the next connection is tried.
+    #[test]
+    fn a_lost_connection_is_not_called_an_older_worker() {
+        let state = std::env::temp_dir().join(format!("onod-deciding-lost-{}", std::process::id()));
+        std::fs::create_dir(&state).unwrap();
+        let mut engine = Engine::open(settings(&state, &state.join("no-rex.sock"))).unwrap();
+        engine.worker = WorkerStatus::Connected {
+            worker: "https://ono.example".into(),
+            host: "mac".into(),
+        };
+        engine.worker_begins();
+        engine.worker_gone();
+        let session = "s".to_owned();
+        let refusal = engine.pose(Question::Prompts { session }).unwrap();
+        assert!(
+            refusal.as_ref().is_err_and(|e| e.contains("not connected")),
+            "{refusal:?}"
+        );
         drop(engine);
         std::fs::remove_dir_all(state).unwrap();
     }

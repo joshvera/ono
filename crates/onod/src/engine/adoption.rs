@@ -213,7 +213,12 @@ impl Engine {
             })
     }
 
-    /// Whether the worker may still say that it knows of adoptions.
+    /// `Engine::worker` hears of a loss later than whoever waits for this connection.
+    pub(super) fn has_connection(&self) -> bool {
+        !matches!(self.asks.worker, Reach::NotConnected)
+    }
+
+    /// Whether the worker may still say what it knows.
     pub(crate) fn awaits_hello(&self) -> bool {
         let now = self.clock.awake_ms();
         matches!(self.asks.worker, Reach::Silent { since } if now < since + HELLO_MS)

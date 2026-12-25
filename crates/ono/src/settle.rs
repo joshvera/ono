@@ -3,6 +3,7 @@ pub mod prompt;
 
 use crate::{Outcome, args::Args, client::Client, config::State};
 use onod::ipc::{Request, Response, StrayTab};
+use prompt::ThisMachine;
 use std::{
     io::{self, BufRead, Write},
     process::ExitCode,
@@ -56,7 +57,10 @@ pub fn run(mut args: Args) -> Outcome {
     };
     match (no_tab, &actions[..]) {
         (true, []) if attempt.is_none() && !no_sudo => without_tab(&state, session),
-        (false, [action]) => prompt::settle(&state, session, *action, attempt.as_deref(), no_sudo),
+        (false, [action]) => {
+            let attempt = attempt.as_deref();
+            prompt::settle(&ThisMachine, &state, session, *action, attempt, no_sudo)
+        }
         _ => Err(USAGE.into()),
     }
 }
