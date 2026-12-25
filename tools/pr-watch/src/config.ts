@@ -10,15 +10,19 @@ export type Repo = {
   /** Whether a failure on the default branch is news too. */
   defaultBranch: boolean;
 };
+/** The program that watches this machine, and whose orchestrator to tell when it has gone silent. */
+export type HostWatch = { projectId: string; heartbeat: string };
 export type Config = {
   workerUrl: URL;
   token: { env: string } | { file: string };
   intervalSeconds: number;
   maxWakesPerHour: number;
   repos: ReadonlyMap<string, Repo>;
+  /** Null if it is not looked at. */
+  hostWatch: HostWatch | null;
 };
 
-const KEYS = ["workerUrl", "mcpTokenEnv", "mcpTokenFile", "intervalSeconds", "maxWakesPerHour", "repos"];
+const KEYS = ["workerUrl", "mcpTokenEnv", "mcpTokenFile", "intervalSeconds", "maxWakesPerHour", "repos", "hostWatch"];
 const REPO = /^[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+$/;
 /** A request ID has at most 128 characters, and up to 50 of them are not the repository. */
 const LONGEST_REPO = 78;
@@ -37,6 +41,15 @@ function workerUrl(value: unknown): URL {
   return new URL("/mcp", url);
 }
 
+const projectIdOf = matching(/^[A-Za-z0-9_.:-]{1,128}$/);
+
+function hostWatch(value: unknown): HostWatch {
+  const { projectId, heartbeat = "~/.local/state/host-watch/heartbeat", ...rest } = fields(value, "hostWatch");
+  const unknown = Object.keys(rest)[0];
+  if (unknown !== undefined) throw new Malformed(`hostWatch.${unknown} is not known`);
+  return { projectId: projectIdOf(projectId, "hostWatch.projectId"), heartbeat: expand(text(heartbeat, "hostWatch.heartbeat")) };
+}
+
 function repo(value: unknown, at: string): Repo {
   const { projectId, trustedActors = [], defaultBranch = false, ...rest } = fields(value, at);
   const unknown = Object.keys(rest)[0];
@@ -44,7 +57,7 @@ function repo(value: unknown, at: string): Repo {
   if (typeof defaultBranch !== "boolean") throw new Malformed(`${at}.defaultBranch must be true or false`);
   return {
     defaultBranch,
-    projectId: matching(/^[A-Za-z0-9_.:-]{1,128}$/)(projectId, `${at}.projectId`),
+    projectId: projectIdOf(projectId, `${at}.projectId`),
     // GitHub does not tell logins apart by case.
     trustedActors: new Set(list(text)(trustedActors, `${at}.trustedActors`).map(login => login.toLowerCase())),
   };
@@ -69,6 +82,7 @@ export function parseConfig(value: unknown): Config {
     intervalSeconds: integer(10, 86_400)(given.intervalSeconds ?? 60, "intervalSeconds"),
     maxWakesPerHour: integer(1, 1_000)(given.maxWakesPerHour ?? 30, "maxWakesPerHour"),
     repos,
+    hostWatch: given.hostWatch === undefined ? null : hostWatch(given.hostWatch),
   };
 }
 

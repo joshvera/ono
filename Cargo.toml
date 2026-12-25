@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ono-rex", "crates/ono-harnesses", "crates/onod", "crates/ono"]
+members = ["crates/ono-rex", "crates/ono-harnesses", "crates/onod", "crates/ono", "tools/host-watch"]
 
 [workspace.package]
 edition = "2024"
