@@ -1233,11 +1233,12 @@ test starts_the_job_before_the_guard_knows_it {
     expect = diverges;
 }
 
+// Where guards cannot fail, so that only the missing guard can show it.
 test a_dead_guard_is_not_replaced {
-    ..guard_drive;
+    ..one_failure_drive;
     runtime = node;
     entry = "tools/heavy/drive/mutant.mjs";
-    args = ["drive_guard", "a_dead_guard_is_not_replaced", "openly"];
+    args = ["drive_guard", "a_dead_guard_is_not_replaced", "openly", "1"];
     coverage = partial;
     shrink = false;
     expect = refused_enabled;
