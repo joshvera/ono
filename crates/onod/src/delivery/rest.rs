@@ -94,7 +94,10 @@ impl Session {
     /// Why the conversation that onod knows cannot be opened again, or why opening it would
     /// leave its work behind. None if nothing that onod can see speaks against it.
     pub fn resume_refusal(&self) -> Option<String> {
-        self.moved_away().or_else(|| self.lacks_transcript())
+        // The first one names the job to stop, so it goes first.
+        self.moved_away()
+            .or_else(|| self.followed_away())
+            .or_else(|| self.lacks_transcript())
     }
 
     /// Claude Code names the file before it writes it, and `--resume` finds nothing until
@@ -113,6 +116,18 @@ impl Session {
     }
 
     /// Claude Code's background sessions are not onod's to stop or to resume.
+    /// onod follows a session into the background, but closing its tab does not end it
+    /// there, and a resume would run the conversation twice.
+    fn followed_away(&self) -> Option<String> {
+        (self.goes_on_elsewhere() || self.copy().is_some()).then(|| {
+            "Claude Code moved it to the background, and closing its tab would not end it \
+             there (`claude agents` lists it). Do not resume it with `claude --resume`. To \
+             get an orchestrator that ono can restart, start a new one with agents_create and \
+             give it the role with projects_orchestrate"
+                .into()
+        })
+    }
+
     fn moved_away(&self) -> Option<String> {
         if self.harness != Harness::Claude {
             return None;
@@ -164,14 +179,14 @@ impl Log {
         }
         // Claude Code says `working` for as long as anything of its own runs.
         let session = self.session(id)?;
-        let background = match moment {
+        let left_running = match moment {
             // Only a stop says whether it goes on. A turn that is interrupted says nothing.
             Moment::Stopped { background } if session.harness == Harness::Agy => *background,
-            _ => session.background,
+            _ => session.left_running,
         };
-        if background != session.background {
+        if left_running != session.left_running {
             self.update(id, |s| {
-                s.background = background;
+                s.left_running = left_running;
                 Ok(())
             })?;
         }
@@ -195,7 +210,7 @@ impl Log {
         if !s.owed.is_empty() {
             return Ok(Some(Unrest::Subagents));
         }
-        if s.background {
+        if s.left_running {
             return Ok(Some(Unrest::Background));
         }
         let now = clock.awake_ms();

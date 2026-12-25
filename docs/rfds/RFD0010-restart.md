@@ -57,6 +57,8 @@ The one thing that tells is `parkedJobId` in `$CLAUDE_CONFIG_DIR/sessions/<pid>.
 
 `/bg` differs: the tab's program ends, so the session has ended and there is nothing to restart. Its role is vacant, as with any ended orchestrator.
 
+`onod` can also follow such a session (RFD 0001), once a prompt of its own has shown where it went. A restart still refuses it: closing the tab does not end the background process, so a resume would run the conversation twice.
+
 ## 2b. Never by hand
 
 A conversation resumed by hand (`claude --resume` in a tab) is a session that `ono` cannot wake, close or resume, also once adopted, and the old one stays ended with the role vacant. So a restart refuses before the close whatever it can see would stop the reopen, and no message tells a person to resume by hand. What it cannot see (the tab does not open, Rex or the worker goes away after the close) can still leave the role vacant. The ended session is then one that `agents_wake` opens, which the message says, with a warning not to do it by hand.

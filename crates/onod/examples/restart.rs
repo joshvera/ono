@@ -9,6 +9,7 @@ use onod::{
     config::{Config, HarnessConfig},
     delivery::Unrest,
     ipc::{Holder, Outcome},
+    process::ProcessIdentity,
     restarted::{Closing, Finish, Successor, close_at_rest, not_closed},
 };
 use serde::{Deserialize, Serialize};
@@ -58,6 +59,7 @@ struct View {
     holds: u8,
     finish: u8,
     named: bool,
+    followed: bool,
 }
 
 const CONVERSATION: &str = "c";
@@ -321,6 +323,15 @@ impl Driver {
                     Some(Unrest::Busy(BusyState::Blocked)) => 5,
                     Some(other) => return Err(format!("unexpected: {other}").into()),
                 };
+            }
+            "onod_follows_it_to_the_background" if !next.followed => {
+                let agent = ProcessIdentity::of(std::process::id()).ok_or("no process")?;
+                h.log.goes_on_in("s", agent)?;
+                next.followed = true;
+            }
+            "the_tab_takes_it_back" if next.followed => {
+                h.log.goes_on_in_its_tab("s")?;
+                next.followed = false;
             }
             "conversation_moves" if !next.moved => {
                 let records = h.dir.0.join("sessions");

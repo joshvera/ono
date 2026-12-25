@@ -7,7 +7,7 @@ use ono_harnesses::{assignment_text, history::Markers};
 
 pub(super) const READ_MS: u64 = 500;
 /// How long a prompt hook may take after an Enter. Codex once needed 4.8 s.
-const HOOK_MS: u64 = 5000;
+pub(super) const HOOK_MS: u64 = 5000;
 /// How long the second Enter waits for a check that tells whether it may be pressed.
 const PATIENCE_MS: u64 = 10_000;
 const CHECK_AGAIN_MS: u64 = 250;
@@ -58,7 +58,7 @@ impl Session {
         })
     }
     /// The attempts whose whole text is in this prompt, as far as onod typed them here.
-    fn texts_in(&self, prompt: &str) -> Vec<Unresolved> {
+    pub(super) fn texts_in(&self, prompt: &str) -> Vec<Unresolved> {
         let mut found = vec![];
         for marker in openings(prompt).filter(|marker| is_closed(prompt, marker)) {
             let entry = self
@@ -257,6 +257,7 @@ impl Log {
                 emptied: false,
                 failing: None,
             };
+            s.entered_at = None;
             s.pasted = s.assignment.clone();
             s.full = false;
             s.refresh()
@@ -300,9 +301,11 @@ impl Log {
         self.update(id, |s| {
             s.full = full;
             s.text = Some(Typed::new(&text, &closing));
+            let now = clock.awake_ms();
+            s.entered_at = Some(now);
             if let Slot::Typing { due, enters, .. } = &mut s.slot {
                 *enters = 1;
-                *due = clock.awake_ms().saturating_add(HOOK_MS);
+                *due = now.saturating_add(HOOK_MS);
             }
             Ok(busy(BusyState::Typing))
         })
@@ -569,6 +572,9 @@ impl Log {
                     tab.enter();
                 }
                 self.update(id, |s| {
+                    if presses {
+                        s.entered_at = Some(clock.awake_ms());
+                    }
                     if let Slot::Typing {
                         due,
                         enters,

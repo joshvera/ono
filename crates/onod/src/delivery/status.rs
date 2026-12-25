@@ -214,6 +214,7 @@ impl Session {
         };
         self.assignment = None;
         self.marked = false;
+        self.lose_background();
         self.forget_injected();
         self.forget_old_events();
     }

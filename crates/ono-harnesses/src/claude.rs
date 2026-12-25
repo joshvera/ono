@@ -4,7 +4,7 @@ use crate::{
     Observation, StatusState, TurnInputs,
     context::assignment_text,
     event::{Assignment, Harness, Lifecycle},
-    hook::{self, HarnessError, Hook},
+    hook::{self, HarnessError, Hook, Origin},
     launch::{self, Command},
     status,
 };
@@ -164,6 +164,11 @@ impl HarnessAdapter for Claude {
                 parsed.moment = match start.source.as_str() {
                     "clear" => Moment::Clear,
                     _ => Moment::Start,
+                };
+                parsed.origin = match start.source.as_str() {
+                    "startup" => Some(Origin::New),
+                    "fork" => Some(Origin::Copy),
+                    _ => None,
                 };
             }
             "UserPromptSubmit" => {

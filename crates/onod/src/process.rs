@@ -31,6 +31,12 @@ impl ProcessIdentity {
         self.is_running().then_some(path)
     }
 
+    /// Whether it has a controlling terminal. None if it is gone.
+    pub fn has_terminal(self) -> Option<bool> {
+        let info = bsd_info(self.pid).filter(|info| info.started == self.started)?;
+        Some(info.has_terminal)
+    }
+
     /// Whether this exact process is still running.
     pub fn is_running(self) -> bool {
         bsd_info(self.pid).is_some_and(|info| info.started == self.started)
@@ -64,10 +70,11 @@ fn program_path(_pid: u32) -> Option<PathBuf> {
 }
 
 /// What the kernel says of a running process: when it started, in microseconds since the
-/// epoch, and its parent's pid.
+/// epoch, its parent's pid, and whether it has a controlling terminal.
 struct BsdInfo {
     started: u64,
     parent: u32,
+    has_terminal: bool,
 }
 
 #[cfg(target_vendor = "apple")]
@@ -90,6 +97,7 @@ fn bsd_info(pid: u32) -> Option<BsdInfo> {
     Some(BsdInfo {
         started: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
         parent: info.pbi_ppid,
+        has_terminal: info.e_tdev != apple::NO_TERMINAL,
     })
 }
 
@@ -105,6 +113,9 @@ mod apple {
     const STATE: usize = 36;
     const PID: usize = 40;
     const PARENT: usize = 560;
+    const TERMINAL: usize = 572;
+    /// `NODEV`
+    pub(super) const NO_TERMINAL: u32 = u32::MAX;
     /// `SZOMB`: it has exited, and its parent has yet to notice.
     const EXITED: u8 = 5;
 
@@ -142,6 +153,7 @@ mod apple {
                 .checked_mul(1_000_000)?
                 .checked_add(u64::from(int(&info, STARTED_MICROSECONDS)?))?,
             parent: int(&info, PARENT)?,
+            has_terminal: int(&info, TERMINAL)? != NO_TERMINAL,
         })
     }
 
@@ -160,6 +172,7 @@ mod apple {
             let own = std::process::id();
             let (one, other) = (bsd_info(own).unwrap(), other_users(own).unwrap());
             assert_eq!((one.started, one.parent), (other.started, other.parent));
+            assert_eq!(one.has_terminal, other.has_terminal);
             assert!(other_users(u32::MAX >> 1).is_none());
         }
 
@@ -209,34 +222,40 @@ mod linux {
                 .ok()
         }))?;
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let (parent, started) = fields(&stat)?;
+        let (parent, terminal, started) = fields(&stat)?;
         // SAFETY: sysconf takes no pointers; non-positive results are rejected.
         let ticks = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
         let started = boot
             .checked_mul(1_000_000)?
             .checked_add(started.checked_mul(1_000_000)?.checked_div(ticks)?)?;
-        Some(BsdInfo { started, parent })
+        Some(BsdInfo {
+            started,
+            parent,
+            has_terminal: terminal != 0,
+        })
     }
 
-    /// The parent's pid (field 4) and the start time in clock ticks (field 22).
-    fn fields(stat: &str) -> Option<(u32, u64)> {
+    /// The parent's pid (field 4), the controlling terminal (field 7) and the start time in
+    /// clock ticks (field 22).
+    fn fields(stat: &str) -> Option<(u32, i32, u64)> {
         // comm (field 2) may contain spaces and parentheses: fields count from after it.
         let after = stat.rsplit_once(") ")?.1;
         let mut fields = after.split_whitespace();
         let parent = fields.nth(1)?.parse().ok()?;
-        let started = fields.nth(17)?.parse().ok()?;
-        Some((parent, started))
+        let terminal = fields.nth(2)?.parse().ok()?;
+        let started = fields.nth(14)?.parse().ok()?;
+        Some((parent, terminal, started))
     }
 
     #[cfg(test)]
     mod tests {
         #[test]
         fn command_names_cannot_shift_the_parent_or_start_time_fields() {
-            let mut fields = vec!["S", "7"];
-            fields.extend(std::iter::repeat_n("0", 17));
+            let mut fields = vec!["S", "7", "0", "0", "34817"];
+            fields.extend(std::iter::repeat_n("0", 14));
             fields.push("1234");
             let stat = format!("42 (name with ) parentheses) {}", fields.join(" "));
-            assert_eq!(super::fields(&stat), Some((7, 1234)));
+            assert_eq!(super::fields(&stat), Some((7, 34817, 1234)));
             assert_eq!(super::fields("42 (truncated) S"), None);
             assert_eq!(super::fields("invalid"), None);
         }

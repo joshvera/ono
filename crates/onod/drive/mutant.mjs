@@ -13,6 +13,9 @@ const files = {
   opens: "crates/onod/src/opens.rs",
   names: "crates/onod/src/names.rs",
   rest: "crates/onod/src/delivery/rest.rs",
+  background: "crates/onod/src/background.rs",
+  tie: "crates/onod/src/delivery/background.rs",
+  caller: "crates/onod/src/caller.rs",
   admin: "crates/onod/src/admin.rs",
   decision: "crates/onod/src/decision.rs",
   deciding: "crates/onod/src/engine/deciding.rs",
@@ -145,6 +148,7 @@ const rules = {
   the_close_does_not_look_again: ["report", "if let Some(why) = steps.known()? {", "if let Some(why) = None::<Unrest> {"],
   a_lost_rex_is_told_as_an_end: ["report", "} => reason.clone(),", "} if reason.is_empty() => reason.clone(),"],
   the_workers_claim_is_kept: ["report", "(_, failed) if !self.opened => failed,", "(_, failed) if false => failed,"],
+  a_followed_session_is_restarted: ["rest", "(self.goes_on_elsewhere() || self.copy().is_some()).then(|| {", "false.then(|| {"],
   a_dead_successor_is_kept: ["report", "            self.successor = None;\n", ""],
   a_dead_session_holds_the_role: ["report", "self.role = Holder::Unknown;", ""],
   an_unopened_session_is_offered_the_role: ["report", "self.successor.as_deref().filter(|_| self.opened)", "self.successor.as_deref()"],
@@ -153,6 +157,26 @@ const rules = {
   gone_hooks_are_not_noticed: ["rest", ".is_ok_and(|text| has_hooks(&text, name)) {", ".is_ok_and(|text| has_hooks(&text, name)) && false {"],
   another_config_directory_is_not_noticed: ["rest", "&& real(opened) != real(&entry.config_dir)", "&& real(opened) != real(&entry.config_dir) && false"],
   a_missing_transcript_is_resumed: ["rest", "match transcript.try_exists() {", "match transcript.try_exists().map(|_| true) {"],
+  nothing_is_tied: ["background", "if !self.begun.contains(&agent) =>", "if false && !self.begun.contains(&agent) =>"],
+  any_shape_is_tied: ["caller","let above = daemon_of(agent)?.parent()?;","if true { return Some(agent); }\n    let above = daemon_of(agent)?.parent()?;"],
+  an_agent_below_the_tied_one_counts: ["background","Err(Refusal::Nested) => return Ok(Found::default()),","Err(Refusal::Nested) => known.keys().next().map(String::as_str),"],
+  a_new_conversation_is_tied: ["background", "if !self.begun.contains(&agent) =>", "=>"],
+  the_conversation_is_tied: ["background", "let Some(prompt) = heard.prompt else {", "let tied = tied.or_else(|| log.sessions().find(|s| s.background().is_some() && s.conversation().is_some_and(|c| c.id == heard.conversation)).map(Session::id));\n        let Some(prompt) = heard.prompt else {"],
+  tying_forgets_nothing: ["tie", "if !s.full {", "if false {"],
+  a_tie_stays_with_its_first_tab: ["background", "([id], _, Some(agent))", "([id], None, Some(agent))"],
+  the_own_prompt_unties_nothing: ["background", "Self::Tab if goes_on(moment) =>", "Self::Tab if false && goes_on(moment) =>"],
+  the_move_is_not_noted: ["background", "log.note_move(&id, Moved { from, copy })?;", "drop((from, copy));"],
+  the_note_outlives_the_way_back: ["tie","s.elsewhere = false;\n            s.moved = None;","s.elsewhere = false;"],
+  the_note_outlives_a_start: ["mod", "s.moved = None;", "();"],
+  a_job_of_the_own_process_brings_the_old_one_back: ["background", "Self::Tab if !goes_on(moment) &&", "Self::Tab if false && !goes_on(moment) &&"],
+  a_late_marker_of_another_session_counts: ["background", "if !log.is_anothers_prompt(tied, prompt) =>", "=>"],
+  an_unsaved_copy_is_resumed: ["background", "is_saved.then(||", "(is_saved || true).then(||"],
+  the_window_stays_open: ["tie", "self.entered_at.is_some_and(is_recent)", "(self.entered_at.is_some_and(is_recent) || self.entered_at.is_some())"],
+  a_daemon_with_a_terminal_counts: ["caller"," && !daemon.has_terminal()?",""],
+  a_daemon_below_a_session_counts: ["caller","(!is_below_another).then_some(agent)","Some(agent)"],
+  a_restart_forgets_new_ones: ["background","Ok(bytes) => serde_json::from_slice(&bytes)?,","Ok(_) => Vec::new(),"],
+  a_lost_tie_is_forgotten: ["tie","self.elsewhere |= self.background.take().is_some();","self.background = None;"],
+  an_open_session_gets_the_note: ["background","let [session] = candidates[..] else {","let open: Vec<_> = candidates.iter().copied().filter(|s| !s.ended()).collect();\n    let candidates = if open.is_empty() { candidates } else { open };\n    let [session] = candidates[..] else {"],
   // crates/ono/drive/settle.mjs
   no_approval_is_needed: ["deciding", "approved.map(Question::Decide)", "Some(Question::Decide(approved.unwrap_or_else(|| Decision { message: settle.message.clone(), session: settle.session.clone(), attempt: settle.attempt.clone(), action: settle.action, seen: 0 })))"],
   anybody_can_write_the_approval: ["admin", "!found.is_file() || found.uid() != self.owner || found.mode() & 0o022 != 0", "!found.is_file() || found.uid() != self.owner"],
@@ -223,8 +247,9 @@ if (isOfOno) {
     .replace(/^onod = .*$/m, 'onod = { package = "' + pkg + '", path = "../onod" }'));
   tree("crates/ono/src").forEach(path => copy(path));
   copy("crates/ono/examples/settle.rs", "crates/ono/examples/" + example + ".rs");
-} else copy("crates/onod/examples/" + (["open", "names", "restart"].includes(model) ? model : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
+} else copy("crates/onod/examples/" + (["open", "names", "restart", "background"].includes(model) ? model : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
 copy("crates/onod/tests/common/mod.rs");
+copy("crates/onod/tests/common/family.rs");
 const build = spawnSync("cargo", ["run", "-q", "--offline", "--manifest-path", root + "/Cargo.toml",
   "--target-dir", resolve("target/onod-drive/build"), "-p", isOfOno ? "ono-" + fault : pkg, "--example", example, "--", isOfOno ? "daemon" : model],
   { stdio: "inherit", env: { ...process.env, RUSTFLAGS: "-Awarnings" } });

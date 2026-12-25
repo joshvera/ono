@@ -42,6 +42,8 @@ struct Rest {
     finish: 0..=3,
     // Whether the new session is still named, to settle or to give the role.
     named: Bool,
+    // onod follows the session into a background process (RFD 0001).
+    followed: Bool,
 }
 
 impl Rest {
@@ -51,7 +53,7 @@ impl Rest {
             moved: false, written: false, hooked: true,
             elsewhere: false, look: 0, refused: false, answer: 0, told: false,
             left: false, kept: false, closed: false, said: 0, worker: 0, open: false, claims: false,
-            holds: 0, finish: 0, named: false,
+            holds: 0, finish: 0, named: false, followed: false,
         }
     }
 
@@ -142,6 +144,16 @@ impl Rest {
         Self { ..self.after(), moved: true }
     }
 
+    action onod_follows_it_to_the_background(self) -> Rest {
+        require !self.followed;
+        Self { ..self.after(), followed: true }
+    }
+
+    action the_tab_takes_it_back(self) -> Rest {
+        require self.followed;
+        Self { ..self.after(), followed: false }
+    }
+
     action transcript_is_written(self) -> Rest {
         require !self.written;
         Self { ..self.after(), written: true }
@@ -153,7 +165,7 @@ impl Rest {
     }
 
     action may_restart(self) -> Rest {
-        Self { ..self.after(), refused: self.moved || !self.written || !self.hooked || self.elsewhere }
+        Self { ..self.after(), refused: self.moved || self.followed || !self.written || !self.hooked || self.elsewhere }
     }
 
     // Another tool writes the settings file, or `ono hooks install` does.
@@ -172,6 +184,7 @@ impl Rest {
             self.look_at_the_tab(), self.conversation_moves(), self.may_restart(),
             self.transcript_is_written(), self.transcript_is_deleted(),
             self.settings_are_rewritten(), self.hooks_are_installed_elsewhere(),
+            self.onod_follows_it_to_the_background(), self.the_tab_takes_it_back(),
         }
     }
 
@@ -179,7 +192,8 @@ impl Rest {
     action reopening(self) -> Rest {
         any {
             self.transcript_is_written(), self.transcript_is_deleted(), self.settings_are_rewritten(),
-            self.hooks_are_installed_elsewhere(), self.may_restart(),
+            self.hooks_are_installed_elsewhere(), self.onod_follows_it_to_the_background(),
+            self.the_tab_takes_it_back(), self.may_restart(),
         }
     }
 
@@ -450,4 +464,11 @@ test a_dead_successor_is_kept {
     model = arriving;
     coverage = partial;
     args = ["restart", "a_dead_successor_is_kept"];
+}
+
+test a_followed_session_is_restarted {
+    ..composer_is_not_looked_at;
+    model = reopening;
+    coverage = partial;
+    args = ["restart", "a_followed_session_is_restarted"];
 }

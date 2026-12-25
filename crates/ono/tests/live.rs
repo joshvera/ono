@@ -339,6 +339,60 @@ fn context_after_a_restart(harness: Harness) {
     assert_eq!(give(&rig, &id, "c", &second), 1, "revised");
 }
 
+/// Claude Code's own daemon has the directories of the test, and would outlive it.
+struct Background<'a>(&'a Rig);
+impl Drop for Background<'_> {
+    fn drop(&mut self) {
+        let mut stop = std::process::Command::new("claude");
+        stop.args(["daemon", "stop", "--any"])
+            .env("CLAUDE_CONFIG_DIR", self.0.config())
+            .current_dir(self.0.config());
+        let _ = stop.output();
+    }
+}
+
+/// The left arrow key moves the session to a process of Claude Code's daemon, and Enter
+/// shows it in the tab again.
+#[test]
+#[ignore = "needs rex, node and claude"]
+fn a_claude_session_that_was_moved_to_the_background_goes_on() {
+    let rig = Rig::start(Harness::Claude);
+    let _background = Background(&rig);
+    let old = rig.open();
+    rig.until_ready(&old);
+    let first = rig.assign(&old, 1);
+    assert_eq!(give(&rig, &old, "a", &first), 1);
+    let conversation = |id: &str| rig.session(id, |s| s.conversation().unwrap().id.clone());
+    let before = conversation(&old);
+
+    rig.press(&old, "left");
+    rig.wait(&old, "the move", || {
+        rig.journal()
+            .contains("was moved to the background")
+            .then_some(())
+    });
+    rig.press(&old, "enter");
+    rig.until_ready(&old);
+    give(&rig, &old, "b", &first);
+    let copy = conversation(&old);
+    assert_ne!(copy, before);
+    let held = rig.in_request_of("Delivery b.", &first);
+    assert_eq!(give(&rig, &old, "c", &first), held, "not repeated");
+    compact(&rig, &old);
+    rested_after(&rig, &old, "");
+    assert!(give(&rig, &old, "d", &first) >= 1, "after a compaction");
+
+    // The copy outlives the tab, and the next one shows it.
+    rig.signal(&old, "-HUP");
+    end(&rig, &old);
+    let id = rig.ono_ok(&["open", "--resume", &old]);
+    rig.until_ready(&id);
+    let second = rig.assign(&id, 2);
+    assert_eq!(give(&rig, &id, "e", &second), 1);
+    assert!(rig.in_request_of("Delivery e.", "Delivery d.") >= 1);
+    assert_eq!(conversation(&id), copy);
+}
+
 /// Rex keeps the tab for a minute, and no turn can end well after that.
 #[test]
 #[ignore = "takes a minute, and needs rex, node and claude"]

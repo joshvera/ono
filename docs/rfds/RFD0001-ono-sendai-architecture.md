@@ -701,7 +701,7 @@ program failed at once names no program, so it stays unanswered until someone cl
 
 ### Which tab a hook belongs to
 
-A hook belongs to the tab whose root process it descends from. Two kinds of hook need more care:
+A hook belongs to the tab whose root process it descends from. Three kinds of hook need more care:
 
 - **Codex runs turns in a daemon that all tabs share**, unless told not to. The hooks of every tab then descend from
   the daemon. That is a child of the tab that started it, with that tab's environment, and goes to `launchd` when that Codex ends. So neither its ancestors nor
@@ -717,6 +717,12 @@ A hook belongs to the tab whose root process it descends from. Two kinds of hook
   - The tie ends when the tab ends or another conversation is tied to the tab. If two tabs could own a
     conversation, for example after it was resumed in a second one, it belongs to neither until a
     marker decides again. The same goes for a marker that two tabs are being sent at once, which takes the same message and attempt for both.
+- **Claude Code moves a session to the background** by going on with a copy of it in a process of a daemon that all tabs share. The tab's own process only shows it
+  ([measurements and rules](../research/2026-12-24-claude-in-the-background.md), [`specs/background.spock`](../../specs/background.spock)). Its hooks are refused until one of a prompt has the marker of an attempt for which `onod` pressed Enter at most 5 s before.
+  That ties the process, not the conversation, so an agent below it is still another agent. Ancestry proves nothing here. It only leaves out what does not look like a session of the daemon, such as `claude -p` in a tool.
+  - The tie ends when the tab ends, its own agent goes on, or another process proves itself. It survives a restart of `onod`.
+  - `onod` notes the copy when it is made, but only a resume goes by that, and only if the copy has a transcript.
+  - An agent that outlives its tab this way is not followed. The session has ended for `onod`.
 
 **`onod` finds agents that a person started** by the status they report, and gives each a session of its own ([measurements](../research/2026-12-23-agents-started-by-hand.md)).
 `ono-worker` gets only a list of them, until `agents_adopt` or `ono adopt` takes one over ([RFD 0003](RFD0003-tab-adoption-and-rename-sync.md)). All of this is true before and after that:

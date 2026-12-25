@@ -1009,3 +1009,18 @@ fn codex_with_an_effort_and_no_model_to_go_on_with_is_not_closed() {
         "{why:?}"
     );
 }
+
+#[test]
+fn a_session_that_onod_follows_to_the_background_is_not_resumed() {
+    let mut h = ready();
+    assert_eq!(h.s().resume_refusal(), None);
+    let agent = ProcessIdentity::of(std::process::id()).unwrap();
+    h.log.goes_on_in("s", agent).unwrap();
+    let why = h.s().resume_refusal();
+    assert!(
+        why.as_ref().is_some_and(|w| w.contains("background")),
+        "{why:?}"
+    );
+    h.log.goes_on_in_its_tab("s").unwrap();
+    assert_eq!(h.s().resume_refusal(), None);
+}

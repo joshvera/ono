@@ -21,7 +21,7 @@ pub use claude::Claude;
 pub use codex::{Codex, names_a_model};
 pub use composer::{Screen, Typed};
 pub use context::assignment_text;
-pub use hook::{HarnessError, Hook};
+pub use hook::{HarnessError, Hook, Origin};
 pub use pi::Pi;
 pub use status::{open_blocks, sets_hold};
 
