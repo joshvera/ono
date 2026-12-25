@@ -95,8 +95,9 @@ export function report(draft: Draft): void {
     const request = draft.next.origins.get(JSON.stringify([id, worker.activeTurn]))?.requestId;
     const minutesFrom = (at: number) => Math.floor((draft.now - at) / MINUTE);
     const last = lastSign(worker.silence);
-    // With a limit of hours, one write at the start would otherwise make a hang look busy.
-    const quiet = Math.min(limitOf(draft.next, worker) ?? Infinity, SILENT_AFTER_MINUTES * MINUTE);
+    // From 3 hours on the limit is reached first, and one write at the start would make a hang look busy.
+    const limit = limitOf(draft.next, worker) ?? 0;
+    const quiet = limit < LONGEST ? limit : SILENT_AFTER_MINUTES * MINUTE;
     const isQuiet = draft.now >= last + quiet;
     const detail = isQuiet ? silent(worker.activeTurn, id, minutesFrom(last), request)
       : busy(worker.activeTurn, id, minutesFrom(since), request);

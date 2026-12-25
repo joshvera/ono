@@ -58,7 +58,7 @@ due = max(notBefore, min(max(since, written) + limit, since + max(limit, 3 h)))
 - **With a limit of `null` nothing is reported**, also not after 3 hours. With one of 3 hours or more, activity changes only the text.
 - **A signal that waits is not withdrawn** if the agent writes again. It was true when it was stored. To withdraw it, it would have to count as untold, and an attempt that may have been read could then be told twice. The price is one look too many, if the orchestrator was busy when the worker went on.
 
-The text says which of the two it is. If nothing was heard for the limit, or for 30 minutes if that is less, it is the first one, with the minutes since the last write or event. Otherwise it is the second, with the minutes since the last event:
+The text says which of the two it is. If nothing was heard for the limit, it is the first one (from a limit of 3 hours on: for 30 minutes), with the minutes since the last write or event. Otherwise it is the second, with the minutes since the last event:
 
 ```text
 nothing heard for 34 minutes in turn 9a2e… (a long job or a hang)
@@ -124,7 +124,7 @@ Either can go first, and either can go back. A stored `written` means nothing to
 
 A Gemini model reviewed the draft and the model against the code: `REVISE`, with two P1, five P2 and two P3 findings. All nine were checked and worked in. The larger ones: where the file may be and that no lock is held, the refused sessions, one report for a host instead of one for each session, the exact rule for the text, clocks that are set back, and a check in the model that could not fail for the right reason.
 
-It then reviewed the code: `REVISE`, with four P2 and three P3 findings, all worked in. With a limit of 3 hours or more, a worker that wrote once and then hung was called busy. The time was also taken before the files were looked at, a session refused meanwhile was still told, and some checks had no test.
+It then reviewed the code: `REVISE`, with four P2 and three P3 findings, all worked in. With a limit of 3 hours or more, a worker that wrote once and then hung was called busy. The time was also taken before the files were looked at, a session refused meanwhile was still told, and some checks had no test. A second look at the fixes found one more case of the wrong text, which has a test now.
 
 - [ ] A turn of more than 30 minutes with a real agent, from `onod` to a deployed `ono-worker`: no report.
 - [ ] A real agent that runs one command for more than 30 minutes: one report.

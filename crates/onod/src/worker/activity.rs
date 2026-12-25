@@ -82,7 +82,7 @@ mod tests {
     };
     use ono_harnesses::{
         Moment,
-        event::{Harness, HostReport},
+        event::{BusyState, Harness, HostReport},
     };
     use ono_rex::{Change, RecordId, Report, Status};
 
@@ -142,8 +142,16 @@ mod tests {
         let kind = "permission".to_owned();
         tabs.open(
             "asks, and is held",
-            &[Status::Working, Status::Idle, Status::Blocked { kind }],
+            &[
+                Status::Working,
+                Status::Idle,
+                Status::Working,
+                Status::Blocked { kind },
+            ],
         );
+        let held = tabs.log.session("asks, and is held").unwrap();
+        assert!(held.turn().is_some());
+        assert_eq!(held.waiting_for(), Some(BusyState::Held));
         let mut outgoing = Outgoing::default();
         let ids = |outgoing: &Outgoing| {
             let found = outgoing.at_work(&tabs.log).into_iter();

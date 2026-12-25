@@ -522,6 +522,16 @@ for (const limit of [180, 240]) {
   });
 }
 
+test("a pause that the project allows is no hang when the 3 hours are over", () => {
+  const account = writing({ busy: true });
+  account.run("projects_update", { projectId: account.projectId, silentAfterMinutes: 60 });
+  writesFor(account, 140);
+  account.pass(39);
+  assert.equal(told(account), 0);
+  account.pass(1);
+  assert.match(waiting(account)[0].text, /still busy after 180 minutes/);
+});
+
 test("a busy turn is named with the prompt that it took", () => {
   const account = Account.team();
   account.ready(account.worker);
