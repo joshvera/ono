@@ -365,6 +365,29 @@ fn an_agent_that_another_one_started_never_takes_its_place() {
     assert!(!host.refuses(|h| h.hook("copy", "Stop", COPY, "")));
 }
 
+/// Its hook came in time, but Rex has said since that the tab was out of sight.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_prompt_proves_nothing_once_onod_has_given_up_on_it() {
+    let mut host = Host::start(true, vec![hosted("copy", vec![])]);
+    host.hook("s", "SessionStart", OLD, "startup");
+    let text = host.types("s", "first");
+    until(host.engine(), "Enter", |e| {
+        let session = e.log.session("s").unwrap();
+        session.awaits(&text, e.clock.awake_ms())
+    });
+    let tab = host.engine().tab("s").unwrap().unwrap();
+    let link = host.engine().link.as_mut().unwrap();
+    link.inject(tab, ono_rex::Change::Hidden);
+    let now = host.engine().clock.awake_ms();
+    assert!(host.session("s").awaits(&text, now), "onod knows already");
+
+    assert!(host.refuses(|h| h.prompt("copy", COPY, &text)));
+    assert!(host.journal().contains("nobody waits for its prompt"));
+    assert_eq!(host.session("s").background(), None);
+    assert_eq!(host.conversation("s"), Some(OLD));
+}
+
 #[test]
 #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
 fn two_tabs_with_moved_sessions_of_one_daemon_keep_them_apart() {

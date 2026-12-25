@@ -40,10 +40,12 @@ shrunk trace. Build errors and missing coverage do not satisfy `diverges`.
 `background` has an adapter of its own, `examples/background.rs`. Its processes are real ones
 from `tests/common/family.rs`, so `onod` judges real ancestry and terminals. Rex, the clock and
 Claude Code's files are simulated, and the adapter calls `background` in the order in which
-`Engine::hook` does. That order, events of Rex that come during a hook, and notes in ended or
-resumed sessions are tested with a real Rex in `src/engine/backgrounding.rs`. Three
-counterexamples of the design have no fault here, because they show what it cannot tell apart:
-`a_job_can_be_followed_if_two_hooks_miss`, `a_later_process_is_followed` and `a_tie_moves`.
+`Engine::hook` does. That order, a tab that is hidden
+while a hook is on its way, and notes in ended or resumed sessions are tested with a real Rex in
+`src/engine/backgrounding.rs`, on macOS only. Three counterexamples of the design have no fault
+here. `a_job_can_be_followed_if_two_hooks_miss` is a limit of it, and `a_later_process_is_followed`
+and `a_tie_moves` only show that these states are reached. `the_note_outlives_a_start` breaks the
+half of its rule that is in `Log::converse`.
 
 `names` has an adapter of its own too, `examples/names.rs`, with Rex, the person and
 `ono-worker` simulated. Narrow models of it lose a write, have one refused and move a pane, which

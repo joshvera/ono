@@ -62,17 +62,18 @@ pub fn hosted(name: &str, mut tools: Vec<Kin>) -> Kin {
     )
 }
 /// `claude -p`, in each way that an agent can start it.
-pub const NESTED: [&str; 6] = [
+pub const NESTED: [&str; 7] = [
     "in a tool",
     "detached",
     "instead of its shell",
     "in a terminal",
     "below script",
     "twice instead of a shell",
+    "below another one in a shell",
 ];
 pub fn nested() -> Vec<Kin> {
     let agent = |name, terminal| kin(name, "claude", terminal, vec![hook_of(name)]);
-    let [tool, detached, replacing, terminal, scripted, twice] = NESTED;
+    let [tool, detached, replacing, terminal, scripted, twice, below] = NESTED;
     let shell = kin(
         "a shell",
         "zsh",
@@ -86,6 +87,9 @@ pub fn nested() -> Vec<Kin> {
     let script = kin("script", "script", Terminal::None, vec![script]);
     let first = agent(twice, Terminal::None);
     let first = kin("the first", "claude", Terminal::None, vec![first]);
+    let second = agent(below, Terminal::Own);
+    let second = kin("the second", "claude", Terminal::None, vec![second]);
+    let between = kin("a shell between", "zsh", Terminal::None, vec![second]);
     vec![
         shell,
         leaving,
@@ -93,6 +97,7 @@ pub fn nested() -> Vec<Kin> {
         agent(terminal, Terminal::Own),
         script,
         first,
+        between,
     ]
 }
 impl Kin {

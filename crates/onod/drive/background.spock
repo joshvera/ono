@@ -3,7 +3,7 @@
 // examples/background.rs. The processes are real, and what `onod` decides and stores is too.
 //
 // Processes: 0 the tab's own, or none, 1 the copy's, 2 the copy's once the daemon has started it again, 4 of `claude --bg`.
-// 3 would be `claude -p` in a tool, in any of six ways. `onod` never follows one.
+// 3 would be `claude -p` in a tool, in any of seven ways. `onod` never follows one.
 // Conversations: 0 the old one, 1 the copy, 2 a stranger's. `slot`: 0 free, 1 typing, 3 given up on.
 // `answer`, to the last hook: 0 there was none, 1 accepted, 2 accepted and given the assignment, 3 refused.
 struct Tab {
