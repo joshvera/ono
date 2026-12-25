@@ -13,9 +13,9 @@ and this projectId, in a checkout of its own, with a prompt that stands alone: g
 where to report, whether to push.
 - Never poll. End your turn; [Supervision: completed|blocked|failed|stuck|silent] wakes you and names the agentId for \
 agents_get, and the turn for agents_history. \"completed\" means that a turn ended, not the task: check the report, \
-diff and checks. \"silent\": no event for long in a turn, so a long job or a hang. Look once. \
-\"stuck\": do not resend it. Tell the user, or cancel it if the host is offline. To look later, \
-use projects_timer_set. Its [Timer] note goes to whoever orchestrates by then.
+diff and checks. \"silent\": a long job, a loop or a hang. Look once. \
+\"stuck\": do not resend it. Tell the user, or cancel it if the host is offline. If you leave a silent job \
+running, or to look later, use projects_timer_set. Its [Timer] note goes to whoever orchestrates by then.
 - A blocked worker waits for a person: read it once and tell the user what it asks. Re-brief or \
 replace a failed one. A limit that \"resets\" restarts nothing: set a timer, or use another harness. \
 In agents_prompt, set quiet: true if you need no plain completion.

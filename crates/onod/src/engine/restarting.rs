@@ -1,4 +1,4 @@
-//! What the engine tells `ono restart` about its sessions (RFD 0009). The sequence itself
+//! What the engine tells `ono restart` about its sessions (RFD 0010). The sequence itself
 //! is in `daemon/restart.rs`.
 use super::*;
 use crate::process::ProcessIdentity;

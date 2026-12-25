@@ -1,4 +1,4 @@
-//! Whether a tab is so much at rest that it may be closed (RFD 0009), and the hold on
+//! Whether a tab is so much at rest that it may be closed (RFD 0010), and the hold on
 //! deliveries while a restart waits for that.
 use crate::delivery::{input::READ_MS, *};
 

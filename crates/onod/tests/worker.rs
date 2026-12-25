@@ -6,12 +6,12 @@ mod common;
 mod machine;
 use common::*;
 use machine::*;
-use ono_harnesses::event::*;
+use ono_harnesses::{Moment, event::*};
 use ono_rex::{Change, RecordId, Status, WindowLabel};
 use onod::process::ProcessIdentity;
 use onod::{
     decision::{Decision, Source},
-    delivery::Adoption,
+    delivery::{Adoption, Conversation, Sighting},
     ipc,
     names::{Era, Names, Now},
     worker::{WorkerStatus, link::Link},
@@ -24,7 +24,7 @@ use std::{
     net::TcpStream,
     os::unix::{fs::PermissionsExt, net::UnixStream},
     thread::JoinHandle,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tungstenite::{
     Message, WebSocket,
@@ -260,6 +260,43 @@ fn a_rename_is_told_only_to_a_worker_that_knows_of_names_until_it_is_taken() {
     worker.holds();
     worker.say(&hello(&["names"]));
     worker.nothing_more();
+}
+
+/// The rest is in `worker::activity`: here are the real file and the real connection.
+#[test]
+fn a_worker_that_knows_of_activity_hears_on_each_connection_when_the_transcript_was_written() {
+    let mut host = Host::new(Harness::Claude);
+    let path = host.dir.0.join("projects/work/c1.jsonl");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let transcript = fs::File::create(&path).unwrap();
+    let conversation = Conversation {
+        id: "c1".into(),
+        transcript: Some(path),
+    };
+    let sighting = Sighting::new(Harness::Claude, &conversation, &Moment::Start, None);
+    host.log.see("s", sighting.as_ref()).unwrap();
+    host.report(Status::Idle);
+    host.report(Status::Working);
+    let events = host.s().events().len();
+    let written = SystemTime::now() - Duration::from_secs(90);
+    transcript.set_modified(written).unwrap();
+    let machine = Machine::linked(Some(host));
+    for features in [&["causes", "activity"][..], &["activity"], &["causes"]] {
+        let mut worker = machine.accept(TOKEN);
+        worker.holds();
+        worker.sequences(events);
+        worker.hello(features);
+        if features.contains(&"activity") {
+            let Said::Report(HostReport::Activity { host, sessions }) = worker.hear() else {
+                panic!("expected the activity");
+            };
+            assert_eq!((host.as_str(), sessions.len()), ("mac", 1));
+            assert_eq!(sessions[0].session, "s");
+            let quiet = sessions[0].quiet_seconds;
+            assert!((90..120).contains(&quiet), "{quiet}");
+        }
+        worker.nothing_more();
+    }
 }
 
 #[test]

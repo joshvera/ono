@@ -1,4 +1,4 @@
-// `ono restart` (RFD 0009). onod closes the tab, and this puts the conversation and the role back in one step.
+// `ono restart` (RFD 0010). onod closes the tab, and this puts the conversation and the role back in one step.
 import type { RestartAnswer, State } from "./contract";
 import { wake } from "#otp/agents";
 import { invalid, notFound, sameTarget, type Draft, type Refusal } from "#otp/draft";

@@ -46,7 +46,7 @@ impl Decision {
     }
 }
 
-/// Which sessions a person has approved a restart of (RFD 0009). It starts one restart: onod
+/// Which sessions a person has approved a restart of (RFD 0010). It starts one restart: onod
 /// writes its ID down and does not take it again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

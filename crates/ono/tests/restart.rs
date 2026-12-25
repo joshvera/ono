@@ -1,4 +1,4 @@
-//! `ono restart` (RFD 0009) from the local socket to a new tab: the real ono-worker in
+//! `ono restart` (RFD 0010) from the local socket to a new tab: the real ono-worker in
 //! `workerd`, the real onod linked to it, and a Rex server of its own around a scripted agent.
 //! The approval is written by the test, in place of `sudo`.
 #![cfg(unix)]

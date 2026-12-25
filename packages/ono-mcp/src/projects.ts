@@ -24,7 +24,7 @@ const name = string({ min: 1, max: 80, notBlank: true });
 const icon = describe(oneOf(["folder", "orbit", "bolt", "cube", "layers", "cloud"]), "Project icon identifier.");
 const instructions = string({ max: 32_768 });
 const silentAfterMinutes = describe(nullable(integer(5, 1440)),
-  "After how many minutes without an event a worker in a turn is reported to its supervisors as silent, or null for never (default: 30).");
+  "After how many minutes without an event or a write to its transcript a worker in a turn is reported to its supervisors as silent, or null for never (default: 30). Unless it is null, one that goes on writing is reported after 3 hours, or after this limit if it is longer.");
 
 function parseSelector(raw: Selector, path: string): { host: string; id: string } {
   if (typeof raw !== "string") return { host: raw.hostId, id: raw.sessionId };

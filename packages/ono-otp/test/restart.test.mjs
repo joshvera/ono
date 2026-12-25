@@ -1,4 +1,4 @@
-// `ono restart`: the step that wakes an orchestrator and gives it the role again (RFD 0009).
+// `ono restart`: the step that wakes an orchestrator and gives it the role again (RFD 0010).
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { restartable, restored } from "../src/restart.ts";

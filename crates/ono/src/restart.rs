@@ -1,5 +1,5 @@
 //! `ono restart`: restarts orchestrators, so that they load new mods and MCP servers, with an
-//! administrator's word that a person wants it (RFD 0009). onod does the work.
+//! administrator's word that a person wants it (RFD 0010). onod does the work.
 use crate::{Outcome as Run, admin, args::Args, client::Client, config::State, settle::prompt};
 use onod::{
     decision::{MAX_WAIT_S, RESTART_WITHIN_MS, RestartApproval, Restarts},

@@ -401,6 +401,159 @@ test("an adopted agent that was working before the answer to its adoption came i
   assert.equal(told(account), 1);
 });
 
+// ─── Writes to the transcript (RFD 0009) ─────────────────────────────────────
+
+const writes = (account, quietSeconds = 0) =>
+  account.must({ type: "activity", host: "h", sessions: [{ session: account.worker, quietSeconds }] });
+/** It writes every 10 minutes for so long. */
+function writesFor(account, minutes) {
+  for (let passed = 0; passed < minutes; passed += 10) {
+    account.pass(10);
+    writes(account);
+  }
+}
+function writing(options) {
+  const account = working(options);
+  account.tick = 0;
+  return account;
+}
+
+test("a worker that writes to its transcript is not reported until 3 hours have passed without an event", () => {
+  const account = writing();
+  writesFor(account, 170);
+  account.pass(9);
+  assert.deepEqual(silent(account), []);
+  account.pass(1);
+  assert.deepEqual(account.given, [
+    `[Supervision: silent] h:${account.worker}\nstill busy after 180 minutes in turn ${account.turn} (a long job or a loop)`,
+  ]);
+  take(account);
+  writesFor(account, 1_000);
+  assert.equal(silent(account).length, 1);
+});
+
+test("the limit counts from the last write, and so does the text", () => {
+  const account = writing();
+  writesFor(account, 60);
+  account.pass(29);
+  assert.equal(told(account), 0);
+  account.pass(1);
+  assert.match(silent(account)[0], /\nnothing heard for 30 minutes in turn /);
+});
+
+test("a report that comes late counts from the write, and an older one changes nothing", () => {
+  const account = writing({ busy: true });
+  account.pass(25);
+  writes(account, 15 * 60);
+  const { sessions } = account.state;
+  writes(account, 20 * 60);
+  writes(account, 1_000_000);
+  assert.equal(account.state.sessions, sessions);
+  account.pass(14);
+  assert.equal(told(account), 0);
+  account.pass(1);
+  assert.equal(told(account), 1);
+});
+
+test("a worker that writes again after it was reported is not reported again, and a report that waits stays", () => {
+  for (const busy of [false, true]) {
+    const account = writing({ busy });
+    account.pass(30);
+    if (!busy) take(account);
+    writes(account);
+    assert.equal(waiting(account).length, busy ? 1 : 0);
+    account.pass(1_000);
+    assert.equal(told(account), 1);
+  }
+});
+
+test("an event begins a new silence, whatever was written before", () => {
+  const account = writing({ busy: true });
+  writesFor(account, 170);
+  account.tell(account.worker, { type: "resting", turn: account.turn });
+  assert.equal("written" in account.state.sessions.get(account.worker).silence, false);
+  writesFor(account, 170);
+  assert.equal(told(account), 0);
+  account.pass(10);
+  assert.equal(told(account), 1);
+});
+
+test("a write does not begin a silence, nor count for the agent of another host", () => {
+  const account = writing({ busy: true });
+  account.online("other");
+  account.pass(20);
+  account.must({ type: "activity", host: "other", sessions: [{ session: account.worker, quietSeconds: 0 }] });
+  account.must({ type: "activity", host: "h", sessions: [{ session: "nobody", quietSeconds: 0 }] });
+  account.pass(10);
+  assert.equal(told(account), 1);
+  account.tell(account.worker, completed(account.turn));
+  writes(account);
+  account.pass(1_000);
+  assert.equal(account.state.sessions.get(account.worker).silence, null);
+  assert.equal(told(account), 0);
+});
+
+for (const [limit, text] of [[200, /still busy after 200 minutes/], [null, null]]) {
+  test(`with a limit of ${limit}, a worker that writes is ${text ? "reported after that and not after 3 hours" : "never reported"}`, () => {
+    const account = writing({ busy: true });
+    account.run("projects_update", { projectId: account.projectId, silentAfterMinutes: limit });
+    writesFor(account, 190);
+    account.pass(9);
+    assert.equal(told(account), 0);
+    account.pass(1);
+    if (text) assert.match(waiting(account)[0].text, text);
+    else {
+      account.pass(1_000);
+      assert.equal(told(account), 0);
+    }
+  });
+}
+
+for (const limit of [180, 240]) {
+  test(`with a limit of ${limit}, a worker that writes once and hangs was not busy`, () => {
+    const account = writing({ busy: true });
+    account.run("projects_update", { projectId: account.projectId, silentAfterMinutes: limit });
+    account.pass(1);
+    writes(account);
+    account.pass(limit - 2);
+    assert.equal(told(account), 0);
+    account.pass(1);
+    assert.ok(waiting(account)[0].text.includes(`nothing heard for ${limit - 1} minutes`));
+  });
+}
+
+test("a pause that the project allows is no hang when the 3 hours are over", () => {
+  const account = writing({ busy: true });
+  account.run("projects_update", { projectId: account.projectId, silentAfterMinutes: 60 });
+  writesFor(account, 140);
+  account.pass(39);
+  assert.equal(told(account), 0);
+  account.pass(1);
+  assert.match(waiting(account)[0].text, /still busy after 180 minutes/);
+});
+
+test("a busy turn is named with the prompt that it took", () => {
+  const account = Account.team();
+  account.ready(account.worker);
+  account.prompt(account.worker, "fix-1");
+  const { key } = account.delivery();
+  const turn = account.tell(account.worker, { type: "working" });
+  account.must({ type: "turn_linked", key, turn });
+  account.tick = 0;
+  writesFor(account, 180);
+  assert.ok(waiting(account)[0].text.includes(`still busy after 180 minutes in turn ${turn} for fix-1 (`));
+});
+
+test("after a sleep past the 3 hours, a worker that had stopped writing was not busy", () => {
+  const account = writing({ busy: true });
+  writesFor(account, 160);
+  account.offline();
+  account.pass(40);
+  reconnect(account);
+  account.pass(1);
+  assert.match(waiting(account)[0].text, /nothing heard for 41 minutes/);
+});
+
 // ─── Deleting, and the limit ─────────────────────────────────────────────────
 
 test("a delete withdraws the report, and one that fails begins a new silence", () => {

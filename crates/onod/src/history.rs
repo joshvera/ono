@@ -18,7 +18,7 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// How long to look again for the end of a turn. Claude Code took up to 21 ms.
@@ -157,6 +157,14 @@ fn open(path: &Path, roots: &[PathBuf]) -> io::Result<Option<File>> {
         Err(error) if missing(&error) => Ok(None),
         file => file.map(Some),
     }
+}
+
+/// When the transcript that the session writes now was last written. None if there is none
+/// yet, or it is not where this harness has them.
+pub(crate) fn last_written(source: &Source, config: &Config) -> Option<SystemTime> {
+    let roots = roots(source, config, std::env::home_dir().as_deref());
+    let file = open(&source.part.path, &roots).ok()??;
+    file.metadata().ok()?.modified().ok()
 }
 
 pub(crate) fn open_file(path: &Path) -> io::Result<File> {

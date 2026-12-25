@@ -1,4 +1,4 @@
-# RFD 0009: `ono restart`
+# RFD 0010: `ono restart`
 
 - Status: Built
 - Date: 2026-12-24

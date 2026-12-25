@@ -1,4 +1,4 @@
-//! `ono restart` (RFD 0009). For each session: look, close, wait for the end, ask the worker
+//! `ono restart` (RFD 0010). For each session: look, close, wait for the end, ask the worker
 //! to restore it, wait for the new one. Once a tab is closed this goes on by itself, whether
 //! or not `ono` is still there.
 use crate::process::ProcessIdentity;

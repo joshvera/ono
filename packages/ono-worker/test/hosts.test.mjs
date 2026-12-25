@@ -22,7 +22,9 @@ test("a second connection of a host replaces the first, whose closing then means
 
 test("a message ono-worker does not understand closes the connection and says why", async t => {
   const cloud = await Worker.start(t);
-  for (const text of ["{", "[]", '{"type":"surprise"}', '{"type":"event","event":{"id":"e"}}']) {
+  const activity = sessions => JSON.stringify({ type: "activity", host: "mac", sessions });
+  for (const text of ["{", "[]", '{"type":"surprise"}', '{"type":"event","event":{"id":"e"}}',
+    activity(undefined), activity([{ session: "s" }]), activity([{ session: "s", quietSeconds: -1 }]), activity([{ session: "s", quietSeconds: 0.5 }])]) {
     const onod = await cloud.host();
     onod.raw(text);
     await eventually(() => onod.closes.includes(4400), text);
@@ -440,6 +442,20 @@ test("hello comes first on each connection, and only to an onod that knows names
   await cloud.tool("agents_update", { agentId: tab.agentId, name: "Ours" });
   await quiet();
   assert.deepEqual(onod.heard.slice(older).map(({ type }) => type), ["assign"]);
+});
+
+test("activity for another host closes the connection, and an agent of another host in it is passed over", async t => {
+  const { worker: cloud, crew: [worker], works } = await team(t);
+  await works(worker);
+  const before = await cloud.stored("sessions");
+  const linux = await cloud.host("linux");
+  const say = host => linux.say({ type: "activity", host, sessions: [{ session: worker.session, quietSeconds: 0 }] });
+  say("linux");
+  await quiet();
+  assert.deepEqual(linux.closes, []);
+  assert.deepEqual(await cloud.stored("sessions"), before);
+  say("mac");
+  await eventually(() => linux.closes.includes(4403));
 });
 
 test("a host cannot rename the agent of another one", async t => {

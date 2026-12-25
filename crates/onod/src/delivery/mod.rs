@@ -342,7 +342,7 @@ pub struct Session {
     /// When the last hook with a prompt came, on the awake clock.
     #[serde(skip)]
     prompted_at: Option<u64>,
-    /// A restart waits for the tab to be at rest, so nothing new is typed (RFD 0009).
+    /// A restart waits for the tab to be at rest, so nothing new is typed (RFD 0010).
     #[serde(skip)]
     held_for_restart: bool,
     #[serde(skip)]
@@ -779,8 +779,12 @@ impl Session {
                 .or(self.refused.then_some(BusyState::Composer)),
         }
     }
+    /// It waits for a person, whatever else is in the way of a prompt.
+    pub(crate) fn is_blocked(&self) -> bool {
+        self.approval || blocked(&self.records)
+    }
     fn program_busy(&self) -> Option<BusyState> {
-        if self.approval || blocked(&self.records) {
+        if self.is_blocked() {
             return Some(BusyState::Blocked);
         }
         match main(&self.records).map(|r| &r.status) {

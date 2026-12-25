@@ -71,7 +71,7 @@ pub enum Request {
     RestartPlan {
         targets: Targets,
     },
-    /// Restarts the sessions of the approval with this ID (RFD 0009). The connection stays
+    /// Restarts the sessions of the approval with this ID (RFD 0010). The connection stays
     /// open, with one `Restarted` for each session and then `Done`.
     Restart {
         approval: String,

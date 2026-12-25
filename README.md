@@ -282,7 +282,7 @@ A small gap between look and paste remains. Rex cannot yet check and write in on
 - **One wake for many workers** ([RFD 0004](docs/rfds/RFD0004-wake-batching.md)). A busy orchestrator gets one message for what has gathered, blocks and failures first, with at most 8 workers and about 1,500 characters. The rest is counted and comes in the next one.
 - **A crash loop does not become a wake loop.** Repeated unprompted failures of one worker are held for 15 minutes and folded into one line. The first is always told at once, and so is one with a new kind of cause.
 - **A failure comes with its cause, if it is known** ([RFD 0008](docs/rfds/RFD0008-failure-causes.md)): a usage limit and when it resets, a rejected login, an overloaded provider or no connection. The failure never waits for it, so the cause can follow in a second wake. No text of a provider is passed on, and nothing resumes by itself at the reset: the orchestrator decides.
-- **Silence is reported** ([RFD 0005](docs/rfds/RFD0005-role-timer-and-silence.md)). A worker that gives no event for 30 minutes in a turn is reported once. That is a fact and not a verdict: a long build looks like a hang. `silentAfterMinutes` changes the limit for a project.
+- **Silence is reported** ([RFD 0005](docs/rfds/RFD0005-role-timer-and-silence.md)). A worker that gives no event and writes nothing to its transcript for 30 minutes in a turn is reported once. That is a fact and not a verdict: a long build looks like a hang. One that goes on writing is left alone for 3 hours, or for the limit if that is longer, and then reported in case it is a loop ([RFD 0009](docs/rfds/RFD0009-transcript-activity.md)). `silentAfterMinutes` changes the limit for a project, and `null` turns both reports off.
 - **A stuck prompt is reported** ([RFD 0007](docs/rfds/RFD0007-stuck-prompts.md)). If a prompt has waited for 5 minutes for a person's draft, an offline host or a decision about an unconfirmed delivery, the orchestrator hears of it once for each of these. Waiting for a worker's turn is normal and is not reported.
 - **Timers, silence and stuck prompts use the Durable Object's alarm**, so they do not depend on any agent's session being alive.
 
@@ -373,7 +373,8 @@ The status is that of the code on `main`. The headers of RFDs 0001 to 0003 still
 | [0006](docs/rfds/RFD0006-role-notices.md) | Notices for the orchestrator role, from outside | **Draft, deferred.** Nothing is built |
 | [0007](docs/rfds/RFD0007-stuck-prompts.md) | The orchestrator hears of a stuck prompt | **Built.** One check with real agents is open ([checklist](docs/rfds/RFD0007-implementation-checklist.md)) |
 | [0008](docs/rfds/RFD0008-failure-causes.md) | Why a turn failed, and when a usage limit resets | **Built.** Not yet compared with a real limit ([checklist](docs/rfds/RFD0008-implementation-checklist.md)) |
-| [0009](docs/rfds/RFD0009-restart.md) | Restarting orchestrators | **Built.** Tried with Claude Code and a stand-in model, not with the other harnesses or a deployed worker |
+| [0009](docs/rfds/RFD0009-transcript-activity.md) | A busy worker is not silent | **Built.** Not yet tried with a real long turn |
+| [0010](docs/rfds/RFD0010-restart.md) | Restarting orchestrators | **Built.** Tried with Claude Code and a stand-in model, not with the other harnesses or a deployed worker |
 
 Research worth reading first. The rest is in [`docs/research/`](docs/research):
 

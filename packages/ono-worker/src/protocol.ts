@@ -2,7 +2,7 @@
 // Everything but the elicitation messages, `adopt` with its answer, and `refused` is ono-otp's own Input and Effect.
 import type {
   ActiveHold, AttemptKey, AttemptState, BusyState, Clear, Commands, ContractError, DeliveryResult, Effect, Event, FailureCause,
-  FoundAgent, Harness, HoldKey, HostFeature, HostReport, HostResult, Input, Lifecycle, RestartAnswer, StopResult, Unresolved,
+  FoundAgent, Harness, HoldKey, HostFeature, HostReport, HostResult, Input, Lifecycle, RestartAnswer, StopResult, Unresolved, Written,
 } from "ono-otp/contract";
 import { count, flag, integer, isRecord, json, list, Malformed, nullable, object, oneOf, optional, record, text } from "#worker/parse";
 import type { Parse } from "#worker/parse";
@@ -26,7 +26,7 @@ export type HostMessage =
   // `ono settle`. onod passes a decision on only if an administrator has approved exactly this one (RFD 0001, section 6).
   | { type: "ask_unresolved"; request: string; session: string }
   | { type: "decide"; request: string; decision: Decision }
-  // `ono restart` (RFD 0009), which onod does only with an administrator's approval. Without apply it
+  // `ono restart` (RFD 0010), which onod does only with an administrator's approval. Without apply it
   // only asks whether the session can be restarted. With it, the session has ended.
   | { type: "restart"; request: string; session: string; apply: boolean }
   | { type: "elicit_result"; request: string; answer: Answer };
@@ -176,6 +176,8 @@ const foundAgent = object<FoundAgent>({
   session: text, harness: oneOf<Harness>("claude", "codex", "agy", "pi"), workspace: nullable(text), label: nullable(text),
 });
 
+const written = object<Written>({ session: text, quietSeconds: count });
+
 const event = object<Event>({ id: text, session: text, sequence: count, event: lifecycle });
 
 export const answer: Parse<Answer> = (value, at) => {
@@ -212,6 +214,7 @@ export function parseHostMessage(source: string): HostMessage {
     case "host_result": return { type: from.type, ...object({ request: text, session: text, result: hostResult })(value, at) };
     case "renamed": return { type: from.type, ...object({ session: text, count, label: nullable(text) })(value, at) };
     case "found": return { type: from.type, ...object({ host: text, agents: list(foundAgent) })(value, at) };
+    case "activity": return { type: from.type, ...object({ host: text, sessions: list(written) })(value, at) };
     case "adopt": return { type: from.type, ...object({
       request: text, session: text, name: nullable(text), emoji: nullable(text),
     })(value, at) };
@@ -238,6 +241,7 @@ export function sessionsOf(message: HostMessage): readonly string[] {
     case "composer_refusals":
     case "tab_holds":
     case "found":
+    case "activity":
     case "adopt":
     case "ask_unresolved":
     case "decide":

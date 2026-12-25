@@ -32,6 +32,7 @@ fn main() {
         Effort::decl(&cfg),
         HostReport::decl(&cfg),
         FoundAgent::decl(&cfg),
+        Written::decl(&cfg),
         ActiveHold::decl(&cfg),
         ClearState::decl(&cfg),
         HostResult::decl(&cfg),

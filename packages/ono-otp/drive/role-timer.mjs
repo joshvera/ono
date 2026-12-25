@@ -1,19 +1,18 @@
 import { World } from "./world.ts";
 
-/** A quarter of an hour. */
-const TICK = 15 * 60_000;
-/** The spec ends before anything else is due: an attempt, for example, is kept for a day. */
-const FAR = 20 * TICK;
 const some = value => value === null ? "None" : { Some: value };
 const isSame = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-/** Up, since an alarm must not come early. */
-const ticks = ms => Math.ceil(ms / TICK);
 
 /**
  * onod, the tabs and the runtime's alarm belong to the driver, with what Store.commit does about the alarm. All that it
  * reports of the rest is read from ono-otp's state. Fields that only state the spec's properties are left to the spec.
  */
-export function roleTimer({ horizon, limit, sets: maxSets, hasWorker, hasSecond, hasNamed, hasTrouble, hasOther, givesUp }) {
+export function roleTimer({ horizon, limit, sets: maxSets, hasWorker, hasSecond, hasNamed, hasTrouble, hasOther, givesUp, hasActivity, tickMinutes }) {
+  const TICK = tickMinutes * 60_000;
+  /** The spec ends before anything else is due: an attempt, for example, is kept for a day. */
+  const FAR = 20 * TICK;
+  /** Up, since an alarm must not come early. */
+  const ticks = ms => Math.ceil(ms / TICK);
   const w = new World();
   w.tick = 0;
   w.online("h");
@@ -45,6 +44,8 @@ export function roleTimer({ horizon, limit, sets: maxSets, hasWorker, hasSecond,
   let alarm = null, stored = null, other = null;
   /** What the worker's onod has not sent yet. */
   let log = [];
+  /** When the transcript was last written, and whether onod has yet to say so. */
+  let wroteAt = 0, unsent = false;
   /** { attempt, stage, message } of the open attempt. */
   let sent = null;
   /** The spec remembers what a supervision was told after it has gone. */
@@ -124,8 +125,15 @@ export function roleTimer({ horizon, limit, sets: maxSets, hasWorker, hasSecond,
     log = [];
     setAlarm(asked.filter(({ isSilence }) => !isSilence || silence() !== null).map(({ at }) => at));
   };
+  const tellActivity = () => {
+    unsent = false;
+    const quietSeconds = (w.clock - wroteAt * TICK) / 1000;
+    input({ type: "activity", host: "h", sessions: [{ session: ids.Worker, quietSeconds }] });
+  };
   const does = (next, event) => {
     phase = next;
+    if (hasActivity) wroteAt = now;
+    unsent = false;
     log = [...log, event];
     if (isOnline() && log.length === 1) flush();
     return true;
@@ -156,7 +164,7 @@ export function roleTimer({ horizon, limit, sets: maxSets, hasWorker, hasSecond,
 
   const steps = {
     time_passes() {
-      if (now >= horizon || (hasWorker && isOnline() && log.length > 0)) return false;
+      if (now >= horizon || (hasWorker && isOnline() && (log.length > 0 || unsent))) return false;
       now += 1;
       w.clock = now * TICK;
     },
@@ -179,6 +187,16 @@ export function roleTimer({ horizon, limit, sets: maxSets, hasWorker, hasSecond,
     },
     restarts() {
       w.state = structuredClone(w.state);
+    },
+    writes() {
+      if (!hasActivity || phase !== "Working" || wroteAt >= now) return false;
+      wroteAt = now;
+      unsent = true;
+      if (isOnline() && log.length === 0) tellActivity();
+    },
+    activity_arrives() {
+      if (!isOnline() || log.length > 0 || !unsent) return false;
+      tellActivity();
     },
     turn_starts() {
       if (!hasWorker || phase !== "Idle") return false;
@@ -329,9 +347,13 @@ export function roleTimer({ horizon, limit, sets: maxSets, hasWorker, hasSecond,
       phase,
       ...(hasWorker && { online: isOnline() }),
       behind: log.length > 0,
+      wrote_at: wroteAt,
+      unsent,
       known: known(),
       // Without a silence there is nothing that they could be compared with.
-      ...(silence() && { since: ticks(silence().since), told: told() }),
+      ...(silence() && {
+        since: ticks(silence().since), written: ticks(silence().written ?? silence().since), told: told(),
+      }),
       ...(silence() && silence().notBefore > silence().since && { not_before: ticks(silence().notBefore) }),
       deleted: isDeleted(),
       links: links().map(({ target }) => target),

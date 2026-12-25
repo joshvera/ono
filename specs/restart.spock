@@ -1,4 +1,4 @@
-// RFD 0009, `ono restart`: a tab is closed only when it is at rest and a person approved, the role is never taken from
+// RFD 0010, `ono restart`: a tab is closed only when it is at rest and a person approved, the role is never taken from
 // another session, and what is said about the role at the end is true.
 //
 // `agent`, `draft`, `paste`, `role`, `old` and `heard` are what really happens. A person can type at any time, and a
