@@ -30,7 +30,30 @@ pub fn flag(action: SettleAction) -> &'static str {
     }
 }
 
+/// What needs more than this user's files. Tests have their own.
+pub trait Machine {
+    /// Where an administrator writes a decision, and onod looks for it.
+    fn decisions(&self) -> Decisions;
+    fn asks_for_a_password(&self) -> Result<bool, String>;
+    fn as_administrator(&self, command: &[String]) -> Result<(), String>;
+}
+
+pub struct ThisMachine;
+
+impl Machine for ThisMachine {
+    fn decisions(&self) -> Decisions {
+        Decisions::of_this_machine()
+    }
+    fn asks_for_a_password(&self) -> Result<bool, String> {
+        admin::sudo_asks()
+    }
+    fn as_administrator(&self, command: &[String]) -> Result<(), String> {
+        admin::sudo(command)
+    }
+}
+
 pub fn settle(
+    machine: &impl Machine,
     state: &State,
     session: &str,
     action: SettleAction,
@@ -48,7 +71,7 @@ pub fn settle(
     println!("{}: {}\n", flag(action), meaning(action, &prompt.from));
 
     // Before an approval is used too, since an agent could have written that one.
-    if !admin::sudo_asks()? {
+    if !machine.asks_for_a_password()? {
         return Err(
             "sudo asks for no password here, so any agent could decide this for you. \
              Settle it in ono-web"
@@ -60,7 +83,7 @@ pub fn settle(
     if pass_on(state, &decision.settle())? {
         return Ok(settled(action));
     }
-    let approve = approval(&decision, Decisions::of_this_machine().file())?;
+    let approve = approval(&decision, machine.decisions().file())?;
     if no_sudo {
         println!("Nothing is settled yet. An administrator has to run this:\n");
         println!("sudo -k {}\n", admin::quoted(&approve));
@@ -68,7 +91,7 @@ pub fn settle(
         return Ok(ExitCode::from(NEEDS_APPROVAL));
     }
     println!("An administrator's password approves this decision.");
-    admin::sudo(&approve).map_err(|e| {
+    machine.as_administrator(&approve).map_err(|e| {
         format!(
             "{e}\nWithout a terminal for the password, --no-sudo prints the command for another one"
         )
