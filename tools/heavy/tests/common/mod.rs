@@ -49,7 +49,20 @@ pub struct Place {
 
 impl Drop for Place {
     fn drop(&mut self) {
-        // Whatever a failed test left.
+        // Guards stop what a test has left, unless it has killed them too.
+        let start = Instant::now();
+        let is_busy = |job: &Job| {
+            let guard = job.file.guard_is.map(|guard| guard.pid);
+            job.is_running() && guard.is_some_and(runs)
+        };
+        while start.elapsed() < Duration::from_secs(10)
+            && self
+                .folder()
+                .jobs()
+                .is_ok_and(|jobs| jobs.iter().any(is_busy))
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         if let Ok(jobs) = self.folder().jobs() {
             for job in jobs {
                 let programs = [Some(job.file.front), job.file.guard_is];

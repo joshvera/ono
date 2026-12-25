@@ -158,3 +158,80 @@ impl Settings {
         Ok(memory.pressure.max(by_share))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn written(text: &str) -> Result<Settings, String> {
+        let written = serde_json::from_str(text).map_err(|error| error.to_string())?;
+        Settings::of_machine(128 * GIB, 16).with(written)
+    }
+
+    #[test]
+    fn a_large_machine_gets_the_usual_numbers() {
+        let settings = Settings::of_machine(128 * GIB, 16);
+        let limits = settings.limits;
+        assert_eq!(
+            (limits.memory, limits.cores, limits.jobs),
+            (64 * GIB, 12, 6)
+        );
+        assert_eq!((settings.job.memory, settings.job.cores), (20 * GIB, 4));
+        assert_eq!((settings.cargo.memory, settings.cargo.cores), (12 * GIB, 4));
+    }
+
+    #[test]
+    fn a_job_fits_on_the_smallest_machine() {
+        for (memory, cores) in [(GIB, 1), (8 * GIB, 2), (16 * GIB, 3), (24 * GIB, 8)] {
+            let settings = Settings::of_machine(memory, cores);
+            assert!(settings.limits.fits(settings.job, []), "{settings:?}");
+            assert!(settings.limits.fits(settings.cargo, []), "{settings:?}");
+        }
+        let settings = Settings::of_machine(24 * GIB, 8);
+        assert_eq!((settings.job.memory, settings.job.cores), (4 * GIB, 2));
+    }
+
+    #[test]
+    fn a_file_changes_what_it_names() {
+        let settings = written(r#"{"memory_gb": 0.5, "job_cores": 2}"#).unwrap();
+        assert_eq!(settings.limits.memory, GIB / 2);
+        assert_eq!((settings.job.cores, settings.cargo.cores), (2, 2));
+        assert_eq!(settings.limits.cores, 12);
+    }
+
+    #[test]
+    fn a_file_that_makes_no_sense_is_refused() {
+        for text in [
+            r#"{"memory": 5}"#,
+            r#"{"memory_gb": 0}"#,
+            r#"{"memory_gb": -1}"#,
+            r#"{"cores": 0}"#,
+            r#"{"jobs": 0}"#,
+            r#"{"critical_percent": 30}"#,
+            r#"{"warning_percent": 101}"#,
+            "5",
+            "",
+        ] {
+            assert!(written(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn memory_is_short_by_the_kernels_word_or_by_the_share() {
+        let settings = Settings::of_machine(128 * GIB, 16);
+        let pressure = |pressure, available| {
+            let memory = Memory {
+                pressure,
+                available,
+            };
+            settings.pressure(Ok(memory)).unwrap()
+        };
+        assert_eq!(pressure(Pressure::Normal, 20), Pressure::Normal);
+        assert_eq!(pressure(Pressure::Normal, 19), Pressure::Warning);
+        assert_eq!(pressure(Pressure::Normal, 7), Pressure::Critical);
+        assert_eq!(pressure(Pressure::Warning, 90), Pressure::Warning);
+        assert_eq!(pressure(Pressure::Critical, 90), Pressure::Critical);
+        let error = settings.pressure(Err(io::Error::other("unreadable")));
+        assert!(error.is_err(), "nothing starts if nobody knows");
+    }
+}

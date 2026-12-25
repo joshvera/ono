@@ -57,3 +57,82 @@ impl Limits {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIMITS: Limits = Limits {
+        memory: 64,
+        cores: 12,
+        jobs: 6,
+    };
+
+    fn need(memory: u64) -> Need {
+        Need { memory, cores: 1 }
+    }
+
+    #[test]
+    fn a_small_job_passes_only_where_it_cannot_delay_the_first() {
+        let line = [need(10), need(8)];
+        let three = [need(20), need(20), need(16)];
+        assert_eq!(
+            LIMITS.next(&line, &three),
+            Some(1),
+            "whichever ends, both fit"
+        );
+        let four = [need(20), need(20), need(8), need(8)];
+        assert_eq!(
+            LIMITS.next(&line, &four),
+            None,
+            "the first could start after one of 8"
+        );
+    }
+
+    #[test]
+    fn every_limit_counts_and_none_overflows() {
+        let cores = Need {
+            memory: 1,
+            cores: 7,
+        };
+        assert_eq!(LIMITS.next(&[cores], &[cores]), None);
+        assert_eq!(LIMITS.next(&[need(1)], &[need(1); 6]), None);
+        assert_eq!(LIMITS.next(&[need(1)], &[need(1); 5]), Some(0));
+        assert_eq!(LIMITS.next(&[need(u64::MAX)], &[need(1)]), None);
+        assert_eq!(LIMITS.next(&[], &[]), None);
+    }
+
+    #[test]
+    fn nobody_passes_beside_more_jobs_than_can_be_tried() {
+        let limits = Limits {
+            memory: 100,
+            cores: 100,
+            jobs: 100,
+        };
+        let line = [need(90), need(1)];
+        assert_eq!(
+            limits.next(&line, &[need(1); 12]),
+            None,
+            "the first fits once two have ended"
+        );
+        let first = Need {
+            memory: 1,
+            cores: 90,
+        };
+        let small = Need {
+            memory: 1,
+            cores: 0,
+        };
+        let of_cores = |count| {
+            vec![
+                Need {
+                    memory: 1,
+                    cores: 1
+                };
+                count
+            ]
+        };
+        assert_eq!(limits.next(&[first, small], &of_cores(12)), Some(1));
+        assert_eq!(limits.next(&[first, small], &of_cores(13)), None);
+    }
+}

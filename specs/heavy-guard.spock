@@ -10,6 +10,8 @@
 
 type Life =
     | NotYet
+    // Halted by the front, before its first step. Only the command.
+    | Waits
     | Runs
     | Ended
 
@@ -120,6 +122,7 @@ impl Job {
     }
 
     fn runs(self) -> Bool {
+        // One that waits uses nothing.
         self.main == Runs || self.middle == Runs || self.last == Runs
     }
 
@@ -157,14 +160,35 @@ impl Job {
             ..self,
             guard: Watches,
             // The main process is a child of the front, so that one is always found.
-            noted: if REMEMBERS_ON_DISK || self.main == NotYet { self.noted } else { {Main} },
+            noted:
+                if self.main == Waits {
+                    self.noted | {Main}
+                } else if REMEMBERS_ON_DISK || self.main == NotYet {
+                    self.noted
+                } else {
+                    {Main}
+                },
         }
     }
 
-    // It is started halted, noted, and only then let go.
+    fn has_a_guard(self) -> Bool {
+        self.guard == Watches || self.guard == Stuck
+    }
+
+    // The front cannot know that a guard was halted a moment ago.
+    action prepare_job(self) -> Job {
+        require self.front == Present && self.main == NotYet && self.reserved;
+        require GUARD_BEFORE_JOB ==> self.has_a_guard();
+        Self {
+            ..self,
+            main: Waits,
+        }
+    }
+
+    // Once the guard has noted it.
     action start_job(self) -> Job {
-        require self.front == Present && self.main == NotYet;
-        require GUARD_BEFORE_JOB ==> self.guard == Watches;
+        require self.front == Present && self.main == Waits;
+        require GUARD_BEFORE_JOB ==> self.has_a_guard() && Main in self.noted;
         Self {
             ..self,
             main: Runs,
@@ -174,6 +198,8 @@ impl Job {
 
     action front_ends_a_stuck_guard(self) -> Job {
         require REPLACES_A_STUCK_GUARD && self.front == Present && self.guard == Stuck;
+        // By then, it has started the command if it can.
+        require self.main != NotYet && !(self.main == Waits && Main in self.noted);
         Self {
             ..self,
             guard: Dead,
@@ -183,10 +209,23 @@ impl Job {
 
     // After a few guards that ended at once. The front then stops the job itself.
     action front_gives_up(self) -> Job {
-        require self.front_acts() && self.reason == NoReason && self.runs();
+        require self.front_acts() && self.reason == NoReason && self.main == Runs;
         Self {
             ..self,
             reason: NoGuardLives,
+        }
+    }
+
+    // The command has not done a step yet.
+    action front_refuses(self) -> Job {
+        require self.no_guard_lives() && !self.front_acts() && self.reserved;
+        Self {
+            ..self,
+            main: if self.main == Waits { Ended } else { NotYet },
+            reserved: false,
+            front: Left,
+            told: GuardsFailed,
+            main_was_stopped: self.main == Waits,
         }
     }
 
@@ -260,7 +299,7 @@ impl Job {
     }
 
     action process_id_is_reused(self) -> Job {
-        require !CHECKS_WHO_IT_IS && self.last == Ended && !self.reused;
+        require self.last == Ended && !self.reused;
         Self {
             ..self,
             reused: true,
@@ -361,12 +400,16 @@ impl Job {
         OTHERS_TAKE_OVER && ANOTHER_PROGRAM_LOOKS && self.is_abandoned()
     }
 
-    // It does what a guard would do, once no guard lives.
-    fn front_acts(self) -> Bool {
+    fn no_guard_lives(self) -> Bool {
         STOPS_IT_IF_NO_GUARD_LIVES
         && self.front == Present
         && self.guards_fail
         && self.guard == Dead
+    }
+
+    // It does what a guard would do.
+    fn front_acts(self) -> Bool {
+        self.no_guard_lives() && self.main != NotYet && self.main != Waits
     }
 
     fn somebody_acts(self) -> Bool {
@@ -406,7 +449,10 @@ impl Job {
         && self.guard == Watches
         && self.over
         && self.reason == NoReason
-        && self.runs();
+        // It measures those that it knows.
+        && exists p in self.noted {
+            self.life(p) == Runs
+        };
         if WRITES_THE_REASON_FIRST {
             Self {
                 ..self,
@@ -428,9 +474,13 @@ impl Job {
         || (self.main == Ended && STOPS_WHAT_IS_LEFT)
     }
 
+    fn is_there(self, p: Process) -> Bool {
+        self.life(p) == Runs || self.life(p) == Waits
+    }
+
     // Main is the front's own child, so whoever looks knows who started Middle.
     fn is_found(self, p: Process) -> Bool {
-        self.life(p) == Runs
+        self.is_there(p)
         && (
             KEEPS_ITS_MARK || p != Last || Last in self.noted || Middle in self.noted
             || self.middle == Runs
@@ -445,24 +495,19 @@ impl Job {
         }
     }
 
+    // Whoever goes by the process ID alone can hit the program that has it now.
+    fn hits_a_stranger(self, p: Process) -> Bool {
+        !CHECKS_WHO_IT_IS && p == Last && self.reused
+    }
+
     action stop(self, p: Process) -> Job {
-        require self.somebody_acts()
-        && self.has_to_stop()
-        && p in self.noted
-        && self.life(p) == Runs;
+        require self.somebody_acts() && self.has_to_stop() && p in self.noted;
+        require self.is_there(p) || self.hits_a_stranger(p);
         let stopped = self.becomes(p, Ended);
         Self {
             ..stopped,
             main_was_stopped: self.main_was_stopped || p == Main,
-        }
-    }
-
-    action stop_by_process_id(self) -> Job {
-        require !CHECKS_WHO_IT_IS && self.somebody_acts() && self.has_to_stop();
-        require Last in self.noted && self.reused;
-        Self {
-            ..self,
-            stranger_was_stopped: true,
+            stranger_was_stopped: self.stranger_was_stopped || self.hits_a_stranger(p),
         }
     }
 
@@ -480,16 +525,18 @@ impl Job {
         Self {
             ..self,
             reserved: false,
-            guard: Dead,
+            guard: if self.guard == Never { Never } else { Dead },
         }
     }
 
     action next(self) -> Job {
         any {
             self.start_guard(),
+            self.prepare_job(),
             self.start_job(),
             self.front_ends_a_stuck_guard(),
             self.front_gives_up(),
+            self.front_refuses(),
             self.guards_begin_to_fail(true),
             self.guards_begin_to_fail(false),
             self.front_reports(),
@@ -508,8 +555,22 @@ impl Job {
             self.another_ends_a_halted_front(),
             self.decide_over_budget(),
             any p: Process { self.ends(p), self.find(p), self.stop(p), },
-            self.stop_by_process_id(),
             self.release(),
+        }
+    }
+
+    // Nothing goes wrong but that a guard is killed. For a drive test that has to come far.
+    action next_with_another_guard(self) -> Job {
+        any {
+            self.start_guard(),
+            self.prepare_job(),
+            self.start_job(),
+            self.start_middle(),
+            self.start_last(),
+            self.kill_guard(),
+            any p: Process { self.ends(p), self.find(p), self.stop(p), },
+            self.release(),
+            self.front_reports(),
         }
     }
 
@@ -772,4 +833,253 @@ model nobody_else_is_there {
     const ANOTHER_PROGRAM_LOOKS = false;
     properties = [Job::it_stops_without_a_front];
     expect = property(Job::it_stops_without_a_front);
+}
+
+// One failure at most, so that the drive tests come further.
+model one_failure {
+    ..guard;
+    const KILLS = 1;
+    const GUARDS_CAN_FAIL = false;
+}
+
+model another_guard {
+    ..finds_them_by_who_started_them;
+    const KILLS = 1;
+    const GUARDS_CAN_FAIL = false;
+    next = Job::next_with_another_guard;
+}
+
+// The real code, in tools/heavy.
+test guard_drive {
+    model = guard;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "heavy", "--example", "drive_guard", "--", "openly"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 512;
+    steps = 60;
+    expect = ok;
+}
+
+test guard_drive_by_the_mark {
+    ..guard_drive;
+    model = finds_them_by_their_mark;
+    args = ["run", "-q", "--locked", "-p", "heavy", "--example", "drive_guard", "--", "silently"];
+}
+
+test guard_drive_by_who_started_them {
+    ..guard_drive;
+    model = finds_them_by_who_started_them;
+    args = [
+        "run",
+        "-q",
+        "--locked",
+        "-p",
+        "heavy",
+        "--example",
+        "drive_guard",
+        "--",
+        "without_mark"
+    ];
+    // Whoever is started is known at once, so nobody is left to find.
+    coverage = partial;
+}
+
+test one_failure_drive {
+    ..guard_drive;
+    model = one_failure;
+    args = [
+        "run",
+        "-q",
+        "--locked",
+        "-p",
+        "heavy",
+        "--example",
+        "drive_guard",
+        "--",
+        "openly",
+        "1"
+    ];
+    coverage = partial;
+}
+
+test another_guard_drive {
+    ..guard_drive;
+    model = another_guard;
+    args = [
+        "run",
+        "-q",
+        "--locked",
+        "-p",
+        "heavy",
+        "--example",
+        "drive_guard",
+        "--",
+        "without_mark",
+        "1"
+    ];
+    coverage = partial;
+}
+
+// And with one rule of the code broken.
+test starts_the_job_before_the_guard_knows_it {
+    ..guard_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "starts_the_job_before_the_guard_knows_it", "openly"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test a_dead_guard_is_not_replaced {
+    ..guard_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "a_dead_guard_is_not_replaced", "openly"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test a_stuck_guard_is_not_replaced {
+    ..guard_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "a_stuck_guard_is_not_replaced", "openly"];
+    coverage = partial;
+    shrink = false;
+    expect = refused_enabled;
+}
+
+test goes_on_although_no_guard_lives {
+    ..guard_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "goes_on_although_no_guard_lives", "openly"];
+    coverage = partial;
+    shrink = false;
+    expect = refused_enabled;
+}
+
+test a_front_that_cannot_look_releases {
+    ..guard_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "a_front_that_cannot_look_releases", "openly"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test a_halted_front_is_left_alone {
+    ..guard_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "a_halted_front_is_left_alone", "openly"];
+    coverage = partial;
+    shrink = false;
+    expect = refused_enabled;
+}
+
+test nobody_takes_over {
+    ..guard_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "nobody_takes_over", "openly"];
+    coverage = partial;
+    shrink = false;
+    expect = refused_enabled;
+}
+
+test runs_on_without_a_front {
+    ..guard_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "runs_on_without_a_front", "openly"];
+    coverage = partial;
+    shrink = false;
+    expect = refused_enabled;
+}
+
+test goes_over_and_stays {
+    ..guard_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "goes_over_and_stays", "openly"];
+    coverage = partial;
+    shrink = false;
+    expect = refused_enabled;
+}
+
+test stops_it_and_then_says_why {
+    ..guard_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "stops_it_and_then_says_why", "openly"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test frees_it_with_its_guards {
+    ..guard_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "frees_it_with_its_guards", "openly"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test forgets_the_mark {
+    ..guard_drive_by_the_mark;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "forgets_the_mark", "silently"];
+    coverage = partial;
+    shrink = false;
+    expect = refused_enabled;
+}
+
+test leaves_what_is_left {
+    ..one_failure_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "leaves_what_is_left", "openly", "1"];
+    coverage = partial;
+    shrink = false;
+    expect = refused_enabled;
+}
+
+test one_look_is_enough {
+    ..one_failure_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "one_look_is_enough", "openly", "1"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test a_guard_that_was_replaced_writes_again {
+    ..one_failure_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "a_guard_that_was_replaced_writes_again", "openly", "1"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test a_new_guard_knows_nothing {
+    ..another_guard_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "a_new_guard_knows_nothing", "without_mark", "1"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
 }

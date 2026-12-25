@@ -54,6 +54,8 @@ pub struct JobFile {
     /// The command.
     pub main: Option<Member>,
     pub main_has_ended: bool,
+    /// While the front does the work of a guard.
+    pub known: Vec<Member>,
     pub reason: Option<Reason>,
 }
 
@@ -115,7 +117,7 @@ impl Job {
 
     pub fn known(&self) -> impl Iterator<Item = &Member> {
         let known = self.guards.iter().flat_map(|guard| &guard.known);
-        known.chain(&self.file.main)
+        known.chain(&self.file.known).chain(&self.file.main)
     }
 }
 

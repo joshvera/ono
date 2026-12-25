@@ -65,3 +65,46 @@ impl<K: Eq + Hash> Watch<K> {
             .is_some_and(|(last, seen)| last.saturating_sub(seen.since) >= limit)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIMIT: Duration = Duration::from_secs(2);
+
+    fn at(tenths: u64) -> Duration {
+        Duration::from_millis(tenths * 100)
+    }
+
+    #[test]
+    fn one_that_no_longer_counts_is_late_after_the_limit() {
+        let mut watch = Watch::default();
+        for tenths in 0..20 {
+            watch.look(at(tenths), [("counts", tenths), ("hangs", 7)]);
+            assert!(!watch.is_late(&"hangs", LIMIT));
+        }
+        watch.look(at(20), [("counts", 20), ("hangs", 7)]);
+        assert!(watch.is_late(&"hangs", LIMIT));
+        assert!(!watch.is_late(&"counts", LIMIT));
+        assert!(!watch.is_late(&"unknown", LIMIT));
+        watch.look(at(21), [("hangs", 8)]);
+        assert!(!watch.is_late(&"hangs", LIMIT));
+    }
+
+    #[test]
+    fn a_reader_that_was_away_starts_again() {
+        let mut watch = Watch::default();
+        for tenths in 0..19 {
+            watch.look(at(tenths), [("a", 7)]);
+        }
+        // The machine slept for an hour. Then both go on, and the reader is the first.
+        watch.look(at(36_000), [("a", 7)]);
+        assert!(!watch.is_late(&"a", LIMIT));
+        watch.look(at(36_005), [("a", 7)]);
+        assert!(!watch.is_late(&"a", LIMIT));
+        for tenths in 36_006..36_021 {
+            watch.look(at(tenths), [("a", 7)]);
+        }
+        assert!(watch.is_late(&"a", LIMIT));
+    }
+}

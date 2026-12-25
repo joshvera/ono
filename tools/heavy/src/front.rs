@@ -77,8 +77,12 @@ pub struct Front {
     failures: u32,
     watch: Watch<u32>,
     command: Command,
+    /// It was let go, so it can have started others.
+    has_run: bool,
     /// It does the work of a guard itself.
     alone: Option<Keeper>,
+    /// Somebody deleted its files.
+    is_lost: bool,
     last: Option<Job>,
 }
 
@@ -90,9 +94,15 @@ impl Front {
             failures: 0,
             watch: Watch::default(),
             command: Command::NotStarted,
+            has_run: false,
             alone: None,
+            is_lost: false,
             last: None,
         }
+    }
+
+    pub fn is_alone(&self) -> bool {
+        self.alone.is_some()
     }
 
     pub fn command_runs(&self) -> bool {
@@ -111,9 +121,13 @@ impl Front {
             return self.act_alone(folder, system);
         }
         let Some(job) = folder.job(self.file.id)? else {
-            return Ok(self.without_files(children));
+            return self.without_files(folder, system, children);
         };
         if job.is_released() {
+            if self.command_is_there() {
+                // The guard has seen its end first.
+                return Ok(Step::GoOn);
+            }
             children.end_guard();
             folder.remove(self.file.id)?;
             return Ok(self.leave(Some(job)));
@@ -126,7 +140,8 @@ impl Front {
             folder.remove(self.file.id)?;
             return Ok(Step::Leave(Told::CannotGuard, Some(Box::new(job))));
         }
-        if let Some(guard) = job.guard() {
+        // Not beside one that was started just now.
+        if let Some(guard) = job.guard().filter(|guard| guard.number == self.file.guard) {
             self.start_the_command(folder, children, &guard.known)?;
         }
         self.last = Some(job);
@@ -134,8 +149,7 @@ impl Front {
     }
 
     fn see_the_command(&mut self, folder: &Folder, children: &mut impl Children) {
-        let has_started = matches!(self.command, Command::IsHalted | Command::Runs);
-        if has_started && children.command() == Child::Ended(()) {
+        if self.command_is_there() && children.command() == Child::Ended(()) {
             self.command = Command::Ended;
             self.file.main_has_ended = true;
         }
@@ -146,11 +160,19 @@ impl Front {
                 .as_ref()
                 .is_some_and(|job| job.file.main_has_ended);
             if !is_written {
-                // Not over a file that somebody has deleted.
-                if let Ok(Some(_)) = folder.job_file(self.file.id) {
-                    let _ = folder.save_job(&self.file);
-                }
+                self.save_again(folder);
             }
+        }
+    }
+
+    fn command_is_there(&self) -> bool {
+        matches!(self.command, Command::IsHalted | Command::Runs)
+    }
+
+    /// Not if somebody has deleted the file. A full disk does not matter either.
+    fn save_again(&self, folder: &Folder) {
+        if let Ok(Some(_)) = folder.job_file(self.file.id) {
+            let _ = folder.save_job(&self.file);
         }
     }
 
@@ -166,8 +188,11 @@ impl Front {
             self.watch.look(now, [(self.file.guard, count)]);
             match children.guard() {
                 Child::Runs if self.watch.is_late(&self.file.guard, LATE) => {
+                    // The next step starts another.
                     children.end_guard();
                     self.failures = 0;
+                    self.guard = None;
+                    return Ok(());
                 }
                 Child::Runs => return Ok(()),
                 Child::Ended(true) if self.command == Command::NotStarted => return Ok(()),
@@ -214,6 +239,7 @@ impl Front {
                 let main = self.file.main.as_ref().map(|main| main.id);
                 if known.iter().any(|member| Some(member.id) == main) {
                     children.let_command_go();
+                    self.has_run = true;
                     self.command = Command::Runs;
                 }
                 Ok(())
@@ -250,13 +276,16 @@ impl Front {
         if reason.is_none() && self.command != Command::Ended {
             self.file.reason = Some(Reason::NoGuardLives);
         }
-        // Shows the others that somebody does the work.
-        self.file.count += 1;
-        let _ = folder.save_job(&self.file);
         let found = keeper.look(system);
-        let found = found.and_then(|live| keeper.stop_at_once(live, system));
-        let has_ended = !matches!(self.command, Command::IsHalted | Command::Runs);
-        match found {
+        // Shows the others that somebody does the work. The reason is written before anything is stopped.
+        self.file.count += 1;
+        self.file.known = keeper.members();
+        self.save_again(folder);
+        let has_ended = !self.command_is_there();
+        let Some(keeper) = &mut self.alone else {
+            return Ok(Step::GoOn);
+        };
+        match found.and_then(|live| keeper.stop_at_once(live, system)) {
             Ok(stopped) => {
                 for one in stopped {
                     let id = self.file.id;
@@ -273,30 +302,45 @@ impl Front {
                     return Ok(Step::GoOn);
                 }
                 let id = self.file.id;
-                journal::note(
-                    folder,
-                    &format!("job {id}: left for another program to end: {error}"),
-                );
+                if self.has_run {
+                    let text = format!("job {id}: left for another program to end: {error}");
+                    journal::note(folder, &text);
+                } else {
+                    folder.remove(id)?;
+                }
             }
         }
         let last = self.last.take();
         Ok(self.leave(last))
     }
 
-    /// The guard stops a job whose files are gone, and then ends.
-    fn without_files(&mut self, children: &mut impl Children) -> Step {
-        let has_ended = !matches!(self.command, Command::IsHalted | Command::Runs);
-        let has_guard = self.guard.is_some() && children.guard() == Child::Runs;
-        if has_ended && !has_guard {
-            return Step::Leave(Told::Lost, self.last.take().map(Box::new));
+    /// The guard stops a job whose files are gone, and then ends. The front looks again, because that guard may have been killed.
+    fn without_files(
+        &mut self,
+        folder: &Folder,
+        system: &mut impl System,
+        children: &mut impl Children,
+    ) -> io::Result<Step> {
+        self.is_lost = true;
+        if self.guard.is_some() && children.guard() == Child::Runs {
+            return Ok(Step::GoOn);
         }
-        Step::GoOn
+        let Some(job) = &self.last else {
+            return Ok(Step::Leave(Told::Lost, None));
+        };
+        let mut keeper = Keeper::new(job, self.file.front);
+        if let Some(main) = &self.file.main {
+            keeper.learn(main, system);
+        }
+        self.alone = Some(keeper);
+        self.act_alone(folder, system)
     }
 
     fn leave(&self, job: Option<Job>) -> Step {
         let reason = job.as_ref().and_then(Job::reason).or(self.file.reason);
         let told = match (reason, &self.command) {
             (_, Command::Failed(code)) => Told::NotStarted(*code),
+            _ if self.is_lost => Told::Lost,
             (Some(reason), _) => Told::Stopped(reason),
             (None, _) => Told::ItsOwnEnd,
         };

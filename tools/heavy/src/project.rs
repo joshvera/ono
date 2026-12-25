@@ -20,3 +20,29 @@ pub fn name(folder: &Path) -> Option<String> {
     };
     Some(repository.file_name()?.to_string_lossy().into_owned())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_worktree_belongs_to_its_repository() {
+        let name_of = |path: &Path| name(path);
+        let root = std::env::temp_dir().join(format!("heavy-project-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (main, tree) = (root.join("some-project"), root.join("elsewhere/tree"));
+        fs::create_dir_all(main.join(".git/worktrees/tree")).unwrap();
+        fs::create_dir_all(main.join("deep/er")).unwrap();
+        fs::create_dir_all(tree.join("src")).unwrap();
+        let target = main.join(".git/worktrees/tree");
+        fs::write(tree.join(".git"), format!("gitdir: {}\n", target.display())).unwrap();
+        assert_eq!(
+            name_of(&main.join("deep/er")).as_deref(),
+            Some("some-project")
+        );
+        assert_eq!(name_of(&tree.join("src")).as_deref(), Some("some-project"));
+        fs::write(tree.join(".git"), "nonsense").unwrap();
+        assert_eq!(name_of(&tree), None);
+        fs::remove_dir_all(&root).unwrap();
+    }
+}

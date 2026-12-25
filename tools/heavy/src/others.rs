@@ -1,5 +1,6 @@
 //! Looks after jobs that have lost their front and their guard. Each waiter and each guard does this for all other jobs.
 
+use crate::family::Member;
 use crate::files::{Folder, Job};
 use crate::journal;
 use crate::keeper::Keeper;
@@ -27,6 +28,11 @@ impl Others {
             watch: Watch::default(),
             taken: HashMap::new(),
         }
+    }
+
+    /// Whom it knows of a job that it is stopping.
+    pub fn known(&self, id: u64) -> Vec<Member> {
+        self.taken.get(&id).map(Keeper::members).unwrap_or_default()
     }
 
     /// One look at these jobs, without the caller's own. True if it is not done with one, and should look again soon.

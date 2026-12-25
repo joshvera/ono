@@ -89,3 +89,29 @@ pub fn stopped(one: &Stopped) -> String {
         gb(one.memory)
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates_are_right_at_the_edges() {
+        for (seconds, text) in [
+            (0, "1970-01-01T00:00:00Z"),
+            (951_782_399, "2000-02-28T23:59:59Z"),
+            (951_782_400, "2000-02-29T00:00:00Z"),
+            (1_767_225_599, "2025-12-31T23:59:59Z"),
+            (4_107_542_400, "2100-03-01T00:00:00Z"),
+        ] {
+            assert_eq!(date(seconds), text);
+        }
+    }
+
+    #[test]
+    fn a_command_is_one_short_line() {
+        let long = ["a\nb".to_owned(), "é".repeat(100)];
+        let text = short(&long);
+        assert!(text.starts_with("a b é") && text.ends_with("..."));
+        assert_eq!(text.chars().count(), 70);
+    }
+}

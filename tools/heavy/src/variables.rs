@@ -97,3 +97,65 @@ fn size(value: &str, machine: Machine) -> Option<u64> {
     };
     Some((number * factor) as u64).filter(|size| *size > 0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MACHINE: Machine = Machine {
+        memory: 100 * GIB,
+        cores: 16,
+    };
+
+    fn told(gb: u64, cores: u32, given: &[(&str, &str)]) -> (Vec<String>, Vec<&'static str>) {
+        let need = Need {
+            memory: gb * GIB,
+            cores,
+        };
+        let find = |name: &str| {
+            let found = given.iter().find(|(known, _)| *known == name);
+            found.map(|(_, value)| (*value).to_owned())
+        };
+        let (values, lowered) = for_job(need, MACHINE, find);
+        let lines = values.iter().map(|(name, value)| format!("{name}={value}"));
+        (lines.collect(), lowered)
+    }
+
+    #[test]
+    fn values_follow_from_the_reservation() {
+        let all = |jobs, cores, memory: &str| {
+            vec![
+                format!("JOBS={jobs}"),
+                format!("CARGO_BUILD_JOBS={cores}"),
+                format!("LEAN_NUM_THREADS={cores}"),
+                format!("SPOCK_MAX_MEMORY={memory}"),
+            ]
+        };
+        assert_eq!(told(20, 4, &[]).0, all(2, 4, "16G"));
+        assert_eq!(told(4, 2, &[]).0, all(1, 2, "3276M"));
+        assert_eq!(told(50, 5, &[]).0, all(5, 5, "40G"));
+        assert_eq!(told(9, 4, &[]).0, all(1, 4, "7372M"));
+    }
+
+    #[test]
+    fn a_smaller_value_stays_and_a_larger_one_is_lowered() {
+        for value in ["16G", "500MB", "0.5 gib", "16%", "1024"] {
+            let (values, lowered) = told(20, 4, &[(SPOCK, value)]);
+            assert!(!values.concat().contains(SPOCK), "{value}");
+            assert!(lowered.is_empty(), "{value}");
+        }
+        for value in ["17G", "17%", "1t", "much", "0", "-1G"] {
+            let (values, lowered) = told(20, 4, &[(SPOCK, value)]);
+            assert!(
+                values.contains(&"SPOCK_MAX_MEMORY=16G".to_owned()),
+                "{value}"
+            );
+            assert_eq!(lowered, [SPOCK], "{value}");
+        }
+        // Cargo counts these down from all 16 cores.
+        assert!(told(20, 4, &[(CARGO, "-12")]).1.is_empty());
+        assert_eq!(told(20, 4, &[(CARGO, "-2")]).1, [CARGO]);
+        assert_eq!(told(20, 4, &[(JOBS, "-12")]).1, [JOBS]);
+        assert!(told(20, 4, &[(JOBS, ""), (LEAN, "3")]).1.is_empty());
+    }
+}

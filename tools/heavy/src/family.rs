@@ -171,3 +171,99 @@ impl Family {
         members
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(number: u64) -> Identity {
+        Identity {
+            pid: i32::try_from(number).unwrap(),
+            unique: number,
+        }
+    }
+
+    fn process(number: u64, parent: u64, version: i32, started_by: i32) -> Process {
+        Process {
+            id: id(number),
+            parent,
+            version,
+            started_by: Some(started_by),
+        }
+    }
+
+    fn family() -> Family {
+        let mut family = Family::new(id(10), id(11));
+        family.learn(&Member::from(process(20, 10, 200, 100)));
+        family
+    }
+
+    fn found(family: &mut Family, list: &[Process]) -> Vec<u64> {
+        let (live, _) = family.look(list, |_| false);
+        live.iter().map(|process| process.id.unique).collect()
+    }
+
+    #[test]
+    fn a_line_is_followed_in_any_order_and_no_further() {
+        let list = [
+            process(23, 22, 230, 220),
+            process(22, 21, 220, 210),
+            process(21, 20, 210, 200),
+            process(20, 10, 200, 100),
+            // The front, another child of its, the guard and strangers.
+            process(10, 5, 100, 50),
+            process(11, 10, 110, 100),
+            process(30, 1, 300, 50),
+            process(31, 30, 310, 300),
+        ];
+        assert_eq!(found(&mut family(), &list), [23, 22, 21, 20]);
+    }
+
+    #[test]
+    fn a_process_that_lost_its_parent_is_known_by_the_version_that_started_it() {
+        let mut family = family();
+        // 20 became another program, which started 21 and ended. 21 became another program too.
+        family.hear(&[process(20, 10, 201, 100)]);
+        assert_eq!(found(&mut family, &[process(21, 1, 215, 201)]), [21]);
+        // One that names a version that nobody has seen is a stranger.
+        assert_eq!(found(&mut family, &[process(22, 1, 220, 202)]), [0_u64; 0]);
+    }
+
+    #[test]
+    fn a_new_guard_needs_only_what_the_file_says() {
+        let mut first = family();
+        first.hear(&[process(20, 10, 201, 100), process(21, 20, 210, 201)]);
+        let mut next = Family::new(id(10), id(12));
+        for member in first.members() {
+            next.learn(&member);
+        }
+        let list = [process(22, 1, 220, 210), process(23, 1, 230, 200)];
+        assert_eq!(found(&mut next, &list), [22, 23]);
+    }
+
+    #[test]
+    fn one_that_has_ended_is_forgotten_after_a_few_looks() {
+        let mut family = family();
+        for _ in 0..=LOOKS_TO_FORGET {
+            assert_eq!(family.members().len(), 1);
+            assert_eq!(found(&mut family, &[]), [0_u64; 0]);
+        }
+        assert!(family.members().is_empty());
+        // Its versions go to others in time.
+        assert_eq!(found(&mut family, &[process(40, 1, 400, 200)]), [0_u64; 0]);
+    }
+
+    #[test]
+    fn the_mark_is_asked_for_once_in_each_program() {
+        let mut family = family();
+        let mut asked = Vec::new();
+        for version in [300, 300, 301, 301] {
+            family.look(&[process(30, 1, version, 50)], |process| {
+                asked.push(process.version);
+                process.version == 301
+            });
+        }
+        assert_eq!(asked, [300, 301]);
+        assert_eq!(family.members().len(), 2);
+    }
+}

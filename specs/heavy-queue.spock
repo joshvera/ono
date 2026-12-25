@@ -347,8 +347,6 @@ impl Queue {
             any j: Job {
                 self.ask(j),
                 self.start(j),
-                self.look(j),
-                self.start_after_look(j),
                 self.goes_away(j),
                 self.comes_back(j),
                 self.grow(j),
@@ -359,6 +357,26 @@ impl Queue {
                 self.refuse(j),
             },
             self.lower_the_limit(),
+            self.memory_runs_low(),
+            self.memory_is_back(),
+        }
+    }
+
+    action next_without_the_lock(self) -> Queue {
+        any { self.next(), any j: Job { self.look(j), self.start_after_look(j), }, }
+    }
+
+    // For a drive test that has to come far.
+    action next_for_low_memory(self) -> Queue {
+        any {
+            any j: Job {
+                self.ask(j),
+                self.start(j),
+                self.end(j),
+                self.release(j),
+                self.stop_for_memory(j),
+                self.does_not_die(j),
+            },
             self.memory_runs_low(),
             self.memory_is_back(),
         }
@@ -556,6 +574,7 @@ model admits_by_what_is_free_now {
 model looks_without_the_lock {
     ..queue;
     const LOOKS_AND_STARTS_IN_ONE_STEP = false;
+    next = Queue::next_without_the_lock;
     invariants = [Queue::never_too_much];
     step_properties = [];
     expect = invariant(Queue::never_too_much);
@@ -622,4 +641,178 @@ model waits_for_one_that_does_not_die {
     ..one_does_not_die;
     const WAITS_FOR_ONE_THAT_DOES_NOT_DIE = true;
     expect = property(Queue::low_memory_is_answered);
+}
+
+// All of it at once, for the drive tests. Who has passed the first may stand in its way once the limit was lowered.
+model driven {
+    ..queue;
+    const LOWERED_TO = 3;
+    const SOME_DO_NOT_DIE = true;
+    invariants = [
+        Queue::never_too_much,
+        Queue::only_one_is_stopped_at_a_time,
+    ];
+}
+
+model low_memory {
+    ..driven;
+    next = Queue::next_for_low_memory;
+}
+
+// The real code, in tools/heavy.
+test queue_drive {
+    model = driven;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "heavy", "--example", "drive_queue"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 60;
+    expect = ok;
+}
+
+test queue_drive_of_small_jobs {
+    ..queue_drive;
+    args = ["run", "-q", "--locked", "-p", "heavy", "--example", "drive_queue", "--", "0"];
+    coverage = partial;
+}
+
+test low_memory_drive {
+    ..queue_drive_of_small_jobs;
+    model = low_memory;
+    coverage = strict;
+    disabled_every = 2;
+}
+
+// And with one rule of the code broken.
+test admits_by_what_is_free_now {
+    ..queue_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_queue", "admits_by_what_is_free_now"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test whoever_fits_may_pass {
+    ..queue_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_queue", "whoever_fits_may_pass"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test nobody_passes {
+    ..queue_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_queue", "nobody_passes"];
+    coverage = partial;
+    shrink = false;
+    expect = refused_enabled;
+}
+
+test any_that_may_goes_first {
+    ..queue_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_queue", "any_that_may_goes_first"];
+    coverage = partial;
+    shrink = false;
+    expect = refused_enabled;
+}
+
+test waits_for_one_that_does_not_look {
+    ..queue_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_queue", "waits_for_one_that_does_not_look"];
+    coverage = partial;
+    shrink = false;
+    expect = refused_enabled;
+}
+
+test keeps_no_place {
+    ..queue_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_queue", "keeps_no_place"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test starts_while_memory_is_low {
+    ..queue_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_queue", "starts_while_memory_is_low"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test keeps_what_can_never_fit {
+    ..queue_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_queue", "keeps_what_can_never_fit"];
+    coverage = partial;
+    shrink = false;
+    expect = refused_enabled;
+}
+
+test a_released_job_counts {
+    ..queue_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_queue", "a_released_job_counts"];
+    coverage = partial;
+    shrink = false;
+    expect = refused_enabled;
+}
+
+test low_waits_for_ever {
+    ..queue_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_queue", "low_waits_for_ever"];
+    coverage = partial;
+    shrink = false;
+    expect = refused_enabled;
+}
+
+test forgets_the_number_of_jobs {
+    ..queue_drive_of_small_jobs;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_queue", "forgets_the_number_of_jobs", "0"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test low_stops_several_at_a_time {
+    ..low_memory_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_queue", "low_stops_several_at_a_time", "0"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test forgets_the_cores {
+    ..queue_drive_of_small_jobs;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_queue", "forgets_the_cores", "2"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
 }

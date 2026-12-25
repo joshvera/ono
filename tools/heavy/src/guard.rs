@@ -7,7 +7,7 @@ use crate::keeper::Keeper;
 use crate::low::Low;
 use crate::others::Others;
 use crate::settings::Settings;
-use crate::system::{Identity, Process, System};
+use crate::system::{Identity, System};
 use processes::Pressure;
 use std::io;
 use std::time::Duration;
@@ -26,7 +26,6 @@ pub enum Next {
 
 #[derive(Debug)]
 pub struct Guard {
-    own: Identity,
     job: Job,
     keeper: Keeper,
     file: GuardFile,
@@ -54,7 +53,6 @@ impl Guard {
             system.follow(member.id);
         }
         Ok(Some(Guard {
-            own,
             job,
             keeper,
             file: GuardFile {
@@ -103,8 +101,28 @@ impl Guard {
             self.decide(folder, system, settings, others, now);
         }
         let has_front = system.is_there(self.job.file.front);
-        let has_ended = self.job.file.main_has_ended || !has_front || self.has_no_job;
-        self.stop(live, has_front, folder, system, now)?;
+        // The front may be halted, and then cannot say so.
+        let main = self.job.file.main.as_ref().map(|main| main.id);
+        let main_has_ended =
+            self.job.file.main_has_ended || main.is_some_and(|main| !system.is_there(main));
+        let has_ended = main_has_ended || !has_front || self.has_no_job;
+        // What was left behind may end by itself first. In all other cases, there is no time to lose.
+        let why = if let Some(reason) = self.reason() {
+            Some(journal::reason(&self.job, reason))
+        } else if self.has_no_job {
+            Some("its file was deleted".to_owned())
+        } else if !has_front {
+            Some("its front was killed".to_owned())
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            let stopped = self.keeper.stop_at_once(live, system)?;
+            self.tell(stopped, &why, folder);
+        } else if main_has_ended {
+            let stopped = self.keeper.stop_gently(live, system, now)?;
+            self.tell(stopped, "its command had ended and left it behind", folder);
+        }
         if has_ended && self.keeper.has_nothing_left() {
             self.file.released = true;
             self.save(folder);
@@ -190,33 +208,6 @@ impl Guard {
         }
     }
 
-    fn stop(
-        &mut self,
-        live: Vec<Process>,
-        has_front: bool,
-        folder: &Folder,
-        system: &mut impl System,
-        now: Duration,
-    ) -> io::Result<()> {
-        let (stopped, why) = if let Some(reason) = self.reason() {
-            let why = journal::reason(&self.job, reason);
-            (self.keeper.stop_at_once(live, system)?, why)
-        } else if self.has_no_job {
-            let why = "its file was deleted".to_owned();
-            (self.keeper.stop_at_once(live, system)?, why)
-        } else if !has_front {
-            let why = "its front was killed".to_owned();
-            (self.keeper.stop_at_once(live, system)?, why)
-        } else if self.job.file.main_has_ended {
-            let why = "its command had ended and left it behind".to_owned();
-            (self.keeper.stop_gently(live, system, now)?, why)
-        } else {
-            return Ok(());
-        };
-        self.tell(stopped, &why, folder);
-        Ok(())
-    }
-
     fn tell(&mut self, stopped: Vec<Stopped>, why: &str, folder: &Folder) {
         let title = journal::title(&self.job);
         for one in &stopped {
@@ -224,9 +215,5 @@ impl Guard {
             journal::note(folder, &format!("{title}: {one}: {why}"));
         }
         self.file.stopped.extend(stopped);
-    }
-
-    pub fn identity(&self) -> Identity {
-        self.own
     }
 }

@@ -73,6 +73,7 @@ impl Waiter {
             guard_is: None,
             main: None,
             main_has_ended: false,
+            known: Vec::new(),
             reason: None,
         };
         folder.save_job(&file)?;

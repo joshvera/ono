@@ -122,3 +122,68 @@ pub fn only_compiles(command: &[OsString]) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(words: &str) -> Result<Request, String> {
+        Request::parse(words.split_whitespace().map(OsString::from))
+    }
+
+    fn need(words: &str, variables: &[(&str, &str)]) -> Result<(u64, u32), String> {
+        let settings = Settings::of_machine(128 * crate::settings::GIB, 16);
+        let variable = |name: &str| {
+            let found = variables.iter().find(|(known, _)| *known == name);
+            found.map(|(_, value)| (*value).to_owned())
+        };
+        let need = parse(words)?.need(&settings, variable)?;
+        Ok((need.memory / crate::settings::GIB, need.cores))
+    }
+
+    #[test]
+    fn options_end_where_the_command_begins() {
+        let request = parse("--memory 4 --cores=2 make --memory 9 -- -j").unwrap();
+        assert_eq!(request.memory.as_deref(), Some("4"));
+        assert_eq!(request.cores.as_deref(), Some("2"));
+        assert_eq!(request.command, ["make", "--memory", "9", "--", "-j"]);
+        assert_eq!(parse("-- --odd").unwrap().command, ["--odd"]);
+        for wrong in ["", "--", "--memory", "--memory 4", "-m 4 make"] {
+            assert!(parse(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn an_option_counts_before_a_variable_and_that_before_the_default() {
+        let set = [(MEMORY, "8"), (CORES, "2")];
+        assert_eq!(need("make", &[]), Ok((20, 4)));
+        assert_eq!(need("make", &set), Ok((8, 2)));
+        assert_eq!(need("--memory 3 make", &set), Ok((3, 2)));
+        assert_eq!(need("make", &[(MEMORY, " "), (CORES, "")]), Ok((20, 4)));
+        for wrong in ["x", "0", "-1", "inf", "NaN"] {
+            assert!(need("make", &[(MEMORY, wrong)]).is_err(), "{wrong}");
+            assert!(need("make", &[(CORES, wrong)]).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn only_what_compiles_gets_the_smaller_default() {
+        for command in [
+            "cargo build",
+            "/opt/bin/cargo +nightly --color always check",
+            "cargo -q clippy -- -D warnings",
+            "cargo test --workspace --no-run",
+        ] {
+            assert_eq!(need(command, &[]), Ok((12, 4)), "{command}");
+        }
+        for command in [
+            "cargo test",
+            "cargo test -- --no-run",
+            "cargo run",
+            "cargo",
+            "make build",
+        ] {
+            assert_eq!(need(command, &[]), Ok((20, 4)), "{command}");
+        }
+    }
+}
