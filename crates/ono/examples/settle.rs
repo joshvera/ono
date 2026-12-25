@@ -55,6 +55,14 @@ use tungstenite::{
 };
 
 pub type Outcome = Result<ExitCode, String>;
+
+/// For the tests in those files, as in `main.rs`.
+#[cfg(test)]
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 type Failure = Box<dyn std::error::Error>;
 
 const TOKEN: &str = "token-of-the-drive-0123456789-0123456789";
@@ -90,8 +98,8 @@ struct Played {
     asks: bool,
 }
 impl prompt::Machine for Played {
-    fn decisions(&self) -> Decisions {
-        Decisions::at(self.file.clone(), 0)
+    fn decision_file(&self) -> PathBuf {
+        self.file.clone()
     }
     fn asks_for_a_password(&self) -> Result<bool, String> {
         Ok(self.asks)

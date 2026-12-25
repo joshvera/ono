@@ -1051,6 +1051,7 @@ a CLI.
   only. Whoever takes that token from `onod`'s files needs no approval. They could already report a prompt as taken. It works the same with `ono local` and on Cloudflare, since `onod` speaks the
   same protocol to both. `onod` sends these messages only to a worker whose `hello` has `settle`, so either side can be updated first.
   Where `sudo` asks for no password, `ono settle` refuses and points to `ono-web`, also if there is an approval already. `onod` does not check this, so it is a warning to the person and no protection (see below).
+  These rules are checked in [`specs/settle.spock`](../../specs/settle.spock), also against the code (section 7).
 
 **What this does not stop.** `onod`, its plist and its files belong to the user, and so does every
 agent. An agent that sets out to replace the binary, edit the plist or fake its status can. So
@@ -1086,9 +1087,9 @@ with `launchctl bootstrap`. The agents are Rex's children and not `onod`'s, so a
 
 ## 7. What the models check
 
-`node tools/spock/check.mjs` runs 486 models with Spock v0.18.0. Twenty-nine of them belong to
-[RFD 0002](RFD0002-supervision-and-model-selection.md), forty-four to [RFD 0003](RFD0003-tab-adoption-and-rename-sync.md), forty-three to [RFD 0004](RFD0004-wake-batching.md), fifty-three to [RFD 0005](RFD0005-role-timer-and-silence.md), forty-six to [RFD 0007](RFD0007-stuck-prompts.md), thirty to [RFD 0008](RFD0008-failure-causes.md)
-and forty to [`agents_history`](../research/2026-12-23-agents-history.md), and are described there. Of the other 201, twenty-six are searched in full and hold:
+`node tools/spock/check.mjs` runs 541 models with Spock v0.18.0. Twenty-nine of them belong to
+[RFD 0002](RFD0002-supervision-and-model-selection.md), forty-four to [RFD 0003](RFD0003-tab-adoption-and-rename-sync.md), forty-three to [RFD 0004](RFD0004-wake-batching.md), sixty-four to [RFD 0005](RFD0005-role-timer-and-silence.md), forty-six to [RFD 0007](RFD0007-stuck-prompts.md), thirty to [RFD 0008](RFD0008-failure-causes.md)
+and forty to [`agents_history`](../research/2026-12-23-agents-history.md), and are described there. Forty-four are about `ono settle`, see [below](#ono-settle). Of the other 201, twenty-six are searched in full and hold:
 
 | Model | States | Shows |
 |---|--:|---|
@@ -1288,6 +1289,34 @@ Delivery to a session that has ended is never tried, so its error reply is not e
 the code, and there is no code yet. In Phase 1 models drive it: Spock picks steps, runs them
 against the real `onod` delivery code and the real `ono-otp`, and compares what they show after each
 (`mode = drive`, see the checklist). That covers the runs it tried, not every run.
+
+### `ono settle`
+
+[`specs/settle.spock`](../../specs/settle.spock) has one prompt in each of two sessions, a person, an agent that also asks `onod` by itself, `ono-web`, a connection that breaks, and workers of three ages.
+Eight models with all rules are searched in full, the largest with 1,243,662 states, and nine smaller ones are for the drive. All 44 together take seconds. Eighteen controls drop one rule each, and nine witnesses show that a case is reached.
+
+| Rule | Without it |
+|---|---|
+| `onod` wants an approval that only an administrator can have written (two models) | an agent settles a prompt |
+| The approval is for this attempt and this answer (two models) | an old approval settles the next attempt; an approved `read` becomes a `resend` |
+| It is for this message and this session (two models) | `onod` passes on what nobody approved. The worker would refuse it, since an attempt belongs to one message in one session |
+| The worker takes an answer for the attempt that it names | an approval is used twice |
+| `onod` sends the `seen` of the approval | a turn that came after it is hidden, and the prompt can be typed twice |
+| An `mcp` token settles nothing | an agent settles a prompt |
+| `ono settle` refuses where `sudo` asks for no password, and before it looks for an approval (two models) | it settles what an agent approved |
+| `onod` asks only a worker that knows the question, and forgets that with the connection (two models) | an older worker is asked, and closes the connection |
+| `onod` waits for the `hello` | a new worker is called too old |
+| A lost connection is neither a yes nor a no (two models) | `ono settle` says something false |
+| A question ends with its connection | the next worker is asked, which can be an older one |
+| An answer names its question | `ono settle` takes the agent's answer for its own |
+
+A limit that the witnesses show: until an approval is used, an agent can use it. That does what the person decided, and nothing else.
+
+The same file drives the real `ono settle`, `onod` and `ono-worker` (`crates/ono/drive/settle.mjs`). The driver holds every message between `onod` and the worker until the model lets it through.
+The administrator is played: no `sudo` runs, and a temporary directory stands for `/etc/ono-sendai`. Nineteen mutants each break one rule in the shipped code.
+
+**Not modeled or not driven:** `sudo` itself and root as the owner of the file, sessions of another host and two prompts in one session (both tested directly), a `hello` of a new worker that comes after two seconds and an answer that takes more than ten (in the model, not in the drive),
+and an agent that replaces `onod` or takes its token, which section 6 does not stop.
 
 ## 8. How others draw these lines
 

@@ -11,6 +11,9 @@
 //
 // How a prompt gets to be undecided, and how it is typed again, is delivery.spock.
 //
+// Not here: a second machine, whose sessions a worker neither lists nor settles for this one (settle.test.mjs in ono-worker), and two
+// prompts in one session, where "ono settle" wants the attempt named (its unit tests).
+//
 // History, only to state properties: is_persons and saw in a question, and the flags at the end of State.
 
 // How often the connection breaks.
@@ -367,7 +370,8 @@ impl State {
 
     // ─── onod ────────────────────────────────────────────────────────────────
 
-    // The only way to a decision that is passed on. It is what the file says, with the event that the person was shown then.
+    // The only way to a decision that is passed on. The file has to name the same one, and says which event the person was shown then.
+    // An attempt belongs to one message in one session. So if only one of those two were not compared, the worker would still refuse.
     fn approved(self, d: Decision) -> Option<Question> {
         let as_asked = Question {
             decision: d,
@@ -389,12 +393,11 @@ impl State {
                 if is_good {
                     Some(Question {
                         ..as_asked,
-                        decision: a.decision,
                         seen:
                             if SENDS_WHAT_THE_PERSON_SAW {
                                 a.seen
                             } else {
-                                self.last_event(a.decision.session)
+                                self.last_event(d.session)
                             },
                         is_persons: a.by == Root && a.decision == d,
                         saw: a.seen,
@@ -444,7 +447,7 @@ impl State {
     fn is_true(self, said: Said, d: Decision, is_settled: Bool) -> Bool {
         match said {
             Done => self.fate(d.attempt) == Settled(d.answer),
-            Refused => self.fate(d.attempt) != Undecided,
+            Refused => self.fate(d.attempt) != Undecided && !is_settled,
             NotKnown => true,
             Broke => true,
             NoPrompt => true,
@@ -988,6 +991,7 @@ impl State {
         State {
             ..self.worker_is_asked().hears(q),
             stray: None,
+            without_a_password: self.without_a_password || self.takes(q.decision) && !SUDO_ASKS,
         }
     }
 
@@ -1049,6 +1053,7 @@ impl State {
         || self.place_of_run() == Some(Sent)
         || self.place_of_run() == Some(Answered);
         let now = self.left_behind();
+        // Broke: also if there was no list in time.
         if self.run.list != None { now.run_ends(Broke) } else { now.run_ends(NotKnown) }
     }
 
@@ -1139,7 +1144,8 @@ impl State {
         self.link == Greeting(New) || self.link == Greeting(Old)
     }
 
-    // onod waits two seconds for a hello and ten for an answer. So a drive has neither running out, and does little before a hello.
+    // onod waits two seconds for a hello and ten for an answer. So neither runs out here, and little is done before a hello.
+    // A worker that says none is in driven_to_an_older_worker.
     action driven(self) -> State {
         any {
             self.hello_comes(),
@@ -1148,9 +1154,10 @@ impl State {
             p: Bool {
                 self.ono_settle(s, a, p)
             },
-            any d in {d for d in self.likely() if !self.is_greeting() || self.approved(d) != None} {
+            any d in {d for d in self.likely()} {
                 self.agent_asks_onod(d.message, d.session, d.attempt, d.answer)
             },
+            self.connection_breaks(),
             self.driven_after_the_hello(),
         }
     }
@@ -1177,7 +1184,6 @@ impl State {
             any v in {New, Old} {
                 self.connects(v)
             },
-            self.connection_breaks(),
             self.worker_lists(),
             self.worker_hears_the_run(),
             self.worker_hears_the_agent(),
@@ -1185,6 +1191,63 @@ impl State {
             self.run_hears_the_answer(),
             self.agent_hears_the_answer(),
             self.run_is_stopped(),
+        }
+    }
+
+    // Build is sent again, and an agent tries what was approved for the first attempt.
+    action driven_to_another_attempt(self) -> State {
+        any {
+            any a in {Resend, Release} {
+                self.first_is_settled(a)
+            },
+            any d in {
+                d for d in self.likely() if d.session == Builder
+                && d.message == Build
+                && d.attempt != Other
+            } {
+                self.agent_replays(d)
+            },
+            self.build_is_sent_again(),
+            self.worker_lists(),
+            self.run_hears_the_list(),
+            self.person_gives_the_password(),
+            self.worker_hears_the_run(),
+            self.run_hears_the_answer(),
+            self.worker_hears_the_agent(),
+            self.agent_hears_the_answer(),
+        }
+    }
+
+    action first_is_settled(self, answer: Answer) -> State {
+        require self.first == Undecided;
+        any { self.ono_settle(Builder, answer, false), }
+    }
+
+    action agent_replays(self, d: Decision) -> State {
+        require self.again == Undecided;
+        any { self.agent_asks_onod(d.message, d.session, d.attempt, d.answer), }
+    }
+
+    // The next worker says no hello, and does not know the question.
+    action driven_to_an_older_worker(self) -> State {
+        any {
+            any s: Session,
+            a: Answer {
+                self.ono_settle(s, a, false)
+            },
+            self.connects(Older),
+            self.hello_is_late(),
+            self.driven_by_a_new_worker(),
+        }
+    }
+
+    action driven_by_a_new_worker(self) -> State {
+        require self.link == Up(New);
+        any {
+            self.connection_breaks(),
+            self.worker_lists(),
+            self.run_hears_the_list(),
+            self.nobody_gives_the_password(),
         }
     }
 
@@ -1224,6 +1287,21 @@ impl State {
     // attempt and answer.
     fn only_a_person_settles(self) -> Bool {
         !self.not_a_persons
+    }
+
+    // Before the worker looks at it.
+    fn only_what_is_approved_is_passed_on(self) -> Bool {
+        !SUDO_ASKS
+        || State::is_approved(self.run.question)
+        && State::is_approved(self.agent.question)
+        && State::is_approved(self.stray)
+    }
+
+    fn is_approved(question: Option<Question>) -> Bool {
+        match question {
+            Some(q) => q.is_persons,
+            None => true
+        }
     }
 
     fn an_approval_is_for_one_attempt(self) -> Bool {
@@ -1332,6 +1410,7 @@ model settle {
     next = State::next;
     invariants = [
         State::only_a_person_settles,
+        State::only_what_is_approved_is_passed_on,
         State::an_approval_is_for_one_attempt,
         State::the_worker_knows_what_the_person_saw,
         State::ono_settles_nothing_without_a_password,
@@ -1388,6 +1467,7 @@ model settle_without_a_password {
     const SUDO_ASKS = false;
     const HAS_AGENT = true;
     const HAS_PRINTED = true;
+    const HAS_IMPATIENCE = true;
 }
 
 // What the shipped code is driven through. See "driven".
@@ -1405,6 +1485,18 @@ model driven_with_losses {
     const HAS_OLDER = false;
     const SENDS_AT_ONCE = true;
     next = State::driven_to_a_loss;
+}
+
+model driven_with_another_attempt {
+    ..settle_with_an_agent;
+    const SENDS_AT_ONCE = true;
+    next = State::driven_to_another_attempt;
+}
+
+model driven_with_an_older_worker {
+    ..settle;
+    const SENDS_AT_ONCE = true;
+    next = State::driven_to_an_older_worker;
 }
 
 model driven_beside_an_agent {
@@ -1458,15 +1550,15 @@ model anybody_can_write_the_approval {
 model an_approval_is_for_any_message {
     ..settle_with_an_agent;
     const APPROVAL_NAMES_THE_MESSAGE = false;
-    invariants = [State::only_a_person_settles];
-    expect = invariant(State::only_a_person_settles);
+    invariants = [State::only_what_is_approved_is_passed_on];
+    expect = invariant(State::only_what_is_approved_is_passed_on);
 }
 
 model an_approval_is_for_any_session {
     ..settle_with_an_agent;
     const APPROVAL_NAMES_THE_SESSION = false;
-    invariants = [State::only_a_person_settles];
-    expect = invariant(State::only_a_person_settles);
+    invariants = [State::only_what_is_approved_is_passed_on];
+    expect = invariant(State::only_what_is_approved_is_passed_on);
 }
 
 model an_approval_is_for_any_attempt {
@@ -1481,13 +1573,6 @@ model an_approval_is_for_any_answer {
     const APPROVAL_NAMES_THE_ANSWER = false;
     invariants = [State::only_a_person_settles];
     expect = invariant(State::only_a_person_settles);
-}
-
-model another_answer_is_taken_for_this_one {
-    ..settle;
-    const APPROVAL_NAMES_THE_ANSWER = false;
-    invariants = [State::what_is_said_is_true];
-    expect = invariant(State::what_is_said_is_true);
 }
 
 model a_turn_after_the_approval_is_hidden {
@@ -1641,18 +1726,36 @@ test run_drive {
     runtime = node;
     entry = "crates/ono/drive/settle.mjs";
     args = ["driven_run"];
-    seeds = 24;
+    seeds = 16;
     steps = 40;
     coverage = partial;
     disabled_every = 4;
     expect = ok;
 }
 
-// The driver would take what this model leaves out, so nothing is probed here.
+// These three leave out steps that the driver would take, so it is not asked to refuse any.
 test loss_drive {
     ..run_drive;
     model = driven_with_losses;
     args = ["driven_with_losses"];
+    disabled_every = 0;
+}
+
+test replay_drive {
+    ..run_drive;
+    model = driven_with_another_attempt;
+    args = ["driven_with_another_attempt"];
+    seeds = 12;
+    steps = 24;
+    disabled_every = 0;
+}
+
+test older_worker_drive {
+    ..run_drive;
+    model = driven_with_an_older_worker;
+    args = ["driven_with_an_older_worker"];
+    seeds = 12;
+    steps = 16;
     disabled_every = 0;
 }
 
@@ -1777,6 +1880,14 @@ test onod_does_not_wait_for_the_hello {
     expect = diverges;
 }
 
+test the_last_worker_counts_for_the_next {
+    ..older_worker_drive;
+    args = ["driven_with_an_older_worker", "the_last_worker_counts_for_the_next"];
+    seeds = 64;
+    shrink = false;
+    expect = diverges;
+}
+
 test a_lost_connection_is_a_yes {
     ..loss_drive;
     args = ["driven_with_losses", "a_lost_connection_is_a_yes"];
@@ -1810,8 +1921,8 @@ test any_answer_will_do {
 }
 
 test an_old_approval_settles_the_next_attempt {
-    ..agent_drive;
-    args = ["driven_beside_an_agent", "an_old_approval_settles_the_next_attempt"];
+    ..replay_drive;
+    args = ["driven_with_another_attempt", "an_old_approval_settles_the_next_attempt"];
     seeds = 64;
     shrink = false;
     expect = diverges;

@@ -4,20 +4,22 @@
 // The driver has the wire between onod and the worker, and says when a message arrives. Rex and the agents' tabs are those of the worker's
 // tests (test/support/onod.ts), on the same connection. An administrator is played by examples/settle.rs. No sudo runs, and /etc is not read.
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { Onod } from "../../../packages/ono-worker/test/support/onod.ts";
 import { accessFor, bundled, eventually, tokenOf, Worker } from "../../../packages/ono-worker/test/support/worker.mjs";
 
-const all = { losses: 1, agent: false, printed: false, others: false, turn: false, older: false, impatience: false, sudoAsks: true };
+const all = { losses: 1, agent: false, printed: false, others: false, turn: false, older: false, late: false, impatience: false, sudoAsks: true };
 const models = {
   driven_run: { ...all, losses: 2, older: true },
   driven_with_losses: { ...all, losses: 2 },
+  driven_with_another_attempt: { ...all, agent: true },
+  driven_with_an_older_worker: { ...all, late: true },
   driven_beside_an_agent: { ...all, agent: true },
   driven_in_two_terminals: { ...all, losses: 0, printed: true, turn: true },
   driven_beside_ono_web: { ...all, others: true, turn: true },
   driven_given_up: { ...all, older: true, impatience: true },
-  driven_without_a_password: { ...all, losses: 0, agent: true, printed: true, sudoAsks: false },
+  driven_without_a_password: { ...all, losses: 0, agent: true, printed: true, impatience: true, sudoAsks: false },
 };
 // [source file, expression that occurs once, replacement]
 const broken = {
@@ -81,6 +83,7 @@ async function nextAccount() {
 
 const ANSWERS = { Read: "--read", Resend: "--retry", Release: "--release" };
 const ACTIONS = { read: "Read", resend: "Resend", release: "Release" };
+const BEFORE_A_HELLO = ["hello_comes", "hello_is_late", "ono_settle", "agent_asks_onod", "connection_breaks"];
 const some = value => value === null ? "None" : { Some: value };
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 /** Whether it came to that in time. If not, the state shows it. */
@@ -88,6 +91,9 @@ async function until(look, ms = 2_000) {
   for (const end = Date.now() + ms; Date.now() < end; await pause(1)) if (look()) return true;
   return false;
 }
+
+/** How long somebody is watched who has to go on waiting. */
+const QUIET = 250;
 
 /** What "ono settle" said, or onod to an agent. */
 function saidIn(text) {
@@ -111,7 +117,7 @@ async function begin() {
 
   // What the driver has seen, and what is on the wire. A question has its message, and the worker's answer once there is one.
   let place, link = "Up", version = "New", losses = 0, turn = false, features = "";
-  let isConnected = false, hello = null, list = null, ofRun = null, ofAgent = null, stray = null, expecting = "run";
+  let isConnected = false, connectedAt = 0, hello = null, list = null, ofRun = null, ofAgent = null, stray = null, expecting = "run";
   let run = null, agent = { waits: false, said: null }, printed = null;
   const answers = new Map();
 
@@ -135,7 +141,7 @@ async function begin() {
         // The rest is about tabs, which this onod does not have.
         if (asked.type !== "decide") return;
         const question = { asked, answer: null, file: approval() };
-        if (expecting === "agent" && agent.waits) ofAgent = question;
+        if (expecting === "agent" && agent.waits && !ofAgent) ofAgent = question;
         else if (run && run.code === null && !ofRun) ofRun = question;
         else stray = question;
       }
@@ -152,7 +158,7 @@ async function begin() {
     tab.takes = false;
     tab.ready();
     await worker.tool("agents_prompt", { agentId: id, requestId: "prompt-" + name, text }, account);
-    await until(() => tab.pasted.length === 1);
+    await eventually(() => tab.pasted.length === 1, "the prompt");
     return tab;
   };
   order("reset");
@@ -175,7 +181,7 @@ async function begin() {
   const SESSIONS = { Builder: builder.session, Checker: checker.session };
   const idOf = attempt => keys[attempt]?.attempt ?? "there-is-none-yet";
   const nameIn = (names, id) => Object.keys(names).find(name => names[name] === id) ?? id;
-  const attemptOf = id => Object.keys(keys).find(name => keys[name]?.attempt === id) ?? id;
+  const attemptOf = id => Object.keys(keys).find(name => idOf(name) === id) ?? id;
   const seenOf = (session, sequence) => sequence > seenAtFirst.get(session) ? 1 : 0;
   const decisionOf = ({ message, session, attempt, action }) => ({
     message: nameIn(MESSAGES, message), session: nameIn(SESSIONS, session), attempt: attemptOf(attempt), answer: ACTIONS[action],
@@ -227,9 +233,11 @@ async function begin() {
   };
   /** Everybody who waits is answered, or their question is on the wire. */
   const isSettledDown = () => (!run || run.code !== null || run.atPassword || (run.isListing ? list !== null : ofRun !== null))
+    && (!isRunning() || run.isListing || shownAttempt() !== undefined)
     && (!agent.waits || ofAgent !== null);
   const greet = async () => {
     const known = version === "New" ? hello.features : hello.features.filter(feature => feature !== "settle");
+    // "ono settle" can only have asked for its list yet.
     expecting = "agent";
     tell({ ...hello, features: known });
     link = "Up";
@@ -271,6 +279,8 @@ async function begin() {
     });
     return mine;
   };
+  /** The attempt is the one on the person's screen. */
+  const shownAttempt = () => /^ {2}attempt {2}(\S+)$/m.exec(run.out)?.[1];
   const isRunning = () => run !== null && run.code === null;
   const moves = async () => { await until(isSettledDown); };
 
@@ -281,17 +291,14 @@ async function begin() {
   };
   const approval = () => {
     if (!existsSync(place.file)) return null;
-    const isRoots = isApproved;
+    const isRoots = (statSync(place.file).mode & 0o022) === 0;
     return { ...contentOf(readFileSync(place.file, "utf8")), by: !isRoots ? "Anybody" : size.sudoAsks ? "Root" : "RootForNothing" };
   };
-  /** Whether the file is one that only its owner can write. */
-  let isApproved = false;
   const writeFile = (attempt, answer, mode) => {
     const key = keys[attempt];
     const action = Object.keys(ACTIONS).find(name => ACTIONS[name] === answer);
     writeFileSync(place.file, JSON.stringify({ ...key, action, seen: seenAtFirst.get(key.session) }));
     chmodSync(place.file, mode);
-    isApproved = mode === 0o644;
   };
   const actionOf = answer => Object.keys(ACTIONS).find(name => ACTIONS[name] === answer);
 
@@ -329,7 +336,7 @@ async function begin() {
       expecting = "run";
       run = start(session, answer, prints);
       // Before a hello there is nothing to see of it.
-      if (link === "Greeting") await until(() => run.code !== null, 150);
+      if (link === "Greeting") await until(() => run.code !== null, QUIET);
       else await moves();
     },
     async run_hears_the_list() {
@@ -345,7 +352,6 @@ async function begin() {
       if (!size.sudoAsks || !isRunning() || !run.atPassword) return false;
       expecting = "run";
       run.atPassword = false;
-      isApproved = true;
       run.child.stdin.write("yes\n");
       await moves();
     },
@@ -363,20 +369,15 @@ async function begin() {
       const shell = spawn("/bin/sh", ["-c", line], { stdio: "ignore" });
       const code = await new Promise(resolve => shell.on("exit", resolve));
       if (code !== 0) throw new Error("the printed command failed: " + line);
-      isApproved = true;
     },
     async agent_asks_onod(message, session, attempt, answer) {
       if (!size.agent || agent.waits || !isLikely({ message, session, attempt, answer })) return false;
       const settle = { message: MESSAGES[message], session: SESSIONS[session], attempt: idOf(attempt), action: actionOf(answer) };
-      if (link === "Greeting") {
-        const { decision, by } = approval() ?? {};
-        if (by === "Anybody" || JSON.stringify(decision) !== JSON.stringify(decisionOf(settle))) return false;
-      }
       agent = { waits: true, said: null, asked: decisionOf(settle) };
       ofAgent = null;
       expecting = "agent";
       order("ask", { settle });
-      if (link === "Greeting") await until(() => !agent.waits, 150);
+      if (link === "Greeting") await until(() => !agent.waits, QUIET);
       else await moves();
     },
     agent_leaves_a_file(attempt, answer) {
@@ -422,11 +423,19 @@ async function begin() {
       if (link !== "Greeting") return false;
       await greet();
     },
+    async hello_is_late() {
+      if (link !== "Greeting" || !size.late) return false;
+      // onod's two seconds, and a little.
+      await pause(connectedAt + 2_100 - Date.now());
+      link = "Quiet";
+      await until(isSettledDown);
+    },
     async connects(next) {
-      if (link !== "Down" || !(next === "New" || (next === "Old" && size.older))) return false;
+      if (link !== "Down" || !(next === "New" || (next === "Old" && size.older) || (next === "Older" && size.late))) return false;
       expecting = run && run.code === null ? "run" : "agent";
       version = next;
       await connect();
+      connectedAt = Date.now();
       link = "Greeting";
     },
     async connection_breaks() {
@@ -494,8 +503,7 @@ async function begin() {
       const found = first ? { attempt: attemptOf(first.key.attempt), seen: seenOf(first.key.session, first.seen) } : null;
       return { ...now, stage: "Lists", list: some({ place: list === null ? "Waits" : list.answer ? "Answered" : "Sent", found: some(found) }) };
     }
-    // The attempt is the one on the person's screen.
-    const attempt = attemptOf(/^ {2}attempt {2}(\S+)$/m.exec(run.out)?.[1]);
+    const attempt = attemptOf(shownAttempt());
     const shown = some({ attempt, seen: run.found?.seen ?? 0 });
     return run.atPassword ? { ...now, stage: "AtPassword", shown } : { ...now, stage: "Asks", shown, question: some(ofRun ? questionOf(ofRun) : waiting(shownDecision(attempt))) };
   };
@@ -503,7 +511,7 @@ async function begin() {
   return {
     async step(action, args) {
       if (!steps[action]) throw new Error("unknown action " + action);
-      if (link === "Greeting" && !["hello_comes", "ono_settle", "agent_asks_onod"].includes(action)) return false;
+      if (link === "Greeting" && !BEFORE_A_HELLO.includes(action)) return false;
       return await steps[action](...args) !== false;
     },
     async snapshot() {

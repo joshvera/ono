@@ -8,7 +8,7 @@ use onod::{
 };
 use std::{
     fs::File,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, ExitCode},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -33,7 +33,7 @@ pub fn flag(action: SettleAction) -> &'static str {
 /// What needs more than this user's files. Tests have their own.
 pub trait Machine {
     /// Where an administrator writes a decision, and onod looks for it.
-    fn decisions(&self) -> Decisions;
+    fn decision_file(&self) -> PathBuf;
     fn asks_for_a_password(&self) -> Result<bool, String>;
     fn as_administrator(&self, command: &[String]) -> Result<(), String>;
 }
@@ -41,8 +41,8 @@ pub trait Machine {
 pub struct ThisMachine;
 
 impl Machine for ThisMachine {
-    fn decisions(&self) -> Decisions {
-        Decisions::of_this_machine()
+    fn decision_file(&self) -> PathBuf {
+        Decisions::of_this_machine().file().to_owned()
     }
     fn asks_for_a_password(&self) -> Result<bool, String> {
         admin::sudo_asks()
@@ -83,7 +83,7 @@ pub fn settle(
     if pass_on(state, &decision.settle())? {
         return Ok(settled(action));
     }
-    let approve = approval(&decision, machine.decisions().file())?;
+    let approve = approval(&decision, &machine.decision_file())?;
     if no_sudo {
         println!("Nothing is settled yet. An administrator has to run this:\n");
         println!("sudo -k {}\n", admin::quoted(&approve));
