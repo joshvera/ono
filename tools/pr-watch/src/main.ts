@@ -5,6 +5,7 @@ import process from "node:process";
 import { parseArgs } from "node:util";
 import { expand, parseConfig, readToken } from "#pr-watch/config";
 import { gh } from "#pr-watch/github";
+import { readHeartbeat } from "#pr-watch/heartbeat";
 import { connect } from "#pr-watch/ono";
 import type { Ono } from "#pr-watch/ono";
 import { json } from "#pr-watch/parse";
@@ -40,7 +41,7 @@ async function main(): Promise<void> {
   const statePath = join(dirname(path), "state.json");
   const logPath = join(dirname(path), "wakes.jsonl");
   const { poll } = watcher(config, await loadState(statePath), {
-    gh, now: Date.now, say: line => console.error(line),
+    gh, heartbeat: readHeartbeat, now: Date.now, say: line => console.error(line),
     ono: isDry ? printer : connect(config.workerUrl, await readToken(config.token)),
     save: async state => { if (!isDry) await saveState(statePath, state); },
     log: async entry => { if (!isDry) await appendFile(logPath, `${JSON.stringify(entry)}\n`, { mode: 0o600 }); },

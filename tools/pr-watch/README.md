@@ -1,7 +1,7 @@
 # pr-watch
 
 Tells a project's orchestrator when one of its pull requests has news, or, if you [ask for it](#the-default-branch), when the
-default branch breaks, so that nobody has to keep a timer for CI.
+default branch breaks, so that nobody has to keep a timer for CI. It can also tell when [host-watch](#host-watch) has stopped.
 
 It is a small program on your own machine. It asks GitHub through `gh`, and prompts the orchestrator through the public MCP
 endpoint of `ono-worker` (`projects_get` and `agents_prompt`). `ono-sendai` itself knows nothing about it or about GitHub.
@@ -29,6 +29,7 @@ Write `~/.config/ono-pr-watch/config.json`:
 | `mcpTokenEnv` | | The environment variable that has the token, instead of a file |
 | `intervalSeconds` | 60 | The pause between two looks |
 | `maxWakesPerHour` | 30 | For each project, over all its repositories |
+| `hostWatch` | | Whether [host-watch](#host-watch) is looked at, and whose orchestrator to tell |
 | `repos.*.projectId` | | Whose orchestrator to tell. Several repositories can share one |
 | `repos.*.trustedActors` | nobody | GitHub logins. Everybody else is an outsider, bots too |
 | `repos.*.defaultBranch` | `false` | Whether a failed check on [the default branch](#the-default-branch) is news too |
@@ -86,12 +87,30 @@ It is told once, at the first failure, without waiting for the other checks, and
 - The first look after you turn it on is a baseline of its own: what has failed by then is not told, what fails later is, also on a
   commit that was already there. Turning it off and on again starts over.
 
+## host-watch
+
+[host-watch](../host-watch/README.md) watches the memory and disk of this machine. It cannot tell that it has stopped itself, so pr-watch does:
+
+```json
+"hostWatch": { "projectId": "<from projects_list>", "heartbeat": "~/.local/state/host-watch/heartbeat" }
+```
+
+`heartbeat` can be left out if it is this file. host-watch touches it every ten seconds. If it is older than 5 minutes, or has been missing for that
+long, at two looks in a row, that is told once, also across restarts, until host-watch has run again:
+
+> host-watch has given no sign of life for 7 minutes. Until it runs again, nobody is told when this machine runs out of memory or disk. Notice from pr-watch — look at its launchd job and its log before acting.
+
+- One look is not enough, because the file is old right after the machine slept. So `--once` and `--dry-run` never tell it.
+- It does not need GitHub, and is told while `gh` fails.
+- That it runs again is no news.
+- If pr-watch has stopped too, nobody tells either.
+
 ## Delivery
 
 - The orchestrator is looked up right before each prompt. While the role is vacant, at the cap, or if anything fails, the news waits
   for the next look, and is then told **as it is by then**. So a week of vacancy is not a week of messages.
 - The request ID is `pr-watch:<owner>:<repo>:<number>:<short SHA>:<event>`, and for the default branch
-  `pr-watch:<owner>:<repo>:default:<short SHA>:checks-fail`. `ono-worker` takes no `/` or `#` in it. A second try with the same ID
+  `pr-watch:<owner>:<repo>:default:<short SHA>:checks-fail`. For host-watch it is `pr-watch:host-watch:<last heartbeat>:silent`. `ono-worker` takes no `/` or `#` in it. A second try with the same ID
   is not a second prompt.
 - That holds for one orchestrator. If an answer is lost and the role changes hands before the next look, both can be told. If it changes hands between
   lookup and prompt, the old one is told. Only `ono-sendai` could prevent that, by taking a prompt for the role itself.

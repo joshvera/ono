@@ -13,15 +13,15 @@ class Taker {
 }
 
 /** A watcher whose state is only what was last saved, so restart() is a new process. */
-export function setup({ hub = new Hub(), ono = new Taker(), maxWakesPerHour = 30, trustedActors = ["joshvera"], projectId = "p1", defaultBranch = false } = {}) {
+export function setup({ hub = new Hub(), ono = new Taker(), maxWakesPerHour = 30, trustedActors = ["joshvera"], projectId = "p1", defaultBranch = false, hostWatch = null } = {}) {
   const it = {
-    hub, ono, log: [], said: [], saved: writeState(empty()), trustedActors, defaultBranch, fine: null, watcher: null,
+    hub, ono, log: [], said: [], /** Of host-watch, in seconds, or null. */ beat: null, saved: writeState(empty()), trustedActors, defaultBranch, fine: null, watcher: null,
     restart(saved = it.saved) {
       it.watcher = watcher(
-        { maxWakesPerHour, repos: new Map([[REPO, { projectId, trustedActors: new Set(it.trustedActors), defaultBranch: it.defaultBranch }]]) },
+        { maxWakesPerHour, hostWatch, repos: new Map([[REPO, { projectId, trustedActors: new Set(it.trustedActors), defaultBranch: it.defaultBranch }]]) },
         parseState(saved, "state"),
         {
-          gh: hub.gh, ono, now: () => hub.now, say: line => it.said.push(line),
+          gh: hub.gh, ono, heartbeat: async () => it.beat, now: () => hub.now, say: line => it.said.push(line),
           save: async state => { it.saved = writeState(state); },
           log: async entry => { it.log.push(entry); },
         },

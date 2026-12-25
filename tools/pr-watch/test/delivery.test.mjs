@@ -54,6 +54,17 @@ test("a notice about the default branch is taken by ono-worker", async t => {
   assert.match(it.boss.texts[0], /default branch at 2222222: checks failed/);
 });
 
+test("a notice that host-watch is silent is taken by ono-worker, once", async t => {
+  const { worker, project, boss } = await team(t);
+  const watch = setup({ ono: connect(MCP, TOKEN, through(worker)), hostWatch: { projectId: project.id, heartbeat: "/beat" } });
+  watch.beat = Math.floor(watch.hub.now / 1_000);
+  for (let minutes = 0; minutes < 12; minutes += 1) await watch.poll();
+  await eventually(() => boss.texts.length === 1);
+  assert.match(boss.texts[0], /^host-watch has given no sign of life for 7 minutes/);
+  await quiet();
+  assert.equal(boss.texts.length, 1);
+});
+
 test("while the role is vacant nothing is sent. Its next holder is told how things are by then", async t => {
   const { boss, crew: [next], hub, watch, results, promote, vacancy } = await watching(t);
   boss.end();

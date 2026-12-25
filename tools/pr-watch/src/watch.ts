@@ -1,17 +1,27 @@
-import type { Config, Repo } from "#pr-watch/config";
+import type { Config, HostWatch, Repo } from "#pr-watch/config";
 import { baseline, broken, diff, settle } from "#pr-watch/diff";
 import type { Notice, Wake } from "#pr-watch/diff";
 import { readDefaultBranch, readPrs } from "#pr-watch/github";
 import type { DefaultBranch, Gh, Pr } from "#pr-watch/github";
+import { SILENT_AFTER, silent } from "#pr-watch/heartbeat";
 import type { Ono, Receipt } from "#pr-watch/ono";
 import type { RepoState, State } from "#pr-watch/state";
 
 const HOUR = 3_600_000;
 /** Many more than the history that is read has. */
 const MOST_TOLD = 200;
+/** Stands where a repository would. None can have this name. */
+const HOST_WATCH = "host-watch";
 
 export type Entry = {
-  at: string; repo: string; /** Null for the default branch. */ pr: number | null; headSha: string; event: string; projectId: string; requestId: string;
+  at: string;
+  /** Or "host-watch". */
+  repo: string;
+  /** Null for the default branch. */
+  pr: number | null;
+  /** Null for host-watch. */
+  headSha: string | null;
+  event: string; projectId: string; requestId: string;
   /** Null if nobody was asked. */
   orchestrator: string | null;
   result: Receipt | "vacant" | "capped" | "failed";
@@ -20,6 +30,8 @@ export type Entry = {
 export type Deps = {
   gh: Gh;
   ono: Ono;
+  /** When the file was last touched, in seconds since 1970, or null if there is none. */
+  heartbeat(path: string): Promise<number | null>;
   now(): number;
   save(state: State): Promise<void>;
   /** For the wake log. */
@@ -29,11 +41,13 @@ export type Deps = {
 };
 
 /** The state is changed in place, and saved before anything is logged. */
-export function watcher(config: Pick<Config, "repos" | "maxWakesPerHour">, state: State, deps: Deps) {
+export function watcher(config: Pick<Config, "repos" | "maxWakesPerHour" | "hostWatch">, state: State, deps: Deps) {
   /** What did not go out is tried at every poll, and logged once. */
   const logged = new Set<string>();
   /** By repository, so that an hour without a network is one line. */
   const troubles = new Map<string, string>();
+  /** The heartbeat of host-watch at the last look, when it was first seen, and whether it was too old then. */
+  let lastBeat: { beat: number | null; since: number; wasOld: boolean } | undefined;
 
   function trouble(repo: string, error: unknown): void {
     const message = error instanceof Error ? error.message : "something was thrown that is no error";
@@ -43,7 +57,7 @@ export function watcher(config: Pick<Config, "repos" | "maxWakesPerHour">, state
 
   /** False if nothing more should be sent now. */
   async function deliver(
-    name: string, { projectId }: Repo, about: Pick<Entry, "pr" | "headSha">, notice: Notice, settled: () => void,
+    name: string, { projectId }: Pick<Repo, "projectId">, about: Pick<Entry, "pr" | "headSha">, notice: Notice, settled: () => void,
     troubled = name,
   ): Promise<boolean> {
     const log = async (result: Entry["result"], orchestrator: string | null) => {
@@ -83,6 +97,33 @@ export function watcher(config: Pick<Config, "repos" | "maxWakesPerHour">, state
 
   const remember = (name: string, shas: readonly string[]) =>
     state.told.set(name, [...state.told.get(name) ?? [], ...shas].slice(-MOST_TOLD));
+
+  async function lookAtHostWatch({ projectId, heartbeat }: HostWatch): Promise<boolean> {
+    let beat: number | null;
+    try {
+      beat = await deps.heartbeat(heartbeat);
+    } catch (error) {
+      trouble(HOST_WATCH, error);
+      return false;
+    }
+    const now = deps.now();
+    const last = lastBeat?.beat === beat ? lastBeat : { beat, since: now, wasOld: false };
+    const isOld = now - (beat === null ? last.since : beat * 1_000) > SILENT_AFTER;
+    lastBeat = { ...last, wasOld: isOld };
+    if (!isOld) {
+      if (beat !== null && state.silence !== null) {
+        state.silence = null;
+        await deps.save(state);
+      }
+      troubles.delete(HOST_WATCH);
+      return true;
+    }
+    // A file that is removed after it was told to be old is no news.
+    const isTold = state.silence !== null && (beat === null || beat === state.silence);
+    // Right after the machine slept the file is old, though all is well. So it has to be old at two looks in a row.
+    if (!last.wasOld || isTold) return true;
+    return deliver(HOST_WATCH, { projectId }, { pr: null, headSha: null }, silent(beat, last.since, now), () => { state.silence = beat ?? 0; });
+  }
 
   async function lookAtDefaultBranch(name: string, repo: Repo): Promise<boolean> {
     // Opting in again later starts from a new baseline.
@@ -161,9 +202,10 @@ export function watcher(config: Pick<Config, "repos" | "maxWakesPerHour">, state
   }
 
   return {
-    /** Looks at every repository once. False if one of them had trouble. */
+    /** Looks at host-watch and at every repository once. False if one of them had trouble. */
     async poll(): Promise<boolean> {
-      let isFine = true;
+      // First, because it needs no GitHub.
+      let isFine = config.hostWatch === null || await lookAtHostWatch(config.hostWatch);
       for (const [name, repo] of config.repos) {
         // First, so that a broken branch is told before the hourly cap is used up. Trouble with one does not stop the other.
         isFine = await lookAtDefaultBranch(name, repo) && isFine;
