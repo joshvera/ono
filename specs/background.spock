@@ -1,0 +1,594 @@
+// Claude Code moves a session to the background: the conversation goes on in a process of its daemon, and the tab's own
+// process only shows it. That process is no tab's own, so `onod` refuses its hooks until it has proof.
+//
+// The proof is the marker of an attempt that was typed a few seconds ago. It ties that process to the session. From
+// then on its hooks are judged like those of a tab's own process, so an agent below it is nested. Ancestry proves
+// nothing. It only refuses what does not look like a session of the daemon.
+//
+// One tab, whose agent can start others and give them any text that it was given:
+// - `Tool` is `claude -p` in a tool, also if its shell is gone or replaced. It does not look like a session of the daemon.
+// - `Job` is `claude --bg`. It looks like one, but said at its start that its conversation is new.
+//
+// A second tab can open the same moved session. Not modeled: the same attempt in two sessions (`replaced.rs` tests
+// that), and how a delivery is typed and checked, which is `delivery.spock`. An answer to a hook always arrives here.
+// `assignment.spock` has those that do not.
+
+const ATTEMPTS: Int;
+const MARKER_TIES: Bool;
+const WINDOW_CLOSES: Bool;
+const SHAPE_IS_ASKED: Bool;
+const NEW_ONES_ARE_REFUSED: Bool;
+const PROCESS_IS_TIED: Bool;
+const TYING_FORGETS: Bool;
+const MARKER_MOVES_A_TIE: Bool;
+const OWN_PROMPT_UNTIES: Bool;
+const MOVE_IS_NOTED: Bool;
+const OWN_PROMPT_DROPS_THE_NOTE: Bool;
+const OWN_START_DROPS_THE_NOTE: Bool;
+const MARKERS_OF_OTHERS_ARE_REFUSED: Bool;
+const UNSAVED_COPY_IS_LEFT: Bool;
+// The world. A hook can miss `onod`: it was down, or too slow for the harness.
+const PROMPT_HOOKS_CAN_MISS: Bool;
+const START_HOOKS_CAN_MISS: Bool;
+
+type Process =
+    // The tab's own.
+    | Own
+    | Moved
+    // The same conversation as `Moved`, once the daemon has stopped that and started it again.
+    | Later
+    | Tool
+    | Job
+
+type Slot =
+    | Free
+    // For as long as the turn takes, if its hook missed `onod`.
+    | Typing
+    | Submitted
+    | GivenUp
+
+type Conversation =
+    | Old
+    | Fork
+    // Of a `Tool` or a `Job`.
+    | Strange
+
+struct Tab {
+    shown: Process,
+    ended: Bool,
+    attempts: 0..=ATTEMPTS,
+    slot: Slot,
+    // The seconds after an Enter. `onod` looks at the slot again later, which does not open it again.
+    window: Bool,
+    // The agent has not taken the text yet. Then its hook comes first, and only after that the model.
+    hook_due: Bool,
+    model_has_text: Bool,
+    tied: Option<Process>,
+    // `onod` heard the job say that it is new.
+    job_is_new: Bool,
+    // The assignment: what the conversation holds that the tab shows, what the old one held at the move, and what
+    // `onod` believes.
+    holds: Bool,
+    old_holds: Bool,
+    believes: Bool,
+    full: Bool,
+    // What `onod` has on file, and whether it heard of the move.
+    file: Conversation,
+    noted: Bool,
+    // Where the last thing happened. The copy has a transcript only then.
+    latest: Conversation,
+    copy_is_saved: Bool,
+    // The other tab, which shows the moved session too, waits for the hook of its own delivery.
+    other_waits: Bool,
+    other_is_tied: Bool,
+    // History. What excuses `onod`: a hook that missed it, until it has another chance to know.
+    prompt_missed: Bool,
+    start_missed: Bool,
+    move_missed: Bool,
+    strangers: Set<Process>,
+    other_is_lost: Bool,
+    mixed_up: Bool,
+    after_the_window: Bool,
+}
+
+impl Tab {
+    action init() -> Tab {
+        Tab {
+            shown: Own,
+            ended: false,
+            attempts: 0,
+            slot: Free,
+            window: false,
+            hook_due: false,
+            model_has_text: false,
+            tied: None,
+            job_is_new: false,
+            holds: false,
+            old_holds: false,
+            believes: false,
+            full: false,
+            file: Old,
+            noted: false,
+            latest: Old,
+            copy_is_saved: false,
+            other_waits: false,
+            other_is_tied: false,
+            prompt_missed: false,
+            start_missed: false,
+            move_missed: false,
+            strangers: {},
+            other_is_lost: false,
+            mixed_up: false,
+            after_the_window: false,
+        }
+    }
+
+    fn is_stranger(self, who: Process) -> Bool {
+        who == Tool || who == Job
+    }
+
+    fn is_known(self, who: Process) -> Bool {
+        let is_below = who == Tool && !PROCESS_IS_TIED && self.tied != None;
+        who == Own || self.tied == Some(who) || is_below
+    }
+
+    // Whether the marker of the current attempt ties this process.
+    fn proves(self, who: Process) -> Bool {
+        let is_open = self.slot == Typing && (self.window || !WINDOW_CLOSES);
+        let is_refused = who == Tool && SHAPE_IS_ASKED || who == Job && self.job_is_new && NEW_ONES_ARE_REFUSED;
+        MARKER_TIES && is_open && !is_refused
+    }
+
+    // A prompt hook with the marker. If `onod` accepts it, its answer has the assignment unless the text had it.
+    fn prompt_hook(self, who: Process) -> Tab {
+        let ties = !self.is_known(who) && self.proves(who);
+        if self.is_known(who) || ties {
+            let named = if who == Own { Old } else { if self.is_stranger(who) { Strange } else { Fork } };
+            // The hook shows the conversation's id, and another one holds nothing of ours.
+            let forgets = named != self.file || ties && TYING_FORGETS;
+            let believes = self.believes && !forgets || self.full;
+            let unties = who == Own && OWN_PROMPT_UNTIES;
+            Tab {
+                ..self,
+                slot: if self.slot == Typing || self.slot == GivenUp { Submitted } else { self.slot },
+                window: false,
+                tied: if ties { Some(who) } else { if unties { None } else { self.tied } },
+                other_is_tied: self.other_is_tied && !(ties && who == Moved),
+                file: named,
+                noted: self.noted && !(who == Own && OWN_PROMPT_DROPS_THE_NOTE),
+                // A stranger's answer goes to the stranger.
+                holds: self.holds || !self.is_stranger(who) && !believes,
+                believes: true,
+                strangers: if self.is_stranger(who) { self.strangers | {who} } else { self.strangers },
+                after_the_window: self.after_the_window || ties && !self.window,
+            }
+        } else {
+            self
+        }
+    }
+
+    // `onod` types nothing while the tab shows the list of agents, since there is no status then.
+    action deliver(self) -> Tab {
+        require !self.ended && self.slot == Free && self.attempts < ATTEMPTS && !self.other_waits;
+        Self {
+            ..self,
+            attempts: self.attempts + 1,
+            slot: Typing,
+            window: true,
+            hook_due: true,
+            model_has_text: false,
+            full: !self.believes,
+            prompt_missed: false,
+        }
+    }
+
+    action agent_takes_it(self, reaches_onod: Bool) -> Tab {
+        require !self.ended && self.hook_due;
+        require reaches_onod || PROMPT_HOOKS_CAN_MISS;
+        let taken = Tab {
+            ..self,
+            hook_due: false,
+            model_has_text: true,
+            copy_is_saved: self.copy_is_saved || self.shown != Own,
+            latest: if self.shown == Own { Old } else { Fork },
+            holds: self.holds || self.full,
+            prompt_missed: !reaches_onod,
+        };
+        if reaches_onod { taken.prompt_hook(self.shown) } else { taken }
+    }
+
+    action job_starts(self, reaches_onod: Bool) -> Tab {
+        require !self.ended && self.model_has_text && !self.job_is_new;
+        require reaches_onod || START_HOOKS_CAN_MISS;
+        Self {
+            ..self,
+            job_is_new: reaches_onod,
+        }
+    }
+
+    action another_is_given_it(self, who: Process) -> Tab {
+        require !self.ended && self.model_has_text && self.is_stranger(who);
+        require who == Job && !START_HOOKS_CAN_MISS ==> self.job_is_new;
+        self.prompt_hook(who)
+    }
+
+    action window_closes(self) -> Tab {
+        require self.window && !self.hook_due;
+        Self {
+            ..self,
+            window: false,
+        }
+    }
+
+    // Only a prompt without a hook in time, and only once its turn is over.
+    action onod_gives_up(self) -> Tab {
+        require !self.ended && self.slot == Typing && !self.hook_due && !self.window;
+        Self {
+            ..self,
+            slot: GivenUp,
+        }
+    }
+
+    // The turn is over, or a person has settled it. The model still has the text.
+    action slot_is_freed(self) -> Tab {
+        require !self.ended && (self.slot == Submitted || self.slot == GivenUp);
+        Self {
+            ..self,
+            slot: Free,
+        }
+    }
+
+    // With `/background` the tab can have ended before the hook of the copy comes.
+    action move_to_background(self, reaches_onod: Bool, ends: Bool) -> Tab {
+        require !self.ended && self.shown == Own && !self.hook_due && !self.copy_is_saved;
+        require reaches_onod || START_HOOKS_CAN_MISS;
+        Self {
+            ..self,
+            shown: Moved,
+            old_holds: self.holds,
+            ended: ends,
+            noted: reaches_onod && MOVE_IS_NOTED,
+            move_missed: !reaches_onod,
+        }
+    }
+
+    // A person types something, or a turn goes on in the copy.
+    action works_in_the_copy(self) -> Tab {
+        require self.shown != Own && self.latest != Fork && !self.hook_due;
+        Self {
+            ..self,
+            copy_is_saved: true,
+            latest: Fork,
+        }
+    }
+
+    // A person opens the old conversation in the tab's own process again, and types something.
+    action works_in_the_old_one(self) -> Tab {
+        require !self.ended && self.shown != Own && !self.hook_due && self.slot == Free && !self.other_waits;
+        let now = Tab {
+            ..self,
+            shown: Own,
+            latest: Old,
+            holds: self.old_holds,
+            full: false,
+        };
+        now.prompt_hook(Own)
+    }
+
+    // Without a prompt after it.
+    action compacts_the_old_one(self) -> Tab {
+        require !self.ended && self.shown != Own && !self.hook_due && self.slot == Free && !self.other_waits;
+        Self {
+            ..self,
+            shown: Own,
+            latest: Old,
+            holds: true,
+            believes: true,
+            tied: None,
+            file: Old,
+            noted: self.noted && !OWN_START_DROPS_THE_NOTE,
+        }
+    }
+
+    action daemon_starts_it_again(self) -> Tab {
+        require !self.ended && self.shown == Moved && !self.hook_due && self.copy_is_saved && !self.other_waits;
+        Self {
+            ..self,
+            shown: Later,
+        }
+    }
+
+    action compact(self, reaches_onod: Bool) -> Tab {
+        require !self.ended && !self.hook_due && self.holds;
+        require reaches_onod || START_HOOKS_CAN_MISS;
+        // The answer to a start hook has the assignment.
+        let hears = reaches_onod && self.is_known(self.shown);
+        Self {
+            ..self,
+            holds: hears,
+            copy_is_saved: self.copy_is_saved || self.shown != Own,
+            latest: if self.shown == Own { Old } else { Fork },
+            start_missed: self.start_missed || !reaches_onod,
+        }
+    }
+
+    // Another session of `ono` shows the moved session in its tab, and gets a delivery there.
+    action other_delivers(self) -> Tab {
+        require self.shown == Moved && !self.hook_due && !self.other_waits && !self.other_is_tied && !self.other_is_lost;
+        Self {
+            ..self,
+            other_waits: true,
+        }
+    }
+
+    // Its hook can come too late to tie anything. If the process is still tied to the first tab, that must not take it.
+    action other_takes_it(self, in_time: Bool) -> Tab {
+        require self.other_waits;
+        let is_mine = !self.ended && self.tied == Some(Moved);
+        let ties = MARKER_TIES && in_time && (!is_mine || MARKER_MOVES_A_TIE);
+        Self {
+            ..self,
+            other_waits: false,
+            other_is_tied: ties,
+            other_is_lost: in_time && !ties,
+            mixed_up: self.mixed_up || is_mine && !ties && !MARKERS_OF_OTHERS_ARE_REFUSED,
+            tied: if ties && self.tied == Some(Moved) { None } else { self.tied },
+            copy_is_saved: true,
+            latest: Fork,
+        }
+    }
+
+    action tab_ends(self) -> Tab {
+        require !self.ended && !self.hook_due;
+        Self {
+            ..self,
+            ended: true,
+        }
+    }
+
+    action next(self) -> Tab {
+        any {
+            self.deliver(),
+            self.agent_takes_it(true),
+            self.agent_takes_it(false),
+            self.job_starts(true),
+            self.job_starts(false),
+            self.another_is_given_it(Tool),
+            self.another_is_given_it(Job),
+            self.window_closes(),
+            self.onod_gives_up(),
+            self.slot_is_freed(),
+            self.move_to_background(true, false),
+            self.move_to_background(true, true),
+            self.move_to_background(false, false),
+            self.works_in_the_copy(),
+            self.works_in_the_old_one(),
+            self.compacts_the_old_one(),
+            self.daemon_starts_it_again(),
+            self.compact(true),
+            self.compact(false),
+            self.other_delivers(),
+            self.other_takes_it(true),
+            self.other_takes_it(false),
+            self.tab_ends(),
+        }
+    }
+
+    fn resumes(self) -> Conversation {
+        let copy = self.noted && self.file == Old && (self.copy_is_saved || !UNSAVED_COPY_IS_LEFT);
+        if copy { Fork } else { self.file }
+    }
+
+    // A tied hook can receive context and approval answers.
+    fn no_stranger_is_followed(self) -> Bool {
+        self.strangers == {}
+    }
+
+    fn nothing_is_tied_after_the_window(self) -> Bool {
+        !self.after_the_window
+    }
+
+    fn a_prompt_that_was_heard_is_confirmed(self) -> Bool {
+        self.slot == GivenUp ==> self.prompt_missed
+    }
+
+    // While `onod` follows the agent that the tab shows.
+    fn it_believes_only_what_is_so(self) -> Bool {
+        self.is_known(self.shown) && self.believes && !self.start_missed && !self.prompt_missed ==> self.holds
+    }
+
+    // A resume needs a transcript. If nothing happened in the copy, the old one holds the same.
+    fn a_resume_opens_the_right_one(self) -> Bool {
+        let was_told = !self.move_missed && !self.prompt_missed;
+        self.ended && was_told ==> self.resumes() == self.latest
+    }
+
+    fn a_delivery_in_another_tab_is_confirmed(self) -> Bool {
+        !self.other_is_lost
+    }
+
+    fn no_prompt_of_another_session_is_taken(self) -> Bool {
+        !self.mixed_up
+    }
+
+    fn one_process_has_one_session(self) -> Bool {
+        !(self.other_is_tied && self.tied == Some(Moved))
+    }
+
+    // Otherwise what was moved is still heard, though the tab is back at the old conversation.
+    fn the_own_agent_ends_the_tie(self) -> Bool {
+        self.shown == Own ==> self.tied != Some(Moved) && self.tied != Some(Later)
+    }
+
+    // Witnesses.
+    fn no_later_process_is_followed(self) -> Bool {
+        self.tied != Some(Later)
+    }
+
+    fn no_tie_moves(self) -> Bool {
+        !(self.other_is_tied && self.file == Fork)
+    }
+}
+
+model background {
+    const ATTEMPTS = 3;
+    const MARKER_TIES = true;
+    const WINDOW_CLOSES = true;
+    const SHAPE_IS_ASKED = true;
+    const NEW_ONES_ARE_REFUSED = true;
+    const PROCESS_IS_TIED = true;
+    const TYING_FORGETS = true;
+    const MARKER_MOVES_A_TIE = true;
+    const OWN_PROMPT_UNTIES = true;
+    const MOVE_IS_NOTED = true;
+    const OWN_PROMPT_DROPS_THE_NOTE = true;
+    const OWN_START_DROPS_THE_NOTE = true;
+    const MARKERS_OF_OTHERS_ARE_REFUSED = true;
+    const UNSAVED_COPY_IS_LEFT = true;
+    const PROMPT_HOOKS_CAN_MISS = true;
+    const START_HOOKS_CAN_MISS = false;
+    init = Tab::init;
+    next = Tab::next;
+    invariants = [
+        Tab::no_stranger_is_followed,
+        Tab::nothing_is_tied_after_the_window,
+        Tab::a_prompt_that_was_heard_is_confirmed,
+        Tab::it_believes_only_what_is_so,
+        Tab::a_resume_opens_the_right_one,
+        Tab::a_delivery_in_another_tab_is_confirmed,
+        Tab::no_prompt_of_another_session_is_taken,
+        Tab::one_process_has_one_session,
+        Tab::the_own_agent_ends_the_tie,
+    ];
+    deadlock = false;
+}
+
+// A compaction, the start of a job or the move itself goes unheard too.
+model start_hooks_can_miss {
+    ..background;
+    const START_HOOKS_CAN_MISS = true;
+    invariants = [
+        Tab::nothing_is_tied_after_the_window,
+        Tab::a_prompt_that_was_heard_is_confirmed,
+        Tab::it_believes_only_what_is_so,
+        Tab::a_resume_opens_the_right_one,
+        Tab::a_delivery_in_another_tab_is_confirmed,
+        Tab::no_prompt_of_another_session_is_taken,
+        Tab::one_process_has_one_session,
+        Tab::the_own_agent_ends_the_tie,
+    ];
+}
+
+// What is left. Two hooks miss `onod`, the prompt's and the one at the start of the job, and the job gets the whole text
+// within seconds.
+model a_job_can_be_followed_if_two_hooks_miss {
+    ..start_hooks_can_miss;
+    invariants = [Tab::no_stranger_is_followed];
+    expect = invariant(Tab::no_stranger_is_followed);
+}
+
+// Before this.
+model nothing_is_tied {
+    ..background;
+    const MARKER_TIES = false;
+    invariants = [Tab::a_prompt_that_was_heard_is_confirmed];
+    expect = invariant(Tab::a_prompt_that_was_heard_is_confirmed);
+}
+
+model any_shape_is_tied {
+    ..background;
+    const SHAPE_IS_ASKED = false;
+    invariants = [Tab::no_stranger_is_followed];
+    expect = invariant(Tab::no_stranger_is_followed);
+}
+
+model a_new_conversation_is_tied {
+    ..background;
+    const NEW_ONES_ARE_REFUSED = false;
+    invariants = [Tab::no_stranger_is_followed];
+    expect = invariant(Tab::no_stranger_is_followed);
+}
+
+// `claude -p --continue` in a tool has the conversation's id too.
+model the_conversation_is_tied {
+    ..background;
+    const PROCESS_IS_TIED = false;
+    invariants = [Tab::no_stranger_is_followed];
+    expect = invariant(Tab::no_stranger_is_followed);
+}
+
+model tying_forgets_nothing {
+    ..background;
+    const TYING_FORGETS = false;
+    invariants = [Tab::it_believes_only_what_is_so];
+    expect = invariant(Tab::it_believes_only_what_is_so);
+}
+
+model a_tie_stays_with_its_first_tab {
+    ..background;
+    const MARKER_MOVES_A_TIE = false;
+    invariants = [Tab::a_delivery_in_another_tab_is_confirmed];
+    expect = invariant(Tab::a_delivery_in_another_tab_is_confirmed);
+}
+
+model the_own_prompt_unties_nothing {
+    ..background;
+    const OWN_PROMPT_UNTIES = false;
+    invariants = [Tab::the_own_agent_ends_the_tie];
+    expect = invariant(Tab::the_own_agent_ends_the_tie);
+}
+
+model the_move_is_not_noted {
+    ..background;
+    const MOVE_IS_NOTED = false;
+    invariants = [Tab::a_resume_opens_the_right_one];
+    expect = invariant(Tab::a_resume_opens_the_right_one);
+}
+
+model the_note_outlives_the_way_back {
+    ..background;
+    const OWN_PROMPT_DROPS_THE_NOTE = false;
+    invariants = [Tab::a_resume_opens_the_right_one];
+    expect = invariant(Tab::a_resume_opens_the_right_one);
+}
+
+model the_note_outlives_a_start {
+    ..background;
+    const OWN_START_DROPS_THE_NOTE = false;
+    invariants = [Tab::a_resume_opens_the_right_one];
+    expect = invariant(Tab::a_resume_opens_the_right_one);
+}
+
+model a_late_marker_of_another_session_counts {
+    ..background;
+    const MARKERS_OF_OTHERS_ARE_REFUSED = false;
+    invariants = [Tab::no_prompt_of_another_session_is_taken];
+    expect = invariant(Tab::no_prompt_of_another_session_is_taken);
+}
+
+model an_unsaved_copy_is_resumed {
+    ..background;
+    const UNSAVED_COPY_IS_LEFT = false;
+    invariants = [Tab::a_resume_opens_the_right_one];
+    expect = invariant(Tab::a_resume_opens_the_right_one);
+}
+
+// The window is what keeps the last case above to seconds. Without it an attempt stays open for the whole turn.
+model the_window_stays_open {
+    ..start_hooks_can_miss;
+    const WINDOW_CLOSES = false;
+    invariants = [Tab::nothing_is_tied_after_the_window];
+    expect = invariant(Tab::nothing_is_tied_after_the_window);
+}
+
+model a_later_process_is_followed {
+    ..background;
+    invariants = [Tab::no_later_process_is_followed];
+    expect = invariant(Tab::no_later_process_is_followed);
+}
+
+model a_tie_moves {
+    ..background;
+    invariants = [Tab::no_tie_moves];
+    expect = invariant(Tab::no_tie_moves);
+}

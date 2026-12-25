@@ -1,5 +1,6 @@
 //! One serialized event loop per tab. Deadlines use awake milliseconds.
 //! The worker owns prompt text. Only identity and the pasted assignment survive.
+mod background;
 mod cause;
 mod held;
 mod input;
@@ -8,6 +9,7 @@ mod note;
 mod parts;
 mod status;
 
+pub use background::Moved;
 pub use note::{Abandoned, Ignored, Note, Unread};
 pub use parts::{FileId, Part, Sighting, Source};
 
@@ -251,6 +253,12 @@ pub struct Session {
     place: Option<Place>,
     #[serde(default)]
     conversation: Option<Conversation>,
+    /// The process of Claude Code's daemon in which the conversation goes on, once a prompt
+    /// from onod has proved it.
+    #[serde(default)]
+    background: Option<ProcessIdentity>,
+    #[serde(default)]
+    moved: Option<Moved>,
     /// Whether an agent that a person started has taken a prompt from onod.
     #[serde(default)]
     marked: bool,
@@ -302,6 +310,10 @@ pub struct Session {
     /// What `send` wrote last.
     #[serde(skip)]
     text: Option<Typed>,
+    /// When onod last pressed Enter for the attempt in `Slot::Typing`, on the awake clock.
+    /// Its `due` also moves without an Enter.
+    #[serde(skip)]
+    entered_at: Option<u64>,
     hold: Option<String>,
     receipts: Vec<Entry>,
     links: Vec<(Unresolved, String)>,
@@ -366,6 +378,8 @@ impl Session {
             harness,
             place: None,
             conversation: None,
+            background: None,
+            moved: None,
             marked: false,
             adoption: Adoption::Unsaid,
             line: 0,
@@ -393,6 +407,7 @@ impl Session {
             refused: false,
             refused_look_at: 0,
             text: None,
+            entered_at: None,
             hold: None,
             receipts: vec![],
             links: vec![],
@@ -817,6 +832,9 @@ impl Log {
             let is_another = s.conversation.as_ref().map(|c| &c.id) != Some(&conversation.id);
             if (starts || is_another) && !(typed && s.full) {
                 s.forget_injected();
+            }
+            if is_another {
+                s.moved = None;
             }
             s.conversation = Some(conversation);
             Ok(())

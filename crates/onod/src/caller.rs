@@ -118,6 +118,27 @@ pub fn session_of(caller: Option<ProcessIdentity>, roots: &Roots) -> Result<&str
     Err(refused(&programs, Refusal::NoTab))
 }
 
+/// The agent that ran the hook, if it looks like a session of Claude Code's daemon: its
+/// host and the daemon run the same program, and only the host gave it a terminal.
+///
+/// This proves nothing about where it belongs. It leaves out most agents that another one
+/// started: `claude -p` in a tool, also one whose shell is gone or was replaced.
+pub fn hosted_agent(caller: Option<ProcessIdentity>) -> Option<ProcessIdentity> {
+    let mut agent = caller?.parent()?;
+    for _ in 0..MAX_ANCESTRY {
+        if !is_shell(&agent.program()) {
+            break;
+        }
+        agent = agent.parent()?;
+    }
+    let host = agent.parent()?;
+    let programs = [agent, host, host.parent()?].map(ProcessIdentity::program);
+    let [own, host_runs, daemon_runs] = programs.each_ref().map(name);
+    let is_one_program = own.is_some() && own == host_runs && own == daemon_runs;
+    let is_hosted = agent.has_terminal()? && !host.has_terminal()?;
+    (is_one_program && is_hosted).then_some(agent)
+}
+
 fn refused(programs: &[Option<PathBuf>], refusal: Refusal) -> Refusal {
     match agents(programs).next().and_then(name) {
         Some("codex") => Refusal::OtherCodex,

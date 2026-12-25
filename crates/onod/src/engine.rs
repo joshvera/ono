@@ -40,6 +40,8 @@ use std::{
 
 mod adoption;
 pub(crate) use adoption::Adopted;
+mod background;
+use background::Proof;
 mod deciding;
 pub(crate) use deciding::{Question, Told};
 
@@ -307,6 +309,8 @@ pub struct Engine {
     /// Which session has a conversation of Codex's shared daemon. onod forgets it
     /// when it stops, since the conversation may go on in another tab meanwhile.
     ties: BTreeMap<String, String>,
+    /// The processes of Claude Code's daemon that began a conversation of their own.
+    begun: Vec<ProcessIdentity>,
     /// Since when an agent that a person started has been gone, by session.
     gone: BTreeMap<String, u64>,
     /// Those whose tab goes on without them, once these events have been handled.
@@ -390,6 +394,7 @@ impl Engine {
             strangers: BTreeSet::new(),
             reading: BTreeSet::new(),
             ties: BTreeMap::new(),
+            begun: Vec::new(),
             gone: BTreeMap::new(),
             left: BTreeMap::new(),
             retry_at: BTreeMap::new(),
@@ -1578,13 +1583,19 @@ impl Engine {
         if session.harness() != open.harness {
             return Err(format!("session {old} belongs to another harness"));
         }
-        let conversation = session
-            .conversation()
+        // A tab that only showed a session that still ran never said which one.
+        let mut said = session;
+        let mut passed = BTreeSet::new();
+        while said.conversation().is_none() && passed.insert(said.id()) {
+            let before = said.place().and_then(|p| p.resumed_from.as_deref());
+            let Some(before) = before.and_then(|id| self.log.session(id).ok()) else {
+                break;
+            };
+            said = before;
+        }
+        let conversation = background::latest(said)
             .ok_or_else(|| format!("session {old} never had a conversation"))?;
-        Ok(Some(ono_harnesses::Conversation {
-            id: conversation.id.clone(),
-            transcript: conversation.transcript.clone(),
-        }))
+        Ok(Some(conversation))
     }
 
     // ─── ono ─────────────────────────────────────────────────────────────────
@@ -1624,6 +1635,8 @@ impl Engine {
         payload: &[u8],
     ) -> io::Result<HookAnswer> {
         let nothing = Ok(HookAnswer::default());
+        let mut is_tabs_own = true;
+        let mut proof = None;
         let (id, shared) = match caller::session_of(caller, &self.roots) {
             Ok(id) => (id.to_owned(), false),
             Err(Refusal::OtherCodex) if harness == Harness::Codex => {
@@ -1636,18 +1649,27 @@ impl Engine {
                 }
             }
             Err(refusal) => {
-                let reason = match refusal {
-                    Refusal::Unidentified => "its process is unknown",
-                    Refusal::NoTab => "it runs in no tab of a session",
-                    Refusal::OtherCodex => "a Codex that is no tab's own sent it",
-                    Refusal::Nested => "another agent in the tab sent it",
+                let sender = match harness {
+                    Harness::Claude => self.background(caller, event, payload)?,
+                    _ => None,
                 };
-                let pid = caller.map_or(0, |c| c.pid);
-                self.refuse(harness, event, &format!("{reason} (pid {pid})"));
-                return Ok(HookAnswer {
-                    is_early: self.is_early(refusal),
-                    ..HookAnswer::default()
-                });
+                let Some(sender) = sender else {
+                    let reason = match refusal {
+                        Refusal::Unidentified => "its process is unknown",
+                        Refusal::NoTab => "it runs in no tab of a session",
+                        Refusal::OtherCodex => "a Codex that is no tab's own sent it",
+                        Refusal::Nested => "another agent in the tab sent it",
+                    };
+                    let pid = caller.map_or(0, |c| c.pid);
+                    self.refuse(harness, event, &format!("{reason} (pid {pid})"));
+                    return Ok(HookAnswer {
+                        is_early: self.is_early(refusal),
+                        ..HookAnswer::default()
+                    });
+                };
+                is_tabs_own = false;
+                proof = sender.proof;
+                (sender.session, false)
             }
         };
         if self.log.session(&id)?.harness() != harness {
@@ -1683,7 +1705,14 @@ impl Engine {
             .flatten();
         // The prompt first: it may confirm a delivery that is about to run out.
         let mut typed = false;
-        if self.catch_up(&id, CATCH_UP_MS)? {
+        let is_caught_up = self.catch_up(&id, CATCH_UP_MS)?;
+        if let Some(proof) = &proof
+            && !self.is_proved(&id, proof)?
+        {
+            self.refuse(harness, event, "nobody waits for its prompt any more");
+            return nothing;
+        }
+        if is_caught_up {
             typed = self.pass_on(&id, &parsed, sighting.as_ref())?;
         } else {
             self.without_rex(|engine| {
@@ -1696,6 +1725,20 @@ impl Engine {
         }
         if shared && typed {
             self.tie(&parsed.conversation.id, &id)?;
+        }
+        if let Some(Proof { agent, .. }) = proof.filter(|_| typed) {
+            let pid = agent.pid;
+            self.note(&format!(
+                "session {id} goes on in the background (pid {pid})"
+            ));
+            self.log.goes_on_in(&id, agent)?;
+        }
+        let goes_on = matches!(
+            parsed.moment,
+            Moment::Start | Moment::Clear | Moment::Prompt
+        );
+        if is_tabs_own && goes_on {
+            self.log.goes_on_in_its_tab(&id)?;
         }
         if is_own {
             self.log
@@ -1989,6 +2032,8 @@ impl Private for std::fs::DirBuilder {
 
 #[cfg(test)]
 mod adopting;
+#[cfg(test)]
+mod backgrounding;
 #[cfg(test)]
 mod labels;
 
@@ -2872,7 +2917,7 @@ mod tests {
     }
 
     /// An empty one, as Claude Code draws it.
-    const COMPOSER: &str = "\
+    pub(super) const COMPOSER: &str = "\
         rule=────────────────────────────────────────\n\
         printf '\\033[2J\\033[H%s\\n❯\\n%s\\033[2;3H' $rule $rule\n";
 
