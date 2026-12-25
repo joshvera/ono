@@ -3,7 +3,7 @@ import type { BrokenCommit, Checks, Mergeable, OpenPr, Pr, ReviewState } from "#
 
 /** What can be news about a pull request, and so what a repository can mute. */
 export const KINDS = [
-  "checks-pass", "checks-fail", "checks-pass-after", "checks-missing", "conflicting", "activity", "merged", "closed",
+  "checks-pass", "checks-fail", "checks-pass-after", "checks-missing", "checks-unverified", "conflicting", "activity", "merged", "closed",
 ] as const;
 export type Kind = (typeof KINDS)[number];
 
@@ -119,22 +119,27 @@ function resultOf({ checks, required }: OpenPr, announced: readonly string[]): {
     }
     case "pass": {
       const failure = announced.findLast(one => one.startsWith("checks-fail-"));
+      // Each is news again after another failure.
+      const named = (name: Kind) => failure?.replace("checks-fail", name) ?? name;
       const kind = failure === undefined ? "checks-pass" : "checks-pass-after";
-      const event = failure?.replace("checks-fail-", "checks-pass-after-") ?? "checks-pass";
+      const event = named(kind);
       // Whatever the base branch requires by now, this has been told.
       if (announced.includes(event)) return null;
       const pass = { kind, event, facts: `checks passed (${checks.passed}/${checks.passed} passed).` } as const;
       if (required === null) return pass;
       if ("unreadable" in required) {
-        const doubt = "What its base branch requires could not be read, so a required check may not have run.";
-        return checks.isLongOver ? { ...pass, facts: `${pass.facts} ${doubt}` } : null;
+        if (!checks.isLongOver) return null;
+        const facts = "what its base branch requires could not be read, so a required check may be missing. " +
+          `Those that reported have ended (${checks.passed} passed, none failed).`;
+        // Not under the name of the pass: that is still to be told, once it is certain.
+        return { kind: "checks-unverified", event: named("checks-unverified"), facts };
       }
       if (required.missing === 0) return pass;
       if (!checks.isLongOver) return null;
       const { missing, total } = required;
       const facts = `checks are not complete: ${missing} of ${total} required ${total === 1 ? "check" : "checks"} ` +
         `${missing === 1 ? "has" : "have"} not reported, 30 minutes after the others ended (${checks.passed} passed).`;
-      return { kind: "checks-missing", event: "checks-missing", facts };
+      return { kind: "checks-missing", event: named("checks-missing"), facts };
     }
   }
 }

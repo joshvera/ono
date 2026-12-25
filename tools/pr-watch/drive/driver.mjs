@@ -10,11 +10,13 @@ import { breakRule } from "./mutations.mjs";
 const [model, broken] = process.argv.slice(2);
 /** The bounds of the spec's models, so that what one of them does not do is refused here too. */
 const SIZES = {
-  gate: { required: ["Absent", "Running", "Passed", "Skipped", "Failed"], optional: ["Absent", "Running", "Passed", "Failed"],
+  gate: { heads: 2, required: ["Absent", "Running", "Passed", "Skipped", "Failed"], optional: ["Absent", "Running", "Passed"],
+    mutable: ["Pass", "Unverified"], comments: 0, others: false, merge: false },
+  failures: { heads: 1, required: ["Absent", "Passed", "Failed"], optional: ["Absent", "Passed", "Failed"],
     mutable: [], comments: 0, others: false, merge: false },
-  muted_checks: { required: ["Absent", "Passed", "Failed"], optional: ["Absent", "Passed"],
-    mutable: ["Pass", "Fail", "PassAfter", "Missing"], comments: 0, others: false, merge: false },
-  muted_others: { required: ["Absent", "Passed"], optional: ["Absent", "Passed"],
+  muted_checks: { heads: 1, required: ["Absent", "Passed", "Failed"], optional: ["Absent", "Passed"],
+    mutable: ["Fail", "PassAfter", "Missing", "Unverified"], comments: 0, others: false, merge: false },
+  muted_others: { heads: 2, required: ["Absent", "Passed"], optional: ["Absent", "Passed"],
     mutable: ["Conflicting", "Activity", "Merged"], comments: 2, others: true, merge: true },
 };
 if (!Object.hasOwn(SIZES, model)) throw new Error(`unknown model ${model}`);
@@ -24,10 +26,9 @@ if (broken) breakRule(broken);
 const { MINUTE, REPO, sha } = await import("../test/support/hub.mjs");
 const { setup } = await import("../test/support/watch.mjs");
 
-const HEADS = 2;
 const NUMBER = 7;
 const KINDS = {
-  Pass: "checks-pass", Fail: "checks-fail", PassAfter: "checks-pass-after", Missing: "checks-missing",
+  Pass: "checks-pass", Fail: "checks-fail", PassAfter: "checks-pass-after", Missing: "checks-missing", Unverified: "checks-unverified",
   Conflicting: "conflicting", Activity: "activity", Merged: "merged",
 };
 const CONCLUSIONS = { Passed: "SUCCESS", Skipped: "SKIPPED", Failed: "FAILURE", Running: "" };
@@ -39,14 +40,15 @@ const FAILING = { [digest(["required"])]: "OfRequired", [digest(["optional"])]: 
 
 /** An event of the spec from the name that the code has for it. */
 function eventOf(name) {
-  const fails = /^checks-(fail|pass-after)-([0-9a-f]{8})$/.exec(name);
-  if (fails !== null) return { [fails[1] === "fail" ? "Fails" : "PassesAfter"]: FAILING[fails[2]] };
+  const [, kind, set] = /^checks-(fail|pass-after|missing|unverified)(?:-([0-9a-f]{8}))?$/.exec(name) ?? [];
+  if (kind === "fail" || kind === "pass-after") return { [kind === "fail" ? "Fails" : "PassesAfter"]: FAILING[set] };
+  if (kind !== undefined) return { [kind === "missing" ? "IsMissing" : "IsUnverified"]: set === undefined ? null : { Some: FAILING[set] } };
   if (name.startsWith("activity-")) return "Comments";
-  return { "checks-pass": "Passes", "checks-missing": "IsMissing", conflicting: "Conflicts", merged: "IsMerged" }[name];
+  return { "checks-pass": "Passes", conflicting: "Conflicts", merged: "IsMerged" }[name];
 }
 const kindOf = event => {
   const name = typeof event === "string" ? event : Object.keys(event)[0];
-  return { Passes: "Pass", Fails: "Fail", PassesAfter: "PassAfter", IsMissing: "Missing", Conflicts: "Conflicting", Comments: "Activity", IsMerged: "Merged" }[name];
+  return { Passes: "Pass", Fails: "Fail", PassesAfter: "PassAfter", IsMissing: "Missing", IsUnverified: "Unverified", Conflicts: "Conflicting", Comments: "Activity", IsMerged: "Merged" }[name];
 };
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -63,7 +65,7 @@ async function world() {
   const checks = { required: absent(), optional: absent() };
   let sent = [], doubted = false;
   const history = {
-    muted_away: [], muted_comments: 0, muted_conflict: false, early: false, hasty: false, told_old: false, late_missing: false,
+    certain: [], muted_away: [], muted_comments: 0, muted_conflict: false, early: false, hasty: false, told_old: false, late_missing: false,
   };
 
   const isFresh = ({ completedAt }) => completedAt !== null && hub.now - completedAt < 30 * MINUTE;
@@ -80,7 +82,7 @@ async function world() {
   /** The state file, in the words of the spec. */
   function written() {
     const pr = JSON.parse(it.saved).repos[REPO].prs[NUMBER];
-    const known = Array.from({ length: HEADS }, (_, n) => n + 1).find(n => sha(n) === pr.headSha);
+    const known = Array.from({ length: size.heads }, (_, n) => n + 1).find(n => sha(n) === pr.headSha);
     const failure = pr.announced.findLast(name => name.startsWith("checks-fail-"));
     return {
       known, announced: pr.announced.map(eventOf),
@@ -115,6 +117,7 @@ async function world() {
     sent = prompts.map(({ requestId }) => eventOf(requestId.split(":")[5]));
     doubted = prompts.some(({ text }) => text.includes("could not be read"));
     looked = true;
+    if (!merged && after.known !== before.known) history.certain = [];
 
     for (const [index, event] of sent.entries()) {
       const doubt = prompts[index].text.includes("could not be read");
@@ -123,10 +126,11 @@ async function world() {
         : history.muted_away.some(([at, one]) => at === head && same(one, event));
       // A failure in the same poll is no pass, so what was the name of the pass before it holds.
       const isPass = same(event, passEvent);
-      history.early ||= isPass && !doubt && it.passWhenRequired && isProtected && !hasRequired;
-      history.hasty ||= (doubt || event === "IsMissing") && !isOld;
+      if (isPass && !doubt) history.certain.push(event);
+      history.early ||= isPass && it.passWhenRequired && isProtected && !hasRequired;
+      history.hasty ||= (doubt || kindOf(event) === "Missing") && !isOld;
       history.told_old ||= wasMuted;
-      history.late_missing ||= event === "IsMissing" && told.some(one => same(one, passEvent));
+      history.late_missing ||= kindOf(event) === "Missing" && told.some(one => same(one, passEvent));
     }
 
     // What is written down without a prompt was muted. A broken copy that writes nothing down shows as a divergence.
@@ -142,6 +146,8 @@ async function world() {
       else if (!before.seen_conflicts && after.seen_conflicts && quiet("Conflicts")) history.muted_conflict = true;
     }
     for (const event of away) {
+      // Without a prompt there is no text to see a doubt in, only the name.
+      if (same(event, passEvent)) history.certain.push(event);
       if (!history.muted_away.some(([at, one]) => at === head && same(one, event))) history.muted_away.push([head, event]);
     }
   }
@@ -152,7 +158,7 @@ async function world() {
       return true;
     }
     const change = {
-      push: () => !merged && head < HEADS && (() => {
+      push: () => !merged && head < size.heads && (() => {
         head += 1;
         Object.assign(checks, { required: absent(), optional: absent() });
         hub.push(NUMBER, head);

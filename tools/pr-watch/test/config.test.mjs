@@ -14,8 +14,8 @@ test("the defaults", () => {
   assert.equal(repos.get("o/r").trustedActors.size, 0);
   assert.equal(repos.get("o/r").defaultBranch, false, "opt-in");
   assert.deepEqual([repos.get("o/r").mute.size, repos.get("o/r").passWhenRequired], [0, false]);
-  const filtered = parseConfig(config({ repos: { "o/r": { projectId: "p1", mute: ["merged", "closed"], passWhen: "required" } } })).repos.get("o/r");
-  assert.deepEqual([[...filtered.mute], filtered.passWhenRequired], [["merged", "closed"], true]);
+  const filtered = parseConfig(config({ repos: { "o/r": { projectId: "p1", mute: ["merged", "checks-unverified"], passWhen: "required" } } })).repos.get("o/r");
+  assert.deepEqual([[...filtered.mute], filtered.passWhenRequired], [["merged", "checks-unverified"], true]);
   assert.match(token.file, /^\/.*\/\.config\/ono\/tokens\.json$/);
   assert.equal(parseConfig(config({ workerUrl: "http://127.0.0.1:47800" })).workerUrl.href, "http://127.0.0.1:47800/mcp");
 });

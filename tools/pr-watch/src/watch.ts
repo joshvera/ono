@@ -215,7 +215,7 @@ export function watcher(config: Pick<Config, "repos" | "maxWakesPerHour" | "host
     const asked = prs.flatMap(pr => pr.state === "OPEN" && pr.required !== null ? [pr.required] : []);
     const failed = asked.find(one => "unreadable" in one);
     if (failed !== undefined) {
-      const why = `cannot read what a base branch requires, so a pass waits 30 minutes and then says so: ${failed.unreadable}`;
+      const why = `cannot read what a base branch requires, so a pass waits until it can, and after 30 minutes that is told: ${failed.unreadable}`;
       trouble(key, new Error(why));
       return true;
     }

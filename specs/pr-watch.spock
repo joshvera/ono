@@ -6,8 +6,8 @@
 //
 // "Half an hour" is one bit for each check that has ended: whether it did so lately.
 //
-// History, only to state properties: `muted_away`, `muted_comments`, `muted_conflict`, `early`, `hasty`, `told_old` and
-// `late_missing`.
+// History, only to state properties: `certain`, `muted_away`, `muted_comments`, `muted_conflict`, `early`, `hasty`,
+// `told_old` and `late_missing`.
 //
 // The tests at the end replay the same model against the real code: tools/pr-watch/drive/driver.mjs.
 
@@ -26,6 +26,8 @@ const WAITS_FOR_REQUIRED: Bool;
 const UNREADABLE_IS_NOTHING_REQUIRED: Bool;
 const SAYS_WHAT_IS_MISSING: Bool;
 const SAYS_IT_CANNOT_READ: Bool;
+const A_DOUBT_HAS_ITS_OWN_NAME: Bool;
+const SAYS_IT_AGAIN_AFTER_A_FAILURE: Bool;
 const WAITS_HALF_AN_HOUR: Bool;
 const MISSING_ONLY_BEFORE_A_PASS: Bool;
 const MUTED_IS_NOT_SENT: Bool;
@@ -61,16 +63,19 @@ type Kind =
     | Fail
     | PassAfter
     | Missing
+    | Unverified
     | Conflicting
     | Activity
     | Merged
 
-// What is told about one head. The names of `announced` in the state file are the first four.
+// What is told about one head. The names of `announced` in the state file are the first five. The last two of them have
+// the failure that they come after, because each is news again after another one.
 type Event =
     | Passes
     | Fails(Failing)
     | PassesAfter(Failing)
-    | IsMissing
+    | IsMissing(Option<Failing>)
+    | IsUnverified(Option<Failing>)
     | Conflicts
     | Comments
     | IsMerged
@@ -80,7 +85,8 @@ fn kind(e: Event) -> Kind {
         Passes => Pass,
         Fails(_) => Fail,
         PassesAfter(_) => PassAfter,
-        IsMissing => Missing,
+        IsMissing(_) => Missing,
+        IsUnverified(_) => Unverified,
         Conflicts => Conflicting,
         Comments => Activity,
         IsMerged => Merged,
@@ -107,12 +113,13 @@ struct World {
     seen_comments: 0..=COMMENTS,
     seen_conflicts: Bool,
     seen_merged: Bool,
-    // What the last look sent, and whether the pass in it says that it could not read what is required.
+    // What the last look sent, and whether it says that what is required could not be read.
     sent: Set<Event>,
     doubted: Bool,
     // Whether nothing changed since the last look.
     looked: Bool,
-    // History.
+    // History. The first is every pass of this head that was told or muted without a doubt.
+    certain: Set<Event>,
     muted_away: Set<(Int, Event)>,
     muted_comments: 0..=COMMENTS,
     muted_conflict: Bool,
@@ -145,6 +152,7 @@ impl World {
             sent: {},
             doubted: false,
             looked: false,
+            certain: {},
             muted_away: {},
             muted_comments: 0,
             muted_conflict: false,
@@ -280,10 +288,10 @@ impl World {
             ..done,
             sent: self.sent | {e},
             doubted: self.doubted || doubt,
-            early: self.early || (is_pass && !doubt && self.waits && self.protected && !self.has_required()),
-            hasty: self.hasty || ((doubt || e == IsMissing) && !self.is_old()),
+            early: self.early || (is_pass && self.waits && self.protected && !self.has_required()),
+            hasty: self.hasty || ((doubt || kind(e) == Missing) && !self.is_old()),
             told_old: self.told_old || was_muted,
-            late_missing: self.late_missing || (e == IsMissing && self.pass_event() in self.announced),
+            late_missing: self.late_missing || (kind(e) == Missing && self.pass_event() in self.announced),
         }
     }
 
@@ -297,16 +305,20 @@ impl World {
     }
 
     fn tells(self, e: Event, doubt: Bool) -> World {
-        if kind(e) in self.muted && MUTED_IS_NOT_SENT {
-            self.keeps_quiet_about(e)
-        } else {
-            self.sends(e, doubt)
-        }
+        let done = if kind(e) in self.muted && MUTED_IS_NOT_SENT { self.keeps_quiet_about(e) } else { self.sends(e, doubt) };
+        if e == self.pass_event() && !doubt { Self { ..done, certain: self.certain | {e} } } else { done }
     }
 
     fn says_missing(self) -> World {
-        if SAYS_WHAT_IS_MISSING && (self.is_old() || !WAITS_HALF_AN_HOUR) && !(IsMissing in self.announced) {
-            self.tells(IsMissing, false)
+        let e = IsMissing(self.failure);
+        let is_told = e in self.announced || (!SAYS_IT_AGAIN_AFTER_A_FAILURE && IsMissing(None) in self.announced);
+        if SAYS_WHAT_IS_MISSING && (self.is_old() || !WAITS_HALF_AN_HOUR) && !is_told { self.tells(e, false) } else { self }
+    }
+
+    fn says_it_cannot_read(self) -> World {
+        let e = if A_DOUBT_HAS_ITS_OWN_NAME { IsUnverified(self.failure) } else { self.pass_event() };
+        if SAYS_IT_CANNOT_READ && (self.is_old() || !WAITS_HALF_AN_HOUR) && !(e in self.announced) {
+            self.tells(e, true)
         } else {
             self
         }
@@ -319,7 +331,7 @@ impl World {
         if name in self.announced {
             if lacks && !MISSING_ONLY_BEFORE_A_PASS { self.says_missing() } else { self }
         } else if self.waits && !knows {
-            if SAYS_IT_CANNOT_READ && (self.is_old() || !WAITS_HALF_AN_HOUR) { self.tells(name, true) } else { self }
+            self.says_it_cannot_read()
         } else if lacks {
             self.says_missing()
         } else {
@@ -349,7 +361,7 @@ impl World {
         if self.known == self.head {
             self
         } else {
-            Self { ..self, known: self.head, announced: {}, failure: None }
+            Self { ..self, known: self.head, announced: {}, failure: None, certain: {} }
         }
     }
 
@@ -414,7 +426,7 @@ impl World {
 
     // ─── What has to hold ──────────────────────────────────────────────────
 
-    // Where the repository waits for them, a pass without a doubt in it means that the required check is in.
+    // Where the repository waits for them, a pass means that the required check is in.
     fn a_pass_waits_for_the_required(self) -> Bool {
         !self.early
     }
@@ -437,10 +449,19 @@ impl World {
         !self.late_missing
     }
 
-    // Half an hour after the checks ended without a failure, something has been said, whatever can be read.
+    // Once nothing stands in its way, the pass itself has been told or was muted, whatever was said before it.
+    fn a_certain_pass_is_told(self) -> Bool {
+        let is_certain = !self.waits || (self.readable && (!self.protected || self.has_required()));
+        (self.looked && !self.merged && self.is_green() && is_certain) ==> self.pass_event() in self.certain
+    }
+
+    // Half an hour after the checks ended without a failure, something has been said, whatever can be read, and since
+    // the last failure.
     fn never_silent_for_ever(self) -> Bool {
         (self.looked && !self.merged && self.is_green() && self.is_old())
-            ==> (self.pass_event() in self.announced || IsMissing in self.announced)
+            ==> (self.pass_event() in self.announced
+                || IsMissing(self.failure) in self.announced
+                || IsUnverified(self.failure) in self.announced)
     }
 
     // Without the key, as before.
@@ -449,19 +470,21 @@ impl World {
     }
 }
 
-// The wait for the required check.
+// The wait for the required check, over a push, with one check that can fail.
 model gate {
     const HEADS = 2;
     const HAS_OTHERS = false;
     const HAS_MERGE = false;
     const COMMENTS = 0;
     const REQUIRED = {Absent, Running, Passed, Skipped, Failed};
-    const OPTIONAL = {Absent, Running, Passed, Failed};
-    const MUTABLE = {};
+    const OPTIONAL = {Absent, Running, Passed};
+    const MUTABLE = {Pass, Unverified};
     const WAITS_FOR_REQUIRED = true;
     const UNREADABLE_IS_NOTHING_REQUIRED = false;
     const SAYS_WHAT_IS_MISSING = true;
     const SAYS_IT_CANNOT_READ = true;
+    const A_DOUBT_HAS_ITS_OWN_NAME = true;
+    const SAYS_IT_AGAIN_AFTER_A_FAILURE = true;
     const WAITS_HALF_AN_HOUR = true;
     const MISSING_ONLY_BEFORE_A_PASS = true;
     const MUTED_IS_NOT_SENT = true;
@@ -474,17 +497,27 @@ model gate {
         World::nothing_muted_is_sent,
         World::nothing_old_is_told,
         World::no_missing_check_after_a_pass,
+        World::a_certain_pass_is_told,
         World::never_silent_for_ever,
         World::without_waiting_a_pass_is_told_at_once,
     ];
     deadlock = false;
 }
 
-model muted_checks {
+// One failure after another, on one head.
+model failures {
     ..gate;
+    const HEADS = 1;
     const REQUIRED = {Absent, Passed, Failed};
+    const OPTIONAL = {Absent, Passed, Failed};
+    const MUTABLE = {};
+}
+
+// What `gate` does not mute. One head is enough here, because that one also pushes.
+model muted_checks {
+    ..failures;
     const OPTIONAL = {Absent, Passed};
-    const MUTABLE = {Pass, Fail, PassAfter, Missing};
+    const MUTABLE = {Fail, PassAfter, Missing, Unverified};
 }
 
 model muted_others {
@@ -526,6 +559,20 @@ model never_says_it_cannot_read {
     expect = invariant(World::never_silent_for_ever);
 }
 
+model tells_a_doubt_as_the_pass {
+    ..gate;
+    const A_DOUBT_HAS_ITS_OWN_NAME = false;
+    invariants = [World::a_certain_pass_is_told];
+    expect = invariant(World::a_certain_pass_is_told);
+}
+
+model says_it_once_for_each_head {
+    ..gate;
+    const SAYS_IT_AGAIN_AFTER_A_FAILURE = false;
+    invariants = [World::never_silent_for_ever];
+    expect = invariant(World::never_silent_for_ever);
+}
+
 model says_it_at_once {
     ..gate;
     const WAITS_HALF_AN_HOUR = false;
@@ -556,8 +603,8 @@ model forgets_what_was_muted {
 
 // ─── The real code ─────────────────────────────────────────────────────────
 //
-// The three models above, replayed. The first argument of the driver is the model, so that it refuses what that one does.
-// Between them they take every action. Only the last one can take all of its own: the others mute or merge nothing.
+// The four models above, replayed. The first argument of the driver is the model, so that it refuses what that one does.
+// Only the last one can take every action: the others do not merge.
 
 test gate_drive {
     model = gate;
@@ -570,6 +617,12 @@ test gate_drive {
     coverage = partial;
     disabled_every = 4;
     expect = ok;
+}
+
+test failures_drive {
+    ..gate_drive;
+    model = failures;
+    args = ["failures"];
 }
 
 test muted_checks_drive {
@@ -606,6 +659,16 @@ test never_says_what_is_missing {
 test never_says_it_cannot_read {
     ..does_not_wait_for_required;
     args = ["gate", "never_says_it_cannot_read"];
+}
+
+test tells_a_doubt_as_the_pass {
+    ..does_not_wait_for_required;
+    args = ["gate", "tells_a_doubt_as_the_pass"];
+}
+
+test says_it_once_for_each_head {
+    ..does_not_wait_for_required;
+    args = ["gate", "says_it_once_for_each_head"];
 }
 
 test says_it_at_once {

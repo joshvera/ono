@@ -136,7 +136,7 @@ test("a pass that was told is not followed by a missing check, also when the key
   assert.deepEqual(await it.poll(), []);
 });
 
-test("while the requirements cannot be read, a pass waits half an hour and then says so", async () => {
+test("while the requirements cannot be read, that is told after half an hour, and it is no pass", async () => {
   const it = await waiting();
   it.hub.branchError = "gh failed (1): gh: Resource not accessible (HTTP 403)";
   it.hub.checks(7, { a: "SUCCESS" });
@@ -145,10 +145,114 @@ test("while the requirements cannot be read, a pass waits half an hour and then 
   assert.deepEqual(await it.poll(), []);
   assert.equal(it.said.filter(line => line.includes("HTTP 403")).length, 1, "said once");
   it.hub.now += 30 * MINUTE;
-  assert.deepEqual(await it.poll(), ["7 checks-pass"]);
+  assert.deepEqual(await it.poll(), ["7 checks-unverified"]);
   assert.equal(it.ono.prompts[0].text,
-    `${REPO}#7 at 1111111: checks passed (1/1 passed). What its base branch requires could not be read, so a required check may not have run. ` +
-    `Mergeable: yes. ${NOTE}`);
+    `${REPO}#7 at 1111111: what its base branch requires could not be read, so a required check may be missing. ` +
+    `Those that reported have ended (1 passed, none failed). Mergeable: yes. ${NOTE}`);
+  it.restart();
+  assert.deepEqual(await it.poll(), [], "told once");
+  it.hub.branchError = null;
+  assert.deepEqual(await it.poll(), ["7 checks-pass"], "nothing is required after all");
+});
+
+test("a failed reading after half an hour does not use up the pass", async () => {
+  const it = await waiting();
+  it.hub.require("main", { rules: ["required"] });
+  it.hub.checks(7, { a: "SUCCESS" });
+  await it.poll();
+  it.hub.now += 30 * MINUTE;
+  assert.deepEqual(await it.poll(), ["7 checks-missing"]);
+  it.hub.branchError = "gh failed (1): no network";
+  const doubtful = await it.poll();
+  it.hub.branchError = null;
+  assert.deepEqual(await it.poll(), [], "still missing, and told");
+  it.hub.checks(7, { a: "SUCCESS", required: "SUCCESS" });
+  assert.deepEqual(await it.poll(), ["7 checks-pass"]);
+  assert.deepEqual(doubtful, ["7 checks-unverified"]);
+});
+
+test("a failed reading at the first look after half an hour does not use up the pass", async () => {
+  const it = await waiting();
+  it.hub.require("main", { rules: ["required"] });
+  it.hub.checks(7, { a: "SUCCESS" });
+  it.hub.now += 30 * MINUTE;
+  it.hub.branchError = "gh failed (1): no network";
+  await it.poll();
+  it.hub.branchError = null;
+  assert.deepEqual(await it.poll(), ["7 checks-missing"]);
+  it.hub.checks(7, { a: "SUCCESS", required: "SUCCESS" });
+  assert.deepEqual(await it.poll(), ["7 checks-pass"]);
+});
+
+test("a failed reading at the baseline is trouble, and does not use up the pass", async () => {
+  const it = setup({ passWhenRequired: true });
+  it.hub.require("main", { rules: ["required"] });
+  it.hub.open(7);
+  it.hub.checks(7, { a: "SUCCESS" });
+  it.hub.now += 60 * MINUTE;
+  it.hub.branchError = "gh failed (1): no network";
+  assert.deepEqual(await it.poll(), []);
+  assert.equal(it.fine, false, "--once exits with 1");
+  it.hub.branchError = null;
+  await it.poll();
+  it.hub.checks(7, { a: "SUCCESS", required: "SUCCESS" });
+  assert.deepEqual(await it.poll(), ["7 checks-pass"]);
+});
+
+test("a baseline that can read what is required is fine", async () => {
+  const it = setup({ passWhenRequired: true });
+  it.hub.open(7);
+  it.hub.checks(7, { a: "SUCCESS" });
+  assert.deepEqual(await it.poll(), []);
+  assert.equal(it.fine, true);
+});
+
+test("the same trouble with the requirements is printed again after it was over", async () => {
+  const it = await waiting();
+  const printed = () => it.said.filter(line => line.includes("no network")).length;
+  it.hub.checks(7, { a: "SUCCESS" });
+  it.hub.branchError = "gh failed (1): no network";
+  await it.poll();
+  await it.poll();
+  assert.equal(printed(), 1);
+  it.hub.branchError = null;
+  await it.poll();
+  it.hub.push(7, 2);
+  it.hub.checks(7, { a: "SUCCESS" });
+  it.hub.branchError = "gh failed (1): no network";
+  await it.poll();
+  assert.equal(printed(), 2);
+});
+
+test("a pass that is held back after another failure is not held back without a word", async () => {
+  const it = await waiting();
+  it.hub.require("main", { rules: ["required"] });
+  const wait = async () => { it.hub.now += 30 * MINUTE; return kinds(await it.poll()); };
+  it.hub.checks(7, { a: "SUCCESS" });
+  assert.deepEqual(await wait(), ["7 checks-missing"]);
+  it.hub.checks(7, { a: "FAILURE" });
+  assert.deepEqual(kinds(await it.poll()), ["7 checks-fail"]);
+  it.hub.checks(7, { a: "SUCCESS" });
+  assert.deepEqual(await wait(), ["7 checks-missing"], "the failure is not the last word");
+  it.hub.checks(7, { b: "FAILURE" });
+  assert.deepEqual(kinds(await it.poll()), ["7 checks-fail"]);
+  it.hub.branchError = "gh failed (1): HTTP 403";
+  it.hub.checks(7, { b: "SUCCESS" });
+  assert.deepEqual(await wait(), ["7 checks-unverified"]);
+  assert.deepEqual(await wait(), []);
+  it.hub.branchError = null;
+  it.hub.checks(7, { b: "SUCCESS", required: "SUCCESS" });
+  assert.deepEqual(kinds(await it.poll()), ["7 checks-pass-after"]);
+});
+
+test("without any check that passed there is no pass to hold back, so nothing is told, as without the key", async () => {
+  for (const results of [{}, { a: "SKIPPED" }]) {
+    const it = await waiting();
+    it.hub.require("main", { rules: ["required"] });
+    it.hub.checks(7, results);
+    it.hub.now += 60 * MINUTE;
+    assert.deepEqual(await it.poll(), []);
+  }
 });
 
 test("one failed reading does not tell a pass early, and failures and merges do not wait for any", async () => {
@@ -221,6 +325,19 @@ test("muted pass after a failure and muted missing check are written down too", 
   it.restart();
   it.hub.now += 30 * MINUTE;
   assert.deepEqual(await it.poll(), []);
+});
+
+test("a muted doubt is written down too, and leaves the pass", async () => {
+  const it = await waiting({ mute: ["checks-unverified"] });
+  it.hub.branchError = "gh failed (1): HTTP 403";
+  it.hub.checks(7, { a: "SUCCESS" });
+  it.hub.now += 30 * MINUTE;
+  assert.deepEqual(await it.poll(), []);
+  it.mute = [];
+  it.restart();
+  assert.deepEqual(await it.poll(), []);
+  it.hub.branchError = null;
+  assert.deepEqual(await it.poll(), ["7 checks-pass"]);
 });
 
 test("muted news needs no orchestrator and no room in the hour, and the rest of that look is told", async () => {
