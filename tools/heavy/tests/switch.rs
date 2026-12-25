@@ -114,6 +114,25 @@ fn an_older_queue_runs_empty_before_this_one_starts() {
     assert!(place.log().contains("of 0.30 GB"), "{}", place.log());
 }
 
+/// As a program that was not started from a shell has it.
+#[test]
+fn a_caller_with_a_short_path_finds_it_where_cargo_installs() {
+    let scripts = Scripts::new();
+    scripts.replace(include_str!("../switch/heavy.sh"));
+    let home = scripts.place.work().join("home of somebody");
+    let run = || {
+        let mut command = Command::new(scripts.folder.join("heavy.sh"));
+        command.env_clear().env("PATH", "/usr/bin:/bin");
+        command.env("HOME", &home).args(["sh", "-c", "echo $PATH"]);
+        command.output().unwrap()
+    };
+    fs::create_dir_all(home.join(".cargo/bin")).unwrap();
+    fs::rename(scripts.folder.join("heavy"), home.join(".cargo/bin/heavy")).unwrap();
+    let output = run();
+    assert!(output.status.success(), "{}", errors(&output));
+    assert_eq!(output.stdout, b"/usr/bin:/bin\n", "the job gets the same");
+}
+
 #[test]
 fn the_script_passes_everything_on() {
     let scripts = Scripts::new();
