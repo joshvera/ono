@@ -28,16 +28,23 @@ type Process =
     | Main
     | Child
 
+type Reason =
+    | NoReason
+    | Over
+    | NoGuardLives
+
 type Told =
     | Nothing
     | ItsOwnEnd
     | OverBudget
+    | GuardsFailed
 
 // How often somebody kills or halts the front or a guard.
 const KILLS: Int;
 // The rules.
 const GUARD_BEFORE_JOB: Bool;
 const FRONT_REPLACES_A_DEAD_GUARD: Bool;
+const STOPS_IT_IF_NO_GUARD_LIVES: Bool;
 const REPLACES_A_STUCK_GUARD: Bool;
 const ENDS_A_HALTED_FRONT: Bool;
 const STOPS_IT_WITHOUT_A_FRONT: Bool;
@@ -60,8 +67,10 @@ struct Job {
     child: Life,
     noted: Set<Process>,
     over: Bool,
-    // In the record: why the guard stops it.
-    reason: Bool,
+    // In the record: why it is stopped.
+    reason: Reason,
+    // From now on every guard ends at once, by an error of its own.
+    guards_fail: Bool,
     told: Told,
     kills: 0..=3,
     // Another program of the machine has got the process ID of the child, which has ended.
@@ -82,7 +91,8 @@ impl Job {
             child: NotYet,
             noted: {},
             over: false,
-            reason: false,
+            reason: NoReason,
+            guards_fail: false,
             told: Nothing,
             kills: 0,
             reused: false,
@@ -105,7 +115,7 @@ impl Job {
     // ─── The front ─────────────────────────────────────────────────────────
 
     action start_guard(self) -> Job {
-        require self.front == Present && self.reserved;
+        require self.front == Present && self.reserved && !self.guards_fail;
         require self.guard == Never || (self.guard == Dead && FRONT_REPLACES_A_DEAD_GUARD);
         Self {
             ..self,
@@ -134,13 +144,27 @@ impl Job {
         }
     }
 
+    // After a few guards that ended at once. The front then stops the job itself.
+    action front_gives_up(self) -> Job {
+        require self.front_acts() && self.reason == NoReason && self.runs();
+        Self {
+            ..self,
+            reason: NoGuardLives,
+        }
+    }
+
     // The caller gets the exit code of the command, or the reason in the record, which the front deletes.
     action front_reports(self) -> Job {
         require self.front == Present && self.main == Ended && !self.reserved;
         Self {
             ..self,
             front: Left,
-            told: if self.reason { OverBudget } else { ItsOwnEnd },
+            told:
+                match self.reason {
+                    NoReason => ItsOwnEnd,
+                    Over => OverBudget,
+                    NoGuardLives => GuardsFailed,
+                },
         }
     }
 
@@ -199,6 +223,15 @@ impl Job {
         }
     }
 
+    action guards_begin_to_fail(self) -> Job {
+        require !self.guards_fail && self.guard != Never;
+        Self {
+            ..self,
+            guards_fail: true,
+            guard: Dead,
+        }
+    }
+
     action halt_front(self) -> Job {
         require self.front == Present && self.kills < KILLS;
         Self {
@@ -245,8 +278,18 @@ impl Job {
         self.has_no_front() && (self.guard == Dead || self.guard == Never)
     }
 
+    // It does what a guard would do, once no guard lives.
+    fn front_acts(self) -> Bool {
+        STOPS_IT_IF_NO_GUARD_LIVES
+        && self.front == Present
+        && self.guards_fail
+        && self.guard == Dead
+    }
+
     fn somebody_acts(self) -> Bool {
-        self.guard == Watches || (OTHERS_TAKE_OVER && ANOTHER_PROGRAM_LOOKS && self.is_abandoned())
+        self.guard == Watches
+        || self.front_acts()
+        || (OTHERS_TAKE_OVER && ANOTHER_PROGRAM_LOOKS && self.is_abandoned())
     }
 
     action another_ends_a_stuck_guard(self) -> Job {
@@ -274,12 +317,12 @@ impl Job {
         require STOPS_OVER_BUDGET
         && self.guard == Watches
         && self.over
-        && !self.reason
+        && self.reason == NoReason
         && self.runs();
         if WRITES_THE_REASON_FIRST {
             Self {
                 ..self,
-                reason: true,
+                reason: Over,
             }
         } else {
             Self {
@@ -291,7 +334,7 @@ impl Job {
     }
 
     fn has_to_stop(self) -> Bool {
-        self.reason
+        self.reason != NoReason
         || (self.front == Killed && STOPS_IT_WITHOUT_A_FRONT)
         // What the command left behind, after a moment in which it can end by itself.
         || (self.main == Ended && STOPS_WHAT_IS_LEFT)
@@ -347,6 +390,8 @@ impl Job {
             self.start_guard(),
             self.start_job(),
             self.front_ends_a_stuck_guard(),
+            self.front_gives_up(),
+            self.guards_begin_to_fail(),
             self.front_reports(),
             self.start_child(),
             self.main_ends(),
@@ -375,9 +420,13 @@ impl Job {
         self.runs() ==> self.reserved
     }
 
-    // One kill never leaves it without a program that looks after it.
-    fn one_kill_is_covered(self) -> Bool {
-        self.kills <= 1 && self.runs() ==> self.front == Present || self.guard == Watches
+    fn failures(self) -> Int {
+        self.kills + (if self.guards_fail { 1 } else { 0 })
+    }
+
+    // One kill, or guards that fail by themselves, never leave it without a program that looks after it.
+    fn one_failure_is_covered(self) -> Bool {
+        self.failures() <= 1 && self.runs() ==> self.front == Present || self.guard == Watches
     }
 
     fn no_stranger_is_stopped(self) -> Bool {
@@ -390,6 +439,7 @@ impl Job {
             Nothing => true,
             ItsOwnEnd => !self.main_was_stopped,
             OverBudget => self.over,
+            GuardsFailed => self.guards_fail,
         }
     }
 
@@ -421,6 +471,7 @@ model guard {
     const KILLS = 3;
     const GUARD_BEFORE_JOB = true;
     const FRONT_REPLACES_A_DEAD_GUARD = true;
+    const STOPS_IT_IF_NO_GUARD_LIVES = true;
     const REPLACES_A_STUCK_GUARD = true;
     const ENDS_A_HALTED_FRONT = true;
     const STOPS_IT_WITHOUT_A_FRONT = true;
@@ -437,7 +488,7 @@ model guard {
     next = Job::next;
     invariants = [
         Job::reserved_while_it_runs,
-        Job::one_kill_is_covered,
+        Job::one_failure_is_covered,
         Job::no_stranger_is_stopped,
         Job::the_caller_hears_why,
     ];
@@ -457,6 +508,7 @@ model it_comes_to_an_end {
     fairness = [
         weakly_fair(fn(j: Job) { j.start_guard() }),
         weakly_fair(fn(j: Job) { j.front_ends_a_stuck_guard() }),
+        weakly_fair(fn(j: Job) { j.front_gives_up() }),
         weakly_fair(fn(j: Job) { j.front_reports() }),
         weakly_fair(fn(j: Job) { j.another_ends_a_stuck_guard() }),
         weakly_fair(fn(j: Job) { j.another_ends_a_halted_front() }),
@@ -471,12 +523,19 @@ model it_comes_to_an_end {
 model starts_the_job_first {
     ..guard;
     const GUARD_BEFORE_JOB = false;
-    expect = invariant(Job::one_kill_is_covered);
+    expect = invariant(Job::one_failure_is_covered);
 }
 
 model a_dead_guard_is_not_replaced {
     ..it_comes_to_an_end;
     const FRONT_REPLACES_A_DEAD_GUARD = false;
+    properties = [Job::it_never_runs_on_without_a_guard];
+    expect = property(Job::it_never_runs_on_without_a_guard);
+}
+
+model goes_on_although_no_guard_lives {
+    ..it_comes_to_an_end;
+    const STOPS_IT_IF_NO_GUARD_LIVES = false;
     properties = [Job::it_never_runs_on_without_a_guard];
     expect = property(Job::it_never_runs_on_without_a_guard);
 }
