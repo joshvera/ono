@@ -19,7 +19,7 @@ fn the_machine_can_be_read() {
 #[test]
 fn a_program_that_grows_is_seen_with_its_size_parents_and_folder() {
     let own = i32::try_from(std::process::id()).unwrap();
-    let mut programs = MacPrograms::default();
+    let mut programs = MacPrograms::new();
     let mut size = || {
         let pass = programs.pass().unwrap();
         pass.sizes

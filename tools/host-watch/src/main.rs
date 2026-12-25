@@ -79,7 +79,7 @@ fn watch(options: Options) -> Result<(), String> {
     let (checked, rex) = (ono.clone(), config.rex.clone());
     let parts = Parts {
         machine: Mac::new(),
-        programs: MacPrograms::default(),
+        programs: MacPrograms::new(),
         ono,
         is_rex_usable: Box::new(move || rex_is_usable(Path::new(&rex))),
         is_ono_usable: Box::new(move || checked.check()),

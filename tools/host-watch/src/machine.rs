@@ -174,6 +174,12 @@ mod system {
         (!path.is_empty()).then(|| PathBuf::from(OsStr::from_bytes(&path)))
     }
 
+    impl MacPrograms {
+        pub fn new() -> MacPrograms {
+            MacPrograms::default()
+        }
+    }
+
     impl Programs for MacPrograms {
         fn pass(&mut self) -> io::Result<Pass> {
             // SAFETY: with no buffer it only counts.
@@ -276,6 +282,12 @@ mod system {
 
     #[derive(Default)]
     pub struct MacPrograms;
+
+    impl MacPrograms {
+        pub fn new() -> MacPrograms {
+            MacPrograms
+        }
+    }
 
     impl Programs for MacPrograms {
         fn pass(&mut self) -> io::Result<Pass> {
