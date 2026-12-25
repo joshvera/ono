@@ -1,6 +1,10 @@
 //! Whether a tab is so much at rest that it may be closed (RFD 0010), and the hold on
 //! deliveries while a restart waits for that.
-use crate::delivery::{input::READ_MS, *};
+use crate::{
+    delivery::{input::READ_MS, *},
+    process::ProcessIdentity,
+};
+use ono_harnesses::parked::{self, Parked};
 
 /// A person's prompt leaves the composer empty before the agent says that it works.
 const AFTER_A_PROMPT_MS: u64 = 5000;
@@ -35,6 +39,33 @@ impl std::fmt::Display for Unrest {
             Self::JustPrompted => "a prompt has just been sent",
             Self::Unread => "the tab cannot be read",
         })
+    }
+}
+
+impl Session {
+    /// Why resuming the conversation that onod knows would leave its work behind. Claude
+    /// Code's background sessions are not onod's to stop or to resume.
+    pub fn moved_away(&self) -> Option<String> {
+        if self.harness != Harness::Claude {
+            return None;
+        }
+        let config_dir = self.place()?.config_dir.as_ref()?;
+        let conversation = &self.conversation()?.id;
+        let is_running = |pid| ProcessIdentity::of(pid).is_some();
+        match parked::parked(config_dir, conversation, is_running) {
+            Ok(None) => None,
+            Ok(Some(Parked { job })) => {
+                let job = job.as_deref().unwrap_or("<id>");
+                Some(format!(
+                    "Claude Code moved its conversation to the background session {job}, which a \
+                     restart would leave running and not resume. To restart it by hand, run \
+                     `claude stop {job}`, resume that session's conversation in a new tab with \
+                     `claude --resume` (`claude agents --json --all` has its full ID), and give \
+                     the new session the role"
+                ))
+            }
+            Err(e) => Some(format!("cannot tell whether its conversation moved: {e}")),
+        }
     }
 }
 

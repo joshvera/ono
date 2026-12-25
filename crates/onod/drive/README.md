@@ -33,6 +33,7 @@ shrunk trace. Build errors and missing coverage do not satisfy `diverges`.
 | composer | A Claude turn, Esc, interruption, late events and the one-shot wipe from composer.spock |
 | holds | Claude holds during paste, at restart and between turns, plus live changes and replacement snapshots from holds.spock |
 | closing | Live hide, reconnect, Undo, moves between two Rex sessions, late arrivals and exits, the ten seconds after `block_closed` read by read, and the two-minute wait from closing.spock |
+| restart | What rest is before `ono restart` closes a tab, the hold meanwhile, and a conversation that Claude Code moved away, from drive/restart.spock (`examples/restart.rs`) |
 | open | An open without an answer from `specs/open.spock`: late requests, a key asked for again, placeholders, Undo, moves, the two-minute wait, a person settling, and restarts of onod and Rex |
 | names | One name for an agent and its tab, from `Tab` in `specs/adoption-and-rename.spock`: renames on both sides, writes without an answer, moved panes and windows, two agents in one window, restarts, and files of an older onod |
 

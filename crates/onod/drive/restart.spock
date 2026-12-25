@@ -1,0 +1,163 @@
+// onod's half of specs/restart.spock, replayed against the delivery log: when a tab is at rest, what is kept back
+// while a restart waits, and when a conversation is no longer the one that onod knows. `look` is what the last look
+// found (1 at rest, 2 at work, 3 text in the composer, 4 a prompt just sent), and `answer` what a delivery got.
+
+struct Rest {
+    // The main record says working, after a person's prompt.
+    turn: Bool,
+    // Another record says working: a background shell, say.
+    job: Bool,
+    draft: Bool,
+    // A prompt within the last five seconds.
+    prompted: Bool,
+    held: Bool,
+    // Claude Code has parked the conversation in a background session.
+    moved: Bool,
+    look: 0..=4,
+    refused: Bool,
+    answer: 0..=1,
+    // Whether the last step told the worker that the gate is open.
+    told: Bool,
+}
+
+impl Rest {
+    action init() -> Rest {
+        Rest {
+            turn: false, job: false, draft: false, prompted: false, held: false,
+            moved: false, look: 0, refused: false, answer: 0, told: false,
+        }
+    }
+
+    // What was seen is of the moment.
+    fn after(self) -> Rest {
+        Self { ..self, look: 0, refused: false, answer: 0, told: false }
+    }
+
+    action person_prompts(self) -> Rest {
+        require !self.turn && !self.held;
+        Self { ..self.after(), turn: true, prompted: true, draft: false }
+    }
+
+    action turn_ends(self) -> Rest {
+        require self.turn;
+        Self { ..self.after(), turn: false }
+    }
+
+    action job_starts(self) -> Rest {
+        require !self.job;
+        Self { ..self.after(), job: true }
+    }
+
+    action job_ends(self) -> Rest {
+        require self.job;
+        Self { ..self.after(), job: false }
+    }
+
+    action person_types(self) -> Rest {
+        require !self.draft;
+        Self { ..self.after(), draft: true }
+    }
+
+    action person_clears(self) -> Rest {
+        require self.draft;
+        Self { ..self.after(), draft: false }
+    }
+
+    action five_seconds(self) -> Rest {
+        Self { ..self.after(), prompted: false }
+    }
+
+    action hold(self) -> Rest {
+        require !self.held;
+        Self { ..self.after(), held: true }
+    }
+
+    // The worker may have been told `busy`, so it hears that the gate is open, if it is. A background job does
+    // not close it: only the agent's own turn does.
+    action release(self) -> Rest {
+        require self.held;
+        Self { ..self.after(), held: false, told: !self.turn }
+    }
+
+    // Only while nothing else is in the way, so that the hold alone answers.
+    action deliver(self) -> Rest {
+        require self.held && !self.turn && !self.job && !self.draft;
+        Self { ..self.after(), answer: 1 }
+    }
+
+    action look_at_the_tab(self) -> Rest {
+        let found = if self.turn || self.job { 2 } else { if self.prompted { 4 } else { if self.draft { 3 } else { 1 } } };
+        Self { ..self.after(), look: found }
+    }
+
+    action conversation_moves(self) -> Rest {
+        require !self.moved;
+        Self { ..self.after(), moved: true }
+    }
+
+    action may_restart(self) -> Rest {
+        Self { ..self.after(), refused: self.moved }
+    }
+
+    action next(self) -> Rest {
+        any {
+            self.person_prompts(), self.turn_ends(), self.job_starts(), self.job_ends(), self.person_types(),
+            self.person_clears(), self.five_seconds(), self.hold(), self.release(), self.deliver(),
+            self.look_at_the_tab(), self.conversation_moves(), self.may_restart(),
+        }
+    }
+
+    fn a_delivery_is_kept_back(self) -> Bool {
+        self.answer == 1 ==> self.held
+    }
+}
+
+model restart { init = Rest::init; next = Rest::next; invariants = [Rest::a_delivery_is_kept_back]; deadlock = false; }
+
+test restart_drive {
+    model = restart;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "restart", "--", "restart"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 30;
+    expect = ok;
+}
+
+// Each control breaks one rule in the shipped code (mutant.mjs).
+
+test composer_is_not_looked_at {
+    ..restart_drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["restart", "composer_is_not_looked_at"];
+    expect = diverges;
+}
+
+test other_records_are_ignored {
+    ..composer_is_not_looked_at;
+    args = ["restart", "other_records_are_ignored"];
+}
+
+test a_fresh_prompt_is_ignored {
+    ..composer_is_not_looked_at;
+    args = ["restart", "a_fresh_prompt_is_ignored"];
+}
+
+test typing_goes_on_during_a_restart {
+    ..composer_is_not_looked_at;
+    args = ["restart", "typing_goes_on_during_a_restart"];
+}
+
+test lifting_the_hold_is_not_told {
+    ..composer_is_not_looked_at;
+    args = ["restart", "lifting_the_hold_is_not_told"];
+}
+
+test a_moved_conversation_is_restarted {
+    ..composer_is_not_looked_at;
+    args = ["restart", "a_moved_conversation_is_restarted"];
+}

@@ -18,6 +18,7 @@ const SAYS_WHERE_THE_ROLE_IS: Bool;
 const APPROVAL_IS_SPENT: Bool;
 const LOOKS_AT_THE_ROLE: Bool;
 const NOT_WITH_UNDECIDED: Bool;
+const SEES_A_MOVED_CONVERSATION: Bool;
 // An assumption.
 const NOBODY_ACTS_IN_THE_GAP: Bool;
 
@@ -70,6 +71,9 @@ struct World {
     reused: Bool,
     // A prompt that only a person may decide about.
     undecided: Bool,
+    // Claude Code has parked the conversation in a background session, which onod does not know.
+    moved: Bool,
+    left_behind: Bool,
     resent: Bool,
     demoted_closed: Bool,
     caller: Bool,
@@ -96,6 +100,8 @@ impl World {
             spent: false,
             reused: false,
             undecided: false,
+            moved: false,
+            left_behind: false,
             resent: false,
             demoted_closed: false,
             caller: true,
@@ -159,6 +165,12 @@ impl World {
         Self { ..self, undecided: false }
     }
 
+    // The left arrow on an empty composer.
+    action conversation_moves(self) -> World {
+        require self.may_act() && !self.moved && !self.draft;
+        Self { ..self, moved: true }
+    }
+
     // `projects_orchestrate`, at any time.
     action someone_else_takes_the_role(self) -> World {
         require (self.role == Vacant || self.role == Before) && self.phase != Over && self.phase != Looked;
@@ -204,6 +216,7 @@ impl World {
 
     fn may_close(self) -> Bool {
         (LOOKS_AT_THE_ROLE ==> self.role == Before) && (NOT_WITH_UNDECIDED ==> !self.undecided)
+        && (SEES_A_MOVED_CONVERSATION ==> !self.moved)
     }
 
     fn is_at_rest(self) -> Bool {
@@ -234,6 +247,7 @@ impl World {
             lost: self.lost || self.agent != Resting || self.draft || self.paste,
             unapproved: self.unapproved || !self.approved || self.reused,
             demoted_closed: self.demoted_closed || self.role != Before,
+            left_behind: self.left_behind || self.moved,
         }
     }
 
@@ -305,6 +319,7 @@ impl World {
             self.paste_taken(),
             self.paste_unconfirmed(),
             self.person_settles(),
+            self.conversation_moves(),
             self.ask_again(),
             self.caller_leaves(),
             self.someone_else_takes_the_role(),
@@ -345,6 +360,10 @@ impl World {
         !self.resent
     }
 
+    fn no_newer_conversation_is_left_behind(self) -> Bool {
+        !self.left_behind
+    }
+
     // At the moment it is said.
     fn what_is_said_is_true(self, after: World) -> Bool {
         self.phase != Over && after.phase == Over ==> match after.said {
@@ -375,6 +394,7 @@ model restart {
     const APPROVAL_IS_SPENT = true;
     const LOOKS_AT_THE_ROLE = true;
     const NOT_WITH_UNDECIDED = true;
+    const SEES_A_MOVED_CONVERSATION = true;
     const NOBODY_ACTS_IN_THE_GAP = true;
     init = World::init;
     next = World::next;
@@ -384,6 +404,7 @@ model restart {
         World::role_is_not_taken,
         World::only_the_holder_is_closed,
         World::nothing_is_sent_again_unasked,
+        World::no_newer_conversation_is_left_behind,
     ];
     step_properties = [World::what_is_said_is_true];
     deadlock = false;
@@ -484,4 +505,11 @@ model closes_around_an_undecided_prompt {
     const NOT_WITH_UNDECIDED = false;
     invariants = [World::nothing_is_sent_again_unasked];
     expect = invariant(World::nothing_is_sent_again_unasked);
+}
+
+model resumes_over_a_moved_conversation {
+    ..restart;
+    const SEES_A_MOVED_CONVERSATION = false;
+    invariants = [World::no_newer_conversation_is_left_behind];
+    expect = invariant(World::no_newer_conversation_is_left_behind);
 }

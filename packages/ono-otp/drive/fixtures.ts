@@ -1,5 +1,6 @@
 import type { ActiveHold, AttemptKey, Lifecycle, Placement, SettleAction, StopResult, Unresolved } from "../src/contract";
 import { cancelled } from "#otp/queries";
+import { restartable, restored } from "#otp/restart";
 import { completed, HOST, World } from "#drive/world";
 
 /**
@@ -652,6 +653,79 @@ function blocks(): Fixture {
   };
 }
 
+// ─── drive/restart.spock ─────────────────────────────────────────────────────
+
+function restart(): Fixture {
+  const world = new World();
+  world.online();
+  const project = world.project("p");
+  const old = world.open(project);
+  world.promote(project, old);
+  const other = world.open(project);
+  let answer = "Nothing";
+  let refused = false;
+  let tries = 0;
+
+  const resumers = () => [...world.state.sessions.values()]
+    .filter(({ resumedFrom, ended }) => resumedFrom === old && !ended).map(({ id }) => id);
+  const holder = () => {
+    const role = world.state.projects.get(project)?.orchestrator;
+    return role === undefined || role === "vacant" ? null : role.session;
+  };
+  const role = () => {
+    const now = holder();
+    return now === null ? "Vacant" : now === old ? "Old" : now === other ? "Another" : "Successor";
+  };
+  const opens = () => {
+    for (const { request, command } of [...world.state.pendingHostCommands.values()]) {
+      const session = command.name === "agents_wake" ? resumers().at(-1) : undefined;
+      if (session !== undefined) world.send({ type: "host_result", request, session, result: { type: "ok" } });
+    }
+  };
+  const end = (session: string) =>
+    world.must({ type: "event", event: world.event(session, `${session}/end${tries}`, ended("normal", false)) });
+  const named = { same: "Same", other: "Other", vacant: "NoHolder", new: "New", unknown: "Nothing" } as const;
+
+  return {
+    step(action) {
+      tries += 1;
+      const open = world.state.sessions.get(old)?.ended === null;
+      const is = role();
+      let next: [string, boolean] = ["Nothing", false];
+      if (action === "tab_ends" && open) end(old);
+      else if (action === "someone_else_takes_the_role" && (is === "Old" || is === "Vacant")) world.promote(project, other);
+      else if (action === "someone_wakes_it" && !open && resumers().length === 0) {
+        world.command({ name: "agents_wake", args: { agentId: old } });
+        opens();
+      } else if (action === "the_new_tab_ends" && resumers().length === 1) end(resumers()[0]!);
+      else if (action === "ask") {
+        const said = restartable(world.state, old);
+        next = [named[said.role], said.error !== null];
+      } else if (action === "restore") {
+        if (world.send({ type: "restart", session: old })) {
+          opens();
+          next = [named[restored(world.state, old).role], false];
+        } else next = ["Nothing", true];
+      } else return false;
+      [answer, refused] = next;
+      return true;
+    },
+    snapshot() {
+      const sessions = resumers();
+      return {
+        ended: world.state.sessions.get(old)?.ended !== null,
+        demoted: world.state.sessions.get(old)?.assignment.role !== "orchestrator",
+        role: role(),
+        resumed: sessions.length,
+        supervises_itself: [...world.state.supervisions.values()]
+          .some(({ worker }) => sessions.includes(worker) && worker === holder()),
+        answer,
+        refused,
+      };
+    },
+  };
+}
+
 // ─── placement.spock ─────────────────────────────────────────────────────────
 
 function placement(): Fixture {
@@ -706,4 +780,4 @@ function placement(): Fixture {
   };
 }
 
-export const fixtures: Record<string, () => Fixture> = { mailbox, delivery, cancel, holds, blocks, placement };
+export const fixtures: Record<string, () => Fixture> = { mailbox, delivery, cancel, holds, blocks, placement, restart };

@@ -12,6 +12,7 @@ const files = {
   log: "crates/onod/src/log/mod.rs",
   opens: "crates/onod/src/opens.rs",
   names: "crates/onod/src/names.rs",
+  rest: "crates/onod/src/delivery/rest.rs",
   // The status table that onod asks about turns and the gate.
   table: "crates/ono-harnesses/src/status.rs",
 };
@@ -127,6 +128,12 @@ const rules = {
   repeated_rename_has_the_label_of_now: ["names", "then_some((*renames, wanted))", "then_some((*renames, &self.stored.agreed))"],
   label_of_an_open_is_not_known: ["names", "agreed: sent,", "agreed: None,"],
   write_is_not_stored: ["names", "era: era.clone(),\n        });\n        Some(Write {", "era: era.clone(),\n        });\n        if true { self.stored.writing = None; }\n        Some(Write {"],
+  composer_is_not_looked_at: ["rest", "if !screen.is_empty_composer(harness) {", "if false {"],
+  other_records_are_ignored: ["rest", "s.records.values().any(|r| r.status == Status::Working);", "false;"],
+  a_fresh_prompt_is_ignored: ["rest", ".is_some_and(|at| now < at.saturating_add(AFTER_A_PROMPT_MS))", ".is_some_and(|_| false)"],
+  typing_goes_on_during_a_restart: ["input", "if s.held_for_restart {", "if false {"],
+  lifting_the_hold_is_not_told: ["rest", "if was && !held && s.gate && !s.ended {", "if false {"],
+  a_moved_conversation_is_restarted: ["rest", "if self.harness != Harness::Claude {", "if true {"],
 };
 
 process.chdir(resolve(import.meta.dirname, "../../.."));
@@ -172,7 +179,7 @@ if (moduleName === "table") {
 }
 put("crates/onod/Cargo.toml", manifest + '\n[lib]\nname = "onod"\n');
 tree("crates/onod/src").forEach(path => copy(path));
-copy("crates/onod/examples/" + (["open", "names"].includes(model) ? model : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
+copy("crates/onod/examples/" + (["open", "names", "restart"].includes(model) ? model : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
 copy("crates/onod/tests/common/mod.rs");
 const build = spawnSync("cargo", ["run", "-q", "--offline", "--manifest-path", root + "/Cargo.toml",
   "--target-dir", resolve("target/onod-drive/build"), "-p", pkg, "--example", example, "--", model],

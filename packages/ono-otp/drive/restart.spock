@@ -1,0 +1,146 @@
+// ono-worker's half of specs/restart.spock, replayed against ono-otp: the step that opens an orchestrator's
+// conversation again and gives it the role. It never takes the role from another session, and opens it once.
+
+type Role =
+    | Old
+    | Vacant
+    | Another
+    | Successor
+
+type Answer =
+    | Nothing
+    | Same
+    | Other
+    | NoHolder
+    | New
+
+struct Restart {
+    ended: Bool,
+    // Somebody took the role while it was still open, so it is a worker by now.
+    demoted: Bool,
+    role: Role,
+    // How many open sessions resume it, and 2 is never right.
+    resumed: 0..=2,
+    supervises_itself: Bool,
+    // The last answer: where the role is, and whether the step was refused.
+    answer: Answer,
+    refused: Bool,
+}
+
+impl Restart {
+    action init() -> Restart {
+        Restart {
+            ended: false, demoted: false, role: Old, resumed: 0, supervises_itself: false,
+            answer: Nothing, refused: false,
+        }
+    }
+
+    fn after(self) -> Restart {
+        Self { ..self, answer: Nothing, refused: false }
+    }
+
+    action tab_ends(self) -> Restart {
+        require !self.ended;
+        Self { ..self.after(), ended: true, role: if self.role == Old { Vacant } else { self.role } }
+    }
+
+    action someone_else_takes_the_role(self) -> Restart {
+        require self.role == Old || self.role == Vacant;
+        Self { ..self.after(), demoted: self.demoted || !self.ended, role: Another }
+    }
+
+    // `agents_wake`, by somebody else: a wake supervises for the role.
+    action someone_wakes_it(self) -> Restart {
+        require self.ended && self.resumed == 0;
+        Self { ..self.after(), resumed: 1 }
+    }
+
+    action the_new_tab_ends(self) -> Restart {
+        require self.resumed == 1;
+        Self { ..self.after(), resumed: 0, role: if self.role == Successor { Vacant } else { self.role } }
+    }
+
+    // The question before the close.
+    action ask(self) -> Restart {
+        let answer = if self.role == Old { Same } else { if self.role == Vacant { NoHolder } else { Other } };
+        Self { ..self.after(), answer, refused: self.role != Old || self.ended }
+    }
+
+    // The step after the end.
+    action restore(self) -> Restart {
+        if !self.ended || self.demoted {
+            Self { ..self.after(), refused: true }
+        } else {
+            let role = if self.role == Vacant { Successor } else { self.role };
+            let answer = if role == Successor { New } else { if role == Vacant { NoHolder } else { Other } };
+            Self { ..self.after(), resumed: 1, role, answer }
+        }
+    }
+
+    action next(self) -> Restart {
+        any {
+            self.tab_ends(), self.someone_else_takes_the_role(), self.someone_wakes_it(), self.the_new_tab_ends(),
+            self.ask(), self.restore(),
+        }
+    }
+
+    fn opened_once(self) -> Bool {
+        self.resumed <= 1
+    }
+
+    fn does_not_supervise_itself(self) -> Bool {
+        self.role == Successor ==> !self.supervises_itself
+    }
+}
+
+model restart {
+    init = Restart::init;
+    next = Restart::next;
+    invariants = [Restart::opened_once, Restart::does_not_supervise_itself];
+    deadlock = false;
+}
+
+test restart_drive {
+    model = restart;
+    mode = drive;
+    runtime = node;
+    entry = "drive/driver.mjs";
+    args = ["restart"];
+    seeds = 128;
+    steps = 20;
+    coverage = strict;
+    disabled_every = 4;
+    expect = ok;
+}
+
+// Each control breaks one rule in the shipped code as it loads (mutations.mjs).
+
+test restore_takes_a_held_role {
+    ..restart_drive;
+    args = ["restart", "restore_takes_a_held_role"];
+    expect = diverges;
+}
+
+test an_open_session_is_restored {
+    ..restart_drive;
+    args = ["restart", "an_open_session_is_restored"];
+    expect = diverges;
+}
+
+test restored_orchestrator_supervises_itself {
+    ..restart_drive;
+    args = ["restart", "restored_orchestrator_supervises_itself"];
+    expect = diverges;
+}
+
+test a_refused_role_is_told_as_restored {
+    ..restart_drive;
+    args = ["restart", "a_refused_role_is_told_as_restored"];
+    expect = diverges;
+}
+
+test a_session_without_the_role_is_restartable {
+    ..restart_drive;
+    args = ["restart", "a_session_without_the_role_is_restartable"];
+    expect = diverges;
+}
