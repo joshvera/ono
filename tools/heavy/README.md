@@ -69,7 +69,8 @@ The two never run jobs at the same time. The scripts for it are in [`switch`](sw
    shell reads a script as it goes, so never write into the file. New calls are now refused with 87, and running jobs can finish.
 3. **Wait until nothing of the older queue runs:** its jobs, those that wait, and every shell that has started the older `heavy.sh` and may not
    have asked yet. `pgrep -fl heavy` shows all of them. Look at least twice, some seconds apart.
-4. **Switch.** Put [`heavy.sh`](switch/heavy.sh) there in the same way.
+4. **Switch.** Put [`heavy.sh`](switch/heavy.sh) there in the same way. It also finds `heavy` where cargo installs it, for callers with a short
+   `PATH`.
 
 To go back, do the same the other way round, and wait until `heavy status` is empty.
 
@@ -78,7 +79,9 @@ To go back, do the same the other way round, and wait until `heavy status` is em
 ```sh
 cargo test -p heavy
 node tools/spock/check.mjs specs/heavy-queue.spock specs/heavy-guard.spock
+node tools/spock/check.mjs --drives-only specs/heavy-queue.spock specs/heavy-guard.spock
 ```
 
-The second one replays both models against the real code, with a made-up process table, and against copies in which one rule is broken. All limits
+The second one checks both models. The third one replays them against the real code, with a made-up process table, and against copies in which one
+rule is broken. All limits
 are a few hundred MB, and "memory is low" is read from a file: no test puts the machine under pressure.
