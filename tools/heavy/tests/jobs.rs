@@ -79,7 +79,8 @@ fn what_ignores_sigterm_is_killed() {
     assert!(!runs(place.pid("left")));
 }
 
-/// It keeps neither the inherited file nor the environment, and its parents end at once. The kernel tells of most of them.
+/// It keeps neither the inherited file nor the environment, and its parents end at once. The kernel tells of most of them. They
+/// write to nowhere, because one that is missed would otherwise hold the output of the job open.
 #[cfg(target_os = "macos")]
 #[test]
 fn most_that_hide_and_lose_their_parent_at_once_are_found() {
@@ -89,13 +90,15 @@ fn most_that_hide_and_lose_their_parent_at_once_are_found() {
     let script: String = (0..ALL)
         .map(|n| orphan(&format!("o{n}"), &hide) + "; ")
         .collect();
-    let output = place.start(&[], &(script + "sleep 0.5")).end();
+    let script = format!("({script}) > /dev/null 2>&1; sleep 0.5");
+    let output = place.start(&[], &script).end();
     assert_eq!(output.status.code(), Some(0), "{}", errors(&output));
     let left: Vec<i32> = (0..ALL)
         .map(|n| place.pid(&format!("o{n}")))
         .filter(|pid| runs(*pid))
         .collect();
     left.iter().for_each(|pid| signal(*pid, libc::SIGKILL));
+    println!("{} of {ALL} were not found", left.len());
     assert!(
         left.len() < ALL / 2,
         "{} of {ALL} were not found",

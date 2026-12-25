@@ -7,7 +7,7 @@ use std::time::Duration;
 
 /// A guard that has not looked for so long is not asked: its number is old, and its front replaces it.
 const LATE: Duration = Duration::from_secs(2);
-/// So long after one job is gone, the next one follows.
+/// So long after a job is gone, the next one is stopped.
 const PAUSE: Duration = Duration::from_secs(2);
 /// One that does not die holds the next one up for so long.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -15,8 +15,11 @@ const PATIENCE: Duration = Duration::from_secs(5);
 #[derive(Debug, Default)]
 pub struct Low {
     guards: Watch<(u64, u32)>,
+    running: Vec<u64>,
     /// Who is being stopped, and since when.
     victims: Vec<(u64, Duration)>,
+    /// When a job was last missed. It may have been stopped for its memory and gone between two looks, so any job counts.
+    /// Nothing starts while memory is short, so this cannot go on for long.
     gone_at: Option<Duration>,
 }
 
@@ -35,11 +38,13 @@ impl Low {
             .filter(is_victim)
             .map(|job| job.file.id)
             .collect();
-        let before = self.victims.len();
-        self.victims.retain(|(id, _)| victims.contains(id));
-        if self.victims.len() != before {
+        let running = jobs.iter().filter(|job| job.is_running());
+        let running: Vec<u64> = running.map(|job| job.file.id).collect();
+        if self.running.iter().any(|id| !running.contains(id)) {
             self.gone_at = Some(now);
         }
+        self.running = running;
+        self.victims.retain(|(id, _)| victims.contains(id));
         for id in victims {
             if !self.victims.iter().any(|(known, _)| *known == id) {
                 self.victims.push((id, now));
@@ -192,5 +197,12 @@ mod tests {
         };
         assert_eq!(next(2, one_second), [0_u64; 0]);
         assert_eq!(next(3, one_second), [1]);
+        // Stopped and gone between two looks, so nobody has read why.
+        let unseen = |n| {
+            let gone = (n < 2).then(|| job(2, 9, 10, n));
+            [job(1, 5, 10, n)].into_iter().chain(gone).collect()
+        };
+        assert_eq!(next(2, unseen), [0_u64; 0]);
+        assert_eq!(next(3, unseen), [1]);
     }
 }
