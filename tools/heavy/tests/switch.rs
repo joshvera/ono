@@ -1,15 +1,21 @@
 //! How another queue is replaced, with a small one that stands in for it. Both never run a job at the same time.
+//! The steps are those of the README, with its commands.
 
 mod common;
 
-use common::{Place, errors, wait_for};
+use common::{Place, Running, errors, runs, signal, wait_for};
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
 
 /// One job at a time, by a folder that only one can make. Its jobs run within the same turn when they call it again.
 const OLDER: &str = r#"#!/bin/sh
+[ "${1-}" = --status ] && exec echo "status of the older queue"
 [ -n "${HEAVY_JOB-}" ] && exec "$@"
 here=$(dirname "$0")
 until mkdir "$here/turn" 2> /dev/null; do echo > "$here/waits"; sleep 0.05; done
@@ -66,9 +72,66 @@ impl Scripts {
         command
     }
 
-    fn start(&self, script: &str) -> Child {
-        self.call(script).spawn().unwrap()
+    fn start(&self, script: &str) -> Running {
+        self.call(script).spawn().unwrap().into()
     }
+
+    /// Runs this in the folder of the scripts, as somebody who follows the README.
+    fn step(&self, line: &str) {
+        let mut shell = Command::new("sh");
+        shell.args(["-ec", line]).current_dir(&self.folder);
+        shell.env("SWITCH", concat!(env!("CARGO_MANIFEST_DIR"), "/switch"));
+        let output = shell.output().unwrap();
+        assert!(output.status.success(), "{line}: {}", errors(&output));
+    }
+
+    fn drain(&self) {
+        self.step("ln heavy.sh older-heavy.sh");
+        self.step("install -m 755 \"$SWITCH/drain.sh\" new && mv new heavy.sh");
+    }
+
+    fn switch(&self) {
+        self.step("install -m 755 \"$SWITCH/heavy.sh\" new && mv new heavy.sh");
+    }
+
+    /// Who has the script open that is being drained.
+    fn older_shells(&self) -> Vec<i32> {
+        let mut lsof = Command::new("lsof");
+        lsof.arg("-t").arg(self.folder.join("older-heavy.sh"));
+        let found = String::from_utf8(lsof.output().unwrap().stdout).unwrap();
+        found.lines().map(|pid| pid.parse().unwrap()).collect()
+    }
+
+    /// A call that has come to wait for the switch.
+    fn start_waiter(&self, script: &str) -> Running {
+        let mut waiter = self.start(script);
+        self.wait_until_it_waits(&mut waiter);
+        waiter
+    }
+
+    fn wait_until_it_waits(&self, waiter: &mut Running) {
+        wait_for("it waits for the switch", || {
+            assert!(!waiter.has_ended(), "it does not wait");
+            waits_for_the_switch(waiter.pid())
+        });
+    }
+
+    fn done(&self) -> String {
+        fs::read_to_string(self.place.work().join("done")).unwrap_or_default()
+    }
+}
+
+/// By what a list of processes shows.
+fn waits_for_the_switch(pid: i32) -> bool {
+    let mut ps = Command::new("ps");
+    ps.args(["-ww", "-o", "command=", "-p", &pid.to_string()]);
+    let output = ps.output().unwrap();
+    String::from_utf8_lossy(&output.stdout).starts_with("/bin/sh -c : heavy-waits-for-the-switch")
+}
+
+/// Longer than a waiter takes to look twice.
+fn let_it_look() {
+    thread::sleep(Duration::from_millis(3500));
 }
 
 #[test]
@@ -81,28 +144,55 @@ fn an_older_queue_runs_empty_before_this_one_starts() {
     // This one has been called before the drain, and has not got its turn yet.
     let waiting = scripts.start("echo waited >> done");
     wait_for("it waits", || scripts.folder.join("waits").exists());
-    scripts.put("older-heavy.sh", OLDER);
-    scripts.replace(include_str!("../switch/drain.sh"));
-    let refused = scripts.call("echo refused >> done").output().unwrap();
-    assert_eq!(refused.status.code(), Some(87));
-    assert!(
-        errors(&refused).contains("is being replaced"),
-        "{}",
-        errors(&refused)
-    );
+    scripts.drain();
+    let status = Command::new(scripts.folder.join("heavy.sh"))
+        .arg("--status")
+        .output()
+        .unwrap();
+    assert_eq!(status.stdout, b"status of the older queue\n");
+
+    let mut late = scripts.call("cat; echo \"$HEAVY_JOB|$1|$2\"; echo late >> done; exit 7");
+    late.args(["sh", "two  words\nand a line", ""]);
+    let mut late = late.stdin(Stdio::piped()).spawn().unwrap();
+    late.stdin
+        .take()
+        .unwrap()
+        .write_all(b"its input\n")
+        .unwrap();
+    let mut late = Running::from(late);
+    scripts.wait_until_it_waits(&mut late);
+    // Whoever switches can tell it from what is left of the older queue.
+    let older = scripts.older_shells();
+    assert!(older.contains(&running.pid()) && older.contains(&waiting.pid()));
+    assert!(!older.contains(&late.pid()), "{older:?}");
+
     fs::write(place.work().join("go"), "").unwrap();
     for child in [running, waiting] {
-        let output = child.wait_with_output().unwrap();
+        let output = child.end();
         assert!(output.status.success(), "{}", errors(&output));
     }
-    wait_for("the older queue is empty", || {
-        !scripts.folder.join("turn").exists()
+    wait_for("nothing is left of the older queue", || {
+        scripts.older_shells().is_empty()
     });
-    let done = fs::read_to_string(place.work().join("done")).unwrap();
-    assert_eq!(done, "inner\nwaited\n");
+    // The same script once more, as a new file, is not the switch.
+    scripts.step("install -m 755 \"$SWITCH/drain.sh\" new && mv new heavy.sh");
+    let_it_look();
+    assert_eq!(scripts.done(), "inner\nwaited\n");
+    assert!(waits_for_the_switch(late.pid()));
     assert!(place.is_empty(), "nothing went to the new one");
 
-    scripts.replace(include_str!("../switch/heavy.sh"));
+    scripts.switch();
+    let output = late.end();
+    let why = errors(&output);
+    assert_eq!(output.status.code(), Some(7), "{why}");
+    assert_eq!(why.matches("is being replaced").count(), 1, "{why}");
+    let told = String::from_utf8(output.stdout).unwrap();
+    let told = told.strip_prefix("its input\n").unwrap();
+    let (job, arguments) = told.split_once('|').unwrap();
+    assert!(!job.is_empty() && job != "older", "{told}");
+    assert_eq!(arguments, "two  words\nand a line|\n");
+    assert_eq!(scripts.done(), "inner\nwaited\nlate\n");
+
     let mut command = scripts.call("echo $HEAVY_JOB $JOBS; $CALL sh -c 'exit 6'");
     let output = command.env("HEAVY_GB", "0.3").output().unwrap();
     assert_eq!(output.status.code(), Some(6), "{}", errors(&output));
@@ -112,6 +202,134 @@ fn an_older_queue_runs_empty_before_this_one_starts() {
         "{told}"
     );
     assert!(place.log().contains("of 0.30 GB"), "{}", place.log());
+}
+
+#[test]
+fn the_way_back_is_the_same() {
+    let scripts = Scripts::new();
+    let place = &scripts.place;
+    scripts.step("ln heavy.sh older-heavy.sh");
+    scripts.switch();
+    let running = scripts.start("echo $$ > running; until test -e go; do sleep 0.05; done; $CALL sh -c 'echo inner >> done'");
+    place.pid("running");
+    // Now this one is the older.
+    scripts.step("mv older-heavy.sh before-heavy.sh");
+    scripts.drain();
+    let late = scripts.start_waiter("echo $HEAVY_JOB >> done");
+    fs::write(place.work().join("go"), "").unwrap();
+    let output = running.end();
+    assert!(output.status.success(), "{}", errors(&output));
+    wait_for("nothing is left of this one", || {
+        place.is_empty() && scripts.older_shells().is_empty()
+    });
+    let_it_look();
+    assert_eq!(scripts.done(), "inner\n");
+    scripts.step("mv before-heavy.sh heavy.sh");
+    let output = late.end();
+    assert!(output.status.success(), "{}", errors(&output));
+    assert_eq!(scripts.done(), "inner\nolder\n");
+    assert!(place.is_empty());
+}
+
+#[test]
+fn a_drain_that_is_given_up_sends_its_waiters_to_the_older_queue() {
+    let scripts = Scripts::new();
+    scripts.drain();
+    let late = scripts.start_waiter("echo $HEAVY_JOB >> done");
+    scripts.step("ln older-heavy.sh new && mv new heavy.sh");
+    let output = late.end();
+    assert!(output.status.success(), "{}", errors(&output));
+    assert_eq!(scripts.done(), "older\n");
+}
+
+/// Sent to it alone, not to all that the terminal runs.
+#[test]
+fn a_waiter_that_is_interrupted_ends_so_and_never_runs() {
+    let scripts = Scripts::new();
+    scripts.drain();
+    let sent = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+    let waiters = sent.map(|number| (number, scripts.start_waiter("echo ran >> done")));
+    for (number, waiter) in &waiters {
+        signal(waiter.pid(), *number);
+    }
+    for (number, waiter) in waiters {
+        let pid = waiter.pid();
+        let status = waiter.end().status;
+        if number == libc::SIGQUIT {
+            // Without a crash report.
+            assert_eq!(status.code(), Some(128 + number));
+        } else {
+            assert_eq!(status.signal(), Some(number), "{status}");
+        }
+        assert!(!runs(pid));
+    }
+    scripts.switch();
+    let_it_look();
+    assert_eq!(scripts.done(), "");
+}
+
+#[test]
+fn a_waiter_takes_no_script_that_is_not_whole() {
+    let scripts = Scripts::new();
+    scripts.drain();
+    let script = scripts.folder.join("heavy.sh");
+    let late = scripts.start_waiter("echo ran >> done");
+    fs::remove_file(&script).unwrap();
+    let_it_look();
+    assert!(waits_for_the_switch(late.pid()), "it is gone for a while");
+    fs::write(&script, "").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let_it_look();
+    assert!(waits_for_the_switch(late.pid()), "it is empty");
+    // Somebody writes into it. Each part of it would run, and do nothing.
+    for part in 0..12 {
+        let text = "#!/bin/sh\n".to_owned() + &"# more\n".repeat(part);
+        fs::write(&script, text).unwrap();
+        thread::sleep(Duration::from_millis(300));
+        assert!(waits_for_the_switch(late.pid()), "it still changes");
+    }
+    fs::write(&script, include_str!("../switch/heavy.sh")).unwrap();
+    let not_for_running = fs::Permissions::from_mode(0o644);
+    fs::set_permissions(&script, not_for_running).unwrap();
+    let_it_look();
+    assert!(waits_for_the_switch(late.pid()), "nobody can run it");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = late.end();
+    assert!(output.status.success(), "{}", errors(&output));
+    assert_eq!(scripts.done(), "ran\n");
+}
+
+#[test]
+fn a_waiter_gives_up_if_the_script_stays_away() {
+    let scripts = Scripts::new();
+    // Its minute is to pass faster.
+    scripts.put("sleep", "#!/bin/sh\nexec /bin/sleep 0.05\n");
+    scripts.drain();
+    let late = scripts.start_waiter("echo ran >> done");
+    fs::remove_file(scripts.folder.join("heavy.sh")).unwrap();
+    let output = late.end();
+    let why = errors(&output);
+    assert_eq!(output.status.code(), Some(86), "{why}");
+    assert!(why.contains("was not run"), "{why}");
+    assert_eq!(scripts.done(), "");
+}
+
+/// Without a folder in its name, a shell would look for the new script on the PATH.
+#[test]
+fn a_waiter_finds_the_script_that_was_called_by_its_name_alone() {
+    let scripts = Scripts::new();
+    scripts.drain();
+    let mut command = Command::new("sh");
+    command.args(["heavy.sh", "printf", "%s", "it ran"]);
+    let path = std::env::var("PATH").unwrap();
+    command.env("PATH", format!("{path}:{}/none", scripts.folder.display()));
+    command.current_dir(&scripts.folder).env_remove("HEAVY_JOB");
+    command.stdin(Stdio::null()).stdout(Stdio::piped());
+    let mut late = Running::from(command.stderr(Stdio::piped()).spawn().unwrap());
+    scripts.wait_until_it_waits(&mut late);
+    scripts.step("ln older-heavy.sh new && mv new heavy.sh");
+    let output = late.end();
+    assert_eq!(output.stdout, b"it ran", "{}", errors(&output));
 }
 
 /// As a program that was not started from a shell has it.

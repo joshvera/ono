@@ -138,10 +138,10 @@ A guard that was replaced can still finish a write. That does no harm: it touche
 
 ## 7. Taking over from an older queue
 
-**The two never run jobs at the same time, and `heavy` knows nothing of the older one.** The switch is made once, at a quiet moment, in the script that everybody calls. Both steps replace it by rename, and both scripts are in [`tools/heavy/switch`](../../tools/heavy/switch):
+**The two never run jobs at the same time, and `heavy` knows nothing of the older one.** The switch is made once, in the script that everybody calls. Both steps replace it by rename, and both scripts are in [`tools/heavy/switch`](../../tools/heavy/switch). The commands are in the [README](../../tools/heavy/README.md#take-over-from-an-older-queue).
 
-1. **Drain.** The script passes a call from inside an old job (it has the old mark) on to the old queue, so that this job can finish. It refuses every other call with 87 and says why.
-2. Wait until no program of the old queue runs, none of its lock files is held, **and no shell is left that has opened the old script**: one that was about to ask would still start a job. Look only after step 1.
+1. **Drain.** The script passes a call from inside an old job (it has the old mark) on to the old queue, so that this job can finish, and `--status` too. **Every other call waits,** and says so once.
+2. Wait until no program of the old queue runs, none of its lock files is held, **and no shell is left that has opened the old script**: one that was about to ask would still start a job. Look only after step 1, and for the shells first, because such a shell can become a program of the old queue between two looks.
 3. **Switch.** The script passes everything on:
 
 ```sh
@@ -151,7 +151,18 @@ exec "$heavy" run -- "$@"
 
 It looks for `heavy` on the `PATH` and then where cargo installs it, in the home folder of the account. Agents and timers often have a short `PATH`. If it is nowhere, the script returns 86 and runs nothing. The `PATH` of the job stays as it was.
 
-Callers notice nothing: `HEAVY_GB`, `HEAVY_CPUS`, `--status` and exit code 88 mean what they did. To go back, do the same the other way round.
+Callers notice nothing: `HEAVY_GB`, `HEAVY_CPUS`, `--status` and exit code 88 mean what they did.
+
+**A call that waits has asked neither queue.** Once a second, it reads the script that everybody calls. When that is no longer the drain, it calls it, with the same process, arguments and streams, as if the caller had only now begun. So it adds no way for both queues to run jobs: whoever makes the switch has seen the old one empty, and after a switch back or a drain that is given up, it goes to the queue that is in use then.
+
+- **It must not look like a job of the old queue,** or step 2 never ends. The old script and the drain have the same name, and the shell of the caller has that name in its arguments too. So step 2 does not go by names: it asks who has the *file* of the old script open, which stays the same file under a second name. In a list of processes, a call that waits starts with `/bin/sh -c : heavy-waits-for-the-switch`.
+- **It does not depend on the file that it was started from.** A shell reads a script as it goes, so the waiting is a text of its own.
+- **It takes only a script that is whole:** not empty, executable, and the same in two looks. Another copy of the drain is no switch. If there is none for a minute, it ends with 86.
+- **If it is interrupted,** it ends by that signal, and nothing has to be cleaned up. A shell drops an INT that is sent to it alone while it waits for `sleep`, and every QUIT, so it catches both. After QUIT it ends with 131, without a crash report.
+- **Their order is lost.** All go on within two or three seconds of the switch.
+- **An old job that clears its environment** and calls the script again waits for a switch that waits for this job. Somebody has to end that call. Before, it was refused.
+
+To go back, do the same the other way round. The script that the drain passes calls on to has to be that of the queue that is to end.
 
 ## 8. Code shared with host-watch
 
@@ -181,7 +192,7 @@ Building them changed the guard's model in four places: the command is there, ha
 | Caller | streams, signals, a terminal, Ctrl-C also before the command runs, Ctrl-Z and `fg`, exit codes, `HEAVY_GB` and `HEAVY_CPUS`, twenty jobs at once |
 | Inside a job | without its mark, under a dead guard, after the command has ended |
 | What is stopped | its name and process ID are on stderr and in the log |
-| Switch-over | against a stand-in for the older queue, with a running job that calls the script again and one that was about to ask; a caller with a short `PATH` |
+| Switch-over | against a stand-in for the older queue, with the commands of the README: a running job that calls the script again and one that waits for its turn; calls that wait, and how to tell them from older ones; the way back, and a drain that is given up; waiters that are interrupted; a script that is missing, empty, half written, not executable or the drain again; a caller with a short `PATH` |
 
 Limits are a few hundred MB, and "memory is low" is read from a file. No test puts the machine under pressure.
 

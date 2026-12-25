@@ -49,7 +49,7 @@ A job reserves 20 GB (12 GB if it only compiles with cargo) and 4 cores, or what
 | `critical_percent` | 8 | With less, jobs are stopped, one at a time |
 | `spare_below_gb` | 1 | A job that uses less is not stopped for that |
 
-The thirds are of the default limits. If you set a lower `memory_gb`, set `job_memory_gb` too.
+The limits may be above what the machine has, for jobs that mostly wait. The thirds are of the default limits. If you set a lower `memory_gb`, set `job_memory_gb` too.
 
 ## Install it
 
@@ -62,17 +62,57 @@ macOS and Linux. On macOS, `heavy` relies on a call that Apple does not document
 
 ## Take over from an older queue
 
-The two never run jobs at the same time. The scripts for it are in [`switch`](switch). This assumes that everybody calls a script named `heavy.sh`:
+The two never run jobs at the same time, and callers notice nothing but a longer wait. The scripts for it are in [`switch`](switch). This
+assumes that everybody calls a script named `heavy.sh`, and that you are in its folder. `$SWITCH` stands for the folder of the two scripts.
 
-1. Copy the present `heavy.sh` to `older-heavy.sh` beside it.
-2. **Drain.** Put `drain.sh` in the place of `heavy.sh`, by copying it beside and renaming it (`cp drain.sh new && mv new heavy.sh`). A
-   shell reads a script as it goes, so never write into the file. New calls are now refused with 87, and running jobs can finish.
-3. **Wait until nothing of the older queue runs:** its jobs, those that wait, and every shell that has started the older `heavy.sh` and may not
-   have asked yet. `pgrep -fl heavy` shows all of them. Look at least twice, some seconds apart.
-4. **Switch.** Put [`heavy.sh`](switch/heavy.sh) there in the same way. It also finds `heavy` where cargo installs it, for callers with a short
-   `PATH`.
+1. **Install `heavy`** and see that `heavy status` works. Every call that waits goes to it at the moment of the switch.
+2. **Drain.** New calls now wait, and say so once on stderr. Calls from inside a running job, and `--status`, still go to the older queue. A shell
+   reads a script as it goes, so never write into the file: put a new one in its place, all at once.
 
-To go back, do the same the other way round, and wait until `heavy status` is empty.
+   ```sh
+   ln heavy.sh older-heavy.sh     # a link, not a copy: step 3 asks who has this very file open
+   install -m 755 "$SWITCH/drain.sh" new && mv new heavy.sh
+   ```
+
+3. **Wait until nothing of the older queue runs.** The first two have to print nothing, and the third has to show no job, in
+   this order. Look at least twice, some seconds apart.
+
+   ```sh
+   lsof older-heavy.sh            # shells that have started its script and may not have asked yet
+   pgrep -fl heavy.py             # its program, with the name that it has in your queue: jobs, and those that wait for their turn
+   ./heavy.sh --status            # what it says itself
+   ```
+
+   **Do not go by `pgrep -fl heavy`.** It also shows the calls that wait for the switch, and the shells that made them, and these stay until step 4.
+   The calls themselves are easy to tell: they start with `/bin/sh -c : heavy-waits-for-the-switch`.
+4. **Switch.** Within two or three seconds, the calls that wait go on in the new queue, in any order.
+
+   ```sh
+   install -m 755 "$SWITCH/heavy.sh" new && mv new heavy.sh
+   ```
+
+   This script also finds `heavy` where cargo installs it, for callers with a short `PATH`.
+
+**To give up during the drain,** put the older script back: `ln older-heavy.sh new && mv new heavy.sh`. The calls that wait go on in the older queue.
+
+**To go back after the switch,** do the same the other way round. `older-heavy.sh` always has to be the script of the queue that is to end, or a
+job of that queue that calls it again starts a job in the other one:
+
+```sh
+mv older-heavy.sh before-heavy.sh
+ln heavy.sh older-heavy.sh
+install -m 755 "$SWITCH/drain.sh" new && mv new heavy.sh
+lsof older-heavy.sh; pgrep -x heavy; ./heavy.sh --status     # until no job is left, at least twice
+mv before-heavy.sh heavy.sh
+```
+
+What can go wrong while calls wait:
+
+- **One that is interrupted** ends at once or within a second, by the same signal (131 after QUIT). Its command never runs.
+- **If `heavy.sh` is missing, empty or not executable,** they go on waiting for a minute, and then end with 86. They take a new script only once it has
+  been the same for a second.
+- **A job of the older queue that clears its environment** and then calls `heavy.sh` waits for a switch that waits for this job. If one does not
+  end, look for a waiting call below it, and end that call.
 
 ## Tests
 

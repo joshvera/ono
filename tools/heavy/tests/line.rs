@@ -199,6 +199,48 @@ fn status_needs_no_right_to_write_and_writes_nothing() {
     assert!(!place.state().exists());
 }
 
+/// Whoever waits for a disk or a network can well share cores, so the limits are what the file says.
+#[test]
+fn the_limits_can_be_above_what_the_machine_has() {
+    let place = Place::new();
+    let machine = std::thread::available_parallelism().unwrap().get();
+    let cores = 32.max(2 * machine);
+    let gb = 96.max(2 * processes::total_memory().unwrap() / heavy::settings::GIB);
+    place.set(&format!(
+        "\"memory_gb\": {gb}, \"cores\": {cores}, \"jobs\": 10"
+    ));
+    let (memory, half) = (gb.to_string(), (cores / 2).to_string());
+    let first = place.start(
+        &["--memory", "1", "--cores", &half],
+        "echo $$ > first; until test -e go; do sleep 0.05; done",
+    );
+    place.pid("first");
+    // Together they reserve every core of the limit.
+    let second = place.run(
+        &["--memory", "1", "--cores", &half],
+        "echo $CARGO_BUILD_JOBS",
+    );
+    assert_eq!(
+        second.stdout,
+        format!("{half}\n").into_bytes(),
+        "{}",
+        errors(&second)
+    );
+    let output = place.heavy("status").arg("--json").output().unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["limits"]["memory"], gb * heavy::settings::GIB);
+    assert_eq!(json["limits"]["cores"], cores);
+    assert_eq!(json["limits"]["jobs"], 10);
+    fs::write(place.work().join("go"), "").unwrap();
+    assert!(first.end().status.success());
+    // One job may also ask for all of it.
+    let all = place.run(
+        &["--memory", &memory, "--cores", &cores.to_string()],
+        "exit 5",
+    );
+    assert_eq!(all.status.code(), Some(5), "{}", errors(&all));
+}
+
 #[test]
 fn status_shows_what_runs_and_what_waits() {
     let place = Place::new();
