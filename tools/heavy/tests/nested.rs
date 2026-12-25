@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Place, Running, errors, runs, signal};
+use common::{Place, Running, errors, runs, signal, wait_for};
 use std::fs;
 use std::process::{Command, Stdio};
 
@@ -66,6 +66,10 @@ fn it_refuses_under_a_dead_guard() {
     assert!(said.contains("has no guard"), "{said}");
     assert!(!place.has("ran"));
     signal(running.pid(), libc::SIGCONT);
+    wait_for("another guard looks, and stops the rest after this", || {
+        let job = place.folder().job(outer.file.id).unwrap().unwrap();
+        job.file.guard == 2 && job.guard().is_some()
+    });
 }
 
 #[test]
