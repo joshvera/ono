@@ -9,7 +9,7 @@ use crate::guard::{Guard, Next};
 use crate::others::Others;
 use crate::request::Request;
 use crate::settings::{Settings, gb};
-use crate::signals::{self, Signals};
+use crate::signals::{self, Arrived, Signals};
 use crate::system::{Identity, MARK, Real};
 use crate::variables::{self, Machine};
 use crate::waiter::{Asked, Turn, Waiter, too_much};
@@ -242,6 +242,9 @@ struct Programs {
     guard_refused: bool,
     main: Option<c_int>,
     end: Option<End>,
+    /// It never became the command. Linux says so only once it has ended.
+    failure: Option<NotStarted>,
+    held_back: Vec<c_int>,
     /// By the terminal, or by itself.
     halted: bool,
     runs: bool,
@@ -275,6 +278,8 @@ impl<'a> Runner<'a> {
             guard_refused: false,
             main: None,
             end: None,
+            failure: None,
+            held_back: Vec::new(),
             halted: false,
             runs: false,
         };
@@ -289,7 +294,6 @@ impl<'a> Runner<'a> {
 
     fn run(mut self) -> Result<i32, Failed> {
         const PATIENCE: Duration = Duration::from_secs(5);
-        let mut held_back = Vec::new();
         let mut fails_since = None;
         let (told, job) = loop {
             self.children.reap();
@@ -314,13 +318,13 @@ impl<'a> Runner<'a> {
             self.children.follow_a_halt();
             let is_steady = self.front.command_runs();
             let pause = Duration::from_millis(if is_steady { 100 } else { 10 });
-            let arrived = self.signals.wait(pause).into_iter();
-            held_back.extend(arrived.filter(|arrived| !arrived.from_terminal));
-            if self.front.command_runs() {
-                for arrived in held_back.drain(..) {
-                    self.children.signal_command(arrived.signal);
-                }
+            for arrived in self.signals.wait(pause) {
+                self.children.pass_on(arrived);
             }
+        };
+        let told = match (told, self.children.failure) {
+            (Told::ItsOwnEnd, Some(NotStarted(code))) => Told::NotStarted(code),
+            _ => told,
         };
         self.tell(told, job.as_deref());
         Ok(match told {
@@ -475,12 +479,23 @@ impl Programs {
     }
 
     fn how(&mut self, status: c_int) -> End {
-        if let Some(NotStarted(code)) = self.command.failure() {
+        self.failure = self.command.failure();
+        if let Some(NotStarted(code)) = self.failure {
             End::Code(code)
         } else if libc::WIFSIGNALED(status) {
             End::Signal(libc::WTERMSIG(status))
         } else {
             End::Code(libc::WEXITSTATUS(status))
+        }
+    }
+
+    /// The command cannot hear before it runs, and may not be there yet.
+    fn pass_on(&mut self, arrived: Arrived) {
+        if !self.runs {
+            self.held_back.push(arrived.signal);
+        } else if !arrived.from_terminal {
+            // The terminal has sent the others to the command too.
+            self.signal_command(arrived.signal);
         }
     }
 
@@ -570,11 +585,19 @@ impl Children for Programs {
     fn start_command(&mut self) -> Result<Member, NotStarted> {
         let pid = self.command.start_halted()?;
         self.main = Some(pid);
-        let found = Real::new().process(pid);
-        found.map(Member::from).ok_or(NotStarted(exit::INTERNAL))
+        let Some(found) = Real::new().process(pid) else {
+            // It would stay halted for ever.
+            self.kill_command();
+            return Err(NotStarted(exit::INTERNAL));
+        };
+        Ok(Member::from(found))
     }
 
     fn let_command_go(&mut self) {
+        // While it is halted, it gets each of them once, also if the terminal has sent it one already.
+        for signal in std::mem::take(&mut self.held_back) {
+            self.signal_command(signal);
+        }
         self.signal_command(libc::SIGCONT);
         self.runs = true;
     }

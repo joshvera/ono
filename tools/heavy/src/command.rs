@@ -122,6 +122,7 @@ impl Command {
                 let mut mask = std::mem::zeroed();
                 libc::sigemptyset(&mut mask);
                 libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+                crate::signals::stop_catching();
                 libc::sigprocmask(libc::SIG_SETMASK, &mask, ptr::null_mut());
                 libc::raise(libc::SIGSTOP);
                 libc::execvpe(

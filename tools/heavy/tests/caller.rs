@@ -41,6 +41,10 @@ fn a_command_that_cannot_run_ends_as_in_a_shell() {
     let run = |program: &str| place.heavy("run").arg(program).output().unwrap();
     let missing = run("no-such-program-anywhere");
     assert_eq!(missing.status.code(), Some(127), "{}", errors(&missing));
+    assert_eq!(
+        errors(&missing),
+        "heavy: no-such-program-anywhere: not found\n"
+    );
     fs::write(place.work().join("text"), "no program").unwrap();
     let not_a_program = run("./text");
     assert_eq!(
@@ -49,7 +53,9 @@ fn a_command_that_cannot_run_ends_as_in_a_shell() {
         "{}",
         errors(&not_a_program)
     );
+    assert_eq!(errors(&not_a_program), "heavy: ./text: cannot be run\n");
     assert!(place.is_empty());
+    assert!(!place.log().contains("used at most"), "{}", place.log());
 }
 
 #[test]
@@ -205,14 +211,17 @@ fn ctrl_c_in_a_terminal_reaches_the_command_once() {
     let place = Place::new();
     let mut shell = Shell::new(&place);
     let (heavy, state) = (env!("CARGO_BIN_EXE_heavy"), place.state());
+    // A shell would take two that come in a row for one.
     fs::write(
         place.work().join("script"),
-        "trap 'echo x >> caught' INT; echo $$ > main; for i in 1 2 3 4 5 6 7 8 9 10; do sleep 0.1; test -e caught && sleep 0.5 && exit 3; done; sleep 60",
+        "$SIG{INT} = sub { open my $file, '>>', 'caught'; print $file \"x\\n\" };
+        open my $file, '>', 'main'; print $file \"$$\\n\"; close $file;
+        sleep 1 until -e 'caught'; select undef, undef, undef, 0.2 for 1..5; exit 3",
     )
     .unwrap();
     // The last command needs the terminal's input.
     shell.enter(&format!(
-        "{heavy} run --state {} sh script; echo $? > code\n",
+        "{heavy} run --state {} perl script; echo $? > code\n",
         state.display()
     ));
     let main = place.pid("main");
@@ -224,6 +233,32 @@ fn ctrl_c_in_a_terminal_reaches_the_command_once() {
     );
     assert!(!runs(main));
     assert!(place.is_empty());
+}
+
+/// The terminal sends it to the front alone, because the command waits for its guard and is not there yet.
+#[test]
+fn ctrl_c_before_the_command_is_there_reaches_it() {
+    let place = Place::new();
+    let mut shell = Shell::new(&place);
+    let (heavy, state) = (env!("CARGO_BIN_EXE_heavy"), place.state());
+    shell.enter(&format!(
+        "{heavy} run --state {} sleep 300\n",
+        state.display()
+    ));
+    let folder = place.folder();
+    // The front waits for a guard that looks, so there is no command yet.
+    let guard = loop {
+        let jobs = folder.jobs().unwrap();
+        if let Some(guard) = jobs.first().and_then(|job| job.file.guard_is) {
+            break guard;
+        }
+    };
+    signal(guard.pid, libc::SIGSTOP);
+    shell.enter("\x03");
+    wait_for("the end", || place.is_empty());
+    // On a line of its own, because Ctrl-C ends a whole line.
+    shell.enter("echo $? > code\n");
+    assert_eq!(place.pid("code"), 130);
 }
 
 #[test]

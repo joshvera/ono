@@ -1,6 +1,7 @@
 //! Signals that the front passes on to the command.
 
 use std::ffi::{c_int, c_void};
+use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
@@ -14,6 +15,9 @@ const PASSED_ON: [c_int; 6] = [
     libc::SIGUSR1,
     libc::SIGUSR2,
 ];
+
+/// What the handler writes: the signal, and the process ID of its sender.
+const LENGTH: usize = 5;
 
 /// A signal handler is given nothing else, so this has to be known everywhere.
 static WRITE_TO: AtomicI32 = AtomicI32::new(-1);
@@ -35,7 +39,8 @@ extern "C" fn arrived(signal: c_int, info: *mut libc::siginfo_t, _context: *mut 
     // SAFETY: the system hands a valid one over.
     let sender = unsafe { (*info).si_pid() };
     let code = u8::try_from(signal).unwrap_or(0);
-    let bytes = [code, u8::from(sender == 0)];
+    let [a, b, c, d] = sender.to_ne_bytes();
+    let bytes = [code, a, b, c, d];
     let to = WRITE_TO.load(Ordering::Relaxed);
     let saved = io::Error::last_os_error().raw_os_error();
     // SAFETY: write may be called here, and the bytes are there. A full pipe loses the signal.
@@ -110,7 +115,7 @@ impl Signals {
             revents: 0,
         };
         let time = c_int::try_from(time.as_millis()).unwrap_or(c_int::MAX);
-        let mut bytes = [0_u8; 64];
+        let mut bytes = [0_u8; 20 * LENGTH];
         // SAFETY: there is one to poll, and room for so many bytes.
         let count = unsafe {
             libc::poll(&mut poll, 1, time);
@@ -121,14 +126,51 @@ impl Signals {
             )
         };
         let count = usize::try_from(count).unwrap_or(0);
-        let arrived = bytes.as_chunks::<2>().0.iter().take(count / 2);
+        let arrived = bytes.as_chunks::<LENGTH>().0.iter().take(count / LENGTH);
         arrived
-            .map(|[signal, terminal]| Arrived {
-                signal: c_int::from(*signal),
-                from_terminal: *terminal == 1,
+            .map(|[signal, sender @ ..]| (c_int::from(*signal), i32::from_ne_bytes(*sender)))
+            .filter(|(signal, _)| *signal != libc::SIGCHLD)
+            .map(|(signal, sender)| Arrived {
+                signal,
+                from_terminal: is_from_terminal(signal, sender),
             })
-            .filter(|arrived| arrived.signal != libc::SIGCHLD)
             .collect()
+    }
+}
+
+/// Linux names no sender then. macOS names the program that shows the terminal. That one lives on, in another session.
+fn is_from_terminal(signal: c_int, sender: i32) -> bool {
+    if sender == 0 {
+        return true;
+    }
+    let is_a_key = matches!(signal, libc::SIGINT | libc::SIGQUIT);
+    if !cfg!(target_os = "macos") || !is_a_key {
+        return false;
+    }
+    let Ok(terminal) = File::open("/dev/tty") else {
+        return false;
+    };
+    // SAFETY: they only take numbers.
+    unsafe {
+        let session = libc::getsid(sender);
+        libc::tcgetpgrp(terminal.as_raw_fd()) == libc::getpgrp()
+            && session > 0
+            && session != libc::getsid(0)
+    }
+}
+
+/// For a new process that is not the command yet, but is to end by a signal as the command would.
+#[cfg(not(target_os = "macos"))]
+pub fn stop_catching() {
+    for signal in PASSED_ON {
+        // SAFETY: all zeros is a value of it, and all of this may be called after a fork.
+        unsafe {
+            let mut now: libc::sigaction = mem::zeroed();
+            libc::sigaction(signal, ptr::null(), &mut now);
+            if now.sa_sigaction != libc::SIG_IGN {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+        }
     }
 }
 
