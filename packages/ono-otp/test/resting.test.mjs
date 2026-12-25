@@ -87,6 +87,22 @@ test("a cancel at rest is answered at once, and says that nothing was pressed", 
   assert.equal(cancelled(account.state, account.worker), null);
 });
 
+test("a question from before the rest is no answer to a cancel at rest", () => {
+  const account = Account.team();
+  const { worker } = account;
+  const turn = account.tell(worker, { type: "working" });
+  const answer = () => cancelled(account.state, worker).value.result;
+  account.tell(worker, { type: "blocked", on: "permission", record: null });
+  assert.ok(account.run("agents_cancel", { agentId: worker }));
+  account.must({ type: "stop_result", stop: { session: worker, turn }, result: "blocked" });
+  assert.equal(answer(), "blocked");
+  account.tell(worker, { type: "unblocked", record: null });
+  account.ready(worker);
+  assert.ok(account.run("agents_cancel", { agentId: worker }));
+  assert.deepEqual(account.sent("stop"), []);
+  assert.equal(answer(), "unavailable");
+});
+
 test("what was last heard of a worker at rest is no answer while its host is offline", () => {
   const account = resting();
   account.offline();

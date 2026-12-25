@@ -131,7 +131,8 @@ function stopped(state: State, session: string, turn: string): Lookup<CancelResu
   const stop = { session, turn };
   if (recipient(state, stop) === null) return { ok: true, value: { status: "stop", stop, result: "already_over" } };
   const asked = state.stops.find(entry => entry.stop.session === session && entry.stop.turn === turn);
-  // No stop was asked for.
-  const result = asked ? asked.result : rests(state, stop) ? "unavailable" : null;
+  // No stop was asked for, or only while the agent asked something, which is over once it rests.
+  const isUnanswered = !asked || asked.result === "blocked";
+  const result = isUnanswered && rests(state, stop) ? "unavailable" : asked?.result ?? null;
   return result === null ? null : { ok: true, value: { status: "stop", stop, result } };
 }
