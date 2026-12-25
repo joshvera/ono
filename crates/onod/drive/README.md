@@ -35,6 +35,15 @@ shrunk trace. Build errors and missing coverage do not satisfy `diverges`.
 | closing | Live hide, reconnect, Undo, moves between two Rex sessions, late arrivals and exits, the ten seconds after `block_closed` read by read, and the two-minute wait from closing.spock |
 | open | An open without an answer from `specs/open.spock`: late requests, a key asked for again, placeholders, Undo, moves, the two-minute wait, a person settling, and restarts of onod and Rex |
 | names | One name for an agent and its tab, from `Tab` in `specs/adoption-and-rename.spock`: renames on both sides, writes without an answer, moved panes and windows, two agents in one window, restarts, and files of an older onod |
+| background | A Claude Code session that goes on in a daemon's process, from `specs/background.spock`: late and missing hooks, agents that are given the text, a second tab, a restarted daemon or onod, and what a resume opens |
+
+`background` has an adapter of its own, `examples/background.rs`. Its processes are real ones
+from `tests/common/family.rs`, so `onod` judges real ancestry and terminals. Rex, the clock and
+Claude Code's files are simulated, and the adapter calls `background` in the order in which
+`Engine::hook` does. That order, events of Rex that come during a hook, and notes in ended or
+resumed sessions are tested with a real Rex in `src/engine/backgrounding.rs`. Three
+counterexamples of the design have no fault here, because they show what it cannot tell apart:
+`a_job_can_be_followed_if_two_hooks_miss`, `a_later_process_is_followed` and `a_tie_moves`.
 
 `names` has an adapter of its own too, `examples/names.rs`, with Rex, the person and
 `ono-worker` simulated. Narrow models of it lose a write, have one refused and move a pane, which

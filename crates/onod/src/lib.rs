@@ -2,7 +2,8 @@
 //! time. `engine` connects them to Rex, the harnesses and the worker's commands,
 //! and `daemon` runs it. `worker` is the connection to `ono-worker`.
 pub mod admin;
-mod caller;
+pub mod background;
+pub mod caller;
 mod clock;
 pub mod config;
 pub mod daemon;

@@ -12,6 +12,9 @@ const files = {
   log: "crates/onod/src/log/mod.rs",
   opens: "crates/onod/src/opens.rs",
   names: "crates/onod/src/names.rs",
+  background: "crates/onod/src/background.rs",
+  tie: "crates/onod/src/delivery/background.rs",
+  caller: "crates/onod/src/caller.rs",
   // The status table that onod asks about turns and the gate.
   table: "crates/ono-harnesses/src/status.rs",
 };
@@ -127,6 +130,20 @@ const rules = {
   repeated_rename_has_the_label_of_now: ["names", "then_some((*renames, wanted))", "then_some((*renames, &self.stored.agreed))"],
   label_of_an_open_is_not_known: ["names", "agreed: sent,", "agreed: None,"],
   write_is_not_stored: ["names", "era: era.clone(),\n        });\n        Some(Write {", "era: era.clone(),\n        });\n        if true { self.stored.writing = None; }\n        Some(Write {"],
+  nothing_is_tied: ["background", "if !self.begun.contains(&agent) =>", "if false && !self.begun.contains(&agent) =>"],
+  any_shape_is_tied: ["caller", "(is_one_program && is_hosted).then_some(agent)", "Some(agent)"],
+  a_new_conversation_is_tied: ["background", "if !self.begun.contains(&agent) =>", "=>"],
+  the_conversation_is_tied: ["background", "let Some(prompt) = heard.prompt else {", "let tied = tied.or_else(|| log.sessions().find(|s| s.background().is_some() && s.conversation().is_some_and(|c| c.id == heard.conversation)).map(Session::id));\n        let Some(prompt) = heard.prompt else {"],
+  tying_forgets_nothing: ["tie", "if !s.full {", "if false {"],
+  a_tie_stays_with_its_first_tab: ["background", "([id], _, Some(agent))", "([id], None, Some(agent))"],
+  the_own_prompt_unties_nothing: ["background", "Self::Tab if goes_on(moment) =>", "Self::Tab if false && goes_on(moment) =>"],
+  the_move_is_not_noted: ["background", "log.note_move(&id, Moved { from, copy })?;", "drop((from, copy));"],
+  the_note_outlives_the_way_back: ["tie", "s.background = None;\n            s.moved = None;", "s.background = None;"],
+  the_note_outlives_a_start: ["mod", "s.moved = None;", "();"],
+  a_job_of_the_own_process_brings_the_old_one_back: ["background", "Self::Tab if !goes_on(moment) &&", "Self::Tab if false && !goes_on(moment) &&"],
+  a_late_marker_of_another_session_counts: ["background", "if !log.is_anothers_prompt(tied, prompt) =>", "=>"],
+  an_unsaved_copy_is_resumed: ["background", "is_saved.then(||", "(is_saved || true).then(||"],
+  the_window_stays_open: ["tie", "self.entered_at.is_some_and(is_recent)", "(self.entered_at.is_some_and(is_recent) || self.entered_at.is_some())"],
 };
 
 process.chdir(resolve(import.meta.dirname, "../../.."));
@@ -172,8 +189,9 @@ if (moduleName === "table") {
 }
 put("crates/onod/Cargo.toml", manifest + '\n[lib]\nname = "onod"\n');
 tree("crates/onod/src").forEach(path => copy(path));
-copy("crates/onod/examples/" + (["open", "names"].includes(model) ? model : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
+copy("crates/onod/examples/" + (["open", "names", "background"].includes(model) ? model : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
 copy("crates/onod/tests/common/mod.rs");
+copy("crates/onod/tests/common/family.rs");
 const build = spawnSync("cargo", ["run", "-q", "--offline", "--manifest-path", root + "/Cargo.toml",
   "--target-dir", resolve("target/onod-drive/build"), "-p", pkg, "--example", example, "--", model],
   { stdio: "inherit", env: { ...process.env, RUSTFLAGS: "-Awarnings" } });

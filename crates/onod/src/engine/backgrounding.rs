@@ -3,198 +3,22 @@
 //! (docs/research/2026-12-24-claude-in-the-background.md).
 use super::{tests::*, *};
 use crate::link::support::Server;
-use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{
-    os::unix::process::CommandExt,
-    process::{Child, Stdio},
-    time::Instant,
-};
+use std::time::Instant;
 
-const KIN: &str = "ONO_TEST_KIN";
+#[path = "../../tests/common/family.rs"]
+mod family;
+use family::*;
+
 const OLD: &str = "0a0a0a0a-1111-4111-8111-111111111111";
 const COPY: &str = "0b0b0b0b-2222-4222-8222-222222222222";
 const OTHER: &str = "0c0c0c0c-3333-4333-8333-333333333333";
 const RULES: &str = "Keep builds green.";
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
-enum Terminal {
-    Inherited,
-    None,
-    Own,
-}
-/// A process that stands in for a program of this name, and those it starts.
-#[derive(Serialize, Deserialize)]
-struct Kin {
-    name: String,
-    program: String,
-    terminal: Terminal,
-    /// It exits, so launchd has its children.
-    leaves: bool,
-    children: Vec<Kin>,
-}
-fn kin(name: &str, program: &str, terminal: Terminal, children: Vec<Kin>) -> Kin {
-    Kin {
-        name: name.into(),
-        program: program.into(),
-        terminal,
-        leaves: false,
-        children,
-    }
-}
-/// Stands in for `ono hook`, as the child of the agent's shell.
-fn hook_of(agent: &str) -> Kin {
-    let hook = kin(
-        &format!("{agent}'s hook"),
-        "ono",
-        Terminal::Inherited,
-        vec![],
-    );
-    let shell = format!("{agent}'s shell");
-    kin(&shell, "sh", Terminal::Inherited, vec![hook])
-}
-/// A session of the daemon, with the process that hosts its terminal.
-fn hosted(name: &str, mut tools: Vec<Kin>) -> Kin {
-    tools.push(hook_of(name));
-    let agent = kin(name, "claude", Terminal::Own, tools);
-    kin(
-        &format!("{name}'s host"),
-        "claude",
-        Terminal::None,
-        vec![agent],
-    )
-}
-/// `claude -p`, in each way that an agent can start it.
-const NESTED: [&str; 6] = [
-    "in a tool",
-    "detached",
-    "instead of its shell",
-    "in a terminal",
-    "below script",
-    "twice instead of a shell",
-];
-fn nested() -> Vec<Kin> {
-    let agent = |name, terminal| kin(name, "claude", terminal, vec![hook_of(name)]);
-    let [tool, detached, replacing, terminal, scripted, twice] = NESTED;
-    let shell = kin(
-        "a shell",
-        "zsh",
-        Terminal::None,
-        vec![agent(tool, Terminal::None)],
-    );
-    let mut leaving = kin("a leaving shell", "zsh", Terminal::None, vec![]);
-    leaving.children.push(agent(detached, Terminal::None));
-    leaving.leaves = true;
-    let script = agent(scripted, Terminal::Own);
-    let script = kin("script", "script", Terminal::None, vec![script]);
-    let first = agent(twice, Terminal::None);
-    let first = kin("the first", "claude", Terminal::None, vec![first]);
-    vec![
-        shell,
-        leaving,
-        agent(replacing, Terminal::None),
-        agent(terminal, Terminal::Own),
-        script,
-        first,
-    ]
-}
-impl Kin {
-    // `TIOCSCTTY` has another type than `ioctl` takes on macOS, and the same on Linux.
-    #[allow(clippy::useless_conversion)]
-    fn start(&self, dir: &Path) -> Child {
-        let mut command = std::process::Command::new(dir.join(&self.program));
-        command
-            .args(["--exact", "engine::backgrounding::as_kin"])
-            .env(KIN, serde_json::to_string(self).unwrap())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let (mut host, mut own) = (-1, -1);
-        if matches!(self.terminal, Terminal::Own) {
-            let none = std::ptr::null_mut();
-            // SAFETY: both are writable, and the rest may be null. The host's side stays
-            // open for as long as this process runs.
-            let made =
-                unsafe { libc::openpty(&mut host, &mut own, none, none.cast(), none.cast()) };
-            assert_eq!(made, 0);
-        }
-        let leads = !matches!(self.terminal, Terminal::Inherited);
-        // SAFETY: only calls that are allowed between fork and exec.
-        unsafe {
-            command.pre_exec(move || {
-                if leads && libc::setsid() < 0
-                    || own >= 0 && libc::ioctl(own, libc::TIOCSCTTY.into(), 0) < 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        command.spawn().unwrap()
-    }
-}
-/// Not a test but the program that each of them runs.
+/// Not a test but the program that each process of the family runs.
 #[test]
 fn as_kin() {
-    let Ok(kin) = std::env::var(KIN) else {
-        return;
-    };
-    let kin: Kin = serde_json::from_str(&kin).unwrap();
-    let dir = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_owned();
-    let mut children: Vec<_> = kin.children.iter().map(|k| k.start(&dir)).collect();
-    std::fs::write(
-        dir.join("new").join(&kin.name),
-        std::process::id().to_string(),
-    )
-    .unwrap();
-    std::fs::rename(dir.join("new").join(&kin.name), dir.join(&kin.name)).unwrap();
-    while !kin.leaves && dir.join("stay").exists() {
-        thread::sleep(Duration::from_millis(20));
-    }
-    for child in children.iter_mut().filter(|_| !kin.leaves) {
-        child.wait().unwrap();
-    }
-}
-
-struct Family {
-    dir: PathBuf,
-    first: Vec<Child>,
-}
-impl Family {
-    fn start(state: &Path, kin: Vec<Kin>) -> Self {
-        let dir = state.join("family");
-        std::fs::create_dir_all(dir.join("new")).unwrap();
-        let dir = dir.canonicalize().unwrap();
-        for program in ["claude", "sh", "zsh", "ono", "script"] {
-            std::fs::copy(std::env::current_exe().unwrap(), dir.join(program)).unwrap();
-        }
-        std::fs::write(dir.join("stay"), "").unwrap();
-        let first = kin.iter().map(|k| k.start(&dir)).collect();
-        Self { dir, first }
-    }
-    fn process(&self, name: &str) -> ProcessIdentity {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            let pid = std::fs::read_to_string(self.dir.join(name)).ok();
-            if let Some(process) = pid.and_then(|p| ProcessIdentity::of(p.parse().unwrap())) {
-                return process;
-            }
-            assert!(Instant::now() < deadline, "{name} did not start");
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-}
-impl Drop for Family {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(self.dir.join("stay"));
-        for child in &mut self.first {
-            let _ = child.wait();
-        }
-    }
+    run_as_kin();
 }
 
 struct Host {
@@ -215,7 +39,7 @@ impl Host {
         } else {
             first.push(daemon);
         }
-        let family = Family::start(&state, first);
+        let family = Family::start(&state, first, &["--exact", "engine::backgrounding::as_kin"]);
         let mut host = Self {
             engine: Some(engine),
             family,
@@ -224,6 +48,9 @@ impl Host {
         };
         host.open("s");
         host
+    }
+    fn process(&self, name: &str) -> ProcessIdentity {
+        ProcessIdentity::of(self.family.pid(name)).unwrap()
     }
     fn engine(&mut self) -> &mut Engine {
         self.engine.as_mut().unwrap()
@@ -276,7 +103,7 @@ impl Host {
         std::fs::write(&agent, script).unwrap();
         let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
         std::fs::set_permissions(&agent, mode).unwrap();
-        let own = self.family.process(id);
+        let own = self.process(id);
         let engine = self.engine();
         let command = command(id, &format!("open {id}"), Action::Open(Box::new(tab)));
         let open = work(engine, &command).run();
@@ -364,7 +191,7 @@ impl Host {
     }
     /// The hook of a process in the family. Returns the context that it gets.
     fn hook(&mut self, agent: &str, event: &str, conversation: &str, more: &str) -> String {
-        let caller = self.family.process(&format!("{agent}'s hook"));
+        let caller = self.process(&format!("{agent}'s hook"));
         let transcript = self.transcript(conversation);
         let (key, value) = match event {
             "SessionStart" => ("source", more.into()),
@@ -694,7 +521,7 @@ fn a_resumed_session_without_a_hook_is_resumed_like_the_one_before_it() {
     host.saves(COPY, OLD, Some("{}\n"));
     host.hook("copy", "SessionStart", COPY, "fork");
     host.end("s");
-    let own = host.family.process("t");
+    let own = host.process("t");
     let mut before = "s".to_owned();
     for id in ["t", "u"] {
         let mut open = host.tab_of("s");
