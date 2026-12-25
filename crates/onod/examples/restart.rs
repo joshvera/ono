@@ -34,6 +34,7 @@ struct Reply {
 struct View {
     turn: bool,
     job: bool,
+    asks: bool,
     draft: bool,
     prompted: bool,
     held: bool,
@@ -114,6 +115,17 @@ impl Driver {
                 h.flush();
                 next.job = false;
             }
+            "a_question_opens" if !next.asks => {
+                let kind = "permission".into();
+                h.queue(RecordId::Named("ask".into()), Status::Blocked { kind });
+                h.flush();
+                next.asks = true;
+            }
+            "the_question_is_answered" if next.asks => {
+                h.queue(RecordId::Named("ask".into()), Status::Done);
+                h.flush();
+                next.asks = false;
+            }
             "person_types" if !next.draft => {
                 h.tab.composer = "half a thought".into();
                 next.draft = true;
@@ -136,7 +148,7 @@ impl Driver {
                 next.told = self.readies() > before;
                 next.held = false;
             }
-            "deliver" if next.held && !next.turn && !next.job && !next.draft => {
+            "deliver" if next.held && !next.turn && !next.job && !next.asks && !next.draft => {
                 let held = DeliveryResult::Busy {
                     state: BusyState::Closing,
                 };
@@ -148,6 +160,7 @@ impl Driver {
                     Some(Unrest::Busy(BusyState::Working)) => 2,
                     Some(Unrest::Composer | Unrest::Busy(BusyState::Composer)) => 3,
                     Some(Unrest::JustPrompted) => 4,
+                    Some(Unrest::Busy(BusyState::Blocked)) => 5,
                     Some(other) => return Err(format!("unexpected: {other}").into()),
                 };
             }

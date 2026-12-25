@@ -134,6 +134,7 @@ const rules = {
   typing_goes_on_during_a_restart: ["input", "if s.held_for_restart {", "if false {"],
   lifting_the_hold_is_not_told: ["rest", "if was && !held && s.gate && !s.ended {", "if false {"],
   a_moved_conversation_is_restarted: ["rest", "if self.harness != Harness::Claude {", "if true {"],
+  a_waiting_question_is_closed: ["rest", "if let Some(busy) = s.busy() {\n            return Ok(Some(Unrest::Busy(busy)));\n        }", ""],
   a_working_agent_is_closed: ["rest", "if let Some(busy) = s.busy() {\n            return Ok(Some(Unrest::Busy(busy)));\n        }\n        // Not only the main record: each of them is something that runs or asks.\n        let works = s.records.values().any(|r| r.status == Status::Working);\n        if works || s.turn.is_some() {", "if false {"],
   gone_hooks_are_not_noticed: ["rest", ".is_ok_and(|text| has_hooks(&text, name)) {", ".is_ok_and(|text| has_hooks(&text, name)) && false {"],
   another_config_directory_is_not_noticed: ["rest", "&& real(opened) != real(&entry.config_dir)", "&& real(opened) != real(&entry.config_dir) && false"],
