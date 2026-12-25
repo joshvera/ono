@@ -2,7 +2,7 @@
 //! engine's lock, so an answer never overtakes an event that came before it. The worker would
 //! otherwise take an old `Busy` for the tab's present state.
 use crate::{
-    delivery::Session,
+    delivery::{Session, Source},
     engine::{Engine, Question},
     log::Log,
     worker::{
@@ -11,9 +11,12 @@ use crate::{
     },
 };
 use ono_harnesses::event::{
-    BusyState, ClearState, DeliveryResult, Event, FoundAgent, HostReport, Lifecycle,
+    BusyState, ClearState, DeliveryResult, Event, FoundAgent, HostReport, Lifecycle, Written,
 };
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    time::Instant,
+};
 
 /// Whether the worker knows of late prompts, refusals, failed clears and gaps. One that
 /// does not closes the connection over a message, an event or a state of that kind.
@@ -46,6 +49,8 @@ pub(super) struct Outgoing {
     tells_found: bool,
     /// The same for a cause that comes after its failure.
     tells_causes: bool,
+    /// The same for writes to a transcript.
+    tells_activity: bool,
     /// The last list of agents that nobody has adopted.
     found: Option<Vec<FoundAgent>>,
     /// Where the log of each agent that a person started began when it was last sent.
@@ -185,6 +190,7 @@ impl Outgoing {
         self.add_news(engine);
         let knows = |name: &str| features.iter().any(|feature| feature == name);
         self.tells_causes = knows("causes");
+        self.tells_activity = knows("activity");
         if knows("recovery") {
             self.recovery = Recovery::Known;
             let refusals = engine.log().refusals(self.host.clone());
@@ -202,6 +208,40 @@ impl Outgoing {
             self.queue
                 .extend(engine.renames().into_iter().map(Into::into));
         }
+    }
+
+    pub(super) fn tells_activity(&self) -> bool {
+        self.tells_activity
+    }
+
+    /// The agents whose silence the worker counts, with where they write. One that waits for
+    /// a person is not silent, and of a mute one the worker has an old turn or none. One that
+    /// is closing counts: after a restart all of them are, until Rex has answered.
+    pub(super) fn at_work(&self, log: &Log) -> Vec<(String, Source)> {
+        let is_at_work = |s: &&Session| {
+            s.is_managed()
+                && !s.ended()
+                && s.turn().is_some()
+                && !s.is_blocked()
+                && !self.mute.contains(s.id())
+        };
+        let found = log.sessions().filter(is_at_work).filter_map(|session| {
+            let source = session.source(None, None, Instant::now()).ok()?;
+            Some((session.id().to_owned(), source))
+        });
+        found.collect()
+    }
+
+    /// Behind the events that are already in the queue. One can have been refused since
+    /// `at_work`.
+    pub(super) fn add_activity(&mut self, mut sessions: Vec<Written>) {
+        sessions.retain(|written| !self.mute.contains(&written.session));
+        if sessions.is_empty() {
+            return;
+        }
+        let host = self.host.clone();
+        self.queue
+            .push_back(HostReport::Activity { host, sessions }.into());
     }
 
     /// Whether the worker has yet to say what it knows.

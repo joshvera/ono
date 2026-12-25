@@ -99,6 +99,10 @@ export const mutations = {
   project_default_overrides_request: ["agents", "asked ?? project?.placement ??", "project?.placement ?? asked ??"],
   // role-timer.spock
   silence_is_told_again_and_again: ["silence", "if (toldSilence === since || ", "if ("],
+  a_busy_worker_counts_as_silent: ["silence", "if (written > lastSign(session.silence)) draft", "if (false) draft"],
+  a_loop_is_never_reported: ["silence", "Math.min(lastSign(session.silence) + limit, since + Math.max(limit, LONGEST))", "lastSign(session.silence) + limit"],
+  a_late_report_counts_from_its_arrival: ["silence", "draft.now - quietSeconds * 1000", "draft.now"],
+  activity_counts_as_an_event: ["silence", "{ ...session.silence, written }", "{ ...session.silence, since: written }"],
   an_offline_worker_counts_as_silent: ["silence", "state.hosts.get(session.host)?.online !== true || ", ""],
   a_reconnect_does_not_wait_for_the_log: ["silence", "notBefore: draft.now + LOG_WAIT", "notBefore: draft.now"],
   a_reconnect_starts_the_clock_anew: ["silence", "{ ...silence, notBefore", "{ since: draft.now, notBefore"],

@@ -425,6 +425,20 @@ pub enum HostReport {
         host: String,
         agents: Vec<FoundAgent>,
     },
+    // Which agents have written to their transcript since the last report. A sign of life
+    // and no event: it has no number, is not logged, and nobody acknowledges it.
+    Activity {
+        host: String,
+        sessions: Vec<Written>,
+    },
+}
+
+/// How long ago an agent last wrote to its transcript, by its machine's clock.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct Written {
+    pub session: String,
+    #[serde(rename = "quietSeconds")]
+    pub quiet_seconds: u32,
 }
 
 /// An agent that can be adopted. Its session stands for the agent's process, so the

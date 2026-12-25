@@ -22,11 +22,17 @@ export const sizes = {
 
 const silence = {
   horizon: 4, limit: 2, sets: 0, hasWorker: true, hasSecond: false, hasNamed: false, hasTrouble: true, hasOther: false, givesUp: 0,
+  hasActivity: false, tickMinutes: 15,
 };
+
+// LONGEST is 3 there, and 3 hours in the code.
+const activity = { ...silence, hasActivity: true, tickMinutes: 60 };
 
 /** The same for the driven models of specs/role-timer.spock. */
 export const alarms = {
   driven_silence: silence,
+  driven_activity: activity,
+  written_activity: activity,
   driven_timers: { ...silence, sets: 3, hasWorker: false, hasSecond: true, hasOther: true, givesUp: 1 },
   driven_together: { ...silence, horizon: 2, limit: 1, sets: 1 },
   driven_supervisions: { ...silence, horizon: 3, hasNamed: true, hasTrouble: false },

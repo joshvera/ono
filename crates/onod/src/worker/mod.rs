@@ -6,6 +6,7 @@
 //! tab can take long, so each session has a thread for them while there are any.
 //!
 //! Reading transcripts has a connection of its own, see `history`.
+mod activity;
 mod connection;
 pub(crate) mod history;
 pub mod link;

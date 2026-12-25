@@ -1,15 +1,17 @@
-// A worker that is in a turn and has given no event for long (RFD 0005, section 1). That is a fact about its events: a
-// long job looks the same as a hang.
-import type { Session, State, Supervision } from "./contract";
+// A worker that is in a turn and has given no event for long (RFD 0005, section 1), nor written to its transcript
+// (RFD 0009). That is a fact about what was heard: a long job can look the same as a hang.
+import type { HostReport, Session, State, Supervision } from "./contract";
 import { recipient, type Draft } from "#otp/draft";
 import { forget } from "#otp/mailbox";
 import { sessionStatus, SILENT_AFTER_MINUTES } from "#otp/queries";
 import { store } from "#otp/roles";
-import { silent } from "#otp/signals";
+import { busy, silent } from "#otp/signals";
 
 const MINUTE = 60_000;
 /** After a reconnect, so that onod can send what it has logged. */
 const LOG_WAIT = MINUTE;
+/** An agent in a loop writes all the time. After this long without an event it is reported all the same. */
+const LONGEST = 180 * MINUTE;
 
 // ─── The clock ───────────────────────────────────────────────────────────────
 
@@ -40,7 +42,29 @@ export function reconnect(draft: Draft, { id, silence }: Session): void {
   else if (silence) draft.session(id, { silence: { ...silence, notBefore: draft.now + LOG_WAIT } });
 }
 
+const lastSign = ({ since, written }: NonNullable<Session["silence"]>) => Math.max(since, written ?? since);
+
+/**
+ * Only puts the report off. The silence stays the same one, so whoever was told of it is not told again. onod says how
+ * long ago it was, since the report can come late and its clock can be wrong.
+ */
+export function wrote(draft: Draft, { host, sessions }: Extract<HostReport, { type: "activity" }>): void {
+  for (const { session: id, quietSeconds } of sessions) {
+    const session = draft.next.sessions.get(id);
+    if (session?.host !== host || !session.silence) continue;
+    const written = draft.now - quietSeconds * 1000;
+    if (written > lastSign(session.silence)) draft.session(id, { silence: { ...session.silence, written } });
+  }
+}
+
 // ─── Who is to be told ───────────────────────────────────────────────────────
+
+/** In milliseconds, or null for never. */
+function limitOf(state: State, { assignment: { projectId } }: Session): number | null {
+  const own = projectId === null ? undefined : state.projects.get(projectId)?.silentAfterMinutes;
+  const limit = own === undefined ? SILENT_AFTER_MINUTES : own;
+  return limit === null ? null : limit * MINUTE;
+}
 
 /**
  * When this supervision is to hear of its worker's silence, or null. An orchestrator does not supervise itself, and that
@@ -52,10 +76,9 @@ export function dueAt(state: State, { worker, target, on, toldSilence }: Supervi
   const { since, notBefore } = session.silence;
   if (toldSilence === since || sessionStatus(session) !== "working") return null;
   if (state.hosts.get(session.host)?.online !== true || recipient(state, target) === worker) return null;
-  const { projectId } = session.assignment;
-  const own = projectId === null ? undefined : state.projects.get(projectId)?.silentAfterMinutes;
-  const limit = own === undefined ? SILENT_AFTER_MINUTES : own;
-  return limit === null ? null : Math.max(since + limit * MINUTE, notBefore);
+  const limit = limitOf(state, session);
+  if (limit === null) return null;
+  return Math.max(Math.min(lastSign(session.silence) + limit, since + Math.max(limit, LONGEST)), notBefore);
 }
 
 /** On an alarm. Every supervision that is due counts as told, also one whose reader has the message already. */
@@ -70,9 +93,16 @@ export function report(draft: Draft): void {
     const { since } = worker.silence;
     const mine = due.filter(supervision => supervision.worker === id);
     const request = draft.next.origins.get(JSON.stringify([id, worker.activeTurn]))?.requestId;
-    const minutes = Math.floor((draft.now - since) / MINUTE);
+    const minutesFrom = (at: number) => Math.floor((draft.now - at) / MINUTE);
+    const last = lastSign(worker.silence);
+    // From 3 hours on the limit is reached first, and one write at the start would make a hang look busy.
+    const limit = limitOf(draft.next, worker) ?? 0;
+    const quiet = limit < LONGEST ? limit : SILENT_AFTER_MINUTES * MINUTE;
+    const isQuiet = draft.now >= last + quiet;
+    const detail = isQuiet ? silent(worker.activeTurn, id, minutesFrom(last), request)
+      : busy(worker.activeTurn, id, minutesFrom(since), request);
     store(draft, worker, {
-      kind: "silent", eventId: `${id}.silent.${since}`, detail: silent(worker.activeTurn, id, minutes, request),
+      kind: "silent", eventId: `${id}.silent.${since}`, detail,
       record: null, plainTurn: null, run: null, counts: false,
     }, mine);
     draft.next.supervisions = new Map([...draft.next.supervisions].map(([key, supervision]) =>
