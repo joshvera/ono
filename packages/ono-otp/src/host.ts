@@ -4,7 +4,7 @@ import type {
 import { notFound, sameKey, without, type Draft, type Refusal } from "#otp/draft";
 import { replaceHostHolds } from "#otp/holds";
 import { readLabel } from "#otp/label";
-import { abandoned, busy, forget, receive, resolve, taken } from "#otp/mailbox";
+import { abandoned, busy, forget, isCurrent, receive, resolve, taken } from "#otp/mailbox";
 import { linkedOutcome } from "#otp/outcomes";
 import { end } from "#otp/roles";
 import { settleDoubt } from "#otp/runs";
@@ -41,8 +41,10 @@ export function reply(draft: Draft, key: Unresolved, result: DeliveryResult): Re
         forget(draft, key.message);
         draft.submission(pending.mail, { status: "busy", state });
       }
-      // There was nothing to stop when it was sent, and the turn goes on. One that has begun since is not meant.
-      const turn = pending?.mail.delivery === "interrupt" && state === "working" ? pending.atRestIn : undefined;
+      // There was nothing to stop when it was sent, and the turn goes on. One that has begun since is not meant,
+      // nor is that of an orchestrator whose successor gets the message.
+      const isMeant = pending?.mail.delivery === "interrupt" && isCurrent(draft.next, pending);
+      const turn = isMeant && state === "working" ? pending.atRestIn : undefined;
       if (turn !== undefined && draft.next.sessions.get(key.session)?.activeTurn === turn) {
         requestStop(draft, { session: key.session, turn });
       }

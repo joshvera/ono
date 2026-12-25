@@ -1,4 +1,5 @@
 import type { ActiveHold, AttemptKey, Lifecycle, Placement, SettleAction, StopResult, Unresolved } from "../src/contract";
+import { recipient } from "#otp/draft";
 import { cancelled, sessionStatus } from "#otp/queries";
 import { restartable, restored } from "#otp/restart";
 import { completed, HOST, World } from "#drive/world";
@@ -751,9 +752,10 @@ function resting(): Fixture {
   const world = new World();
   world.online();
   const project = world.project("p");
-  const orchestrator = world.open(project);
   const worker = world.open(project);
-  world.promote(project, orchestrator);
+  const successor = world.open(project);
+  world.promote(project, worker);
+  world.command({ name: "agents_supervise", args: { worker, supervisor: world.open(null) } });
   let turn: string | null = null;
   let isResting = false;
   let reportedTurn: string | null = null;
@@ -789,8 +791,14 @@ function resting(): Fixture {
     return now;
   };
   const isReported = () => turn !== null && reportedTurn === turn;
-  const waiting = () => world.state.mailbox.filter(({ source, message }) => source.type === "prompt" && message !== out?.message);
-  const urgent = () => world.state.inFlight.find(({ mail, key }) => key.attempt === out?.attempt && mail.delivery === "interrupt");
+  const hasRole = () => world.state.sessions.get(worker)?.assignment.role === "orchestrator";
+  const waiting = () => world.state.mailbox.filter(({ source, message, target }) =>
+    source.type === "prompt" && message !== out?.message && recipient(world.state, target) === worker);
+  const attempt = () => world.state.inFlight.find(({ key }) => key.attempt === out?.attempt);
+  const isIts = () => {
+    const sent = attempt();
+    return sent !== undefined && recipient(world.state, sent.mail.target) === worker;
+  };
   hears({ type: "ready" });
   heard = [];
 
@@ -843,6 +851,13 @@ function resting(): Fixture {
         out = null;
         world.must({ type: "reply", key: pending, result: { type: "busy", state: "working" } });
         note();
+      } else if (action === "connects_again" && pending) {
+        world.online();
+        // Earlier ones that came too late are said again as well, and onod is busy with this one.
+        sent = world.effects.map(({ type }) => type);
+      } else if (action === "role_goes_to_another" && hasRole()) {
+        world.promote(project, successor);
+        note();
       } else {
         ({ heard, sent, answer } = before);
         return false;
@@ -852,18 +867,20 @@ function resting(): Fixture {
     snapshot() {
       const now = session();
       const status = sessionStatus(now);
-      const interrupt = urgent();
+      const interrupt = attempt()?.mail.delivery === "interrupt" ? attempt() : undefined;
       // One that waits takes in what completes later.
       const signals = world.state.mailbox.flatMap(({ source }) =>
         source.type !== "signal" ? [] : "lines" in source ? source.lines.map(({ eventId }) => eventId) : [source.eventId]);
       return {
         agent: now.activeTurn === null ? "Quiet" : isResting ? "Rests" : "Works",
         ready: status === "idle" && now.ready,
+        has_role: hasRole(),
         waits: waiting().length,
         out: out !== null,
+        is_its: isIts(),
         urgent: waiting().filter(({ delivery }) => delivery === "interrupt").length,
         out_is_urgent: interrupt !== undefined,
-        meant: interrupt?.atRestIn !== undefined && interrupt.atRestIn === now.activeTurn,
+        meant: isIts() && interrupt?.atRestIn !== undefined && interrupt.atRestIn === now.activeTurn,
         counts: now.silence !== null,
         reported: isReported(),
         stopping: world.state.stops.some(({ stop, result }) => stop.turn === now.activeTurn && result === null),

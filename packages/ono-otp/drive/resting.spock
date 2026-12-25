@@ -1,7 +1,8 @@
 // What ono-otp makes of a Claude Code worker that rests beside its shells: onod says `ready` within a turn, and
 // `continued` if the agent goes on by itself (RFD 0001, section 2). When onod says so is in specs/resting.spock.
 //
-// One worker, and an orchestrator that is busy, so that signals wait where the driver can count them.
+// One session, and a supervisor that is busy, so that signals wait where the driver can count them. The session is the
+// orchestrator of its project until that role goes to another one, whose tab never opens. Its mail goes with the role.
 
 type Agent =
     | Quiet
@@ -20,9 +21,11 @@ type Answer =
 struct Resting {
     agent: Agent,
     ready: Bool,
-    // Prompts in the mailbox, and one that onod has and has not answered.
+    has_role: Bool,
+    // Its prompts in the mailbox, and one that onod has and has not answered. That one can be the next orchestrator's by now.
     waits: 0..=3,
     out: Bool,
+    is_its: Bool,
     // Of those, interrupts. The one that is out counts if it was sent at rest, within the turn that is still open.
     urgent: 0..=3,
     out_is_urgent: Bool,
@@ -42,8 +45,9 @@ struct Resting {
 impl Resting {
     action init() -> Resting {
         Resting {
-            agent: Quiet, ready: true, waits: 0, out: false, urgent: 0, out_is_urgent: false, meant: false, counts: false,
-            reported: false, stopping: false, gives: false, stops: false, tells: false, answer: Nothing,
+            agent: Quiet, ready: true, has_role: true, waits: 0, out: false, is_its: false, urgent: 0, out_is_urgent: false,
+            meant: false, counts: false, reported: false, stopping: false, gives: false, stops: false, tells: false,
+            answer: Nothing,
         }
     }
 
@@ -57,7 +61,7 @@ impl Resting {
             let is_urgent = self.urgent > 0;
             Self {
                 ..self, waits: self.waits - 1, urgent: if is_urgent { self.urgent - 1 } else { 0 }, ready: false,
-                out: true, out_is_urgent: is_urgent, meant: is_urgent && self.agent == Rests, gives: true,
+                out: true, is_its: true, out_is_urgent: is_urgent, meant: is_urgent && self.agent == Rests, gives: true,
             }
         } else {
             Self { ..self, ready: true }
@@ -108,17 +112,30 @@ impl Resting {
 
     action prompt_is_taken(self) -> Resting {
         require self.out && self.agent != Works;
-        Self { ..self.after(), out: false, out_is_urgent: false, meant: false, tells: self.agent == Rests }.begins()
+        Self {
+            ..self.after(), out: false, is_its: false, out_is_urgent: false, meant: false, tells: self.agent == Rests,
+        }.begins()
     }
 
     action prompt_comes_too_late(self) -> Resting {
         require self.out && self.agent == Works;
         let stops = self.meant && !self.stopping;
         Self {
-            ..self.after(), out: false, waits: self.waits + 1,
-            urgent: if self.out_is_urgent { self.urgent + 1 } else { self.urgent }, out_is_urgent: false, meant: false,
-            stops, stopping: self.stopping || stops,
+            ..self.after(), out: false, is_its: false, waits: if self.is_its { self.waits + 1 } else { self.waits },
+            urgent: if self.is_its && self.out_is_urgent { self.urgent + 1 } else { self.urgent }, out_is_urgent: false,
+            meant: false, stops, stopping: self.stopping || stops,
         }
+    }
+
+    // What has no answer is said again. The agent may have gone on since, and the turn is still the same.
+    action connects_again(self) -> Resting {
+        require self.out;
+        Self { ..self.after(), gives: self.is_its, stops: self.stopping }
+    }
+
+    action role_goes_to_another(self) -> Resting {
+        require self.has_role;
+        Self { ..self.after(), has_role: false, waits: 0, urgent: 0, is_its: false, meant: false }
     }
 
     action cancels(self) -> Resting {
@@ -140,6 +157,7 @@ impl Resting {
             any interrupts: Bool { self.asks(interrupts) },
             self.turn_begins(), self.comes_to_rest(), self.goes_on_by_itself(), self.turn_ends(),
             self.rest_is_reported(), self.prompt_is_taken(), self.prompt_comes_too_late(), self.cancels(),
+            self.connects_again(), self.role_goes_to_another(),
         }
     }
 
@@ -151,12 +169,12 @@ impl Resting {
         self.agent == Works ==> !self.ready && self.counts
     }
 
-    fn nothing_is_given_during_work(self) -> Bool {
-        self.gives ==> self.agent != Works
+    fn nothing_new_is_given_during_work(self, next: Resting) -> Bool {
+        next.gives && !self.out ==> next.agent != Works
     }
 
     fn an_interrupt_stops_the_turn_that_it_meant(self) -> Bool {
-        self.meant ==> self.agent != Quiet
+        self.meant ==> self.agent != Quiet && self.is_its
     }
 
     fn only_work_is_stopped(self) -> Bool {
@@ -168,9 +186,10 @@ model resting {
     init = Resting::init;
     next = Resting::next;
     invariants = [
-        Resting::nothing_waits_at_rest, Resting::one_that_works_is_not_idle, Resting::nothing_is_given_during_work,
-        Resting::only_work_is_stopped, Resting::an_interrupt_stops_the_turn_that_it_meant,
+        Resting::nothing_waits_at_rest, Resting::one_that_works_is_not_idle, Resting::only_work_is_stopped,
+        Resting::an_interrupt_stops_the_turn_that_it_meant,
     ];
+    step_properties = [Resting::nothing_new_is_given_during_work];
     deadlock = false;
 }
 
@@ -228,5 +247,17 @@ test a_late_interrupt_stops_nothing {
 test a_late_interrupt_stops_whatever_runs {
     ..resting_drive;
     args = ["resting", "a_late_interrupt_stops_whatever_runs"];
+    expect = diverges;
+}
+
+test a_late_interrupt_stops_the_last_orchestrator {
+    ..resting_drive;
+    args = ["resting", "a_late_interrupt_stops_the_last_orchestrator"];
+    expect = diverges;
+}
+
+test a_repeated_attempt_forgets_the_rest {
+    ..resting_drive;
+    args = ["resting", "a_repeated_attempt_forgets_the_rest"];
     expect = diverges;
 }

@@ -124,6 +124,38 @@ test("an interrupt that finds the agent at work again stops that turn, whichever
   }
 });
 
+test("an interrupt that is asked about again after a reconnect stops the turn that it was sent in, and no other", () => {
+  for (const isOver of [false, true]) {
+    const account = resting();
+    assert.ok(account.prompt(account.worker, "now", "interrupt"));
+    const { key } = account.delivery();
+    if (isOver) {
+      account.tell(account.worker, completed(account.turn));
+      account.tell(account.worker, { type: "working" });
+    } else account.tell(account.worker, { type: "continued", turn: account.turn });
+    account.offline();
+    account.online();
+    assert.ok(account.sent("deliver").some(({ delivery }) => delivery.attempt === key.attempt));
+    account.busy(key, "working");
+    assert.deepEqual(account.sent("stop").map(({ stop }) => stop.turn), isOver ? [] : [account.turn]);
+  }
+});
+
+test("an interrupt that goes to the next orchestrator does not stop the turn of the last one", () => {
+  const account = Account.team();
+  const { orchestrator, worker, projectId } = account;
+  const turn = account.tell(orchestrator, { type: "working" });
+  account.ready(orchestrator);
+  assert.ok(account.prompt(orchestrator, "now", "interrupt"));
+  const { key } = account.delivery();
+  account.promote(projectId, worker);
+  account.tell(orchestrator, { type: "continued", turn });
+  account.busy(key, "working");
+  assert.deepEqual(account.state.stops, []);
+  account.ready(worker);
+  assert.equal(account.delivery().text, "now");
+});
+
 test("an interrupt that a person's own turn has forestalled does not stop that", () => {
   const account = Account.team();
   account.ready(account.worker);

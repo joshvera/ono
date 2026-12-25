@@ -179,6 +179,8 @@ Object.assign(mutations, {
   a_cancel_at_rest_waits_for_an_answer: ["queries", 'isUnanswered && rests(state, stop) ? "unavailable" : ', ""],
   a_late_interrupt_stops_nothing: ["host", "if (turn !== undefined && ", "if (false && "],
   a_late_interrupt_stops_whatever_runs: ["host", 'state === "working" ? pending.atRestIn : undefined', 'state === "working" ? draft.next.sessions.get(key.session)?.activeTurn ?? undefined : undefined'],
+  a_late_interrupt_stops_the_last_orchestrator: ["host", " && isCurrent(draft.next, pending);", ";"],
+  a_repeated_attempt_forgets_the_rest: ["mailbox", " || old === turn", ""],
   an_interrupt_stops_a_turn_at_rest: ["agents", "session.activeTurn !== null && !session.ready", "session.activeTurn !== null"],
 });
 
