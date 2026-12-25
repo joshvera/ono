@@ -90,14 +90,19 @@ impl Scripts {
         self.step("install -m 755 \"$SWITCH/drain.sh\" new && mv new heavy.sh");
     }
 
+    fn close(&self) {
+        self.step("ln older-heavy.sh closed-heavy.sh");
+        self.step("install -m 755 \"$SWITCH/drain.sh\" new && mv new older-heavy.sh");
+    }
+
     fn switch(&self) {
         self.step("install -m 755 \"$SWITCH/heavy.sh\" new && mv new heavy.sh");
     }
 
-    /// Who has the script open that is being drained.
-    fn older_shells(&self) -> Vec<i32> {
+    /// Who has the script open that is being drained. It has another name once its queue is closed.
+    fn older_shells(&self, name: &str) -> Vec<i32> {
         let mut lsof = Command::new("lsof");
-        lsof.arg("-t").arg(self.folder.join("older-heavy.sh"));
+        lsof.arg("-t").arg(self.folder.join(name));
         let found = String::from_utf8(lsof.output().unwrap().stdout).unwrap();
         found.lines().map(|pid| pid.parse().unwrap()).collect()
     }
@@ -162,7 +167,7 @@ fn an_older_queue_runs_empty_before_this_one_starts() {
     let mut late = Running::from(late);
     scripts.wait_until_it_waits(&mut late);
     // Whoever switches can tell it from what is left of the older queue.
-    let older = scripts.older_shells();
+    let older = scripts.older_shells("older-heavy.sh");
     assert!(older.contains(&running.pid()) && older.contains(&waiting.pid()));
     assert!(!older.contains(&late.pid()), "{older:?}");
 
@@ -171,8 +176,9 @@ fn an_older_queue_runs_empty_before_this_one_starts() {
         let output = child.end();
         assert!(output.status.success(), "{}", errors(&output));
     }
+    scripts.close();
     wait_for("nothing is left of the older queue", || {
-        scripts.older_shells().is_empty()
+        scripts.older_shells("closed-heavy.sh").is_empty()
     });
     // The same script once more, as a new file, is not the switch.
     scripts.step("install -m 755 \"$SWITCH/drain.sh\" new && mv new heavy.sh");
@@ -208,19 +214,22 @@ fn an_older_queue_runs_empty_before_this_one_starts() {
 fn the_way_back_is_the_same() {
     let scripts = Scripts::new();
     let place = &scripts.place;
-    scripts.step("ln heavy.sh older-heavy.sh");
+    scripts.drain();
+    scripts.close();
     scripts.switch();
     let running = scripts.start("echo $$ > running; until test -e go; do sleep 0.05; done; $CALL sh -c 'echo inner >> done'");
     place.pid("running");
     // Now this one is the older.
-    scripts.step("mv older-heavy.sh before-heavy.sh");
-    scripts.drain();
+    scripts.step("mv closed-heavy.sh before-heavy.sh");
+    scripts.step("ln heavy.sh new && mv new older-heavy.sh");
+    scripts.step("install -m 755 \"$SWITCH/drain.sh\" new && mv new heavy.sh");
     let late = scripts.start_waiter("echo $HEAVY_JOB >> done");
     fs::write(place.work().join("go"), "").unwrap();
     let output = running.end();
     assert!(output.status.success(), "{}", errors(&output));
+    scripts.close();
     wait_for("nothing is left of this one", || {
-        place.is_empty() && scripts.older_shells().is_empty()
+        place.is_empty() && scripts.older_shells("closed-heavy.sh").is_empty()
     });
     let_it_look();
     assert_eq!(scripts.done(), "inner\n");
@@ -240,6 +249,43 @@ fn a_drain_that_is_given_up_sends_its_waiters_to_the_older_queue() {
     let output = late.end();
     assert!(output.status.success(), "{}", errors(&output));
     assert_eq!(scripts.done(), "older\n");
+}
+
+/// A process that an older job has left behind can call at any time, also after the last look.
+#[test]
+fn a_closed_queue_takes_no_call_from_inside_its_jobs() {
+    let scripts = Scripts::new();
+    scripts.drain();
+    let start = |script: &str| {
+        let mut command = scripts.call(script);
+        let child = command.env("HEAVY_JOB", "of-a-job-that-has-ended").spawn();
+        let mut waiter = Running::from(child.unwrap());
+        scripts.wait_until_it_waits(&mut waiter);
+        waiter
+    };
+    scripts.close();
+    let first = start("echo first >> done");
+    let status = Command::new(scripts.folder.join("older-heavy.sh"))
+        .arg("--status")
+        .output()
+        .unwrap();
+    assert_eq!(status.stdout, b"status of the older queue\n");
+    let_it_look();
+    assert_eq!(scripts.done(), "");
+    // Something was left, so it is opened again.
+    scripts.step("mv closed-heavy.sh older-heavy.sh");
+    let output = first.end();
+    assert!(output.status.success(), "{}", errors(&output));
+    assert_eq!(scripts.done(), "first\n");
+
+    scripts.close();
+    let second = start("echo $HEAVY_JOB > mark; echo second >> done");
+    scripts.switch();
+    let output = second.end();
+    assert!(output.status.success(), "{}", errors(&output));
+    assert_eq!(scripts.done(), "first\nsecond\n");
+    let mark = fs::read_to_string(scripts.place.work().join("mark")).unwrap();
+    assert_ne!(mark, "of-a-job-that-has-ended\n", "the new queue ran it");
 }
 
 /// Sent to it alone, not to all that the terminal runs.

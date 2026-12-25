@@ -70,22 +70,37 @@ assumes that everybody calls a script named `heavy.sh`, and that you are in its 
    reads a script as it goes, so never write into the file: put a new one in its place, all at once.
 
    ```sh
-   ln heavy.sh older-heavy.sh     # a link, not a copy: step 3 asks who has this very file open
+   ln heavy.sh older-heavy.sh     # a link, not a copy: step 4 asks who has this very file open
    install -m 755 "$SWITCH/drain.sh" new && mv new heavy.sh
    ```
 
-3. **Wait until nothing of the older queue runs.** The first two have to print nothing, and the third has to show no job, in
-   this order. Look at least twice, some seconds apart.
+3. **Wait until the older queue looks empty:** `./heavy.sh --status` shows no job, and `pgrep -fl heavy.py` nothing. `heavy.py` stands for the
+   program of your older queue. Do not go by `pgrep -fl heavy`: it also shows the calls that wait for the switch, which start with
+   `/bin/sh -c : heavy-waits-for-the-switch`, and the shells that made them.
+4. **Close it, and only then look for the last time.** However empty it looked, a call from inside a job can still be on its way, or a process that
+   a job has left behind can make one. Once it is closed, such calls wait too.
 
    ```sh
-   lsof older-heavy.sh            # shells that have started its script and may not have asked yet
-   pgrep -fl heavy.py             # its program, with the name that it has in your queue: jobs, and those that wait for their turn
-   ./heavy.sh --status            # what it says itself
+   ln older-heavy.sh closed-heavy.sh
+   install -m 755 "$SWITCH/drain.sh" new && mv new older-heavy.sh
    ```
 
-   **Do not go by `pgrep -fl heavy`.** It also shows the calls that wait for the switch, and the shells that made them, and these stay until step 4.
-   The calls themselves are easy to tell: they start with `/bin/sh -c : heavy-waits-for-the-switch`.
-4. **Switch.** Within two or three seconds, the calls that wait go on in the new queue, in any order.
+   Now look in this order, because a shell of the first look can be a program by the second:
+
+   ```sh
+   lsof closed-heavy.sh             # shells that have started the older script and may not have asked yet
+   pgrep -fl heavy.py               # its program: jobs, and those that wait for their turn
+   ./older-heavy.sh --status        # what it says itself
+   ```
+
+   **If any of them shows something, open it again** and go back to step 3. The calls from inside its jobs go on then:
+
+   ```sh
+   mv closed-heavy.sh older-heavy.sh
+   ```
+
+5. **Switch,** if the first two printed nothing and the third shows no job. Within two or three seconds, the calls that wait go on in the new queue,
+   in any order.
 
    ```sh
    install -m 755 "$SWITCH/heavy.sh" new && mv new heavy.sh
@@ -93,17 +108,26 @@ assumes that everybody calls a script named `heavy.sh`, and that you are in its 
 
    This script also finds `heavy` where cargo installs it, for callers with a short `PATH`.
 
-**To give up during the drain,** put the older script back: `ln older-heavy.sh new && mv new heavy.sh`. The calls that wait go on in the older queue.
-
-**To go back after the switch,** do the same the other way round. `older-heavy.sh` always has to be the script of the queue that is to end, or a
-job of that queue that calls it again starts a job in the other one:
+**To give up during the drain,** open the older queue again if it is closed, and put its script back. The calls that wait go on there. To try again
+later, start with the second command of step 2.
 
 ```sh
-mv older-heavy.sh before-heavy.sh
-ln heavy.sh older-heavy.sh
-install -m 755 "$SWITCH/drain.sh" new && mv new heavy.sh
-lsof older-heavy.sh; pgrep -x heavy; ./heavy.sh --status     # until no job is left, at least twice
-mv before-heavy.sh heavy.sh
+ln older-heavy.sh new && mv new heavy.sh
+```
+
+**To go back after the switch,** do the same the other way round. `older-heavy.sh` always has to be the script of the queue that is to end, or calls
+from inside its jobs start jobs in the other one. So these take the place of the first command of step 2:
+
+```sh
+mv closed-heavy.sh before-heavy.sh
+ln heavy.sh new && mv new older-heavy.sh
+```
+
+Then go on with step 2. In steps 3 and 4, `heavy` is the program to look for, and step 5 puts the script of before back:
+
+```sh
+pgrep -x heavy                   # in place of the pgrep above
+mv before-heavy.sh heavy.sh      # to switch
 ```
 
 What can go wrong while calls wait:
@@ -118,10 +142,10 @@ What can go wrong while calls wait:
 
 ```sh
 cargo test -p heavy
-node tools/spock/check.mjs specs/heavy-queue.spock specs/heavy-guard.spock
-node tools/spock/check.mjs --drives-only specs/heavy-queue.spock specs/heavy-guard.spock
+node tools/spock/check.mjs specs/heavy-*.spock
+node tools/spock/check.mjs --drives-only specs/heavy-*.spock
 ```
 
-The second one checks both models. The third one replays them against the real code, with a made-up process table, and against copies in which one
-rule is broken. All limits
-are a few hundred MB, and "memory is low" is read from a file: no test puts the machine under pressure.
+The second one checks the models. The third one replays them against the real code, with a made-up process table, and against copies in which one
+rule is broken. For the switch, it runs the scripts and the commands above, so a change to these commands needs one in
+`tools/heavy/drive/switch.mjs` too. All limits are a few hundred MB, and "memory is low" is read from a file: no test puts the machine under pressure.
