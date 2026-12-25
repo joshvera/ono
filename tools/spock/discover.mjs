@@ -10,11 +10,13 @@ const find = pattern => globSync(pattern, { cwd: root }).sort();
 
 const rustDrives = find("crates/*/drive/*.spock");
 // Each mutant of these compiles onod again, so these files are slow.
-const slowDrives = [...rustDrives, "specs/adoption-and-rename.spock", "specs/host-watch.spock", "specs/settle.spock"];
+const slowDrives = [...rustDrives, "specs/adoption-and-rename.spock", "specs/heavy-guard.spock", "specs/heavy-queue.spock", "specs/host-watch.spock", "specs/settle.spock"];
 export const drives = [
   ...find("tools/spock/drive/*.spock"),
   "specs/adoption-and-rename.spock",
   "specs/failure-causes.spock",
+  "specs/heavy-guard.spock",
+  "specs/heavy-queue.spock",
   "specs/host-watch.spock",
   "specs/pr-watch.spock",
   "specs/role-timer.spock",

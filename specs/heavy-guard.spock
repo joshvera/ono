@@ -1,0 +1,1465 @@
+// RFD 0011, `heavy`: one job and the programs around it. Its reservation lasts exactly as long as anything of it runs, and it
+// never runs on without a guard, whichever of them is killed with kill -9.
+//
+// `front` is the program that the caller started. `guard` is its child, measures the job and stops it. `main` is the command. It
+// starts `middle`, and that starts `last`, perhaps in a session of its own. `noted` is whom the files on disk name, and `reserved`
+// that they count. The front leaves last, so a front that is gone was killed or could not finish. Another program of the queue (a
+// waiter, the guard of another job) looks at all files now and then.
+//
+// A look finds a process if it knows who started it, or if the process still shows the mark of the job.
+
+type Life =
+    | NotYet
+    // Halted by the front, before its first step. Only the command.
+    | Waits
+    | Runs
+    | Ended
+
+type Front =
+    | Present
+    // By SIGSTOP or Ctrl-Z.
+    | Halted
+    | Killed
+    | Left
+
+type Guard =
+    | Never
+    | Watches
+    | Stuck
+    | Dead
+
+type Process =
+    | Main
+    | Middle
+    | Last
+
+type Reason =
+    | NoReason
+    | Over
+    | NoGuardLives
+
+type Folder =
+    | Works
+    // The disk is full, for instance. The files say what they said before.
+    | CannotBeWritten
+    | WorksAgain
+
+type Told =
+    | Nothing
+    | ItsOwnEnd
+    | OverBudget
+    | GuardsFailed
+
+// How often somebody kills or halts the front or a guard.
+const KILLS: Int;
+// The rules.
+const GUARD_BEFORE_JOB: Bool;
+const FRONT_REPLACES_A_DEAD_GUARD: Bool;
+const STOPS_IT_IF_NO_GUARD_LIVES: Bool;
+const REPLACES_A_STUCK_GUARD: Bool;
+const ENDS_A_HALTED_FRONT: Bool;
+const STOPS_IT_WITHOUT_A_FRONT: Bool;
+const STOPS_WHAT_IS_LEFT: Bool;
+const OTHERS_TAKE_OVER: Bool;
+const RELEASED_WHEN_NOTHING_IS_LEFT: Bool;
+const LOOKS_BEFORE_IT_RELEASES: Bool;
+const REMEMBERS_ON_DISK: Bool;
+const EACH_FILE_HAS_ONE_WRITER: Bool;
+const CHECKS_WHO_IT_IS: Bool;
+const WRITES_THE_REASON_FIRST: Bool;
+const STOPS_OVER_BUDGET: Bool;
+const SILENCE_COUNTS_ONLY_IF_IT_CAN_WRITE: Bool;
+const GIVES_UP_WITHOUT_A_FOLDER: Bool;
+// Assumptions.
+const SEES_EACH_FORK: Bool;
+const KEEPS_ITS_MARK: Bool;
+const STARTS_WHILE_UNGUARDED: Bool;
+const GUARDS_CAN_FAIL: Bool;
+const ANOTHER_PROGRAM_LOOKS: Bool;
+
+struct Job {
+    reserved: Bool,
+    front: Front,
+    guard: Guard,
+    main: Life,
+    middle: Life,
+    last: Life,
+    noted: Set<Process>,
+    over: Bool,
+    // On disk: why it is stopped.
+    reason: Reason,
+    // From now on every guard ends at once, by an error of its own.
+    guards_fail: Bool,
+    // What makes the guards fail does not keep the front from looking.
+    front_can_look: Bool,
+    // A guard was ended while it wrote, and that write is still to come.
+    late: Bool,
+    folder: Folder,
+    told: Told,
+    kills: 0..=3,
+    halts: 0..=3,
+    // Another program of the machine has got the process ID of the last one, which has ended.
+    reused: Bool,
+    // History.
+    main_was_stopped: Bool,
+    stranger_was_stopped: Bool,
+}
+
+impl Job {
+    // It has been let in: its file is there.
+    action init() -> Job {
+        Job {
+            reserved: true,
+            front: Present,
+            guard: Never,
+            main: NotYet,
+            middle: NotYet,
+            last: NotYet,
+            noted: {},
+            over: false,
+            reason: NoReason,
+            guards_fail: false,
+            front_can_look: true,
+            late: false,
+            folder: Works,
+            told: Nothing,
+            kills: 0,
+            halts: 0,
+            reused: false,
+            main_was_stopped: false,
+            stranger_was_stopped: false,
+        }
+    }
+
+    fn runs(self) -> Bool {
+        // One that waits uses nothing.
+        self.main == Runs || self.middle == Runs || self.last == Runs
+    }
+
+    fn life(self, p: Process) -> Life {
+        match p {
+            Main => self.main,
+            Middle => self.middle,
+            Last => self.last,
+        }
+    }
+
+    fn becomes(self, p: Process, life: Life) -> Job {
+        match p {
+            Main => Self {
+                ..self,
+                main: life,
+            },
+            Middle => Self {
+                ..self,
+                middle: life,
+            },
+            Last => Self {
+                ..self,
+                last: life,
+            },
+        }
+    }
+
+    // ─── The front ─────────────────────────────────────────────────────────
+
+    action start_guard(self) -> Job {
+        require self.front == Present && self.reserved && !self.guards_fail && self.can_write();
+        require self.guard == Never || (self.guard == Dead && FRONT_REPLACES_A_DEAD_GUARD);
+        Self {
+            ..self,
+            guard: Watches,
+            // The main process is a child of the front, so that one is always found.
+            noted:
+                if self.main == Waits {
+                    self.noted | {Main}
+                } else if REMEMBERS_ON_DISK || self.main == NotYet {
+                    self.noted
+                } else {
+                    {Main}
+                },
+        }
+    }
+
+    fn has_a_guard(self) -> Bool {
+        self.guard == Watches || self.guard == Stuck
+    }
+
+    // The front cannot know that a guard was halted a moment ago.
+    action prepare_job(self) -> Job {
+        require self.front == Present && self.main == NotYet && self.reserved;
+        require GUARD_BEFORE_JOB ==> self.has_a_guard();
+        Self {
+            ..self,
+            main: Waits,
+        }
+    }
+
+    // Once the guard has noted it.
+    action start_job(self) -> Job {
+        require self.front == Present && self.main == Waits;
+        require GUARD_BEFORE_JOB ==> self.has_a_guard() && Main in self.noted;
+        Self {
+            ..self,
+            main: Runs,
+            noted: self.noted | {Main},
+        }
+    }
+
+    action front_ends_a_stuck_guard(self) -> Job {
+        require REPLACES_A_STUCK_GUARD && self.front == Present && self.guard == Stuck;
+        // By then, it has started the command if it can.
+        require self.main != NotYet && !(self.main == Waits && Main in self.noted);
+        Self {
+            ..self,
+            guard: Dead,
+            late: true,
+        }
+    }
+
+    // After a few guards that ended at once. The front then stops the job itself.
+    action front_gives_up(self) -> Job {
+        require self.front_acts() && self.reason == NoReason && self.main == Runs;
+        Self {
+            ..self,
+            reason: NoGuardLives,
+        }
+    }
+
+    // The command has not done a step yet.
+    action front_refuses(self) -> Job {
+        require self.no_guard_lives() && !self.front_acts() && self.reserved;
+        Self {
+            ..self,
+            main: if self.main == Waits { Ended } else { NotYet },
+            reserved: false,
+            front: Left,
+            told: GuardsFailed,
+            main_was_stopped: self.main == Waits,
+        }
+    }
+
+    // The caller gets the exit code of the command, or the reason that is on disk.
+    fn front_leaves(self) -> Job {
+        Self {
+            ..self,
+            front: Left,
+            told:
+                match self.reason {
+                    NoReason => ItsOwnEnd,
+                    Over => OverBudget,
+                    NoGuardLives => GuardsFailed,
+                },
+        }
+    }
+
+    action front_reports(self) -> Job {
+        require self.front == Present && self.main == Ended && !self.reserved;
+        self.front_leaves()
+    }
+
+    // It has stopped all that it knows of, but cannot look for more. The reservation stays, for others to end.
+    action front_leaves_the_rest(self) -> Job {
+        require self.front_acts() && !self.front_can_look && self.reserved;
+        require self.main == Ended
+        && all p in self.noted {
+            self.life(p) != Runs
+        };
+        self.front_leaves()
+    }
+
+    // ─── The job ───────────────────────────────────────────────────────────
+
+    fn noted_with(self, p: Process) -> Set<Process> {
+        if SEES_EACH_FORK && self.guard == Watches { self.noted | {p} } else { self.noted }
+    }
+
+    action start_middle(self) -> Job {
+        require self.main == Runs && self.middle == NotYet;
+        require self.guard == Watches || STARTS_WHILE_UNGUARDED;
+        Self {
+            ..self,
+            middle: Runs,
+            noted: self.noted_with(Middle),
+        }
+    }
+
+    action start_last(self) -> Job {
+        require self.middle == Runs && self.last == NotYet;
+        require self.guard == Watches || STARTS_WHILE_UNGUARDED;
+        Self {
+            ..self,
+            last: Runs,
+            noted: self.noted_with(Last),
+        }
+    }
+
+    // It becomes another program, starts the next one and ends, all before anybody looks. No list ever shows both, or that
+    // program: only what the kernel tells of each fork explains the new one, or its mark.
+    action hands_over_to_middle(self) -> Job {
+        require self.main == Runs && self.middle == NotYet;
+        require self.guard == Watches || STARTS_WHILE_UNGUARDED;
+        Self {
+            ..self,
+            main: Ended,
+            middle: Runs,
+            noted: self.noted_with(Middle),
+        }
+    }
+
+    action hands_over_to_last(self) -> Job {
+        require self.middle == Runs && self.last == NotYet;
+        require self.guard == Watches || STARTS_WHILE_UNGUARDED;
+        Self {
+            ..self,
+            middle: Ended,
+            last: Runs,
+            noted: self.noted_with(Last),
+        }
+    }
+
+    // Both in a row, so nobody ever sees the one in the middle.
+    action hands_over_twice(self) -> Job {
+        require self.main == Runs && self.middle == NotYet && self.last == NotYet;
+        require self.guard == Watches || STARTS_WHILE_UNGUARDED;
+        Self {
+            ..self,
+            main: Ended,
+            middle: Ended,
+            last: Runs,
+            noted: self.noted_with(Middle) | self.noted_with(Last),
+        }
+    }
+
+    // By itself, or by somebody's kill.
+    action ends(self, p: Process) -> Job {
+        require self.life(p) == Runs;
+        self.becomes(p, Ended)
+    }
+
+    action goes_over_budget(self) -> Job {
+        require self.runs() && !self.over;
+        Self {
+            ..self,
+            over: true,
+        }
+    }
+
+    action process_id_is_reused(self) -> Job {
+        require self.last == Ended && !self.reused;
+        Self {
+            ..self,
+            reused: true,
+        }
+    }
+
+    // ─── Kills from outside ────────────────────────────────────────────────
+
+    fn may_be_hit(self) -> Bool {
+        self.kills + self.halts < KILLS
+    }
+
+    action kill_front(self) -> Job {
+        require (self.front == Present || self.front == Halted) && self.may_be_hit();
+        Self {
+            ..self,
+            front: Killed,
+            kills: self.kills + 1,
+        }
+    }
+
+    action guards_begin_to_fail(self, front_can_look: Bool) -> Job {
+        require GUARDS_CAN_FAIL && !self.guards_fail && self.guard != Never;
+        Self {
+            ..self,
+            guards_fail: true,
+            front_can_look: front_can_look,
+            guard: Dead,
+        }
+    }
+
+    action halt_front(self) -> Job {
+        require self.front == Present && self.may_be_hit();
+        Self {
+            ..self,
+            front: Halted,
+            halts: self.halts + 1,
+        }
+    }
+
+    action continue_front(self) -> Job {
+        require self.front == Halted;
+        Self {
+            ..self,
+            front: Present,
+        }
+    }
+
+    action kill_guard(self) -> Job {
+        require (self.guard == Watches || self.guard == Stuck) && self.may_be_hit();
+        Self {
+            ..self,
+            guard: Dead,
+            kills: self.kills + 1,
+        }
+    }
+
+    action stop_guard(self) -> Job {
+        require self.guard == Watches && self.may_be_hit();
+        Self {
+            ..self,
+            guard: Stuck,
+            kills: self.kills + 1,
+        }
+    }
+
+    // ─── The folder ────────────────────────────────────────────────────────
+
+    fn can_write(self) -> Bool {
+        self.folder != CannotBeWritten
+    }
+
+    // In a quiet moment. What else can happen while it lasts is tested end to end.
+    action folder_fails(self) -> Job {
+        require self.folder == Works;
+        require self.front == Present || self.front == Halted;
+        require self.guard == Watches && self.main == Runs && self.reason == NoReason;
+        require all p: Process {
+            self.is_there(p) ==> p in self.noted
+        };
+        Self {
+            ..self,
+            folder: CannotBeWritten,
+        }
+    }
+
+    action folder_works_again(self) -> Job {
+        require !self.can_write();
+        Self {
+            ..self,
+            folder: WorksAgain,
+        }
+    }
+
+    // The front, or the guard of another job, takes it for stuck, because its file says nothing new.
+    action a_good_guard_is_ended(self) -> Job {
+        require !SILENCE_COUNTS_ONLY_IF_IT_CAN_WRITE && !self.can_write() && self.guard == Watches;
+        Self {
+            ..self,
+            guard: Dead,
+        }
+    }
+
+    // It cannot start another guard then. After a while, it does the work itself, and goes on with that.
+    action front_gives_up_without_a_folder(self) -> Job {
+        require GIVES_UP_WITHOUT_A_FOLDER && !self.can_write();
+        require self.front == Present && self.guard == Dead && !self.guards_fail;
+        Self {
+            ..self,
+            guards_fail: true,
+            reason: NoGuardLives,
+        }
+    }
+
+    // It writes what it knew: that the job runs, and nothing found since.
+    action late_write(self) -> Job {
+        require self.late;
+        if EACH_FILE_HAS_ONE_WRITER {
+            Self {
+                ..self,
+                late: false,
+            }
+        } else {
+            Self {
+                ..self,
+                late: false,
+                reserved: true,
+                noted: {Main},
+                reason: NoReason,
+            }
+        }
+    }
+
+    // ─── The guard, or whoever takes over ──────────────────────────────────
+
+    fn has_no_front(self) -> Bool {
+        self.front == Killed || self.front == Left
+    }
+
+    // No front and no guard: a waiter or the guard of another job does what the guard would do.
+    fn is_abandoned(self) -> Bool {
+        self.has_no_front() && (self.guard == Dead || self.guard == Never)
+    }
+
+    fn another_acts(self) -> Bool {
+        OTHERS_TAKE_OVER && ANOTHER_PROGRAM_LOOKS && self.is_abandoned()
+    }
+
+    fn no_guard_lives(self) -> Bool {
+        STOPS_IT_IF_NO_GUARD_LIVES
+        && self.front == Present
+        && self.guards_fail
+        && self.guard == Dead
+    }
+
+    // It does what a guard would do.
+    fn front_acts(self) -> Bool {
+        self.no_guard_lives() && self.main != NotYet && self.main != Waits
+    }
+
+    // It writes the reason first, if the command still runs.
+    fn front_has_begun(self) -> Bool {
+        self.front_acts() && (self.reason != NoReason || self.main != Runs)
+    }
+
+    fn somebody_acts(self) -> Bool {
+        self.guard == Watches || self.front_has_begun() || self.another_acts()
+    }
+
+    fn somebody_looks(self) -> Bool {
+        self.guard == Watches
+        || (self.front_has_begun() && self.front_can_look)
+        || self.another_acts()
+    }
+
+    action another_ends_a_stuck_guard(self) -> Job {
+        require REPLACES_A_STUCK_GUARD && OTHERS_TAKE_OVER && ANOTHER_PROGRAM_LOOKS;
+        require self.front != Present && self.guard == Stuck;
+        Self {
+            ..self,
+            guard: Dead,
+            late: true,
+        }
+    }
+
+    // It has not replaced its dead guard. While its guard lives, a halted front is left alone.
+    action another_ends_a_halted_front(self) -> Job {
+        require ENDS_A_HALTED_FRONT && OTHERS_TAKE_OVER && ANOTHER_PROGRAM_LOOKS;
+        require self.front == Halted
+        && (self.guard == Dead || self.guard == Never)
+        && self.reserved;
+        Self {
+            ..self,
+            front: Killed,
+            halts: self.halts - 1,
+            kills: self.kills + 1,
+        }
+    }
+
+    action decide_over_budget(self) -> Job {
+        require STOPS_OVER_BUDGET
+        && self.guard == Watches
+        && self.over
+        && self.reason == NoReason
+        // It measures those that it knows.
+        && exists p in self.noted {
+            self.life(p) == Runs
+        };
+        if WRITES_THE_REASON_FIRST {
+            Self {
+                ..self,
+                reason: Over,
+            }
+        } else {
+            Self {
+                ..self,
+                main: if self.main == Runs { Ended } else { self.main },
+                main_was_stopped: self.main == Runs,
+            }
+        }
+    }
+
+    fn has_to_stop(self) -> Bool {
+        self.reason != NoReason
+        || (self.front == Killed && STOPS_IT_WITHOUT_A_FRONT)
+        // What the command left behind, after a moment in which it can end by itself.
+        || (self.main == Ended && STOPS_WHAT_IS_LEFT)
+    }
+
+    fn is_there(self, p: Process) -> Bool {
+        self.life(p) == Runs || self.life(p) == Waits
+    }
+
+    // Main is the front's own child, so whoever looks knows who started Middle.
+    fn is_found(self, p: Process) -> Bool {
+        self.is_there(p)
+        && (
+            KEEPS_ITS_MARK || p != Last || Last in self.noted || Middle in self.noted
+            || self.middle == Runs
+        )
+    }
+
+    action find(self, p: Process) -> Job {
+        require self.somebody_looks() && self.is_found(p) && !(p in self.noted);
+        Self {
+            ..self,
+            noted: self.noted | {p},
+        }
+    }
+
+    // Whoever goes by the process ID alone can hit the program that has it now.
+    fn hits_a_stranger(self, p: Process) -> Bool {
+        !CHECKS_WHO_IT_IS && p == Last && self.reused
+    }
+
+    action stop(self, p: Process) -> Job {
+        require self.somebody_acts() && self.has_to_stop() && p in self.noted;
+        require self.is_there(p) || self.hits_a_stranger(p);
+        let stopped = self.becomes(p, Ended);
+        Self {
+            ..stopped,
+            main_was_stopped: self.main_was_stopped || p == Main,
+            stranger_was_stopped: self.stranger_was_stopped || self.hits_a_stranger(p),
+        }
+    }
+
+    fn finds_nothing(self) -> Bool {
+        all p: Process {
+            LOOKS_BEFORE_IT_RELEASES || p in self.noted ==> !self.is_found(p)
+        }
+    }
+
+    action release(self) -> Job {
+        require self.reserved && self.somebody_acts();
+        require LOOKS_BEFORE_IT_RELEASES ==> self.somebody_looks();
+        require RELEASED_WHEN_NOTHING_IS_LEFT ==> self.finds_nothing();
+        require self.main == Ended || self.has_no_front();
+        Self {
+            ..self,
+            reserved: false,
+            guard: if self.guard == Never { Never } else { Dead },
+        }
+    }
+
+    action next_if_the_folder_can_fail(self) -> Job {
+        any { self.next_with_a_folder(), self.next_without_a_folder(), self.folder_fails(), }
+    }
+
+    action next_with_a_folder(self) -> Job {
+        require self.can_write();
+        self.next()
+    }
+
+    action next_without_a_folder(self) -> Job {
+        require !self.can_write();
+        any {
+            self.folder_works_again(),
+            self.kill_guard(),
+            self.continue_front(),
+            self.a_good_guard_is_ended(),
+            self.front_gives_up_without_a_folder(),
+            any p: Process {
+                self.stop(p)
+            },
+        }
+    }
+
+    action next(self) -> Job {
+        any {
+            self.start_guard(),
+            self.prepare_job(),
+            self.start_job(),
+            self.front_ends_a_stuck_guard(),
+            self.front_gives_up(),
+            self.front_refuses(),
+            self.guards_begin_to_fail(true),
+            self.guards_begin_to_fail(false),
+            self.front_reports(),
+            self.front_leaves_the_rest(),
+            self.start_middle(),
+            self.start_last(),
+            self.hands_over_to_middle(),
+            self.hands_over_to_last(),
+            self.hands_over_twice(),
+            self.goes_over_budget(),
+            self.process_id_is_reused(),
+            self.kill_front(),
+            self.kill_guard(),
+            self.stop_guard(),
+            self.late_write(),
+            self.halt_front(),
+            self.continue_front(),
+            self.another_ends_a_stuck_guard(),
+            self.another_ends_a_halted_front(),
+            self.decide_over_budget(),
+            any p: Process { self.ends(p), self.find(p), self.stop(p), },
+            self.release(),
+        }
+    }
+
+    // Nothing goes wrong before the command runs. Otherwise most jobs of a drive test never come so far.
+    action next_once_it_runs(self) -> Job {
+        any { self.next_until_it_runs(), self.next_after_that(), }
+    }
+
+    action next_until_it_runs(self) -> Job {
+        require self.main == NotYet || self.main == Waits;
+        any { self.start_guard(), self.prepare_job(), self.find(Main), self.start_job(), }
+    }
+
+    action next_after_that(self) -> Job {
+        require self.main == Runs || self.main == Ended;
+        self.next()
+    }
+
+    // For a drive test that has to come far.
+    action next_with_little_but_a_bad_folder(self) -> Job {
+        any { self.folder_fails(), self.next_without_a_folder(), self.next_with_little(), }
+    }
+
+    action next_with_little(self) -> Job {
+        require self.can_write();
+        any {
+            self.start_guard(),
+            self.prepare_job(),
+            self.start_job(),
+            self.start_middle(),
+            self.halt_front(),
+            self.continue_front(),
+            self.kill_guard(),
+            self.another_ends_a_halted_front(),
+            any p: Process { self.find(p), self.stop(p), },
+            self.release(),
+            self.front_reports(),
+        }
+    }
+
+    // Nothing goes wrong but that a guard is killed. For a drive test that has to come far.
+    action next_with_another_guard(self) -> Job {
+        any {
+            self.start_guard(),
+            self.prepare_job(),
+            self.start_job(),
+            self.start_middle(),
+            self.start_last(),
+            self.hands_over_to_middle(),
+            self.hands_over_to_last(),
+            self.hands_over_twice(),
+            self.kill_guard(),
+            any p: Process { self.ends(p), self.find(p), self.stop(p), },
+            self.release(),
+            self.front_reports(),
+        }
+    }
+
+    // ─── What has to hold ──────────────────────────────────────────────────
+
+    fn reserved_while_it_runs(self) -> Bool {
+        self.runs() ==> self.reserved
+    }
+
+    fn released_for_good(self, next: Job) -> Bool {
+        next.reserved ==> self.reserved
+    }
+
+    // A front that goes on after a halt has not failed.
+    fn failures(self) -> Int {
+        self.kills + (if self.guards_fail { 1 } else { 0 }) + (
+            if self.front == Halted {
+                1
+            } else {
+                0
+            }
+        )
+    }
+
+    // One kill, or guards that fail by themselves, never leave it without a program that looks after it. Where no program
+    // can look at all, nobody can do better than to keep the reservation.
+    fn one_failure_is_covered(self) -> Bool {
+        self.failures() <= 1
+        && self.front_can_look
+        && self.runs()
+        ==> self.front == Present || self.guard == Watches
+    }
+
+    // Only a kill, an error of its own or the end of its work ends a guard that looks.
+    fn no_good_guard_is_ended(self, next: Job) -> Bool {
+        self.guard == Watches
+        && next.guard == Dead
+        ==> next.kills > self.kills || next.guards_fail || !next.reserved
+    }
+
+    fn no_stranger_is_stopped(self) -> Bool {
+        !self.stranger_was_stopped
+    }
+
+    // The caller is told of a budget if, and only if, that ended its command.
+    fn the_caller_hears_why(self) -> Bool {
+        match self.told {
+            Nothing => true,
+            ItsOwnEnd => !self.main_was_stopped,
+            OverBudget => self.over,
+            GuardsFailed => self.guards_fail,
+        }
+    }
+
+    fn it_never_runs_on_without_a_guard() -> Temporal {
+        leads_to(
+            fn(j: Job) {
+                j.runs() && j.guard != Watches
+            },
+            fn(j: Job) {
+                !j.runs() || j.guard == Watches
+            },
+        )
+    }
+
+    fn it_stops_without_a_front() -> Temporal {
+        leads_to(fn(j: Job) { j.front == Killed }, fn(j: Job) { !j.runs() })
+    }
+
+    fn it_stops_over_budget() -> Temporal {
+        leads_to(fn(j: Job) { j.over }, fn(j: Job) { !j.runs() })
+    }
+
+    fn the_reservation_ends() -> Temporal {
+        leads_to(fn(j: Job) { j.main == Ended || j.has_no_front() }, fn(j: Job) { !j.reserved })
+    }
+}
+
+model guard {
+    const KILLS = 3;
+    const GUARD_BEFORE_JOB = true;
+    const FRONT_REPLACES_A_DEAD_GUARD = true;
+    const STOPS_IT_IF_NO_GUARD_LIVES = true;
+    const REPLACES_A_STUCK_GUARD = true;
+    const ENDS_A_HALTED_FRONT = true;
+    const STOPS_IT_WITHOUT_A_FRONT = true;
+    const STOPS_WHAT_IS_LEFT = true;
+    const OTHERS_TAKE_OVER = true;
+    const RELEASED_WHEN_NOTHING_IS_LEFT = true;
+    const LOOKS_BEFORE_IT_RELEASES = true;
+    const REMEMBERS_ON_DISK = true;
+    const EACH_FILE_HAS_ONE_WRITER = true;
+    const CHECKS_WHO_IT_IS = true;
+    const WRITES_THE_REASON_FIRST = true;
+    const STOPS_OVER_BUDGET = true;
+    const SILENCE_COUNTS_ONLY_IF_IT_CAN_WRITE = true;
+    const GIVES_UP_WITHOUT_A_FOLDER = true;
+    const SEES_EACH_FORK = true;
+    const KEEPS_ITS_MARK = true;
+    const STARTS_WHILE_UNGUARDED = true;
+    const GUARDS_CAN_FAIL = true;
+    const ANOTHER_PROGRAM_LOOKS = true;
+    init = Job::init;
+    next = Job::next;
+    invariants = [
+        Job::reserved_while_it_runs,
+        Job::one_failure_is_covered,
+        Job::no_stranger_is_stopped,
+        Job::the_caller_hears_why,
+    ];
+    step_properties = [
+        Job::released_for_good,
+        Job::no_good_guard_is_ended,
+    ];
+    deadlock = false;
+}
+
+// The guard comes too late to every fork: the mark is enough.
+model finds_them_by_their_mark {
+    ..guard;
+    const SEES_EACH_FORK = false;
+}
+
+// The mark is lost: who started whom is enough, as long as nothing is started between two guards.
+model finds_them_by_who_started_them {
+    ..guard;
+    const KEEPS_ITS_MARK = false;
+    const STARTS_WHILE_UNGUARDED = false;
+}
+
+model it_comes_to_an_end {
+    ..guard;
+    invariants = [];
+    step_properties = [];
+    properties = [
+        Job::it_never_runs_on_without_a_guard,
+        Job::it_stops_without_a_front,
+        Job::it_stops_over_budget,
+        Job::the_reservation_ends,
+    ];
+    // Of the programs of the queue. Nothing says that the job itself ever ends.
+    fairness = [
+        weakly_fair(fn(j: Job) { j.start_guard() }),
+        weakly_fair(fn(j: Job) { j.front_ends_a_stuck_guard() }),
+        weakly_fair(fn(j: Job) { j.front_gives_up() }),
+        weakly_fair(fn(j: Job) { j.front_reports() }),
+        weakly_fair(fn(j: Job) { j.front_leaves_the_rest() }),
+        weakly_fair(fn(j: Job) { j.another_ends_a_stuck_guard() }),
+        weakly_fair(fn(j: Job) { j.another_ends_a_halted_front() }),
+        weakly_fair(fn(j: Job) { j.decide_over_budget() }),
+        all p: Process {
+            weakly_fair(fn(j: Job) { j.find(p) })
+        },
+        all p: Process {
+            weakly_fair(fn(j: Job) { j.stop(p) })
+        },
+        weakly_fair(fn(j: Job) { j.release() }),
+    ];
+}
+
+// For a while, nobody can write into the folder. That alone ends no guard and no job.
+model the_folder_fails {
+    ..guard;
+    const KILLS = 2;
+    const GUARDS_CAN_FAIL = false;
+    next = Job::next_if_the_folder_can_fail;
+}
+
+// Perhaps for ever. If the guard is killed meanwhile, the job does not run on.
+model the_folder_fails_for_ever {
+    ..it_comes_to_an_end;
+    const KILLS = 1;
+    const GUARDS_CAN_FAIL = false;
+    next = Job::next_if_the_folder_can_fail;
+    properties = [Job::it_never_runs_on_without_a_guard];
+    fairness = [
+        weakly_fair(fn(j: Job) { j.start_guard() }),
+        weakly_fair(fn(j: Job) { j.front_ends_a_stuck_guard() }),
+        weakly_fair(fn(j: Job) { j.front_gives_up_without_a_folder() }),
+        weakly_fair(fn(j: Job) { j.another_ends_a_halted_front() }),
+        weakly_fair(fn(j: Job) { j.another_ends_a_stuck_guard() }),
+        all p: Process {
+            weakly_fair(fn(j: Job) { j.find(p) })
+        },
+        all p: Process {
+            weakly_fair(fn(j: Job) { j.stop(p) })
+        },
+    ];
+}
+
+// Controls. Each one has to fail.
+model takes_a_full_disk_for_a_stuck_guard {
+    ..the_folder_fails;
+    const SILENCE_COUNTS_ONLY_IF_IT_CAN_WRITE = false;
+    expect = step_property(Job::no_good_guard_is_ended);
+}
+
+model waits_for_the_folder {
+    ..the_folder_fails_for_ever;
+    const GIVES_UP_WITHOUT_A_FOLDER = false;
+    expect = property(Job::it_never_runs_on_without_a_guard);
+}
+
+model starts_the_job_first {
+    ..guard;
+    const GUARD_BEFORE_JOB = false;
+    expect = invariant(Job::one_failure_is_covered);
+}
+
+model a_dead_guard_is_not_replaced {
+    ..it_comes_to_an_end;
+    const FRONT_REPLACES_A_DEAD_GUARD = false;
+    properties = [Job::it_never_runs_on_without_a_guard];
+    expect = property(Job::it_never_runs_on_without_a_guard);
+}
+
+model goes_on_although_no_guard_lives {
+    ..it_comes_to_an_end;
+    const STOPS_IT_IF_NO_GUARD_LIVES = false;
+    properties = [Job::it_never_runs_on_without_a_guard];
+    expect = property(Job::it_never_runs_on_without_a_guard);
+}
+
+model a_halted_front_is_left_alone {
+    ..it_comes_to_an_end;
+    const ENDS_A_HALTED_FRONT = false;
+    properties = [Job::it_never_runs_on_without_a_guard];
+    expect = property(Job::it_never_runs_on_without_a_guard);
+}
+
+model a_stuck_guard_is_not_replaced {
+    ..it_comes_to_an_end;
+    const REPLACES_A_STUCK_GUARD = false;
+    properties = [Job::it_stops_over_budget];
+    expect = property(Job::it_stops_over_budget);
+}
+
+model runs_on_without_a_front {
+    ..it_comes_to_an_end;
+    const STOPS_IT_WITHOUT_A_FRONT = false;
+    properties = [Job::it_stops_without_a_front];
+    expect = property(Job::it_stops_without_a_front);
+}
+
+model leaves_what_is_left {
+    ..it_comes_to_an_end;
+    const STOPS_WHAT_IS_LEFT = false;
+    properties = [Job::the_reservation_ends];
+    expect = property(Job::the_reservation_ends);
+}
+
+model nobody_takes_over {
+    ..it_comes_to_an_end;
+    const OTHERS_TAKE_OVER = false;
+    properties = [Job::it_stops_without_a_front];
+    expect = property(Job::it_stops_without_a_front);
+}
+
+model goes_over_and_stays {
+    ..it_comes_to_an_end;
+    const STOPS_OVER_BUDGET = false;
+    properties = [Job::it_stops_over_budget];
+    expect = property(Job::it_stops_over_budget);
+}
+
+model frees_it_with_its_guards {
+    ..guard;
+    const RELEASED_WHEN_NOTHING_IS_LEFT = false;
+    expect = invariant(Job::reserved_while_it_runs);
+}
+
+model frees_it_without_a_look {
+    ..guard;
+    const LOOKS_BEFORE_IT_RELEASES = false;
+    expect = invariant(Job::reserved_while_it_runs);
+}
+
+model a_new_guard_knows_nothing {
+    ..finds_them_by_who_started_them;
+    const REMEMBERS_ON_DISK = false;
+    expect = invariant(Job::reserved_while_it_runs);
+}
+
+model a_guard_that_was_replaced_writes_again {
+    ..guard;
+    const EACH_FILE_HAS_ONE_WRITER = false;
+    invariants = [];
+    expect = step_property(Job::released_for_good);
+}
+
+model goes_by_the_process_id {
+    ..guard;
+    const CHECKS_WHO_IT_IS = false;
+    expect = invariant(Job::no_stranger_is_stopped);
+}
+
+model stops_it_and_then_says_why {
+    ..guard;
+    const WRITES_THE_REASON_FIRST = false;
+    expect = invariant(Job::the_caller_hears_why);
+}
+
+// What the design does not cover: a process that has lost its mark, and whose parent was started and ended while no guard
+// looked, and a job that has lost both its programs while no other program of the queue runs.
+model something_is_never_seen {
+    ..guard;
+    const KEEPS_ITS_MARK = false;
+    invariants = [Job::reserved_while_it_runs];
+    expect = invariant(Job::reserved_while_it_runs);
+}
+
+model nobody_else_is_there {
+    ..it_comes_to_an_end;
+    const ANOTHER_PROGRAM_LOOKS = false;
+    properties = [Job::it_stops_without_a_front];
+    expect = property(Job::it_stops_without_a_front);
+}
+
+// One failure at most, so that the drive tests come further.
+model one_failure {
+    ..guard;
+    const KILLS = 1;
+    const GUARDS_CAN_FAIL = false;
+}
+
+model another_guard {
+    ..finds_them_by_who_started_them;
+    const KILLS = 1;
+    const GUARDS_CAN_FAIL = false;
+    next = Job::next_with_another_guard;
+}
+
+model once_it_runs {
+    ..guard;
+    next = Job::next_once_it_runs;
+}
+
+model once_it_runs_without_a_mark {
+    ..finds_them_by_who_started_them;
+    next = Job::next_once_it_runs;
+}
+
+model a_bad_folder {
+    ..the_folder_fails;
+    next = Job::next_with_little_but_a_bad_folder;
+}
+
+// The real code, in tools/heavy.
+test guard_drive {
+    model = guard;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "heavy", "--example", "drive_guard", "--", "openly"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 512;
+    steps = 60;
+    expect = ok;
+}
+
+test guard_drive_by_the_mark {
+    ..guard_drive;
+    model = finds_them_by_their_mark;
+    args = ["run", "-q", "--locked", "-p", "heavy", "--example", "drive_guard", "--", "silently"];
+}
+
+test guard_drive_by_who_started_them {
+    ..guard_drive;
+    model = finds_them_by_who_started_them;
+    args = [
+        "run",
+        "-q",
+        "--locked",
+        "-p",
+        "heavy",
+        "--example",
+        "drive_guard",
+        "--",
+        "without_mark"
+    ];
+    // Whoever is started is known at once, so nobody is left to find.
+    coverage = partial;
+}
+
+test one_failure_drive {
+    ..guard_drive;
+    model = one_failure;
+    args = [
+        "run",
+        "-q",
+        "--locked",
+        "-p",
+        "heavy",
+        "--example",
+        "drive_guard",
+        "--",
+        "openly",
+        "1"
+    ];
+    coverage = partial;
+}
+
+test another_guard_drive {
+    ..guard_drive;
+    model = another_guard;
+    args = [
+        "run",
+        "-q",
+        "--locked",
+        "-p",
+        "heavy",
+        "--example",
+        "drive_guard",
+        "--",
+        "without_mark",
+        "1"
+    ];
+    coverage = partial;
+}
+
+test once_it_runs_drive {
+    ..guard_drive;
+    model = once_it_runs;
+    args = [
+        "run",
+        "-q",
+        "--locked",
+        "-p",
+        "heavy",
+        "--example",
+        "drive_guard",
+        "--",
+        "openly",
+        "3",
+        "quiet"
+    ];
+    coverage = partial;
+    seeds = 1024;
+}
+
+test once_it_runs_without_a_mark_drive {
+    ..guard_drive_by_who_started_them;
+    model = once_it_runs_without_a_mark;
+    args = [
+        "run",
+        "-q",
+        "--locked",
+        "-p",
+        "heavy",
+        "--example",
+        "drive_guard",
+        "--",
+        "without_mark",
+        "3",
+        "quiet"
+    ];
+    seeds = 1024;
+}
+
+test the_folder_fails_drive {
+    ..guard_drive;
+    model = the_folder_fails;
+    args = [
+        "run",
+        "-q",
+        "--locked",
+        "-p",
+        "heavy",
+        "--example",
+        "drive_guard",
+        "--",
+        "openly",
+        "2"
+    ];
+    coverage = partial;
+}
+
+test a_bad_folder_drive {
+    ..the_folder_fails_drive;
+    model = a_bad_folder;
+}
+
+// And with one rule of the code broken.
+test starts_the_job_before_the_guard_knows_it {
+    ..guard_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "starts_the_job_before_the_guard_knows_it", "openly"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+// Where guards cannot fail, so that only the missing guard can show it.
+test a_dead_guard_is_not_replaced {
+    ..one_failure_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "a_dead_guard_is_not_replaced", "openly", "1"];
+    coverage = partial;
+    shrink = false;
+    expect = refused_enabled;
+}
+
+test a_stuck_guard_is_not_replaced {
+    ..guard_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "a_stuck_guard_is_not_replaced", "openly"];
+    coverage = partial;
+    shrink = false;
+    expect = refused_enabled;
+}
+
+test goes_on_although_no_guard_lives {
+    ..guard_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "goes_on_although_no_guard_lives", "openly"];
+    coverage = partial;
+    shrink = false;
+    expect = refused_enabled;
+}
+
+test a_front_that_cannot_look_releases {
+    ..guard_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "a_front_that_cannot_look_releases", "openly"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test a_halted_front_is_left_alone {
+    ..guard_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "a_halted_front_is_left_alone", "openly"];
+    coverage = partial;
+    shrink = false;
+    expect = refused_enabled;
+}
+
+test nobody_takes_over {
+    ..guard_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "nobody_takes_over", "openly"];
+    coverage = partial;
+    shrink = false;
+    expect = refused_enabled;
+}
+
+test runs_on_without_a_front {
+    ..guard_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "runs_on_without_a_front", "openly"];
+    coverage = partial;
+    shrink = false;
+    expect = refused_enabled;
+}
+
+test goes_over_and_stays {
+    ..once_it_runs_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "goes_over_and_stays", "openly", "3", "quiet"];
+    coverage = partial;
+    shrink = false;
+    expect = refused_enabled;
+}
+
+test stops_it_and_then_says_why {
+    ..once_it_runs_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "stops_it_and_then_says_why", "openly", "3", "quiet"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test frees_it_with_its_guards {
+    ..guard_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "frees_it_with_its_guards", "openly"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test forgets_the_mark {
+    ..guard_drive_by_the_mark;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "forgets_the_mark", "silently"];
+    coverage = partial;
+    shrink = false;
+    expect = refused_enabled;
+}
+
+test leaves_what_is_left {
+    ..one_failure_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "leaves_what_is_left", "openly", "1"];
+    coverage = partial;
+    shrink = false;
+    expect = refused_enabled;
+}
+
+test one_look_is_enough {
+    ..one_failure_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "one_look_is_enough", "openly", "1"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test a_guard_that_was_replaced_writes_again {
+    ..one_failure_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "a_guard_that_was_replaced_writes_again", "openly", "1"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test a_new_guard_knows_nothing {
+    ..another_guard_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "a_new_guard_knows_nothing", "without_mark", "1"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test goes_by_the_process_id {
+    ..once_it_runs_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "goes_by_the_process_id", "openly", "3", "quiet"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test hears_a_child_only_after_its_parent {
+    ..once_it_runs_without_a_mark_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "hears_a_child_only_after_its_parent", "without_mark", "3", "quiet"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test follows_nobody_new {
+    ..once_it_runs_without_a_mark_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "follows_nobody_new", "without_mark", "3", "quiet"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test a_new_guard_follows_nobody {
+    ..another_guard_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "a_new_guard_follows_nobody", "without_mark", "1"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test takes_the_news_of_another_job {
+    ..once_it_runs_without_a_mark_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "takes_the_news_of_another_job", "without_mark", "3", "quiet"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test takes_a_full_disk_for_a_stuck_guard {
+    ..a_bad_folder_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "takes_a_full_disk_for_a_stuck_guard", "openly", "2"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test takes_a_full_disk_for_a_stuck_job {
+    ..a_bad_folder_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "takes_a_full_disk_for_a_stuck_job", "openly", "2"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test waits_for_the_folder {
+    ..a_bad_folder_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_guard", "waits_for_the_folder", "openly", "2"];
+    coverage = partial;
+    shrink = false;
+    expect = refused_enabled;
+}

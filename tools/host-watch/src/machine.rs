@@ -25,7 +25,7 @@ mod system {
     use crate::machine::{Machine, Programs};
     use crate::programs::{About, Name, Pass};
     use crate::rule::Pressure;
-    use std::ffi::{CStr, OsStr, c_int, c_void};
+    use std::ffi::{CStr, OsStr, c_int};
     use std::os::unix::ffi::OsStrExt;
     use std::path::PathBuf;
     use std::{io, mem, ptr};
@@ -85,13 +85,11 @@ mod system {
         }
 
         fn pressure(&mut self) -> io::Result<Pressure> {
-            // SAFETY: it is an int.
-            match unsafe { sysctl::<c_int>(c"kern.memorystatus_vm_pressure_level") }? {
-                1 => Ok(Pressure::Normal),
-                2 => Ok(Pressure::Warning),
-                4 => Ok(Pressure::Critical),
-                _ => Err(io::ErrorKind::InvalidData.into()),
-            }
+            Ok(match processes::memory()?.pressure {
+                processes::Pressure::Normal => Pressure::Normal,
+                processes::Pressure::Warning => Pressure::Warning,
+                processes::Pressure::Critical => Pressure::Critical,
+            })
         }
 
         /// Of the volume with the user's files.
@@ -133,11 +131,9 @@ mod system {
         }
     }
 
-    /// Reads through libproc, so it starts no program and needs no rights.
+    /// Starts no program and needs no rights.
     #[derive(Default)]
-    pub struct MacPrograms {
-        pids: Vec<i32>,
-    }
+    pub struct MacPrograms;
 
     fn pid_info<T>(pid: i32, flavor: c_int) -> Option<T> {
         let mut value = mem::MaybeUninit::<T>::zeroed();
@@ -146,16 +142,6 @@ mod system {
         unsafe {
             let written = libc::proc_pidinfo(pid, flavor, 0, value.as_mut_ptr().cast(), size);
             (written == size).then(|| value.assume_init())
-        }
-    }
-
-    fn footprint(pid: i32) -> Option<u64> {
-        let mut usage = mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
-        // SAFETY: the flavor is that of the struct, and all zeros is a value of it.
-        unsafe {
-            let result =
-                libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, usage.as_mut_ptr().cast());
-            (result == 0).then(|| usage.assume_init().ri_phys_footprint)
         }
     }
 
@@ -176,27 +162,15 @@ mod system {
 
     impl MacPrograms {
         pub fn new() -> MacPrograms {
-            MacPrograms::default()
+            MacPrograms
         }
     }
 
     impl Programs for MacPrograms {
         fn pass(&mut self) -> io::Result<Pass> {
-            // SAFETY: with no buffer it only counts.
-            let count = unsafe { libc::proc_listallpids(ptr::null_mut(), 0) };
-            // New ones can start in between.
-            self.pids
-                .resize(usize::try_from(count).unwrap_or(0) + 64, 0);
-            let size = c_int::try_from(size_of_val(&self.pids[..])).map_err(io::Error::other)?;
-            // SAFETY: the buffer has `size` bytes.
-            let count = unsafe { libc::proc_listallpids(self.pids.as_mut_ptr().cast(), size) };
-            let count = usize::try_from(count)
-                .ok()
-                .filter(|count| *count > 0)
-                .ok_or_else(io::Error::last_os_error)?;
             let mut pass = Pass::default();
-            for pid in self.pids.iter().take(count).copied().filter(|pid| *pid > 0) {
-                match footprint(pid) {
+            for pid in processes::all()? {
+                match processes::footprint(pid) {
                     Some(size) => pass.sizes.push((pid, size)),
                     None => pass.unreadable += 1,
                 }
@@ -205,43 +179,30 @@ mod system {
         }
 
         fn about(&mut self, pid: i32) -> Option<About> {
-            let found: libc::proc_bsdinfo = pid_info(pid, libc::PROC_PIDTBSDINFO)?;
-            // The longer one is empty for some.
-            let name = Some(text(&found.pbi_name))
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| text(&found.pbi_comm));
-            let parent = i32::try_from(found.pbi_ppid).ok()?;
+            let found = processes::about(pid)?;
             Some(About {
-                name: Name::clean(&name),
-                parent,
+                name: Name::clean(&found.name),
+                parent: found.parent,
                 folder: folder(pid),
             })
         }
     }
 
-    fn lock(from: *const c_void, size: usize) {
+    /// So that they need not be read back from swap when memory is short.
+    pub fn keep_in_ram(bytes: &[u8]) {
         // SAFETY: it reads and writes nothing, and says no for an address that is not ours.
-        if let Err(error) = checked(unsafe { libc::mlock(from, size) }) {
+        let result = unsafe { libc::mlock(bytes.as_ptr().cast(), bytes.len()) };
+        if let Err(error) = checked(result) {
+            let size = bytes.len();
             eprintln!("host-watch: {size} bytes cannot be kept in RAM: {error}");
         }
     }
 
-    /// So that they need not be read back from swap when memory is short.
-    pub fn keep_in_ram(bytes: &[u8]) {
-        lock(bytes.as_ptr().cast(), bytes.len());
-    }
-
     /// Of the thread that calls it.
     pub fn keep_stack_in_ram() {
-        // SAFETY: both only read what is known about this thread. The address is the upper end.
-        let (top, size) = unsafe {
-            let own = libc::pthread_self();
-            (
-                libc::pthread_get_stackaddr_np(own),
-                libc::pthread_get_stacksize_np(own),
-            )
-        };
-        lock(top.cast::<u8>().wrapping_sub(size).cast(), size);
+        if let Err(error) = processes::keep_stack_in_ram() {
+            eprintln!("host-watch: the stack cannot be kept in RAM: {error}");
+        }
     }
 }
 

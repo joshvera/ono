@@ -1,0 +1,923 @@
+// RFD 0011, `heavy`: who may start. A job is let in by what it reserves, in the order in which the jobs asked, and a later one
+// passes only if it cannot delay the first.
+//
+// `alive` is what really runs. `reserved` is what the records say. That a record stays until nothing of its job is left is
+// the subject of `heavy-guard.spock`; here it is one rule. A waiter can be stopped or killed at any time and then does not
+// look (`away`). A job that has ended may be asked for again, so there is always somebody to starve the first.
+
+type Job;
+
+struct Need {
+    memory: Int,
+    cores: Int,
+}
+
+const NEEDS: Set<Need>;
+const MEMORY: Int;
+const CORES: Int;
+const JOBS: Int;
+const HAS_LOW: Bool;
+// Somebody lowers the limit while jobs wait and run.
+const LOWERED_TO: Int;
+// A process can outlive SIGKILL for a while, for instance as it waits for a disk.
+const SOME_DO_NOT_DIE: Bool;
+// The rules.
+const COUNTS_WHAT_IS_RESERVED: Bool;
+const LOOKS_AND_STARTS_IN_ONE_STEP: Bool;
+const COUNTS_CORES: Bool;
+const COUNTS_JOBS: Bool;
+const NEVER_DELAYS_THE_FIRST: Bool;
+const EARLIEST_THAT_MAY: Bool;
+const PASSES_ONE_THAT_DOES_NOT_LOOK: Bool;
+const RELEASED_WHEN_NOTHING_IS_LEFT: Bool;
+const LOW_STOPS_ONE_AT_A_TIME: Bool;
+const LEAVES_A_PAUSE: Bool;
+const REFUSES_WHAT_CANNOT_FIT: Bool;
+const WAITS_FOR_ONE_THAT_DOES_NOT_DIE: Bool;
+
+struct Queue {
+    need: Map<Job, Need>,
+    // The limit that the settings give now.
+    memory: Int,
+    // Those that wait, in the order in which they asked.
+    line: Seq<Job>,
+    away: Set<Job>,
+    // Has seen that it may start. Only without the lock can anything happen between that and the start.
+    cleared: Set<Job>,
+    reserved: Set<Job>,
+    alive: Set<Job>,
+    // Has taken what it reserved. Until then, it looks free.
+    grown: Set<Job>,
+    // Memory of the machine is critically low, and whom the guards chose to stop for it.
+    low: Bool,
+    stopping: Set<Job>,
+    // Of those, who does not die.
+    hanging: Set<Job>,
+    // A job has gone a moment ago. What it used is not yet to be seen in the memory of the machine.
+    settling: Bool,
+    // History: who started while the present first was the first.
+    passed: Set<Job>,
+}
+
+fn memory_of(need: Map<Job, Need>, jobs: Set<Job>) -> Int {
+    if jobs.len() == 0 {
+        0
+    } else {
+        let j = choose j in jobs {
+            true
+        };
+        need[j].memory + memory_of(need, jobs - {j})
+    }
+}
+
+fn cores_of(need: Map<Job, Need>, jobs: Set<Job>) -> Int {
+    if jobs.len() == 0 {
+        0
+    } else {
+        let j = choose j in jobs {
+            true
+        };
+        need[j].cores + cores_of(need, jobs - {j})
+    }
+}
+
+impl Queue {
+    action init() -> Queue {
+        let need = one_of(maps({j for j: Job}, NEEDS));
+        Queue {
+            need,
+            memory: MEMORY,
+            line: [],
+            away: {},
+            cleared: {},
+            reserved: {},
+            alive: {},
+            grown: {},
+            low: false,
+            stopping: {},
+            hanging: {},
+            settling: false,
+            passed: {},
+        }
+    }
+
+    // ─── What a waiter works out ───────────────────────────────────────────
+
+    // Within the limits, whichever rules are on.
+    fn is_within(self, jobs: Set<Job>) -> Bool {
+        memory_of(self.need, jobs) <= MEMORY
+        && cores_of(self.need, jobs) <= CORES
+        && jobs.len() <= JOBS
+    }
+
+    fn fits(self, j: Job, others: Set<Job>) -> Bool {
+        let all_of_them = others | {j};
+        memory_of(self.need, all_of_them) <= self.memory
+        && (COUNTS_CORES ==> cores_of(self.need, all_of_them) <= CORES)
+        && (COUNTS_JOBS ==> all_of_them.len() <= JOBS)
+    }
+
+    fn counted(self) -> Set<Job> {
+        if COUNTS_WHAT_IS_RESERVED { self.reserved } else { self.reserved & self.grown }
+    }
+
+    fn is_in_line(self, j: Job) -> Bool {
+        exists i in 0..self.line.len() {
+            self.line[i] == j
+        }
+    }
+
+    fn is_waiting(self, j: Job) -> Bool {
+        self.is_in_line(j) && (PASSES_ONE_THAT_DOES_NOT_LOOK ==> !(j in self.away))
+    }
+
+    fn is_before(self, a: Job, b: Job) -> Bool {
+        exists i in 0..self.line.len() {
+            self.line[i] == a
+            && exists k in 0..self.line.len() {
+                self.line[k] == b && i < k
+            }
+        }
+    }
+
+    fn is_first(self, j: Job) -> Bool {
+        self.is_waiting(j)
+        && all o: Job {
+            self.is_waiting(o) ==> !self.is_before(o, j)
+        }
+    }
+
+    // Whichever of the running jobs end first, does the first fit without this one and not beside it?
+    fn could_delay(self, j: Job, first: Job) -> Bool {
+        exists left in self.reserved.subsets() {
+            self.fits(first, left) && !self.fits(first, left | {j})
+        }
+    }
+
+    fn may_start(self, j: Job) -> Bool {
+        self.is_waiting(j)
+        && self.fits(j, self.counted())
+        && (
+            self.is_first(j)
+            || all f: Job {
+                self.is_first(f) && NEVER_DELAYS_THE_FIRST ==> !self.could_delay(j, f)
+            }
+        )
+    }
+
+    fn is_next(self, j: Job) -> Bool {
+        self.may_start(j)
+        && (
+            EARLIEST_THAT_MAY
+            ==> all o: Job {
+                self.may_start(o) ==> !self.is_before(o, j)
+            }
+        )
+    }
+
+    // ─── Steps ─────────────────────────────────────────────────────────────
+
+    // Who passed counts only for as long as the first stays the first.
+    fn after(self, next: Queue) -> Queue {
+        if all j: Job {
+            self.is_first(j) == next.is_first(j)
+        } {
+            next
+        } else {
+            Queue {
+                ..next,
+                passed: {},
+            }
+        }
+    }
+
+    fn without(line: Seq<Job>, j: Job) -> Seq<Job> {
+        if line.len() == 0 {
+            []
+        } else if line.head() == j {
+            line.tail()
+        } else {
+            [line.head()] ++ Queue::without(line.tail(), j)
+        }
+    }
+
+    fn started(self, j: Job) -> Queue {
+        self.after(Queue {
+            ..self,
+            line: Queue::without(self.line, j),
+            cleared: self.cleared - {j},
+            reserved: self.reserved | {j},
+            alive: self.alive | {j},
+            passed: if self.is_first(j) { self.passed } else { self.passed | {j} },
+        })
+    }
+
+    action ask(self, j: Job) -> Queue {
+        require !self.is_in_line(j) && !(j in self.reserved) && !(j in self.alive);
+        self.after(Queue {
+            ..self,
+            line: self.line.push(j),
+            away: self.away - {j},
+        })
+    }
+
+    // Under the lock of the state folder.
+    action start(self, j: Job) -> Queue {
+        require LOOKS_AND_STARTS_IN_ONE_STEP && !self.low;
+        require !(j in self.away) && self.is_next(j);
+        self.started(j)
+    }
+
+    // Its reservation is larger than the limit has become.
+    action refuse(self, j: Job) -> Queue {
+        require REFUSES_WHAT_CANNOT_FIT
+        && self.is_waiting(j)
+        && !(j in self.away)
+        && !self.fits(j, {});
+        self.after(Queue {
+            ..self,
+            line: Queue::without(self.line, j),
+        })
+    }
+
+    action lower_the_limit(self) -> Queue {
+        require self.memory > LOWERED_TO;
+        Queue {
+            ..self,
+            memory: LOWERED_TO,
+        }
+    }
+
+    action look(self, j: Job) -> Queue {
+        require !LOOKS_AND_STARTS_IN_ONE_STEP && !self.low;
+        require !(j in self.away) && !(j in self.cleared) && self.is_next(j);
+        Queue {
+            ..self,
+            cleared: self.cleared | {j},
+        }
+    }
+
+    action start_after_look(self, j: Job) -> Queue {
+        require j in self.cleared && !(j in self.away);
+        self.started(j)
+    }
+
+    // SIGSTOP, Ctrl-Z or kill -9 of one that waits.
+    action goes_away(self, j: Job) -> Queue {
+        require self.is_in_line(j) && !(j in self.away);
+        self.after(Queue {
+            ..self,
+            away: self.away | {j},
+        })
+    }
+
+    action comes_back(self, j: Job) -> Queue {
+        require j in self.away;
+        self.after(Queue {
+            ..self,
+            away: self.away - {j},
+        })
+    }
+
+    action grow(self, j: Job) -> Queue {
+        require j in self.alive && !(j in self.grown);
+        Queue {
+            ..self,
+            grown: self.grown | {j},
+        }
+    }
+
+    action end(self, j: Job) -> Queue {
+        require j in self.alive;
+        Queue {
+            ..self,
+            alive: self.alive - {j},
+            grown: self.grown - {j},
+        }
+    }
+
+    action release(self, j: Job) -> Queue {
+        require j in self.reserved;
+        require RELEASED_WHEN_NOTHING_IS_LEFT ==> !(j in self.alive);
+        Queue {
+            ..self,
+            reserved: self.reserved - {j},
+            stopping: self.stopping - {j},
+            hanging: self.hanging - {j},
+            settling: self.low,
+            passed: self.passed - {j},
+        }
+    }
+
+    action memory_runs_low(self) -> Queue {
+        require HAS_LOW && !self.low;
+        Queue {
+            ..self,
+            low: true,
+        }
+    }
+
+    action memory_is_back(self) -> Queue {
+        require self.low;
+        Queue {
+            ..self,
+            low: false,
+            settling: false,
+        }
+    }
+
+    // Of which the machine is awake.
+    action a_moment_passes(self) -> Queue {
+        require self.settling;
+        Queue {
+            ..self,
+            settling: false,
+        }
+    }
+
+    fn waits_for(self) -> Set<Job> {
+        if WAITS_FOR_ONE_THAT_DOES_NOT_DIE { self.stopping } else { self.stopping - self.hanging }
+    }
+
+    // A guard decides this for its own job, under a lock. The next one waits until this one is gone, or has not died in time.
+    action stop_for_memory(self, j: Job) -> Queue {
+        require self.low && j in self.reserved && j in self.alive && !(j in self.stopping);
+        require LOW_STOPS_ONE_AT_A_TIME ==> self.waits_for().len() == 0;
+        require LEAVES_A_PAUSE ==> !self.settling;
+        Queue {
+            ..self,
+            stopping: self.stopping | {j},
+        }
+    }
+
+    action does_not_die(self, j: Job) -> Queue {
+        require SOME_DO_NOT_DIE && j in self.stopping && j in self.alive && !(j in self.hanging);
+        Queue {
+            ..self,
+            hanging: self.hanging | {j},
+            settling: false,
+        }
+    }
+
+    action next(self) -> Queue {
+        any {
+            any j: Job {
+                self.ask(j),
+                self.start(j),
+                self.goes_away(j),
+                self.comes_back(j),
+                self.grow(j),
+                self.end(j),
+                self.release(j),
+                self.stop_for_memory(j),
+                self.does_not_die(j),
+                self.refuse(j),
+            },
+            self.lower_the_limit(),
+            self.memory_runs_low(),
+            self.memory_is_back(),
+            self.a_moment_passes(),
+        }
+    }
+
+    action next_without_the_lock(self) -> Queue {
+        any { self.next(), any j: Job { self.look(j), self.start_after_look(j), }, }
+    }
+
+    action next_without_trouble(self) -> Queue {
+        any { any j: Job { self.ask(j), self.start(j), self.end(j), self.release(j), }, }
+    }
+
+    // For a drive test that has to come far.
+    action next_for_low_memory(self) -> Queue {
+        any {
+            any j: Job {
+                self.ask(j),
+                self.start(j),
+                self.end(j),
+                self.release(j),
+                self.stop_for_memory(j),
+                self.does_not_die(j),
+            },
+            self.memory_runs_low(),
+            self.memory_is_back(),
+            self.a_moment_passes(),
+        }
+    }
+
+    // ─── What has to hold ──────────────────────────────────────────────────
+
+    // Of what really runs and of what is promised.
+    fn never_too_much(self) -> Bool {
+        self.is_within(self.alive | self.reserved)
+    }
+
+    // If the first would fit without those that passed it, it fits.
+    fn the_first_waits_for_nobody_later(self) -> Bool {
+        all f: Job {
+            self.is_first(f)
+            && self.fits(f, self.reserved - self.passed)
+            ==> self.fits(f, self.reserved)
+        }
+    }
+
+    // Of two that could both start, the one that asked later does not go first.
+    fn starts_in_order(self, next: Queue) -> Bool {
+        all j: Job {
+            j in next.reserved
+            && !(j in self.reserved)
+            ==> all o: Job {
+                self.may_start(o) ==> !self.is_before(o, j)
+            }
+        }
+    }
+
+    fn only_one_is_stopped_at_a_time(self) -> Bool {
+        (self.stopping - self.hanging).len() <= 1
+    }
+
+    // The job that has gone may have been enough.
+    fn nobody_is_stopped_too_soon(self, next: Queue) -> Bool {
+        self.settling ==> (next.stopping - self.stopping).len() == 0
+    }
+
+    // Witness: somebody does pass.
+    fn nobody_ever_passes(self) -> Bool {
+        self.passed.len() == 0
+    }
+
+    // One that does not die does not keep the others from being stopped while memory stays low.
+    fn low_memory_is_answered() -> Temporal {
+        all j: Job {
+            leads_to(
+                fn(q: Queue) {
+                    q.low && j in q.hanging && (q.alive - q.stopping).len() > 0
+                },
+                fn(q: Queue) {
+                    !q.low
+                    || !(j in q.hanging)
+                    || q.stopping.len() > 1
+                    || (q.alive - q.stopping).len() == 0
+                },
+            )
+        }
+    }
+
+    // One that goes on looking gets its turn or is refused, although the others ask again and again.
+    fn everybody_gets_a_turn() -> Temporal {
+        all j: Job {
+            leads_to(
+                fn(q: Queue) {
+                    q.is_in_line(j) && !(j in q.away)
+                },
+                fn(q: Queue) {
+                    !q.is_in_line(j) || j in q.away
+                },
+            )
+        }
+    }
+}
+
+model queue {
+    type Job = {a, b, c};
+    const NEEDS = {
+        Need { memory: 1, cores: 1 },
+        Need { memory: 2, cores: 1 },
+        Need { memory: 1, cores: 3 },
+        Need { memory: 3, cores: 2 },
+        Need { memory: 4, cores: 1 },
+    };
+    const MEMORY = 4;
+    const CORES = 4;
+    const JOBS = 2;
+    const HAS_LOW = true;
+    const COUNTS_WHAT_IS_RESERVED = true;
+    const LOOKS_AND_STARTS_IN_ONE_STEP = true;
+    const COUNTS_CORES = true;
+    const COUNTS_JOBS = true;
+    const NEVER_DELAYS_THE_FIRST = true;
+    const EARLIEST_THAT_MAY = true;
+    const PASSES_ONE_THAT_DOES_NOT_LOOK = true;
+    const RELEASED_WHEN_NOTHING_IS_LEFT = true;
+    const LOW_STOPS_ONE_AT_A_TIME = true;
+    const LEAVES_A_PAUSE = true;
+    const LOWERED_TO = 4;
+    const SOME_DO_NOT_DIE = false;
+    const REFUSES_WHAT_CANNOT_FIT = true;
+    const WAITS_FOR_ONE_THAT_DOES_NOT_DIE = false;
+    init = Queue::init;
+    next = Queue::next;
+    invariants = [
+        Queue::never_too_much,
+        Queue::the_first_waits_for_nobody_later,
+        Queue::only_one_is_stopped_at_a_time,
+    ];
+    step_properties = [
+        Queue::starts_in_order,
+        Queue::nobody_is_stopped_too_soon,
+    ];
+    deadlock = false;
+}
+
+// Four jobs, with room for three.
+model queue_of_four {
+    ..queue;
+    type Job = {a, b, c, d};
+    const NEEDS = {
+        Need { memory: 1, cores: 2 },
+        Need { memory: 2, cores: 1 },
+        Need { memory: 4, cores: 1 },
+    };
+    const JOBS = 3;
+    const HAS_LOW = false;
+}
+
+model everybody_gets_a_turn {
+    ..queue;
+    const NEEDS = {
+        Need { memory: 1, cores: 1 },
+        Need { memory: 3, cores: 2 },
+        Need { memory: 4, cores: 1 },
+    };
+    const HAS_LOW = false;
+    invariants = [];
+    step_properties = [];
+    properties = [Queue::everybody_gets_a_turn];
+    fairness = [
+        // Strongly, or one that is stopped and continued for ever would hold the others up.
+        all j: Job {
+            strongly_fair(fn(q: Queue) { q.start(j) })
+        },
+        all j: Job {
+            weakly_fair(fn(q: Queue) { q.end(j) })
+        },
+        all j: Job {
+            weakly_fair(fn(q: Queue) { q.release(j) })
+        },
+    ];
+}
+
+model the_limit_is_lowered {
+    ..everybody_gets_a_turn;
+    const LOWERED_TO = 3;
+    fairness = [
+        all j: Job {
+            strongly_fair(fn(q: Queue) { q.start(j) })
+        },
+        all j: Job {
+            strongly_fair(fn(q: Queue) { q.refuse(j) })
+        },
+        all j: Job {
+            weakly_fair(fn(q: Queue) { q.end(j) })
+        },
+        all j: Job {
+            weakly_fair(fn(q: Queue) { q.release(j) })
+        },
+    ];
+}
+
+model one_does_not_die {
+    ..queue;
+    const NEEDS = {Need { memory: 1, cores: 1 },};
+    const JOBS = 3;
+    const SOME_DO_NOT_DIE = true;
+    properties = [Queue::low_memory_is_answered];
+    fairness = [
+        all j: Job {
+            strongly_fair(fn(q: Queue) { q.stop_for_memory(j) })
+        },
+        weakly_fair(fn(q: Queue) { q.a_moment_passes() }),
+    ];
+}
+
+// Controls. Each one has to fail.
+model somebody_passes {
+    ..queue;
+    invariants = [Queue::nobody_ever_passes];
+    expect = invariant(Queue::nobody_ever_passes);
+}
+
+model admits_by_what_is_free_now {
+    ..queue;
+    const COUNTS_WHAT_IS_RESERVED = false;
+    invariants = [Queue::never_too_much];
+    expect = invariant(Queue::never_too_much);
+}
+
+model looks_without_the_lock {
+    ..queue;
+    const LOOKS_AND_STARTS_IN_ONE_STEP = false;
+    next = Queue::next_without_the_lock;
+    invariants = [Queue::never_too_much];
+    step_properties = [];
+    expect = invariant(Queue::never_too_much);
+}
+
+model forgets_the_cores {
+    ..queue;
+    const COUNTS_CORES = false;
+    invariants = [Queue::never_too_much];
+    expect = invariant(Queue::never_too_much);
+}
+
+model forgets_the_number_of_jobs {
+    ..queue;
+    const COUNTS_JOBS = false;
+    invariants = [Queue::never_too_much];
+    expect = invariant(Queue::never_too_much);
+}
+
+model frees_what_still_runs {
+    ..queue;
+    const RELEASED_WHEN_NOTHING_IS_LEFT = false;
+    invariants = [Queue::never_too_much];
+    expect = invariant(Queue::never_too_much);
+}
+
+model whoever_fits_may_pass {
+    ..queue;
+    const NEVER_DELAYS_THE_FIRST = false;
+    expect = invariant(Queue::the_first_waits_for_nobody_later);
+}
+
+model whoever_fits_may_pass_for_ever {
+    ..everybody_gets_a_turn;
+    const NEVER_DELAYS_THE_FIRST = false;
+    expect = property(Queue::everybody_gets_a_turn);
+}
+
+model any_that_may_goes_first {
+    ..queue;
+    const EARLIEST_THAT_MAY = false;
+    expect = step_property(Queue::starts_in_order);
+}
+
+model waits_for_one_that_does_not_look {
+    ..everybody_gets_a_turn;
+    const PASSES_ONE_THAT_DOES_NOT_LOOK = false;
+    expect = property(Queue::everybody_gets_a_turn);
+}
+
+model stops_all_when_memory_is_low {
+    ..queue;
+    const LOW_STOPS_ONE_AT_A_TIME = false;
+    expect = invariant(Queue::only_one_is_stopped_at_a_time);
+}
+
+model stops_the_next_one_too_soon {
+    ..queue;
+    const LEAVES_A_PAUSE = false;
+    expect = step_property(Queue::nobody_is_stopped_too_soon);
+}
+
+model waits_for_what_can_never_fit {
+    ..the_limit_is_lowered;
+    const REFUSES_WHAT_CANNOT_FIT = false;
+    expect = property(Queue::everybody_gets_a_turn);
+}
+
+model waits_for_one_that_does_not_die {
+    ..one_does_not_die;
+    const WAITS_FOR_ONE_THAT_DOES_NOT_DIE = true;
+    expect = property(Queue::low_memory_is_answered);
+}
+
+// All of it at once, for the drive tests. Who has passed the first may stand in its way once the limit was lowered.
+model driven {
+    ..queue;
+    const LOWERED_TO = 3;
+    const SOME_DO_NOT_DIE = true;
+    invariants = [
+        Queue::never_too_much,
+        Queue::only_one_is_stopped_at_a_time,
+    ];
+}
+
+// Where one often passes the first, and where that would often delay it. For drive tests that come to it soon.
+model passing {
+    ..driven;
+    const NEEDS = {
+        Need { memory: 1, cores: 1 },
+        Need { memory: 1, cores: 3 },
+        Need { memory: 3, cores: 2 },
+    };
+    next = Queue::next_without_trouble;
+}
+
+model not_passing {
+    ..passing;
+    const NEEDS = {Need { memory: 1, cores: 1 }, Need { memory: 4, cores: 1 },};
+}
+
+// With one kind of job, the drive tests also try most of what may not happen.
+model small_jobs {
+    ..driven;
+    const NEEDS = {Need { memory: 1, cores: 1 },};
+}
+
+model low_memory {
+    ..small_jobs;
+    next = Queue::next_for_low_memory;
+}
+
+// The real code, in tools/heavy.
+test queue_drive {
+    model = driven;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "heavy", "--example", "drive_queue"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 60;
+    expect = ok;
+}
+
+test queue_drive_of_small_jobs {
+    ..queue_drive;
+    model = small_jobs;
+    args = ["run", "-q", "--locked", "-p", "heavy", "--example", "drive_queue", "--", "0"];
+    coverage = partial;
+}
+
+test passing_drive {
+    ..queue_drive;
+    model = passing;
+    args = ["run", "-q", "--locked", "-p", "heavy", "--example", "drive_queue", "--", "0,2,3"];
+    coverage = partial;
+}
+
+test not_passing_drive {
+    ..passing_drive;
+    model = not_passing;
+    args = ["run", "-q", "--locked", "-p", "heavy", "--example", "drive_queue", "--", "0,4"];
+}
+
+test low_memory_drive {
+    ..queue_drive_of_small_jobs;
+    model = low_memory;
+    coverage = strict;
+    disabled_every = 2;
+}
+
+// And with one rule of the code broken.
+test admits_by_what_is_free_now {
+    ..queue_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_queue", "admits_by_what_is_free_now"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test whoever_fits_may_pass {
+    ..not_passing_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_queue", "whoever_fits_may_pass", "0,4"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test nobody_passes {
+    ..passing_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_queue", "nobody_passes", "0,2,3"];
+    coverage = partial;
+    shrink = false;
+    expect = refused_enabled;
+}
+
+test any_that_may_goes_first {
+    ..queue_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_queue", "any_that_may_goes_first"];
+    coverage = partial;
+    shrink = false;
+    expect = refused_enabled;
+}
+
+test waits_for_one_that_does_not_look {
+    ..queue_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_queue", "waits_for_one_that_does_not_look"];
+    coverage = partial;
+    shrink = false;
+    expect = refused_enabled;
+}
+
+test keeps_no_place {
+    ..queue_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_queue", "keeps_no_place"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test starts_while_memory_is_low {
+    ..queue_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_queue", "starts_while_memory_is_low"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test keeps_what_can_never_fit {
+    ..queue_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_queue", "keeps_what_can_never_fit"];
+    coverage = partial;
+    shrink = false;
+    expect = refused_enabled;
+}
+
+test a_released_job_counts {
+    ..queue_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_queue", "a_released_job_counts"];
+    coverage = partial;
+    shrink = false;
+    expect = refused_enabled;
+}
+
+test low_waits_for_ever {
+    ..queue_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_queue", "low_waits_for_ever"];
+    coverage = partial;
+    shrink = false;
+    expect = refused_enabled;
+}
+
+test forgets_the_number_of_jobs {
+    ..queue_drive_of_small_jobs;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_queue", "forgets_the_number_of_jobs", "0"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test low_stops_several_at_a_time {
+    ..low_memory_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_queue", "low_stops_several_at_a_time", "0"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test forgets_the_cores {
+    ..queue_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_queue", "forgets_the_cores", "2"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test low_leaves_no_pause {
+    ..low_memory_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_queue", "low_leaves_no_pause", "0"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test low_counts_the_time_of_sleep {
+    ..low_memory_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_queue", "low_counts_the_time_of_sleep", "0"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test low_forgets_one_between_two_guards {
+    ..low_memory_drive;
+    runtime = node;
+    entry = "tools/heavy/drive/mutant.mjs";
+    args = ["drive_queue", "low_forgets_one_between_two_guards", "0"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}

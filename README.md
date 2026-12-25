@@ -245,6 +245,10 @@ node tools/pr-watch/src/main.ts --dry-run   # what it would send. Needs its conf
 
 [`tools/host-watch`](tools/host-watch/README.md) runs on your Mac, records which programs use its memory, and prompts one orchestrator when the disk or the memory runs out, or when Rex or ono is not usable. It stops nothing.
 
+### Large jobs: `heavy`, optional
+
+[`tools/heavy`](tools/heavy/README.md) is one queue for the builds, proofs and model checks of all agents on a machine. A job waits until the memory and cores that it reserves are free, and is stopped if it uses more. It works without ono.
+
 ### When something waits for you
 
 `ono-web` shows what needs a person: a vacant role, a delivery that may not have arrived, a tab whose composer holds mail back, and questions from agents. Permission prompts are shown there too, but you answer them in the agent's own tab.
@@ -379,6 +383,7 @@ The status is that of the code on `main`. The headers of RFDs 0001 to 0003 still
 | [0008](docs/rfds/RFD0008-failure-causes.md) | Why a turn failed, and when a usage limit resets | **Built.** Not yet compared with a real limit ([checklist](docs/rfds/RFD0008-implementation-checklist.md)) |
 | [0009](docs/rfds/RFD0009-transcript-activity.md) | A busy worker is not silent | **Built.** Not yet tried with a real long turn |
 | [0010](docs/rfds/RFD0010-restart.md) | Restarting orchestrators | **Built.** Tried with Claude Code and a stand-in model, not with the other harnesses or a deployed worker |
+| [0011](docs/rfds/RFD0011-heavy.md) | One queue for the large jobs of a machine | **Built.** Not yet installed anywhere |
 
 Research worth reading first. The rest is in [`docs/research/`](docs/research):
 
