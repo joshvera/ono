@@ -175,7 +175,7 @@ test("a second adoption is compared with what is true now, one argument at a tim
   // A person has renamed the tab, so the first call is not true any more.
   account.must({ type: "renamed", session: "s", count: 1, label: "Theirs" });
   again({ name: "lead" }, false);
-  again({ name: "Theirs", emoji: "" }, true);
+  again({ name: "Theirs", emoji: "🔥" }, true);
 });
 
 test("an agent that ono opened counts as adopted, and one that has ended does not", () => {

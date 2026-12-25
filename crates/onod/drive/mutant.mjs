@@ -120,8 +120,16 @@ const rules = {
   a_restart_forgets_the_refusal: ["status","self.lose_sight();","self.lose_sight();self.refused = false;"],
   a_refusal_leaves_a_receipt: ["input","s.receipts.retain(|r| r.key != key);","();"],
   own_event_is_a_rename: ["names", "at.revision > self.seen", "true"],
+  // This one also stands for an older onod in specs/adoption-and-rename.spock.
+  correction_buries_a_rename: ["names", "if was_buried && !self.is_guest()", "if false && was_buried && !self.is_guest()"],
+  only_the_last_write_is_kept_in_mind: ["names", "if self.stored.is_theirs {\n                    self.buried.push(", "if self.stored.is_theirs {\n                    self.buried.clear();\n                    self.buried.push("],
+  only_the_last_that_waited_is_told: ["names", "self.news.push((self.stored.renames, label));", "self.news = vec![(self.stored.renames, label)];"],
+  own_events_are_dug_up: ["names", "at.revision < b.until;\n        let was_buried", "at.revision <= b.until;\n        let was_buried"],
+  whose_name_it_is_is_not_on_file: ["names", "    pub is_theirs: bool,", "    #[serde(skip)]\n    pub is_theirs: bool,"],
+  a_dug_up_name_counts_as_shown: ["names", "self.stored.agreed = shown;", "let _ = shown;"],
+  agents_update_gives_way: ["names", "self.stored.is_theirs &= self.stored.untaken || !is_new;", ""],
   events_do_not_wait_for_the_answer: ["names", "let is_settled = self.stored.stage == Stage::Known && self.stored.writing.is_none();", "let is_settled = self.stored.stage == Stage::Known;"],
-  lost_write_is_a_rename: ["names", "self.stored.lost_labels.iter().any(|l| l.label == label)", "false"],
+  lost_write_is_a_rename: ["names", "self.stored.lost_labels.iter().any(|l| l.label == *label)", "false"],
   lost_write_is_ours_forever: ["names", "&& now.awake_ms < lost.until_ms", ""],
   lost_write_reaches_another_rex: ["names", "lost.era == *now.era &&", ""],
   name_wins_after_a_gap: ["names", "self.look(at.label);\n            return;", "self.stored.agreed = at.label;\n            return;"],
@@ -132,7 +140,7 @@ const rules = {
   older_file_counts_from_zero: ["names", "impl From<Stored> for Names {\n    fn from(stored: Stored) -> Self {", "impl From<Stored> for Names {\n    fn from(mut stored: Stored) -> Self {\n        if stored.stage == Stage::Nothing { stored.stage = Stage::Known; }"],
   named_tab_loses_its_name: ["names", "if is_named_by_tab &&", "if false && is_named_by_tab &&"],
   rename_before_the_first_name_is_missed: ["names", "Stage::Read => {\n                self.stored.stage = Stage::ToldAfterRead;\n                self.sight = Sight::Unread;\n            }", "Stage::Read => self.stored.stage = Stage::Known,"],
-  guest_renames_the_window: ["names", "if ours || self.is_guest() {", "if ours {"],
+  guest_renames_the_window: ["names", "if self.is_lost(&label) || self.is_guest() {", "if self.is_lost(&label) {"],
   untaken_rename_is_written_over: ["names", "&& !self.stored.untaken\n            && !self.waits", "&& !self.waits"],
   repeated_rename_has_the_label_of_now: ["names", "then_some((*renames, wanted))", "then_some((*renames, &self.stored.agreed))"],
   label_of_an_open_is_not_known: ["names", "agreed: sent,", "agreed: None,"],
@@ -247,7 +255,7 @@ if (isOfOno) {
     .replace(/^onod = .*$/m, 'onod = { package = "' + pkg + '", path = "../onod" }'));
   tree("crates/ono/src").forEach(path => copy(path));
   copy("crates/ono/examples/settle.rs", "crates/ono/examples/" + example + ".rs");
-} else copy("crates/onod/examples/" + (["open", "names", "restart", "background"].includes(model) ? model : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
+} else copy("crates/onod/examples/" + (["open", "names", "rename", "restart", "background"].includes(model) ? model : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
 copy("crates/onod/tests/common/mod.rs");
 copy("crates/onod/tests/common/family.rs");
 const build = spawnSync("cargo", ["run", "-q", "--offline", "--manifest-path", root + "/Cargo.toml",

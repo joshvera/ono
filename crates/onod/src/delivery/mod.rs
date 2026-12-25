@@ -15,7 +15,11 @@ pub use note::{Abandoned, Ignored, Note, Unread};
 pub use parts::{FileId, Part, Sighting, Source};
 pub use rest::Unrest;
 
-use crate::{log::Log, names::Names, process::ProcessIdentity};
+use crate::{
+    log::Log,
+    names::{Label, Names},
+    process::ProcessIdentity,
+};
 use ono_harnesses::{Moment, event::*};
 use ono_harnesses::{Screen, Typed};
 use ono_rex::{
@@ -516,11 +520,20 @@ impl Session {
     /// The last rename that the worker has not taken.
     pub(crate) fn renamed(&self) -> Option<HostReport> {
         let (count, label) = self.names()?.untaken()?;
-        Some(HostReport::Renamed {
+        Some(self.rename(count, label.clone()))
+    }
+    /// Each rename since the last time.
+    pub(crate) fn take_renames(&mut self) -> Vec<HostReport> {
+        let news = self.names.take_news().into_iter();
+        news.map(|(count, label)| self.rename(count, label))
+            .collect()
+    }
+    fn rename(&self, count: u32, label: Label) -> HostReport {
+        HostReport::Renamed {
             session: self.id.clone(),
             count,
-            label: label.clone(),
-        })
+            label,
+        }
     }
     pub fn conversation(&self) -> Option<&Conversation> {
         self.conversation.as_ref()
@@ -751,7 +764,6 @@ impl Session {
             });
         }
         out.extend(self.links().skip(old.links.len()));
-        out.extend(self.renamed().filter(|_| self.renamed() != old.renamed()));
         out
     }
     fn abandon(&mut self, why: Abandoned) {
