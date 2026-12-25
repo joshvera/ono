@@ -99,6 +99,8 @@ fn nested() -> Vec<Kin> {
     ]
 }
 impl Kin {
+    // `TIOCSCTTY` has another type than `ioctl` takes on macOS, and the same on Linux.
+    #[allow(clippy::useless_conversion)]
     fn start(&self, dir: &Path) -> Child {
         let mut command = std::process::Command::new(dir.join(&self.program));
         command
