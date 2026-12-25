@@ -22,7 +22,7 @@ impl Own {
 
 /// The time of its start, in ticks since the machine started, and its ID, which has at most 22 bits.
 fn unique(pid: i32, started: u64) -> u64 {
-    started << 22 | u64::from(pid.cast_unsigned())
+    (started << 22) | u64::from(pid.cast_unsigned())
 }
 
 pub fn process(pid: i32) -> Option<Process> {

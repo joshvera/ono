@@ -424,6 +424,8 @@ fn variables_of(file: &JobFile, settings: &Settings) -> io::Result<BTreeMap<OsSt
 /// On Linux, orphans of the job become children of the front. Not if it already has children, because theirs would come too.
 #[cfg(target_os = "linux")]
 fn adopt_orphans(file: &JobFile) -> io::Result<()> {
+    use crate::system::System;
+    const ON: libc::c_ulong = 1;
     let mut system = Real::new();
     let own = file.front.unique;
     if system
@@ -436,7 +438,7 @@ fn adopt_orphans(file: &JobFile) -> io::Result<()> {
         ));
     }
     // SAFETY: it takes numbers only.
-    if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
+    if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, ON) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
