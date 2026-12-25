@@ -45,7 +45,9 @@ while a hook is on its way, and notes in ended or resumed sessions are tested wi
 `src/engine/backgrounding.rs`, on macOS only. Three counterexamples of the design have no fault
 here. `a_job_can_be_followed_if_two_hooks_miss` is a limit of it, and `a_later_process_is_followed`
 and `a_tie_moves` only show that these states are reached. `the_note_outlives_a_start` breaks the
-half of its rule that is in `Log::converse`.
+half of its rule that is in `Log::converse`. `an_agent_below_the_tied_one_counts` has
+no design counterexample, because the design takes `caller::session_of` for granted. With it a
+nested `claude -p` speaks for the tied session, and with `any_shape_is_tied` one is tied itself.
 
 `names` has an adapter of its own too, `examples/names.rs`, with Rex, the person and
 `ono-worker` simulated. Narrow models of it lose a write, have one refused and move a pane, which

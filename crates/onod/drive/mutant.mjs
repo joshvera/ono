@@ -132,6 +132,7 @@ const rules = {
   write_is_not_stored: ["names", "era: era.clone(),\n        });\n        Some(Write {", "era: era.clone(),\n        });\n        if true { self.stored.writing = None; }\n        Some(Write {"],
   nothing_is_tied: ["background", "if !self.begun.contains(&agent) =>", "if false && !self.begun.contains(&agent) =>"],
   any_shape_is_tied: ["caller", "(is_one_program && is_hosted).then_some(agent)", "Some(agent)"],
+  an_agent_below_the_tied_one_counts: ["background","caller::session_of(heard.caller, &known).ok()","{ let roots: &caller::Roots = &known; std::iter::successors(heard.caller, |p| p.parent().filter(|q| q.pid > 1)).take(64).find_map(|p| roots.iter().find(|(_, root)| **root == p)).map(|(id, _)| id.as_str()) }"],
   a_new_conversation_is_tied: ["background", "if !self.begun.contains(&agent) =>", "=>"],
   the_conversation_is_tied: ["background", "let Some(prompt) = heard.prompt else {", "let tied = tied.or_else(|| log.sessions().find(|s| s.background().is_some() && s.conversation().is_some_and(|c| c.id == heard.conversation)).map(Session::id));\n        let Some(prompt) = heard.prompt else {"],
   tying_forgets_nothing: ["tie", "if !s.full {", "if false {"],

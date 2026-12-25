@@ -203,6 +203,19 @@ test any_shape_is_tied {
     expect = diverges;
 }
 
+test an_agent_below_the_tied_one_counts {
+    model = background;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["background", "an_agent_below_the_tied_one_counts"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 40;
+    expect = diverges;
+}
+
 test a_new_conversation_is_tied {
     model = background;
     mode = drive;
