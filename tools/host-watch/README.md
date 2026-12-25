@@ -64,8 +64,8 @@ For memory it also names the program that grew the most in the last minute, and 
 **A program can choose its own name, and an orchestrator reads a prompt as your words.** So a name with anything unusual in it, or with more than
 a few words, is shown as `odd-name`. Arguments are never read.
 
-If ono or Rex is broken, or it is urgent, or the news cannot be delivered, macOS shows a notification as well. That holds for silent rules too, but not
-with `--no-delivery`.
+If ono or Rex is broken, or it is urgent, or the news cannot be delivered, macOS shows a notification as well. A silent rule shows none, so with the
+default `tell` nobody hears of a broken Rex or ono. `--no-delivery` makes all rules silent.
 
 ## Delivery
 
