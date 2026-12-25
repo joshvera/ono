@@ -1093,8 +1093,8 @@ with `launchctl bootstrap`. The agents are Rex's children and not `onod`'s, so a
 
 ## 7. What the models check
 
-`node tools/spock/check.mjs` runs 595 models with Spock v0.18.0. Twenty-nine of them belong to
-[RFD 0002](RFD0002-supervision-and-model-selection.md), fifty-nine to [RFD 0003](RFD0003-tab-adoption-and-rename-sync.md), forty-three to [RFD 0004](RFD0004-wake-batching.md), sixty-four to [RFD 0005](RFD0005-role-timer-and-silence.md), forty-six to [RFD 0007](RFD0007-stuck-prompts.md), thirty to [RFD 0008](RFD0008-failure-causes.md)
+`node tools/spock/check.mjs` runs 596 models with Spock v0.18.0. Twenty-nine of them belong to
+[RFD 0002](RFD0002-supervision-and-model-selection.md), sixty to [RFD 0003](RFD0003-tab-adoption-and-rename-sync.md), forty-three to [RFD 0004](RFD0004-wake-batching.md), sixty-four to [RFD 0005](RFD0005-role-timer-and-silence.md), forty-six to [RFD 0007](RFD0007-stuck-prompts.md), thirty to [RFD 0008](RFD0008-failure-causes.md)
 and forty to [`agents_history`](../research/2026-12-23-agents-history.md), and are described there. Forty-four are about `ono settle`, see [below](#ono-settle), twenty-two about [sessions in the background](../research/2026-12-24-claude-in-the-background.md) and seventeen about [`ono restart`](RFD0010-restart.md). Of the other 201, twenty-six are searched in full and hold:
 
 | Model | States | Shows |

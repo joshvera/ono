@@ -53,6 +53,8 @@ struct Answer<'a> {
     lost: Vec<&'a Label>,
     untaken: Option<(u32, &'a Label)>,
     write: Option<Asked>,
+    /// What `onod` tells the worker at once, with the counts.
+    renames: Vec<(u32, Label)>,
 }
 #[derive(Serialize)]
 struct Asked {
@@ -108,6 +110,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Request::FiveMinutesPass => awake_ms += 5 * MINUTE,
             Request::Told { label, taken } => names.told(label, taken),
         }
+        let renames = names.take_news();
         let stored = names.stored();
         let can_come = stored.lost_labels.iter().filter(|l| awake_ms < l.until_ms);
         let answer = Answer {
@@ -115,6 +118,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             lost: can_come.map(|lost| &lost.label).collect(),
             untaken: names.untaken(),
             write,
+            renames,
         };
         println!("{}", serde_json::to_string(&answer)?);
     }

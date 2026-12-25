@@ -21,11 +21,11 @@ const clean = (text: string) => text.replace(/[\p{Cc}\p{Cs}]/gu, " ").trim();
 export function labelOf({ name, emoji }: Named): string | null {
   const label = clean(`${emoji} ${name}`);
   if (label === "") return null;
-  return lengthOf(label) <= LABEL_MAX ? label : cut(label);
+  return lengthOf(label) <= LABEL_MAX ? label : cut(label, clean(emoji));
 }
 
-/** Between two graphemes, so that a family stays whole or goes. */
-function cut(label: string): string {
+/** Between two graphemes, so that a family stays whole or goes. The space after the emoji stays, or it would read as another label. */
+function cut(label: string, emoji: string): string {
   let kept = "";
   let length = 0;
   for (const { segment } of graphemes.segment(label)) {
@@ -33,7 +33,8 @@ function cut(label: string): string {
     if (length > LABEL_MAX - 1) break;
     kept += segment;
   }
-  return `${kept.trimEnd()}…`;
+  const end = kept.trimEnd();
+  return end !== "" && end === emoji ? `${end} …` : `${end}…`;
 }
 
 /** The emoji that a label starts with, or none. */
@@ -51,12 +52,21 @@ export function readLabel(label: string | null): Named {
   return emoji !== "" && /^ \S/.test(rest) ? { name: rest.slice(1), emoji } : { name: label, emoji: "" };
 }
 
+/** What follows an emoji that stands alone at the start of a label, or null if it does not. */
+const after = (emoji: string, label: string) => label === emoji ? "" : label.startsWith(`${emoji} `) ? label.slice(emoji.length).trim() : null;
+/** A heart can be drawn as text or in color. A person may type the plain one for that of the agent. */
+const undrawn = (text: string) => text.replaceAll("\u{fe0f}", "");
+
 /**
  * What an agent is called after a person has renamed its tab. A name without an emoji leaves the agent the one it has, and labelOf puts that
- * back on the tab. Only a cleared label takes it away.
+ * back on the tab. Only a cleared label takes it away. The tools take any short text for an emoji, so the agent's own is looked for first.
  */
 export function readRename(label: string | null, { emoji: kept }: Named): Named {
-  if (label === null || kept === "") return readLabel(label);
+  const shown = clean(kept);
+  if (label === null || shown === "") return readLabel(label);
+  const name = after(shown, label);
+  if (name !== null) return { name, emoji: kept };
   const emoji = emojiOf(label);
-  return emoji === "" ? { name: label, emoji: kept } : { name: label.slice(emoji.length).trim(), emoji };
+  if (emoji !== "") return { name: label.slice(emoji.length).trim(), emoji };
+  return { name: after(undrawn(shown), label) ?? label, emoji: kept };
 }

@@ -124,6 +124,8 @@ pub struct Names {
     held: Vec<WindowLabel>,
     /// What writes that nobody asked for may have gone over, until its events have come.
     buried: Vec<Buried>,
+    /// Renames that the worker has not been told of yet, each with its count.
+    news: Vec<(u32, Label)>,
 }
 impl From<Stored> for Names {
     fn from(stored: Stored) -> Self {
@@ -214,6 +216,12 @@ impl Names {
             renames, wanted, ..
         } = &self.stored;
         self.stored.untaken.then_some((*renames, wanted))
+    }
+
+    /// Every rename since the last time. Several can wait for one answer, and the last does
+    /// not say what the others did: a cleared label takes the emoji away.
+    pub fn take_news(&mut self) -> Vec<(u32, Label)> {
+        mem::take(&mut self.news)
     }
 
     // ─── Rex ─────────────────────────────────────────────────────────────────
@@ -309,6 +317,7 @@ impl Names {
             self.look(at.label);
             return;
         }
+        self.buried.clear();
         // A window that nobody has named takes the agent's name. One with a name keeps
         // it until somebody gives a new one on either side.
         self.stored.holds = match &at.label {
@@ -338,8 +347,9 @@ impl Names {
 
     fn report(&mut self, label: Label) {
         self.stored.agreed = label.clone();
-        self.stored.wanted = label;
+        self.stored.wanted = label.clone();
         self.stored.renames += 1;
+        self.news.push((self.stored.renames, label));
         self.stored.untaken = true;
         self.stored.is_theirs = true;
         self.stored.holds = Holds::Yes;
@@ -708,6 +718,27 @@ mod tests {
             names.told(None, 3);
             writes(&mut names, &era, None);
         }
+    }
+
+    /// Its pane was in no window for a while, and another agent had the window.
+    #[test]
+    fn what_was_buried_before_another_agent_had_the_window_is_forgotten() {
+        let era = era("rex", "boot");
+        let now = Now {
+            awake_ms: 0,
+            era: &era,
+        };
+        let mut names = corrected(&era);
+        writes(&mut names, &era, Some("🔥 ono"));
+        names.labeled(&at(Some("two"), 3), now);
+        names.moved();
+        names.answered(Ok(4), now);
+        names.found(None, false, now);
+        names.lose_window();
+        names.moved();
+        names.found(Some(at(Some("Theirs"), 9)), false, now);
+        assert_eq!(names.untaken(), None);
+        assert!(!names.wants_write());
     }
 
     /// The write of the first one that came up buries the second.

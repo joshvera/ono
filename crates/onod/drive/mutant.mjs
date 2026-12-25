@@ -123,6 +123,7 @@ const rules = {
   // This one also stands for an older onod in specs/adoption-and-rename.spock.
   correction_buries_a_rename: ["names", "if was_buried && !self.is_guest()", "if false && was_buried && !self.is_guest()"],
   only_the_last_write_is_kept_in_mind: ["names", "if self.stored.is_theirs {\n                    self.buried.push(", "if self.stored.is_theirs {\n                    self.buried.clear();\n                    self.buried.push("],
+  only_the_last_that_waited_is_told: ["names", "self.news.push((self.stored.renames, label));", "self.news = vec![(self.stored.renames, label)];"],
   own_events_are_dug_up: ["names", "at.revision < b.until;\n        let was_buried", "at.revision <= b.until;\n        let was_buried"],
   whose_name_it_is_is_not_on_file: ["names", "    pub is_theirs: bool,", "    #[serde(skip)]\n    pub is_theirs: bool,"],
   a_dug_up_name_counts_as_shown: ["names", "self.stored.agreed = shown;", "let _ = shown;"],

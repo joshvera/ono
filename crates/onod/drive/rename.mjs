@@ -12,6 +12,8 @@ const models = {
   driven_renames: all,
   driven_corrections: { ...all, LOSSES: 0 },
   driven_losses: all,
+  // The tools take any short text for an emoji, and these are none for Unicode. An agent without one would not get them from its tab.
+  driven_symbols: { ...all, LOSSES: 0, emojis: ["⚙", "WIP", "🔥🔥"] },
   driven_moves: { ...all, MOVES: 1 },
   driven_from_an_adoption: { ...all, isAdopted: true },
   driven_beside_an_older_onod: all,
@@ -20,10 +22,10 @@ const models = {
 // In ono-otp: [source file, expression that occurs once, replacement]. Those in onod are in mutant.mjs.
 const inWorker = {
   an_older_worker: ["host", "...readRename(label, session)", "...readLabel(label)"],
-  the_emoji_goes_with_a_rename: ["label", "{ name: label, emoji: kept }", "{ name: label, emoji: \"\" }"],
-  a_cleared_label_keeps_the_emoji: ["label", "if (label === null || kept === \"\") return readLabel(label);", "if (label === null) return { name: \"\", emoji: kept };"],
+  the_emoji_goes_with_a_rename: ["label", "?? label, emoji: kept }", "?? label, emoji: \"\" }"],
+  a_cleared_label_keeps_the_emoji: ["label", "if (label === null || shown === \"\") return readLabel(label);", "if (label === null) return { name: \"\", emoji: kept };"],
   only_the_agent_keeps_the_emoji: ["host", "  draft.name(id);\n}\n\nfunction hostResult", "  draft.send(id, { type: \"name\", session: id, label, taken: count });\n}\n\nfunction hostResult"],
-  the_emoji_is_added_again: ["label", "const emoji = emojiOf(label);\n  return emoji === \"\" ?", "const emoji = \"\";\n  return emoji === \"\" ?"],
+  the_emoji_is_added_again: ["label", "label === emoji ? \"\" : label.startsWith(`${emoji} `) ? label.slice(emoji.length).trim() : null", "null"],
 };
 const [model, fault] = process.argv.slice(2);
 const size = models[model];
@@ -48,7 +50,11 @@ async function ask(op, more = {}) {
 
 // ─── Names ───────────────────────────────────────────────────────────────────
 
-const LABELS = { Default: null, X: "🔥 x", Y: "🔥 y", Z: "🔥 z", BareZ: "z", Other: "Another window's" };
+let emoji, LABELS;
+function callIt(text) {
+  emoji = text;
+  LABELS = { Default: null, X: `${emoji} x`, Y: `${emoji} y`, Z: `${emoji} z`, BareZ: "z", Other: "Another window's" };
+}
 /** Only a broken rule makes a label that is none of these. The spec has a name for one that should never be there. */
 const nameOf = label => Object.keys(LABELS).find(name => LABELS[name] === label) ?? "Title";
 const some = value => value === null ? "None" : { Some: value };
@@ -59,6 +65,8 @@ const numberOf = id => Number(id.split(":")[1]);
 
 
 async function begin(seed) {
+  const { emojis = ["🔥"] } = size;
+  callIt(emojis[seed % emojis.length]);
   const { ACTS, LOSSES, MOVES } = size;
   const counts = { acts: 0, losses: 0, moves: 0 };
   // Rex.
@@ -100,7 +108,7 @@ async function begin(seed) {
     isUp = false;
     counts.acts = label === "X" ? 0 : 1;
   } else {
-    world.command({ name: "agents_create", args: { idempotencyKey: "k", harness: "claude", workspace: "file://h/w", name: "x", emoji: "🔥" } });
+    world.command({ name: "agents_create", args: { idempotencyKey: "k", harness: "claude", workspace: "file://h/w", name: "x", emoji } });
     session = [...world.state.sessions.keys()][0];
     accept();
     known = await ask("opened", { label: LABELS.X });
@@ -127,14 +135,9 @@ async function begin(seed) {
 
   /** onod's answer. What it reports goes out at once. */
   const onod = async (op, more) => {
-    const before = known.stored.renames;
     known = await ask(op, more);
-    if (known.stored.renames > before && known.untaken && isOnline) sendRename();
+    if (isOnline) up.push(...known.renames.map(([count, label]) => ({ count, label })));
     return known;
-  };
-  const sendRename = () => {
-    const [count, label] = known.untaken;
-    up.push({ count, label });
   };
 
   const steps = {
@@ -146,7 +149,7 @@ async function begin(seed) {
     ono_renames_the_agent(name) {
       if (!["Y", "Z"].includes(name) || name === nameOf(labelOf(agent())) || counts.acts >= ACTS) return false;
       counts.acts += 1;
-      send({ type: "command", command: { name: "agents_update", args: { agentId: session, name: name.toLowerCase(), emoji: "🔥" } } });
+      send({ type: "command", command: { name: "agents_update", args: { agentId: session, name: name.toLowerCase(), emoji } } });
     },
     the_pane_moves(name) {
       if (!["Default", "Other"].includes(name) || counts.moves >= MOVES || rex.window !== 1) return false;
@@ -189,6 +192,13 @@ async function begin(seed) {
       const { write } = await onod("write");
       if (!write) return false;
       request = { group: numberOf(write.session), window: numberOf(write.window), name: nameOf(write.label) };
+    },
+    /** `onod` has them all while it waits, and may not compare them yet. */
+    async onod_gets_the_answer_after_the_events() {
+      if (!isUp || !answer || !events.length || events.some(({ moved }) => moved)) return false;
+      for (const event of events.splice(0)) await onod("labeled", { at: at(event.at) });
+      if (known.renames.length) throw new Error("onod did not wait for the answer");
+      await steps.onod_gets_the_answer();
     },
     async onod_gets_the_answer() {
       if (!isUp || !answer) return false;
@@ -235,7 +245,8 @@ async function begin(seed) {
       if (isOnline) return false;
       isOnline = true;
       connect();
-      if (known.untaken) sendRename();
+      // Only the last one is on file.
+      if (known.untaken) up.push({ count: known.untaken[0], label: known.untaken[1] });
     },
   };
 

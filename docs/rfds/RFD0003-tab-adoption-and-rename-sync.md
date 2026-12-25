@@ -215,8 +215,12 @@ marks the agent among the tabs, and a new name does not say that it should go.
 | `🔥 Fix login` | `🧪` | the emoji `🧪` and no name, as typed |
 | `🔥 Fix login` | nothing: the label is cleared | neither name nor emoji |
 | `Fix login`, without an emoji | `ono` | `ono`, as typed |
+| `⚙ Fix login` | `⚙ ono` | `⚙ ono`, as typed. The tools take any text of up to 16 code points for an emoji, and this gear is none for Unicode without its variation selector. In front of a name the agent's own one counts, whatever it is |
+
+A symbol that is no `RGI_Emoji` is known only as long as the agent has it. With another one, or none, it is part of the name, as in "Reading" above.
 
 **So a rename in Rex can no longer take away only the emoji.** `agents_update` takes no empty emoji either. What is left is to clear the whole label, which clears both, and then to type the name.
+So `ono-worker` has to hear of both renames. `onod` tells each one, also if several have waited for the same answer from Rex. While there is no connection to `ono-worker` only the last is kept, and then the emoji stays.
 
 `ono-otp` decides this when it takes a rename, from the emoji that the agent has at that moment. Its answer is the `name` that it sends anyway, now with the emoji in it, and `onod` writes it since it differs from `agreed`. There is
 no new message. The label that comes of it reads as itself, so there is nothing more to correct and no loop.
@@ -250,7 +254,7 @@ next `session_view_changed` **of the same Rex session**, whatever events of bloc
 **A correction gives way.** Nobody asked for the write that puts an emoji back, and Rex cannot write a label only if it is still the one that was read. So it can go over a newer rename: a person types `one`, and then `two` just before
 `🔥 one` arrives. Rex tells of `two` all the same, with a revision between the last one that `onod` knew before the write and that of the answer. If `is_theirs` was set for that write, `onod` reports such a label as a rename. `agreed`
 stays what the tab shows, so the answer, `🔥 two`, is written. Several writes can follow each other before Rex has told of all that they went over, so `onod` keeps the revisions of each, in memory, until those events have come, the
-window moves, there is a gap or somebody uses `agents_update`.
+window moves or has had another owner, there is a gap or somebody uses `agents_update`.
 
 A rename that a correction went over is still lost if the connection to Rex breaks before `onod` has heard of it, or if `ono-rex` gets two labels in a row without the revision between them and reads the view instead. The tab then has the emoji and the name before.
 The person sees that and can type it again.
@@ -350,7 +354,8 @@ Ten models are searched in full and hold:
 | `beside_an_older_worker` | 160,173 | An `ono-worker` that drops the emoji: that is all that differs |
 | `beside_an_older_onod` | 203,520 | An `onod` that does not look for what a correction went over: tab and agent still end up with one name, and the emoji stays |
 
-Seven more, `driven_…`, are what the shipped code is driven through: `crates/onod/drive/rename.mjs` runs `onod::names` and `ono-otp` together, with a simulated Rex and a simulated person, for each step of the model. They leave out steps, never rules. Eleven
+Eight more, `driven_…`, are what the shipped code is driven through: `crates/onod/drive/rename.mjs` runs `onod::names` and `ono-otp` together, with a simulated Rex and a simulated person, for each step of the model. They leave out steps, never rules. What Rex says while a write has no answer is
+given to `onod` before that answer, and then counts as one step. Twelve
 broken copies of that code must differ from them.
 
 Thirty-one more each drop one rule and must fail:

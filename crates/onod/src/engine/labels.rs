@@ -282,6 +282,44 @@ fn a_rename_beside_the_write_that_puts_the_emoji_back_is_never_lost() {
     }
 }
 
+/// That is how a person takes only the emoji away, so the worker has to hear of both.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_label_that_is_cleared_and_typed_again_beside_a_correction_is_told_twice() {
+    let mut rig = Rig::with(Some("🔥 Old"));
+    let tab = rig.tab("s");
+    let mut taken = 0;
+    for n in 0..30 {
+        rig.rename("s", Some("one"));
+        rig.settle();
+        taken += 1;
+        rig.tell("s", Some("🔥 one"), taken);
+        rig.engine().drain_reports();
+        let person = Person::at(&rig.server);
+        thread::scope(|scope| {
+            let typing = scope.spawn(|| {
+                thread::sleep(Duration::from_millis(n * 2));
+                person.rename(&tab, None);
+                person.rename(&tab, Some("two"));
+            });
+            while !typing.is_finished() {
+                rig.engine().step().unwrap();
+            }
+        });
+        rig.settle();
+        let told = [(1, None), (2, Some("two"))].map(|(more, label)| HostReport::Renamed {
+            session: "s".into(),
+            count: taken + more,
+            label: label.map(str::to_owned),
+        });
+        assert_eq!(rig.engine().drain_reports(), told, "{n}");
+        taken += 2;
+        rig.tell("s", Some("two"), taken);
+        rig.settle();
+        assert_eq!(rig.label("s").as_deref(), Some("two"));
+    }
+}
+
 #[test]
 #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
 fn the_emoji_is_put_back_after_a_restart_too() {

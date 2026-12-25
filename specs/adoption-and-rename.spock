@@ -1251,6 +1251,10 @@ impl Tab {
     action onod_hears_an_event(self) -> Tab {
         require self.rex && self.counted && self.events.len() > 0;
         require self.writing == None || !EVENTS_WAIT_FOR_THE_ANSWER;
+        self.hear()
+    }
+
+    fn hear(self) -> Tab {
         let e = self.events.head();
         let now = Tab {
             ..self,
@@ -1275,6 +1279,11 @@ impl Tab {
         }
     }
 
+    // One after the other.
+    fn hear_all(self) -> Tab {
+        if self.events.len() == 0 { self } else { self.hear().hear_all() }
+    }
+
     action onod_writes_the_name(self) -> Tab {
         require self.rex
         && self.writing == None
@@ -1296,6 +1305,23 @@ impl Tab {
         require self.rex;
         require let Some(reply) = self.answer;
         require let Some(w) = self.writing;
+        self.take(reply, w)
+    }
+
+    // The same with all that Rex has said by then, which `onod` has held back. For the shipped code that is one step. Each rename is told.
+    action onod_gets_the_answer_after_the_events(self) -> Tab {
+        require self.rex && self.counted && self.events.len() > 0;
+        require !(
+            exists i in 0..self.events.len() {
+                self.events[i].moved
+            }
+        );
+        require let Some(reply) = self.answer;
+        require let Some(w) = self.writing;
+        self.take(reply, w).hear_all()
+    }
+
+    fn take(self, reply: Reply, w: Write) -> Tab {
         let now = Tab {
             ..self,
             answer: None,
@@ -1574,6 +1600,7 @@ impl Tab {
             },
             self.rex_is_lost(),
             self.the_worker_is_lost(),
+            self.onod_gets_the_answer_after_the_events(),
             self.goes_on(),
         }
     }
@@ -1584,6 +1611,18 @@ impl Tab {
             any n: Name {
                 self.a_person_renames_the_tab(n)
             },
+            self.onod_gets_the_answer_after_the_events(),
+            self.goes_on(),
+        }
+    }
+
+    action driven_without_clearing(self) -> Tab {
+        any {
+            self.a_person_renames_the_tab(BareZ),
+            self.a_person_renames_the_tab(Y),
+            self.a_person_renames_the_tab(Z),
+            self.ono_renames_the_agent(Y),
+            self.onod_gets_the_answer_after_the_events(),
             self.goes_on(),
         }
     }
@@ -1766,6 +1805,13 @@ model driven_corrections {
     ..rename_sync;
     const LOSSES = 0;
     next = Tab::driven_to_a_correction;
+}
+
+// Nobody clears the label. What the agent has for an emoji can be any text, and is only known as long as it has it.
+model driven_symbols {
+    ..rename_sync;
+    const LOSSES = 0;
+    next = Tab::driven_without_clearing;
 }
 
 model driven_losses {
@@ -2063,6 +2109,12 @@ test corrections_drive {
     args = ["driven_corrections"];
 }
 
+test symbols_drive {
+    ..renames_drive;
+    model = driven_symbols;
+    args = ["driven_symbols"];
+}
+
 test losses_drive {
     ..renames_drive;
     model = driven_losses;
@@ -2116,8 +2168,8 @@ test only_the_agent_keeps_the_emoji {
 }
 
 test the_emoji_is_added_again {
-    ..corrections_drive;
-    args = ["driven_corrections", "the_emoji_is_added_again"];
+    ..symbols_drive;
+    args = ["driven_symbols", "the_emoji_is_added_again"];
     expect = diverges;
 }
 
@@ -2130,6 +2182,12 @@ test correction_buries_a_rename {
 test only_the_last_write_is_kept_in_mind {
     ..corrections_drive;
     args = ["driven_corrections", "only_the_last_write_is_kept_in_mind"];
+    expect = diverges;
+}
+
+test only_the_last_that_waited_is_told {
+    ..corrections_drive;
+    args = ["driven_corrections", "only_the_last_that_waited_is_told"];
     expect = diverges;
 }
 
