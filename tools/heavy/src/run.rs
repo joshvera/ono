@@ -10,7 +10,7 @@ use crate::others::Others;
 use crate::request::Request;
 use crate::settings::{Settings, gb};
 use crate::signals::{self, Arrived, Signals};
-use crate::system::{Identity, MARK, Real};
+use crate::system::{Identity, MARK, Mark, Real, System};
 use crate::variables::{self, Machine};
 use crate::waiter::{Asked, Turn, Waiter, too_much};
 use crate::{clock, journal, nested};
@@ -197,13 +197,44 @@ fn wait(
     }
 }
 
-/// A file that only this job has open. It is deleted at once, so nothing else can open it.
-fn marked_file(folder: &Folder, id: u64) -> io::Result<OwnedFd> {
+/// A file that only this job has open, and its device and number.
+fn marked_file(folder: &Folder, id: u64) -> io::Result<(OwnedFd, (u64, u64))> {
+    const MOST: usize = 100;
+    for _ in 0..MOST {
+        let mark = open_and_delete(&folder.root().join(format!("{id}.mark")))?;
+        let about = File::from(mark.try_clone()?).metadata()?;
+        // The kernel gives the device as 32 bits elsewhere.
+        let file = (about.dev() & u64::from(u32::MAX), about.ino());
+        // A program that reads every new file can have opened it before it was deleted. It would be stopped with the job.
+        if !another_has_open(file)? {
+            return Ok((mark, file));
+        }
+    }
+    Err(io::Error::other(
+        "another program opens every file of its folder at once",
+    ))
+}
+
+fn another_has_open(file: (u64, u64)) -> io::Result<bool> {
+    let mut system = Real::new();
+    let own = system.own()?.id;
+    let mark = Mark {
+        // That nobody has.
+        word: crate::files::random_word()?,
+        file: Some(file),
+    };
+    let all = system.processes()?;
+    Ok(all
+        .iter()
+        .any(|process| process.id != own && system.shows(process, &mark)))
+}
+
+/// Nothing can open it any more once this returns.
+fn open_and_delete(path: &Path) -> io::Result<OwnedFd> {
     /// Above those that programs give out themselves.
     const FROM: c_int = 200;
-    let path = folder.root().join(format!("{id}.mark"));
-    let file = File::create(&path)?;
-    fs::remove_file(&path)?;
+    let file = File::create(path)?;
+    fs::remove_file(path)?;
     // The command and the guard are to have it, and nothing else is started.
     // SAFETY: the file is open, and what comes back is a new handle that nothing else has.
     unsafe {
@@ -260,10 +291,8 @@ impl<'a> Runner<'a> {
     ) -> io::Result<Runner<'a>> {
         let signals = Signals::catch()?;
         let mark = if cfg!(target_os = "macos") {
-            let mark = marked_file(folder, file.id)?;
-            let about = File::from(mark.try_clone()?).metadata()?;
-            // The kernel gives the device as 32 bits elsewhere.
-            file.mark.file = Some((about.dev() & u64::from(u32::MAX), about.ino()));
+            let (mark, number) = marked_file(folder, file.id)?;
+            file.mark.file = Some(number);
             Some(mark)
         } else {
             adopt_orphans(&file)?;
@@ -428,7 +457,6 @@ fn variables_of(file: &JobFile, settings: &Settings) -> io::Result<BTreeMap<OsSt
 /// On Linux, orphans of the job become children of the front. Not if it already has children, because theirs would come too.
 #[cfg(target_os = "linux")]
 fn adopt_orphans(file: &JobFile) -> io::Result<()> {
-    use crate::system::System;
     const ON: libc::c_ulong = 1;
     let mut system = Real::new();
     let own = file.front.unique;
@@ -684,5 +712,28 @@ fn guard_job(state: &Path, id: u64, number: u32) -> Result<(), Failed> {
             Next::Look => std::thread::sleep(PAUSE),
             Next::LookSoon => std::thread::sleep(SHORT),
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_that_another_program_has_opened_is_no_mark() {
+        let path = env::temp_dir().join(format!("heavy-mark-{}", std::process::id()));
+        let file = File::from(open_and_delete(&path).unwrap());
+        let about = file.metadata().unwrap();
+        let number = (about.dev() & u64::from(u32::MAX), about.ino());
+        assert!(!another_has_open(number).unwrap());
+        let mut reader = std::process::Command::new("/bin/sleep")
+            .arg("300")
+            .stdin(file.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        let has_open = another_has_open(number);
+        reader.kill().unwrap();
+        reader.wait().unwrap();
+        assert!(has_open.unwrap());
     }
 }
