@@ -23,10 +23,10 @@ pub use composer::{Screen, Typed};
 pub use context::assignment_text;
 pub use hook::{HarnessError, Hook, Origin};
 pub use pi::Pi;
-pub use status::{open_blocks, sets_hold};
+pub use status::{is_same, open_blocks, sets_hold, takes_back_ready};
 
 use crate::event::{Assignment, Effort, Harness, Lifecycle, Subagents};
-use ono_rex::{Change, Launch, Records};
+use ono_rex::{Change, Launch, RecordId, Records, Status};
 use std::path::{Path, PathBuf};
 
 /// The harness that reports its status to Rex under this name.
@@ -119,9 +119,37 @@ pub enum Turn {
 pub struct StatusState {
     pub records: Records,
     pub turn: Turn,
+    /// The open turn had come to rest beside its shells, the agent works again, and no
+    /// prompt hook has said why.
+    pub went_on: bool,
+    pub doubt: Option<Doubt>,
     /// Start in Closing with no read when recovering a session.
     pub tab: TabState,
     pub gate_open: bool,
+}
+
+/// Which reports that Claude Code rests prove nothing, because a prompt has come since.
+/// The hook of a prompt can come before the `working` of its turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Doubt {
+    /// Those up to this `updated_at`. Claude Code waits for the hook, so a later one is
+    /// about what the prompt has started.
+    UpTo(u64),
+    /// Any, since the tab could not be read when the hook came.
+    Any,
+}
+
+/// Whether the agent's turn is over although shells that it started still run.
+pub fn rests(records: &Records, doubt: Option<Doubt>) -> bool {
+    let main = records.get(&RecordId::Main);
+    main.is_some_and(|report| {
+        report.status == Status::Resting
+            && match doubt {
+                None => true,
+                Some(Doubt::UpTo(at)) => report.updated_at > at,
+                Some(Doubt::Any) => false,
+            }
+    })
 }
 
 /// Only finding the tab on this connection establishes that it was read.
@@ -160,6 +188,15 @@ pub enum Observation {
     /// A fresh read found the tab after a gap or Undo. NotFound and timeout
     /// leave it closing, even if a Returned event was observed.
     Reconnected(Records),
+    /// The hook of a prompt that Claude Code takes now, and does not queue. The agent
+    /// gives itself one when a job has ended. `is_read` if every report up to it is
+    /// handled.
+    Prompted {
+        by_itself: bool,
+        is_read: bool,
+    },
+    /// A good read long enough after the hook that the turn would have shown.
+    Checked,
     GateChanged,
 }
 
@@ -204,6 +241,9 @@ pub trait HarnessAdapter {
     /// suppresses Ready until resolved. So does a newer idle after a gap,
     /// even without an observed opening. A live /clear at rest ends no turn.
     /// Its hook never overrides an idle. Codex, agy and Pi do not restore text.
+    /// A turn that rests beside its shells stays open with the gate open too. It ends
+    /// with a prompt from outside, which gets a turn of its own, and not when the agent
+    /// goes on by itself.
     /// After Ended, onod stops feeding this session (including a trailing BlockClosed).
     fn transition(
         previous: StatusState,

@@ -90,9 +90,12 @@ an agent is resting:
   and no later prompt or model-call hook, `onod` sends `resting { turn }`, once per turn.
 - `ono-otp` makes it `[Supervision: completed]`, saying that the agent has stopped but its background jobs still run. It does not end the turn or use up `once`,
   and `quiet` does not silence it.
-- The gate stays closed, since the turn is open. The orchestrator can read the session, or stop the turn.
+- **The gate does not wait for shells** (changed on 2026-12-25). It used to stay closed with the turn, so a `followUp` could wait for hours at an empty prompt. If only shells of Claude Code run, a prompt is typed at once. It ends the turn
+  as `completed` and gets one of its own, so the supervisor hears of the old turn then, and of the new one at its end ([RFD 0001](RFD0001-ono-sendai-architecture.md#a-turn-that-rests-beside-its-shells)). A shell that ends by itself still ends no turn.
+- While a subagent runs, and in `agy`, the gate stays closed. The orchestrator can read the session, or stop the turn.
+- If the `Stop` hook of Claude Code is lost, the ten minutes begin when `onod` sees from Rex that the turn rests.
 
-This is a hint from a hook, not state. If the hook is lost, nothing else changes. Ten minutes is a guess, to be adjusted with use.
+For `agy` this is a hint from a hook, not state. If the hook is lost, nothing else changes. Ten minutes is a guess, to be adjusted with use.
 
 ## 2. Waiting completions
 

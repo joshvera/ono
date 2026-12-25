@@ -99,6 +99,47 @@ fn a_cause_that_is_known_by_then_goes_with_the_failure() {
 }
 
 #[test]
+fn a_turn_that_ends_one_at_rest_beside_a_shell_has_the_cause_of_its_own_prompt() {
+    for status_first in [true, false] {
+        let mut h = host(Harness::Claude);
+        prompt(&mut h, "p1");
+        h.report(Status::Working);
+        h.report(Status::Resting);
+        // Its hook finds the turn before still open.
+        if status_first {
+            h.queue(RecordId::Main, Status::Working);
+        }
+        prompt(&mut h, "p2");
+        h.hook("a person's");
+        if !status_first {
+            h.report(Status::Working);
+        }
+        write_limit(&h);
+        h.report(Status::Error);
+        let expected = [
+            (Some(Outcome::Completed), None),
+            (Some(Outcome::Errored), Some(limit())),
+        ];
+        assert_eq!(told(&h), expected);
+    }
+}
+
+#[test]
+fn a_prompt_without_an_id_does_not_get_the_cause_of_the_turn_at_rest() {
+    let mut h = host(Harness::Claude);
+    prompt(&mut h, "p1");
+    h.report(Status::Working);
+    write_limit(&h);
+    h.report(Status::Resting);
+    h.log.unprompted("s", None).unwrap();
+    h.hook("a person's");
+    h.report(Status::Working);
+    h.report(Status::Error);
+    wait(&mut h);
+    assert_eq!(told(&h), [(Some(Outcome::Completed), None), FAILED]);
+}
+
+#[test]
 fn a_failure_is_out_at_once_and_its_cause_follows() {
     for (steps, delay) in [(1, 50), (2, 200), (3, 1_000), (4, 5_000)] {
         let mut h = host(Harness::Claude);

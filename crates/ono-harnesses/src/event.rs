@@ -15,7 +15,12 @@ pub struct Event {
 pub enum Lifecycle {
     Ready,
     Working,
+    // The agent stopped a while ago, and jobs of its own still run.
     Resting {
+        turn: String,
+    },
+    // After a `ready` within this turn: a job has ended, and the agent goes on by itself.
+    Continued {
         turn: String,
     },
     // None identifies the main record. Other IDs and kinds come from the program.

@@ -23,7 +23,7 @@ export function ingest(draft: Draft, event: Event): Refusal {
   if (event.sequence !== expected) return { code: "sequence_gap", session: session.id, expected };
   draft.next.seenEvents = new Set(draft.next.seenEvents).add(event.id);
   const { type } = event.event;
-  const isTurn = type === "working" || type === "turn_ended" || type === "gap";
+  const isTurn = type === "working" || type === "turn_ended" || type === "gap" || type === "continued";
   draft.session(session.id, { sequence: expected, ...(isTurn && { lastTurn: expected }) });
   if (!session.ended) apply(draft, session, event);
   ack();
@@ -63,6 +63,11 @@ function apply(draft: Draft, session: Session, { id, sequence, event }: Event): 
       if (session.blocks.size === 1 && session.blocks.has(event.record)) silence.begin(draft, worker);
       break;
     case "resting":
+      silence.renew(draft, worker);
+      break;
+    // It was ready beside its background jobs. One has ended, and nobody has to prompt it.
+    case "continued":
+      draft.session(worker, { ready: false });
       silence.begin(draft, worker);
       break;
     case "turn_ended":

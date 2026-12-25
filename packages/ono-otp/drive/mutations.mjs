@@ -110,7 +110,7 @@ export const mutations = {
   an_old_silence_stays: ["silence", 'source.kind === "silent" && source.worker === worker', "false"],
   a_silence_that_nobody_got_counts_as_told: ["silence", " || recipient(state, target) === worker) return null", ") return null"],
   a_new_supervisor_is_not_told: ["roles", "...(old?.toldSilence !== undefined && { toldSilence: old.toldSilence })", "toldSilence: draft.next.sessions.get(worker)?.silence?.since"],
-  a_failed_delete_hides_the_silence: ["host", "{ archived: false });\n        silence.begin(draft, session);", "{ archived: false });"],
+  a_failed_delete_hides_the_silence: ["host", "{ archived: false });\n        silence.renew(draft, session);", "{ archived: false });"],
   one_reader_with_two_supervisions: ["silence", "mine.includes(supervision)", "mine[0] === supervision"],
   the_role_counts_as_told_with_its_new_supervision: ["roles", "toldSilence: _told, ...options", "...options"],
   a_dropped_silence_counts_as_told: ["roles", "[id, isUntold ? rest : supervision]", "[id, supervision]"],
@@ -169,6 +169,21 @@ Object.assign(mutations, {
   an_undecided_prompt_is_overlooked: ["restart", "state.unresolved.some(({ key }) => key.session === id)", "false"],
   restore_forgets_the_role: ["restart", "promote(draft, project.id, successor.id);", ""],
   a_session_without_the_role_is_restartable: ["restart", 'const error = role !== "same" ? "It is not the orchestrator of its project."\n    :', "const error ="],
+});
+
+Object.assign(mutations, {
+  // drive/resting.spock
+  one_that_goes_on_stays_ready: ["events", 'case "continued":\n      draft.session(worker, { ready: false });', 'case "continued":'],
+  going_on_starts_no_clock: ["events", 'case "continued":\n      draft.session(worker, { ready: false });\n      silence.begin(draft, worker);', 'case "continued":\n      draft.session(worker, { ready: false });'],
+  a_reported_rest_counts_as_work: ["events", 'case "resting":\n      silence.renew(draft, worker);', 'case "resting":\n      if (session.silence !== null || !draft.next.refusals.has(worker)) silence.begin(draft, worker);'],
+  a_failed_delete_counts_as_work: ["host", "draft.session(session, { archived: false });\n        silence.renew(draft, session);", "draft.session(session, { archived: false });\n        silence.begin(draft, session);"],
+  going_on_is_a_signal: ["signals", '    case "continued":\n', '    case "continued": return { kind: "completed", detail: "stopped" };\n'],
+  a_cancel_at_rest_waits_for_an_answer: ["queries", 'isUnanswered && rests(state, stop) ? "unavailable" : ', ""],
+  a_late_interrupt_stops_nothing: ["host", "if (turn !== undefined && ", "if (false && "],
+  a_late_interrupt_stops_whatever_runs: ["host", 'state === "working" ? pending.atRestIn : undefined', 'state === "working" ? draft.next.sessions.get(key.session)?.activeTurn ?? undefined : undefined'],
+  a_late_interrupt_stops_the_last_orchestrator: ["host", " && isCurrent(draft.next, pending);", ";"],
+  a_repeated_attempt_forgets_the_rest: ["mailbox", " || old === turn", ""],
+  an_interrupt_stops_a_turn_at_rest: ["agents", "session.activeTurn !== null && !session.ready", "session.activeTurn !== null"],
 });
 
 export function breakRule(name) {

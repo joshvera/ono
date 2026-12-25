@@ -293,8 +293,10 @@ fn a_prompt_hook_gives_the_harnesss_own_id_where_there_is_one() {
         for recorded in recorded(name) {
             let hook = adapter(&recorded);
             let expected = match recorded.event.as_str() {
-                "UserPromptSubmit" if hook_has_prompt(&recorded) => {
-                    prompts += 1;
+                "UserPromptSubmit" => {
+                    // Also what a job gives the agent. A prompt that is queued behind it
+                    // has the same one.
+                    prompts += u32::from(hook_has_prompt(&recorded));
                     let id = recorded.payload.get("prompt_id");
                     id.or(recorded.payload.get("turn_id")).cloned()
                 }

@@ -44,12 +44,12 @@ const rules = {
   reconnect_tells_nothing: ["log", "self.managed().flat_map(Session::holds).collect()", "Vec::new()"],
   lifting_is_not_told: ["mod", "out.push(HostReport::TabHold {\n                change: ClearState::Freed { key },\n            });", "();"],
   hold_is_told_only_to_mail: ["mod", "out.push(HostReport::TabHold {\n                change: ClearState::Active(h),\n            });", "();"],
-  link_from_a_late_read: ["input", "s.confirmation(report, false)", "s.confirmation(report, true)"],
+  link_from_a_late_read: ["input", "s.confirmation(report, false,", "s.confirmation(report, true,"],
   link_survives_a_gap: ["status", "self.expecting = None;\n        self.abandon(why);", "self.abandon(why);"],
   link_survives_another_prompt: ["input", "s.expecting = None;", "();"],
   new_idle_proves_the_turn: ["status", "Status::Blocked { .. } | Status::Done | Status::Error", "Status::Idle | Status::Blocked { .. } | Status::Done | Status::Error"],
   tab_is_free_once_taken: ["input", "report.status == Status::Working {\n                if link", "true {\n                if link"],
-  old_report_confirms_the_turn: ["input","if confirmed || is_persons","if confirmed { let old=main(&self.session(id)?.records).cloned(); if let Some(r)=old{self.update(id,|s|s.confirmation(r,true))?;} return Ok(true); } if is_persons"],
+  old_report_confirms_the_turn: ["input","if confirmed || is_persons","if confirmed { let old=main(&self.session(id)?.records).cloned(); if let Some(r)=old{self.update(id,|s|s.confirmation(r,true,clock.awake_ms()))?;} return Ok(true); } if is_persons"],
   settling_frees_the_tab: ["held","self.slot = Slot::Dirty(key.clone());","self.slot = Slot::Free;"],
   any_clear_frees_the_tab: ["held","Some(&key.attempt) == attempt","true"],
   any_hook_confirms: ["input","let mut found = self.texts_in(prompt);","let mut found: Vec<_> = self.receipts.iter().map(|r| r.key.clone()).collect();"],
@@ -62,7 +62,7 @@ const rules = {
   escape_during_a_question: ["input", "blocked(&s.records) || s.approval", "false"],
   key_before_writing_it_down: ["input", "s.stops.insert(turn.clone(), StopResult::Uncertain);", "() ;"],
   lost_reply_counts_as_not_sent: ["input", "return Ok(StopResult::Uncertain)", "return Ok(StopResult::Unavailable)"],
-  id_survives_a_gap: ["table", "if now == before {", "if now == before || !matches!(state.turn, Turn::Closed) && matches!(now.map(|r| &r.status), Some(Status::Working | Status::Blocked { .. })) {"],
+  id_survives_a_gap: ["table", "if now == before\n        || now\n", "if now == before || !matches!(state.turn, Turn::Closed) && matches!(now.map(|r| &r.status), Some(Status::Working | Status::Blocked { .. }))\n        || now\n"],
   question_after_a_gap_hides_the_id: ["table", "state.turn = Turn::PossiblyOpen {\n                id: id.clone(),\n                published: true,\n            };\n            Some(Lifecycle::Working)", "None"],
   interrupted_tab_stays_free: ["status", "if held {", "if false {"],
   every_interruption_is_wiped: ["status", "self.sent.as_ref() == Some(turn)", "true"],
@@ -151,7 +151,7 @@ const rules = {
   typing_goes_on_during_a_restart: ["input", "if s.held_for_restart {", "if false {"],
   lifting_the_hold_is_not_told: ["rest", "if was && !held && s.gate && !s.ended {", "if false {"],
   a_moved_conversation_is_restarted: ["rest", "if self.harness != Harness::Claude {", "if true {"],
-  an_agents_own_turn_is_not_a_prompt: ["input", "if matches!(moment, Moment::AgentPrompt) && !self.session(id)?.ended {", "if false {"],
+  an_agents_own_turn_is_not_a_prompt: ["input", "if by_itself && !self.session(id)?.ended {", "if false {"],
   a_prompt_ends_agys_work: ["rest", "Moment::Stopped { background } if session.harness == Harness::Agy => *background,", "Moment::Stopped { background } if session.harness == Harness::Agy => *background,\n            Moment::Prompt => false,"],
   the_close_does_not_look_again: ["report", "if let Some(why) = steps.known()? {", "if let Some(why) = None::<Unrest> {"],
   a_lost_rex_is_told_as_an_end: ["report", "} => reason.clone(),", "} if reason.is_empty() => reason.clone(),"],
@@ -161,7 +161,7 @@ const rules = {
   a_dead_session_holds_the_role: ["report", "self.role = Holder::Unknown;", ""],
   an_unopened_session_is_offered_the_role: ["report", "self.successor.as_deref().filter(|_| self.opened)", "self.successor.as_deref()"],
   a_waiting_question_is_closed: ["rest", "if let Some(busy) = s.busy() {\n            return Ok(Some(Unrest::Busy(busy)));\n        }", ""],
-  a_working_agent_is_closed: ["rest", "if let Some(busy) = s.busy() {\n            return Ok(Some(Unrest::Busy(busy)));\n        }\n        // Not only the main record: each of them is something that runs or asks.\n        let works = s.records.values().any(|r| r.status == Status::Working);\n        if works || s.turn.is_some() {", "if false {"],
+  a_working_agent_is_closed: ["rest", "if let Some(busy) = s.busy() {\n            return Ok(Some(Unrest::Busy(busy)));\n        }\n        // Its turn is over, but a close would end the shells.\n        if s.rests() {\n            return Ok(Some(Unrest::Background));\n        }\n        // Not only the main record: each of them is something that runs or asks.\n        let works = s.records.values().any(|r| r.status == Status::Working);\n        if works || s.turn.is_some() {", "if false {"],
   gone_hooks_are_not_noticed: ["rest", ".is_ok_and(|text| has_hooks(&text, name)) {", ".is_ok_and(|text| has_hooks(&text, name)) && false {"],
   another_config_directory_is_not_noticed: ["rest", "&& real(opened) != real(&entry.config_dir)", "&& real(opened) != real(&entry.config_dir) && false"],
   a_missing_transcript_is_resumed: ["rest", "match transcript.try_exists() {", "match transcript.try_exists().map(|_| true) {"],
@@ -202,6 +202,30 @@ const rules = {
   a_question_outlasts_its_connection: ["deciding", "for posed in self.questions.posed.values_mut() {", "for posed in self.questions.posed.values_mut() {\n            posed.is_sent = false;\n            continue;"],
   any_answer_will_do: ["deciding", "self.questions.posed.get_mut(request)", "self.questions.posed.values_mut().next()"],
   ono_uses_an_approval_before_it_refuses: ["prompt", "if !machine.asks_for_a_password()? {", "if pass_on(state, &Decision::new(prompt, action).settle())? {\n        return Ok(settled(action));\n    }\n    if !machine.asks_for_a_password()? {"],
+  // drive/resting.spock
+  a_rest_counts_as_work: ["table", "(is_over || rests(&state.records, state.doubt))", "is_over"],
+  a_prompt_joins_the_resting_turn: ["table", "let is_over = was_resting || state.went_on;", "let is_over = false;"],
+  the_turn_that_went_on_takes_the_prompt: ["table", "let is_over = was_resting || state.went_on;", "let is_over = was_resting;"],
+  a_job_ends_the_turn: ["table", "Some(Lifecycle::Continued { turn })", "{ drop(turn); Some(end_turn(state, Outcome::Completed, inputs)) }"],
+  going_on_is_not_told: ["table", "Some(Lifecycle::Continued { turn })", "{ drop(turn); None }"],
+  a_notice_leaves_the_rest_open: ["input", "if !s.ended && (prompt.is_some() || by_itself) {", "if !s.ended && prompt.is_some() {"],
+  a_failed_read_counts_as_read: ["input", "let is_read = read.is_ok();", "let is_read = true;"],
+  a_doubt_is_never_settled: ["input", "s.observe(Observation::Checked, clock)", "Ok(())"],
+  going_on_is_never_forgotten: ["input", "(s.doubt_due, s.went_on) = (None, false)", "s.doubt_due = None"],
+  a_kept_prompt_is_linked: ["input", "let link = link && !self.queued;", ""],
+  ready_is_not_said_again: ["status", "self.gate &= !takes_back_ready(&events);", "();"],
+  the_same_report_stays_as_it_was_read: ["status", "&& !harness::is_same(r, old)", ""],
+  a_tab_with_shells_is_closed: ["rest", "if s.rests() {", "if s.rests() {\n            return Ok(None);\n        }\n        if false {"],
+  a_stop_does_not_wait_for_the_hook: ["input", "self.went_on || self.doubt == Some(Doubt::Any)", "self.doubt == Some(Doubt::Any)"],
+  a_stop_does_not_wait_after_a_failed_read: ["input", "self.went_on || self.doubt == Some(Doubt::Any)", "self.went_on"],
+  work_does_not_start_the_time_anew: ["status", "if next.went_on || next.doubt == Some(Doubt::Any) {", "if next.went_on {"],
+  nor_does_work_that_the_read_finds: ["input", "if self.session(id)?.doubt_due.is_some_and(|due| now < due) {", "if false {"],
+  work_before_the_hook_is_forgotten: ["input", "std::mem::take(&mut self.ran_unexplained) && !self.queued", "false"],
+  a_hook_looks_twice: ["input", "Some(read) => read,", "Some(_) => self.checked_read(id, tab, clock, deadline)?,"],
+  a_job_gets_the_turn_of_a_prompt: ["input", "if !by_itself || s.harness == Harness::Claude && !s.queued {", "if !by_itself {"],
+  a_refused_text_is_typed_over: ["input", "self.refused = true;\n                self.refused_look_at", "self.refused_look_at"],
+  a_person_gets_the_turn_of_a_prompt: ["input", "s.expecting = None;", "s.expecting = s.expecting.take().filter(|_| !by_itself);"],
+  a_draft_outlasts_the_work_after_it: ["status", "Lifecycle::Continued { .. } => {\n                    self.sees_work();", "Lifecycle::Continued { .. } => {"],
 };
 
 process.chdir(resolve(import.meta.dirname, "../../.."));
@@ -255,7 +279,7 @@ if (isOfOno) {
     .replace(/^onod = .*$/m, 'onod = { package = "' + pkg + '", path = "../onod" }'));
   tree("crates/ono/src").forEach(path => copy(path));
   copy("crates/ono/examples/settle.rs", "crates/ono/examples/" + example + ".rs");
-} else copy("crates/onod/examples/" + (["open", "names", "rename", "restart", "background"].includes(model) ? model : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
+} else copy("crates/onod/examples/" + (["open", "names", "rename", "restart", "background", "resting"].includes(model) ? model : model === "beside_shells" ? "resting" : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
 copy("crates/onod/tests/common/mod.rs");
 copy("crates/onod/tests/common/family.rs");
 const build = spawnSync("cargo", ["run", "-q", "--offline", "--manifest-path", root + "/Cargo.toml",

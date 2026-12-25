@@ -147,6 +147,11 @@ struct Record {
     #[serde(default)]
     id: String,
     updated_at: String,
+    // Only a rest needs these two. Whatever else is in them must not cost the report.
+    #[serde(default)]
+    effective_app: Value,
+    #[serde(default)]
+    msg: Value,
     #[serde(flatten)]
     state: State,
 }
@@ -194,10 +199,29 @@ pub(crate) fn reporter(record: &Value) -> Reporter {
     u32::try_from(record["owner"]["pid"].as_u64()?).ok()
 }
 
+/// Claude Code's words for a turn that is over while shells of that turn run on. During
+/// a turn it can show what a tool is doing there. So only the whole text counts, and any
+/// other means that it works, as before.
+fn counts_shells(msg: &str) -> bool {
+    let count = match msg.strip_suffix(" still running") {
+        Some("1 shell") => return true,
+        Some(shells) => shells.strip_suffix(" shells"),
+        None => None,
+    };
+    count
+        .filter(|count| count.bytes().all(|digit| digit.is_ascii_digit()))
+        .and_then(|count| count.parse::<u32>().ok())
+        .is_some_and(|count| count > 1)
+}
+
 pub(crate) fn report(value: Value) -> Result<(RecordId, Report)> {
     let record: Record = serde_json::from_value(value)?;
+    let rests = record.id.is_empty()
+        && record.effective_app == "claude-code"
+        && record.msg.as_str().is_some_and(counts_shells);
     let status = match record.state {
         State::Idle => Status::Idle,
+        State::Working if rests => Status::Resting,
         State::Working => Status::Working,
         State::Blocked { kind } => Status::Blocked { kind },
         State::Done => Status::Done,
@@ -225,6 +249,49 @@ mod tests {
             env_remove: BTreeSet::new(),
             key: "k1".into(),
         }
+    }
+
+    /// The main record of Claude Code 2.1.358 with one shell left, but for the fields given.
+    fn reported(fields: Value) -> Status {
+        let mut record = json!({
+            "state": "working",
+            "app": "claude-code",
+            "effective_app": "claude-code",
+            "msg": "1 shell still running",
+            "updated_at": "2026-12-25T07:53:54.652776-06:00",
+            "owner": { "pid": 1, "name": "claude" },
+        });
+        for (name, value) in fields.as_object().unwrap() {
+            record[name] = value.clone();
+        }
+        report(record).unwrap().1.status
+    }
+
+    #[test]
+    fn claude_code_rests_beside_its_shells_only_in_its_own_words() {
+        assert_eq!(reported(json!({})), Status::Resting);
+        let two = json!({ "msg": "2 shells still running" });
+        assert_eq!(reported(two), Status::Resting);
+        for fields in [
+            json!({ "msg": null }),
+            json!({ "msg": "" }),
+            json!({ "msg": "waiting" }),
+            json!({ "msg": "0 shells still running" }),
+            json!({ "msg": "1 shells still running" }),
+            json!({ "msg": "2 shell still running" }),
+            json!({ "msg": "+2 shells still running" }),
+            json!({ "msg": "Check that 1 shell still running" }),
+            json!({ "msg": "1 shell still running, 1 agent" }),
+            json!({ "msg": "1 agent still running" }),
+            // The shell's own record.
+            json!({ "id": "b5wsia321" }),
+            json!({ "effective_app": "codex" }),
+            json!({ "effective_app": null }),
+            json!({ "msg": 1 }),
+        ] {
+            assert_eq!(reported(fields.clone()), Status::Working, "{fields}");
+        }
+        assert_eq!(reported(json!({ "state": "done" })), Status::Done);
     }
 
     #[test]

@@ -179,6 +179,7 @@ and `Effect` wherever there is one.
   here (its open failed, or `ono open` made it) and repeating is no use.
 - Answer a repeated `host_command` from the stored result.
 - Send `failure_explained` only after a `hello` that names `causes`. To any other worker, send an `unblocked` for a record that no program has, with the same ID and number.
+- The same goes for `continued` and a `hello` that names `continued`.
 - Send `activity` only after a `hello` that names `activity`: which agents in a turn have written to their transcripts since the last one, and how many seconds ago.
   It is no event, and nobody acknowledges it ([RFD 0009](../../docs/rfds/RFD0009-transcript-activity.md)).
 - Send `found`, `adopt` and `renamed` only after a `hello` that names `adopt` or `names`. `found` is the whole list of agents that a person started and nobody

@@ -352,6 +352,12 @@ test("a cause of a failure is read whatever a newer onod says, since a refusal w
   assert.throws(() => read({ type: "failure_explained", cause: { type: "auth" } }), Malformed);
 });
 
+test("an agent that goes on by itself says in which turn", () => {
+  const read = event => parseHostMessage(JSON.stringify({ type: "event", event: { id: "e", session: "s", sequence: 1, event } })).event.event;
+  assert.deepEqual(read({ type: "continued", turn: "t" }), { type: "continued", turn: "t" });
+  assert.throws(() => read({ type: "continued" }), Malformed);
+});
+
 test("messages are read strictly, and fields from a newer onod are ignored", () => {
   const key = { message: "m", session: "s", attempt: "a" };
   const read = message => parseHostMessage(JSON.stringify(message));

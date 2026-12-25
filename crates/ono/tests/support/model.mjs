@@ -31,7 +31,7 @@ function held(request) {
   }
 }
 
-const startedOne = (request) => request.includes("function_call_output");
+const startedOne = (request) => /"(function_call_output|tool_result)"/.test(request);
 
 function toolCall(id, body) {
   if (!existsSync(call)) return undefined;

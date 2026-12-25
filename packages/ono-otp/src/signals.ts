@@ -101,6 +101,7 @@ export function describe(
       return { kind: "failed", detail: `${REASONS[event.reason]}${evidence(event)}${cut}` };
     }
     case "ready":
+    case "continued":
     case "working":
     case "gap":
     case "unblocked":

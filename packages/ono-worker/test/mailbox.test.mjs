@@ -2,7 +2,7 @@
 // shipped Worker and Durable Object in between. Here: prompts, cancelling and interrupting.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { eventually, got, team } from "./support/worker.mjs";
+import { acknowledged, eventually, got, team } from "./support/worker.mjs";
 
 test("more messages than the mailbox holds, one at a time, to an idle orchestrator: all accepted", async t => {
   const { boss, prompt, submission } = await team(t);
@@ -85,6 +85,21 @@ test("cancel stops the turn that took a prompt, and says what onod answered", as
   worker.finish("interrupted");
   await got(boss, "failed");
   assert.deepEqual((await cloud.view()).stops, []);
+});
+
+test("a cancel beside background jobs says at once that there is nothing to stop", async t => {
+  const { worker: cloud, onod, crew: [worker], works } = await team(t);
+  await works(worker);
+  worker.ready();
+  await acknowledged(onod);
+  const since = Date.now();
+  const { stopped, status } = await cloud.tool("agents_cancel", { agentId: worker.agentId });
+  assert.deepEqual([stopped, status], [false, "unavailable"]);
+  // It would wait for 10 seconds for an answer that nobody was asked for.
+  assert.ok(Date.now() - since < 5_000);
+  assert.deepEqual(worker.stopped, []);
+  await cloud.disconnect(onod);
+  assert.equal(await cloud.refused("agents_cancel", { agentId: worker.agentId }), "agentUnavailable");
 });
 
 test("a prompt for an offline host waits and is delivered when the host is back", async t => {

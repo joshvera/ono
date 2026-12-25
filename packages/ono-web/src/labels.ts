@@ -47,7 +47,7 @@ export const STOP: Record<StopResult, string> = {
   already_over: "The turn had already ended.",
   lost: "The machine lost sight of this turn before Esc was sent. It may still be running.",
   blocked: "The agent is asking something, and Esc would have answered it. Nothing was pressed.",
-  unavailable: "The terminal did not answer. Nothing was pressed, and you can ask again.",
+  unavailable: "The terminal did not answer, or it was not clear yet whose turn runs. Nothing was pressed, and you can ask again.",
 };
 
 export const SETTLE: Record<SettleAction, { label: string; when: string; does: string }> = {

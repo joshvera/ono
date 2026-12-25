@@ -1,7 +1,7 @@
-use super::*;
+use super::{input::REST_MS, *};
 use ono_harnesses::{
-    self as harness, Agy, Claude, Codex, GateInputs, HarnessAdapter, Observation, Pi, StatusState,
-    TabState, TurnInputs, sets_hold,
+    self as harness, Agy, Claude, Codex, GateInputs, HarnessAdapter, Pi, StatusState, TabState,
+    TurnInputs, sets_hold, takes_back_ready,
 };
 use ono_rex::ExitReason;
 
@@ -38,7 +38,8 @@ pub(super) mod records {
                     r.updated_at,
                     match &r.status {
                         Status::Idle => Value::Idle,
-                        Status::Working => Value::Working,
+                        // An older onod would not start over a new one. Rex is read anyway.
+                        Status::Working | Status::Resting => Value::Working,
                         Status::Blocked { kind } => Value::Blocked(kind.clone()),
                         Status::Done => Value::Done,
                         Status::Error => Value::Error,
@@ -110,7 +111,10 @@ impl Session {
         let sequence = self.sequence;
         if matches!(
             event,
-            Lifecycle::Working | Lifecycle::TurnEnded { .. } | Lifecycle::Gap
+            Lifecycle::Working
+                | Lifecycle::Continued { .. }
+                | Lifecycle::TurnEnded { .. }
+                | Lifecycle::Gap
         ) && let Some(key) = self.unsent().cloned()
             && let Some(entry) = self.entry_mut(&key)
         {
@@ -334,7 +338,12 @@ impl Session {
     /// the agent has quit. Of one that was at work it means nothing: Rex may have taken
     /// that away. One with an id can stay behind, or come before the first main one.
     fn loses_sight(&self, own: &Records, others: &BTreeSet<RecordId>) -> bool {
-        let at_work = |r: &Report| matches!(r.status, Status::Working | Status::Blocked { .. });
+        let at_work = |r: &Report| {
+            matches!(
+                r.status,
+                Status::Working | Status::Resting | Status::Blocked { .. }
+            )
+        };
         let by_hand = self.by_hand().is_some();
         let main_is_hidden = || {
             self.displaced.contains(&RecordId::Main)
@@ -369,13 +378,21 @@ impl Session {
                 TabState::Open
             },
             gate_open: self.gate,
+            went_on: self.went_on,
+            doubt: self.doubt,
         }
     }
     /// The table decides turns, blocks and exits. Here follows what they mean for
     /// deliveries, stops and holds. `refresh` asks the table about the gate
     /// afterwards, once those have changed.
-    fn observe(&mut self, observation: Observation, clock: &impl Clock) -> io::Result<()> {
+    pub(super) fn observe(
+        &mut self,
+        observation: Observation,
+        clock: &impl Clock,
+    ) -> io::Result<()> {
         let gap = matches!(observation, Observation::Reconnected(_)) || !self.read_since_connect;
+        let is_prompted = matches!(observation, Observation::Prompted { .. });
+        let rested = self.rests();
         let reserved = self.next_event_id()?;
         let subagents = match &self.turn {
             Some(t) if !gap && !t.unknown => {
@@ -395,6 +412,15 @@ impl Session {
         };
         let (next, events) = transition(self.harness, self.status(), observation, inputs, shut);
         let held = sets_hold(self.harness, &next, &events);
+        let shows = |records, status| main(records).is_some_and(|r| r.status == status);
+        if shows(&self.records, Status::Resting) && shows(&next.records, Status::Working) {
+            self.ran_unexplained |= matches!(self.slot, Slot::Typing { .. });
+            if next.went_on || next.doubt == Some(Doubt::Any) {
+                // The hook that says why has five seconds as well.
+                self.doubt_due = Some(clock.awake_ms().saturating_add(input::HOOK_MS));
+            }
+        }
+        (self.went_on, self.doubt) = (next.went_on, next.doubt);
         let current = match next.turn {
             harness::Turn::Closed => None,
             harness::Turn::Open { id } => Some((id, true, false)),
@@ -418,6 +444,9 @@ impl Session {
         if let Some(t) = &old
             && t.published
             && current.as_ref().is_some_and(|(id, ..)| *id != t.id)
+            && !events
+                .iter()
+                .any(|e| matches!(e, Lifecycle::TurnEnded { turn, .. } if *turn == t.id))
         {
             self.lost.insert(t.id.clone());
         }
@@ -440,6 +469,15 @@ impl Session {
             turn.native = self.native.take().or(turn.native.take());
             self.unexplained = None;
         }
+        self.await_rest(rested, clock);
+        // `refresh` says it again if the gate is open all the same.
+        self.gate &= !takes_back_ready(&events);
+        // The prompt that ends a turn is that of the next one, and its hook has put the
+        // ID on the one that was open, if it has one.
+        let ends = |e: &Lifecycle| matches!(e, Lifecycle::TurnEnded { .. });
+        let native = (is_prompted && self.heard.is_some() && events.iter().any(ends))
+            .then(|| old.as_ref()?.native.clone())
+            .flatten();
         for mut event in events {
             if let Lifecycle::TurnEnded {
                 turn,
@@ -463,9 +501,7 @@ impl Session {
                         .map(|t| t.id.clone())
                         .ok_or_else(|| io::Error::other("working without a turn"))?;
                     self.append(id.clone(), event)?;
-                    self.freeing.worked = self.is_held();
-                    // Its end opens the gate as usual.
-                    self.refused = false;
+                    self.sees_work();
                     if let Some((key, spot)) = self.expecting.take() {
                         self.link(key, id, spot)
                     }
@@ -484,10 +520,43 @@ impl Session {
                     stranded,
                     evidence,
                 } => return self.end(reason, stranded, evidence),
+                Lifecycle::Continued { .. } => {
+                    self.sees_work();
+                    // Nobody would acknowledge it, and an onod from before this one does
+                    // not start while it is on file.
+                    if self.adoption() != Some(Adoption::Found) {
+                        self.emit(event)?;
+                    }
+                }
                 other => self.emit(other)?,
             }
         }
+        if native.is_some() {
+            match &mut self.turn {
+                Some(turn) => turn.native = native,
+                None => self.native = native,
+            }
+        }
         self.refresh()
+    }
+    /// The agent works. The end of that opens the gate as usual, and can free a held tab.
+    fn sees_work(&mut self) {
+        self.freeing.worked = self.is_held();
+        self.refused = false;
+    }
+    /// An agent that has come to rest is reported as such after a while. Its `Stop` hook
+    /// says when that began, unless it was lost or onod has started again since.
+    fn await_rest(&mut self, rested: bool, clock: &impl Clock) {
+        let rests = self.rests();
+        let Some(turn) = &mut self.turn else {
+            return;
+        };
+        if rests && !turn.rest_told {
+            let due = clock.awake_ms().saturating_add(REST_MS);
+            turn.rest_due.get_or_insert(due);
+        } else if rested && !rests {
+            turn.rest_due = None;
+        }
     }
     fn finish(
         &mut self,
@@ -551,7 +620,7 @@ impl Session {
             || gap
                 && matches!(
                     report.status,
-                    Status::Blocked { .. } | Status::Done | Status::Error
+                    Status::Resting | Status::Blocked { .. } | Status::Done | Status::Error
                 );
         if let Slot::Submitted {
             after: Some(after), ..
@@ -795,6 +864,7 @@ impl Log {
                     for (id, r) in &mut records {
                         if let Some(old) = s.records.get(id)
                             && old.updated_at >= r.updated_at
+                            && !harness::is_same(r, old)
                         {
                             *r = old.clone()
                         }

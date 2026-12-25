@@ -19,7 +19,8 @@ export type HostFeature = "effort" | "names" | "recovery" | "adopt";
 // causes: `failure_explained`.
 // settle: a person's decisions about unresolved prompts, which it takes from onod too.
 // activity: when the agents last wrote to their transcripts.
-export type OwnFeature = HostFeature | "causes" | "settle" | "activity" | "restart";
+// continued: `continued`, which takes back the `ready` of an agent that rested beside its background jobs.
+export type OwnFeature = HostFeature | "causes" | "settle" | "activity" | "restart" | "continued";
 export type Host = { id: string; online: boolean; features?: readonly HostFeature[] };
 export type Project = {
   id: string;
@@ -163,6 +164,8 @@ type Pending = {
   sequence?: number;
   // Since when onod has answered nothing but Busy(typing). It waits as long as the agent works or asks.
   typingSince?: number;
+  // The turn beside whose background jobs it was sent, if the agent was ready within one.
+  atRestIn?: string;
 };
 export type TurnOutcome = Outcome;
 export type SubmissionMeta = {

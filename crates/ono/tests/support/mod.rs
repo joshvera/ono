@@ -574,7 +574,16 @@ impl Rig {
     pub fn hold_model_for(&self, text: &str) {
         fs::write(self.root.0.join("hold"), text).unwrap();
     }
-    /// Codex's model calls this tool in its next answer.
+    /// Claude Code may start subagents, and `sleep` in a shell, without a question to the person.
+    pub fn allow_jobs(&self) {
+        let file = self.config().join("settings.json");
+        let mut settings: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        settings["permissions"] = json!({
+            "defaultMode": "default", "disableAutoMode": "disable", "allow": ["Bash(sleep:*)", "Agent"],
+        });
+        fs::write(&file, settings.to_string()).unwrap();
+    }
+    /// The model of Codex or Claude Code calls this tool in its next answer.
     pub fn call_tool(&self, call: &Value) {
         write(&self.root.0.join("call"), call);
     }

@@ -5,6 +5,7 @@ import { labelOf } from "#otp/label";
 import { submissionKey, invalid, notFound, recipient, type Draft, type Mail, type Refusal, type Sent, type Target } from "#otp/draft";
 import { erase, requestStop, understands } from "#otp/host";
 import { deliver, forget, isFull, place } from "#otp/mailbox";
+import { rests } from "#otp/queries";
 import { isOrchestrator, supervise, superviseByRole, unsupervise } from "#otp/roles";
 import * as silence from "#otp/silence";
 
@@ -161,7 +162,7 @@ export function remove(draft: Draft, request: Extract<Command, { name: "agents_d
   if (!draft.online(agentId)) return { code: "host_offline", session: agentId };
   // It ends when onod says so. Its last signals still arrive.
   draft.session(agentId, { archived: true });
-  silence.over(draft, agentId);
+  silence.withdraw(draft, agentId);
   command(draft, {
     type: "host_command", request: draft.id("request"), host: session.host, session: agentId, command: request,
   });
@@ -195,7 +196,7 @@ export function prompt(draft: Draft, args: Args<"agents_prompt">): Refusal {
     return undefined;
   }
   if (isFull(draft, target)) return { code: "mailbox_full", target };
-  if (delivery === "interrupt" && session.activeTurn !== null) {
+  if (delivery === "interrupt" && session.activeTurn !== null && !session.ready) {
     requestStop(draft, { session: agentId, turn: session.activeTurn });
   }
   place(draft, mail);
@@ -231,6 +232,7 @@ function stop(draft: Draft, session: string, turn: string): Refusal {
     other.session === session && other.turn === turn && result === "already_over");
   if (isOver) return undefined;
   if (!draft.online(session)) return { code: "host_offline", session };
+  if (rests(draft.next, { session, turn })) return undefined;
   requestStop(draft, { session, turn });
   return undefined;
 }

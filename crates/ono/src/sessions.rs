@@ -223,6 +223,7 @@ fn describe(event: &Event) -> String {
         Lifecycle::Ready => "ready".into(),
         Lifecycle::Working => "working".into(),
         Lifecycle::Resting { turn } => format!("turn {turn} resting with background jobs"),
+        Lifecycle::Continued { turn } => format!("turn {turn} goes on by itself"),
         Lifecycle::Gap => "out of sight for a while, with a text left to send".into(),
         Lifecycle::Blocked { on, record } => format!("blocked on {on}{}", of(record)),
         Lifecycle::Unblocked { record } => format!("unblocked{}", of(record)),

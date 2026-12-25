@@ -94,7 +94,12 @@ pub enum RecordId {
 pub enum Status {
     Idle,
     Working,
-    Blocked { kind: String },
+    /// Its turn is over, and only shells that it started in it still run. Rex says
+    /// `working`, and Claude Code adds how many there are.
+    Resting,
+    Blocked {
+        kind: String,
+    },
     Done,
     Error,
 }

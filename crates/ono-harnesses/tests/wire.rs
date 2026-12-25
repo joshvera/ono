@@ -19,6 +19,7 @@ fn lifecycle_preserves_record_and_exit_evidence() {
         },
         Lifecycle::Unblocked { record: None },
         Lifecycle::Gap,
+        Lifecycle::Continued { turn: "t".into() },
         Lifecycle::TurnEnded {
             turn: "t".into(),
             outcome: Outcome::Unknown,

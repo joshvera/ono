@@ -248,6 +248,12 @@ export function deliver(draft: Draft, mail: Sent, session: string): void {
       });
     }
   }
+  const known = draft.next.sessions.get(session);
+  const turn = known?.activeTurn ?? null;
+  const { atRestIn: old, ...rest } = pending;
+  // Asked again, as after a reconnect, it was still sent at rest in the turn that is open.
+  const now: Pending = turn !== null && (known?.ready || old === turn) ? { ...rest, atRestIn: turn } : rest;
+  draft.next.inFlight = draft.next.inFlight.map(other => other === pending ? now : other);
   if (mail.source.type === "prompt") doubt(draft, pending.key.attempt, session);
   draft.session(session, { ready: false });
   const seen = mail.seen?.session === session && draft.knows(session, "recovery") ? { seen: mail.seen.sequence } : {};

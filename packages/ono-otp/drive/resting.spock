@@ -1,0 +1,324 @@
+// What ono-otp makes of a Claude Code worker that rests beside its shells: onod says `ready` within a turn, and
+// `continued` if the agent goes on by itself (RFD 0001, section 2). When onod says so is in specs/resting.spock.
+//
+// One session, and a supervisor that is busy, so that signals wait where the driver can count them. The session is the
+// orchestrator of its project until that role goes to another one, whose tab never opens. Its mail goes with the role.
+
+type Agent =
+    | Quiet
+    | Works
+    // Its turn is open, and only shells run.
+    | Rests
+
+// What a cancel without a submission says.
+type Answer =
+    | Nothing
+    | NoTurn
+    | Unavailable
+    // onod is asked, and says.
+    | Asked
+
+// Why the tab takes no prompt although the agent rests.
+type Shut =
+    | Open
+    // A person writes in the composer.
+    | Draft
+    // It has a prompt that onod gave up on. A person has said that it is to be sent again.
+    | Ours
+
+struct Resting {
+    agent: Agent,
+    ready: Bool,
+    has_role: Bool,
+    // Its prompts in the mailbox, and one that onod has and has not answered. That one can be the next orchestrator's by now.
+    waits: 0..=3,
+    out: Bool,
+    is_its: Bool,
+    // Of those, interrupts. The one that is out counts if it was sent at rest, within the turn that is still open.
+    urgent: 0..=3,
+    out_is_urgent: Bool,
+    meant: Bool,
+    shut: Shut,
+    // A prompt to the session itself, and not to its role, is known to wait for that.
+    stuck: Bool,
+    // The clock of `silent` runs.
+    counts: Bool,
+    // Of the open turn: that it rests has been reported, and somebody has asked to stop it.
+    reported: Bool,
+    stopping: Bool,
+    // What the last step did: a prompt went to onod, or a stop, or a signal to the orchestrator.
+    gives: Bool,
+    stops: Bool,
+    tells: Bool,
+    answer: Answer,
+}
+
+impl Resting {
+    action init() -> Resting {
+        Resting {
+            agent: Quiet, ready: true, has_role: true, waits: 0, out: false, is_its: false, urgent: 0, out_is_urgent: false,
+            meant: false, shut: Open, stuck: false, counts: false, reported: false, stopping: false, gives: false,
+            stops: false, tells: false, answer: Nothing,
+        }
+    }
+
+    fn after(self) -> Resting {
+        Self { ..self, gives: false, stops: false, tells: false, answer: Nothing }
+    }
+
+    // The gate opens, and the first prompt goes, or an interrupt before it.
+    fn opens(self) -> Resting {
+        if self.waits > 0 {
+            let is_urgent = self.urgent > 0;
+            Self {
+                ..self, waits: self.waits - 1, urgent: if is_urgent { self.urgent - 1 } else { 0 }, ready: false,
+                out: true, is_its: true, out_is_urgent: is_urgent, meant: is_urgent && self.agent == Rests, gives: true,
+            }
+        } else {
+            Self { ..self, ready: true }
+        }
+    }
+
+    fn begins(self) -> Resting {
+        Self {
+            ..self, agent: Works, ready: false, shut: Open, stuck: false, counts: true, reported: false, stopping: false,
+        }
+    }
+
+    // onod is not to have that prompt any more. By now it can be the next orchestrator's.
+    fn takes_back(self) -> Resting {
+        Self {
+            ..self.after(), out: false, is_its: false, waits: if self.is_its { self.waits + 1 } else { self.waits },
+            urgent: if self.is_its && self.out_is_urgent { self.urgent + 1 } else { self.urgent }, out_is_urgent: false,
+            meant: false,
+        }
+    }
+
+    fn is_shut_by(self, shut: Shut) -> Resting {
+        Self { ..self, shut, stuck: !self.has_role && self.waits > 0 }
+    }
+
+    action asks(self, interrupts: Bool) -> Resting {
+        require self.waits < 2;
+        let stops = interrupts && self.agent != Quiet && !self.ready && !self.stopping;
+        let now = Self {
+            ..self.after(), waits: self.waits + 1, urgent: if interrupts { self.urgent + 1 } else { self.urgent }, stops,
+            stopping: self.stopping || stops,
+        };
+        if self.ready { now.opens() } else { if self.shut == Open { now } else { now.is_shut_by(self.shut) } }
+    }
+
+    action turn_begins(self) -> Resting {
+        // A person's, also while a prompt is on its way.
+        require self.agent == Quiet;
+        self.after().begins()
+    }
+
+    action comes_to_rest(self) -> Resting {
+        require self.agent == Works && !self.out;
+        Self { ..self.after(), agent: Rests, counts: false }.opens()
+    }
+
+    // A shell has ended. A prompt can be on its way. After work, onod looks at the composer anew. One with its own text stays
+    // shut, and then it does not even say `ready` for the next rest. That is a limit, and left out here.
+    action goes_on_by_itself(self) -> Resting {
+        require self.agent == Rests && self.shut != Ours;
+        Self { ..self.after(), agent: Works, ready: false, shut: Open, stuck: false, counts: true }
+    }
+
+    action a_text_is_in_the_way(self) -> Resting {
+        require self.out && self.agent != Works;
+        self.takes_back().is_shut_by(Draft)
+    }
+
+    action onod_gives_up(self) -> Resting {
+        require self.out && self.is_its && self.agent == Rests;
+        self.takes_back().is_shut_by(Ours)
+    }
+
+    action composer_is_empty_again(self) -> Resting {
+        require self.shut != Open;
+        Self { ..self.after(), shut: Open, stuck: false }.opens()
+    }
+
+    action a_delete_fails(self) -> Resting {
+        require !self.has_role;
+        self.after()
+    }
+
+    action turn_ends(self) -> Resting {
+        require self.agent == Works && !self.out;
+        Self { ..self.after(), agent: Quiet, counts: false, reported: false, stopping: false, tells: true }.opens()
+    }
+
+    // After ten minutes at rest, whatever has shut the tab since.
+    action rest_is_reported(self) -> Resting {
+        require self.agent == Rests && !self.reported;
+        Self { ..self.after(), reported: true, tells: true }
+    }
+
+    action prompt_is_taken(self) -> Resting {
+        require self.out && self.agent != Works;
+        Self {
+            ..self.after(), out: false, is_its: false, out_is_urgent: false, meant: false, tells: self.agent == Rests,
+        }.begins()
+    }
+
+    action prompt_comes_too_late(self) -> Resting {
+        require self.out && self.agent == Works;
+        let stops = self.meant && !self.stopping;
+        Self { ..self.takes_back(), stops, stopping: self.stopping || stops }
+    }
+
+    // What has no answer is said again. The agent may have gone on since, and the turn is still the same.
+    action connects_again(self) -> Resting {
+        require self.out;
+        Self { ..self.after(), gives: self.is_its, stops: self.stopping }
+    }
+
+    action role_goes_to_another(self) -> Resting {
+        require self.has_role;
+        Self { ..self.after(), has_role: false, waits: 0, urgent: 0, is_its: false, meant: false }
+    }
+
+    action cancels(self) -> Resting {
+        let now = self.after();
+        if self.agent == Quiet {
+            Self { ..now, answer: NoTurn }
+        } else {
+            // An earlier stop can still wait for its answer.
+            if self.ready && !self.stopping {
+                Self { ..now, answer: Unavailable }
+            } else {
+                Self { ..now, answer: Asked, stops: !self.stopping, stopping: true }
+            }
+        }
+    }
+
+    action next(self) -> Resting {
+        any {
+            any interrupts: Bool { self.asks(interrupts) },
+            self.turn_begins(), self.comes_to_rest(), self.goes_on_by_itself(), self.turn_ends(),
+            self.rest_is_reported(), self.prompt_is_taken(), self.prompt_comes_too_late(), self.cancels(),
+            self.connects_again(), self.role_goes_to_another(), self.a_text_is_in_the_way(), self.onod_gives_up(),
+            self.composer_is_empty_again(), self.a_delete_fails(),
+        }
+    }
+
+    fn nothing_waits_at_rest(self) -> Bool {
+        self.agent != Works && !self.out && self.shut == Open ==> self.ready && self.waits == 0
+    }
+
+    fn only_work_counts(self) -> Bool {
+        self.counts ==> self.agent == Works
+    }
+
+    fn one_that_works_is_not_idle(self) -> Bool {
+        self.agent == Works ==> !self.ready && self.counts
+    }
+
+    fn nothing_new_is_given_during_work(self, next: Resting) -> Bool {
+        next.gives && !self.out ==> next.agent != Works
+    }
+
+    fn an_interrupt_stops_the_turn_that_it_meant(self) -> Bool {
+        self.meant ==> self.agent != Quiet && self.is_its
+    }
+
+    fn only_work_is_stopped(self) -> Bool {
+        self.stops ==> self.agent == Works || self.out || self.shut != Open
+    }
+}
+
+model resting {
+    init = Resting::init;
+    next = Resting::next;
+    invariants = [
+        Resting::nothing_waits_at_rest, Resting::one_that_works_is_not_idle, Resting::only_work_is_stopped,
+        Resting::an_interrupt_stops_the_turn_that_it_meant, Resting::only_work_counts,
+    ];
+    step_properties = [Resting::nothing_new_is_given_during_work];
+    deadlock = false;
+}
+
+test resting_drive {
+    model = resting;
+    mode = drive;
+    runtime = node;
+    entry = "drive/driver.mjs";
+    args = ["resting"];
+    seeds = 128;
+    steps = 30;
+    coverage = strict;
+    disabled_every = 4;
+    expect = ok;
+}
+
+// Each control breaks one rule in the shipped code as it loads (mutations.mjs).
+
+test one_that_goes_on_stays_ready {
+    ..resting_drive;
+    args = ["resting", "one_that_goes_on_stays_ready"];
+    expect = diverges;
+}
+
+test going_on_starts_no_clock {
+    ..resting_drive;
+    args = ["resting", "going_on_starts_no_clock"];
+    expect = diverges;
+}
+
+test a_reported_rest_counts_as_work {
+    ..resting_drive;
+    args = ["resting", "a_reported_rest_counts_as_work"];
+    expect = diverges;
+}
+
+test a_failed_delete_counts_as_work {
+    ..resting_drive;
+    args = ["resting", "a_failed_delete_counts_as_work"];
+    expect = diverges;
+}
+
+test going_on_is_a_signal {
+    ..resting_drive;
+    args = ["resting", "going_on_is_a_signal"];
+    expect = diverges;
+}
+
+test an_interrupt_stops_a_turn_at_rest {
+    ..resting_drive;
+    args = ["resting", "an_interrupt_stops_a_turn_at_rest"];
+    expect = diverges;
+}
+
+test a_cancel_at_rest_waits_for_an_answer {
+    ..resting_drive;
+    args = ["resting", "a_cancel_at_rest_waits_for_an_answer"];
+    expect = diverges;
+}
+
+test a_late_interrupt_stops_nothing {
+    ..resting_drive;
+    args = ["resting", "a_late_interrupt_stops_nothing"];
+    expect = diverges;
+}
+
+test a_late_interrupt_stops_whatever_runs {
+    ..resting_drive;
+    args = ["resting", "a_late_interrupt_stops_whatever_runs"];
+    expect = diverges;
+}
+
+test a_late_interrupt_stops_the_last_orchestrator {
+    ..resting_drive;
+    args = ["resting", "a_late_interrupt_stops_the_last_orchestrator"];
+    seeds = 512;
+    expect = diverges;
+}
+
+test a_repeated_attempt_forgets_the_rest {
+    ..resting_drive;
+    args = ["resting", "a_repeated_attempt_forgets_the_rest"];
+    expect = diverges;
+}

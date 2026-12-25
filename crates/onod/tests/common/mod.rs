@@ -107,6 +107,8 @@ pub struct Rex {
     pub reporter: Reporter,
     pub reporters: Reporters,
     pub pending: VecDeque<Change>,
+    /// What the agent reports as soon as onod has read the tab once more.
+    pub upon_read: Option<Status>,
     pub seq: u64,
     pub processed: u64,
     pub timeout: bool,
@@ -119,6 +121,22 @@ pub struct Rex {
     pub stamp: u64,
     pub die: bool,
 }
+impl Rex {
+    fn report(&mut self, record: RecordId, status: Status) {
+        self.stamp += 1;
+        let report = Report {
+            status,
+            updated_at: self.stamp,
+        };
+        self.records.insert(record.clone(), report.clone());
+        self.reporters.insert(record.clone(), self.reporter);
+        self.pending.push_back(Change::Reported {
+            record,
+            report,
+            reporter: self.reporter,
+        });
+    }
+}
 impl Tab for Rex {
     fn read(&mut self, _: u64) -> Option<TabRead> {
         if self.timeout {
@@ -126,12 +144,16 @@ impl Tab for Rex {
         } else if self.missing {
             Some(TabRead::NotFound { seq: self.seq })
         } else {
-            Some(TabRead::Found {
+            let read = TabRead::Found {
                 tab: tab_in(self.home),
                 seq: self.seq,
                 records: self.records.clone(),
                 reporters: self.reporters.clone(),
-            })
+            };
+            if let Some(status) = self.upon_read.take() {
+                self.report(RecordId::Main, status)
+            }
+            Some(read)
         }
     }
     fn pending(&mut self, _: u64) -> Option<Change> {
@@ -303,19 +325,7 @@ impl Host {
             .unwrap()
     }
     pub fn queue(&mut self, record: RecordId, status: Status) {
-        self.tab.stamp += 1;
-        let report = Report {
-            status,
-            updated_at: self.tab.stamp,
-        };
-        self.tab.records.insert(record.clone(), report.clone());
-        let reporter = self.tab.reporter;
-        self.tab.reporters.insert(record.clone(), reporter);
-        self.tab.pending.push_back(Change::Reported {
-            record,
-            report,
-            reporter,
-        });
+        self.tab.report(record, status)
     }
     pub fn flush(&mut self) {
         while let Some(c) = self.tab.pending.pop_front() {
