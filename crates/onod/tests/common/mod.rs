@@ -46,7 +46,7 @@ pub fn tab_in(home: u8) -> TabId {
     TabId(format!("session:{home}/block:b"))
 }
 /// What an agent draws around the text in its composer, as Rex tells of it.
-fn drawn(harness: Harness, text: &str, hint: bool) -> String {
+fn drawn(harness: Harness, above: &str, text: &str, hint: bool) -> String {
     let rule = "─".repeat(40);
     let (sign, empty) = match harness {
         Harness::Claude if hint => (
@@ -64,7 +64,8 @@ fn drawn(harness: Harness, text: &str, hint: bool) -> String {
     };
     let edge = if harness == Harness::Codex { "" } else { &rule };
     let start = sign.chars().count();
-    let mut rows = vec![edge.to_owned()];
+    let mut rows: Vec<_> = above.lines().map(str::to_owned).collect();
+    rows.push(edge.to_owned());
     let mut column = start;
     if text.is_empty() {
         rows.push(empty.into());
@@ -84,6 +85,8 @@ pub struct Rex {
     pub harness: Option<Harness>,
     /// What waits in the composer.
     pub composer: String,
+    /// What the agent shows above it.
+    pub above: String,
     /// agy shows its mode in an empty composer, until someone types, and Claude Code a
     /// suggested next prompt, here in its light theme.
     pub hint: bool,
@@ -145,7 +148,8 @@ impl Tab for Rex {
             return Some(Screen::parse("Select a model\r\n1. Default\x1b[2;1H"));
         }
         let harness = self.harness.unwrap_or(Harness::Claude);
-        Some(Screen::parse(&drawn(harness, &self.composer, self.hint)))
+        let shown = drawn(harness, &self.above, &self.composer, self.hint);
+        Some(Screen::parse(&shown))
     }
     fn send(&mut self, text: &str) {
         self.pastes.push(text.into());
@@ -270,6 +274,7 @@ impl Host {
             config_dir: Some(dir.0.clone()),
             resumed_from: None,
             by_hand,
+            effort_only: false,
         };
         log.place("s", h, "boot", place, Names::default()).unwrap();
         Self {

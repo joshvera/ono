@@ -67,12 +67,78 @@ pub enum Request {
         name: Option<String>,
         emoji: Option<String>,
     },
+    /// Which sessions `ono restart` means, and why any of them cannot be restarted.
+    RestartPlan {
+        targets: Targets,
+    },
+    /// Restarts the sessions of the approval with this ID (RFD 0010). The connection stays
+    /// open, with one `Restarted` for each session and then `Done`.
+    Restart {
+        approval: String,
+    },
     Status,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Targets {
+    /// The orchestrator of the project with this name or ID.
+    Project(String),
+    AllOrchestrators,
+}
+
+/// An orchestrator that `ono restart` means.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Candidate {
+    pub session: String,
+    pub project_id: String,
+    pub project_name: String,
+    /// Why it cannot be restarted. None if it can.
+    pub refusal: Option<String>,
+}
+
+/// Who has the project's role after a restart, or after one that did not happen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Holder {
+    /// The session that was to be restarted.
+    Same,
+    /// The one that resumes its conversation.
+    New,
+    Other,
+    Vacant,
+    Unknown,
+}
+
+/// How the restart of one session went.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Outcome {
+    pub session: String,
+    pub project_id: String,
+    pub project_name: String,
+    /// The session that resumes the conversation, if the worker has made one.
+    pub successor: Option<String>,
+    /// Whether the tab was closed, or may have been.
+    pub closed: bool,
+    /// Whether the successor's tab is known to be open.
+    #[serde(default)]
+    pub opened: bool,
+    pub role: Holder,
+    /// None if all of it was done.
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
+    RestartPlan {
+        sessions: Vec<Candidate>,
+    },
+    Restarted {
+        outcome: Box<Outcome>,
+    },
+    /// Another restart is running, so this one has done nothing.
+    RestartUnderWay,
     /// What the hook prints for its harness, if anything.
     Hook {
         output: Option<String>,

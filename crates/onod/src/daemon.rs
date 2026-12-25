@@ -22,6 +22,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod restart;
+
 /// How long a hook waits for its tab to become known. It still has to be
 /// answered within a second.
 const UNKNOWN_TAB: Duration = Duration::from_millis(300);
@@ -288,6 +290,11 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
             };
             ipc::send(stream, &response)
         }
+        Request::RestartPlan { targets } => {
+            let sessions = restart::plan(shared, &targets, caller)?;
+            ipc::send(stream, &Response::RestartPlan { sessions })
+        }
+        Request::Restart { approval } => restart::run(shared, stream, caller, &approval),
         Request::Focus { session } => {
             let found = shared.engine()?.focusing(&session);
             let focused =
@@ -328,7 +335,7 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
             let told = ask_worker(shared, stream, Question::Prompts { session })?;
             let response = match told {
                 Ok(Told::Prompts(prompts)) => Response::Undecided { prompts },
-                Ok(Told::Settled) => Response::Done,
+                Ok(Told::Settled | Told::Restart(_)) => Response::Done,
                 Err(message) => Response::Error { message },
             };
             ipc::send(stream, &response)
@@ -405,7 +412,9 @@ fn ask_worker(
 ) -> io::Result<Result<Told, String>> {
     wait_for_hello(shared)?;
     let late = match question {
-        Question::Prompts { .. } => "the worker did not answer in time: run this again",
+        Question::Prompts { .. } | Question::Restart { .. } => {
+            "the worker did not answer in time: run this again"
+        }
         Question::Decide(_) => {
             "the worker did not answer in time, so it is not known whether the prompt was settled: run this again"
         }

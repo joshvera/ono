@@ -143,6 +143,11 @@ impl Outgoing {
             let asked = match question {
                 Question::Prompts { session } => Own::AskUnresolved { request, session },
                 Question::Decide(decision) => Own::Decide { request, decision },
+                Question::Restart { session, apply } => Own::Restart {
+                    request,
+                    session,
+                    apply,
+                },
             };
             self.queue.push_back(asked.into());
         }

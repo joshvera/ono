@@ -1,0 +1,474 @@
+// onod's half of specs/restart.spock, replayed against the delivery log: when a tab is at rest, what is kept back
+// while a restart waits, and when a conversation is no longer the one that onod knows. `look` is what the last look
+// found (1 at rest, 2 at work, 3 text in the composer, 4 a prompt just sent, 5 waiting for an answer), and `answer` what a delivery got.
+
+struct Rest {
+    // The main record says working, after a person's prompt.
+    turn: Bool,
+    // Another record says working: a background shell, say.
+    job: Bool,
+    // Another record says that it waits for a person's answer.
+    asks: Bool,
+    draft: Bool,
+    // A prompt within the last five seconds.
+    prompted: Bool,
+    held: Bool,
+    // Claude Code has parked the conversation in a background session.
+    moved: Bool,
+    // The transcript that `--resume` reads is there.
+    written: Bool,
+    // ono's hooks are in the file that has them.
+    hooked: Bool,
+    // The harness is now opened with another config directory than this session was.
+    elsewhere: Bool,
+    look: 0..=5,
+    refused: Bool,
+    answer: 0..=1,
+    // Whether the last step told the worker that the gate is open.
+    told: Bool,
+    // agy stopped with work left running, and whether the last look at it kept its tab for that.
+    left: Bool,
+    kept: Bool,
+    // Whether the last close closed, and why one that Rex answered at once did not: 1 Rex, 2 an end.
+    closed: Bool,
+    said: 0..=2,
+    // What the worker says of the role: 0 the new session has it, 1 another, 2 nobody.
+    worker: 0..=2,
+    // What is then told: whether the new tab is open, whether the worker's "reopened" is repeated, who holds the role
+    // (3 not known), and what a person is left to do: 1 wake, 2 assign, 3 wake then assign.
+    open: Bool,
+    claims: Bool,
+    holds: 0..=3,
+    finish: 0..=3,
+    // Whether the new session is still named, to settle or to give the role.
+    named: Bool,
+    // onod follows the session into a background process (RFD 0001).
+    followed: Bool,
+}
+
+impl Rest {
+    action init() -> Rest {
+        Rest {
+            turn: false, job: false, asks: false, draft: false, prompted: false, held: false,
+            moved: false, written: false, hooked: true,
+            elsewhere: false, look: 0, refused: false, answer: 0, told: false,
+            left: false, kept: false, closed: false, said: 0, worker: 0, open: false, claims: false,
+            holds: 0, finish: 0, named: false, followed: false,
+        }
+    }
+
+    // What was seen is of the moment.
+    fn after(self) -> Rest {
+        Self {
+            ..self, look: 0, refused: false, answer: 0, told: false, kept: false, closed: false, said: 0,
+            open: false, claims: false, holds: 0, finish: 0,
+            named: false,
+        }
+    }
+
+    action person_prompts(self) -> Rest {
+        require !self.turn && !self.held;
+        Self { ..self.after(), turn: true, prompted: true, draft: false }
+    }
+
+    // A background task wakes the agent. Rex has not said yet that it works.
+    action agent_prompts(self) -> Rest {
+        Self { ..self.after(), prompted: true }
+    }
+
+    action turn_ends(self) -> Rest {
+        require self.turn;
+        Self { ..self.after(), turn: false }
+    }
+
+    action job_starts(self) -> Rest {
+        require !self.job;
+        Self { ..self.after(), job: true }
+    }
+
+    action job_ends(self) -> Rest {
+        require self.job;
+        Self { ..self.after(), job: false }
+    }
+
+    action a_question_opens(self) -> Rest {
+        require !self.asks;
+        Self { ..self.after(), asks: true }
+    }
+
+    action the_question_is_answered(self) -> Rest {
+        require self.asks;
+        Self { ..self.after(), asks: false }
+    }
+
+    action person_types(self) -> Rest {
+        require !self.draft;
+        Self { ..self.after(), draft: true }
+    }
+
+    action person_clears(self) -> Rest {
+        require self.draft;
+        Self { ..self.after(), draft: false }
+    }
+
+    action five_seconds(self) -> Rest {
+        Self { ..self.after(), prompted: false }
+    }
+
+    action hold(self) -> Rest {
+        require !self.held;
+        Self { ..self.after(), held: true }
+    }
+
+    // The worker may have been told `busy`, so it hears that the gate is open, if it is. A background job does
+    // not close it: only the agent's own turn does.
+    action release(self) -> Rest {
+        require self.held;
+        Self { ..self.after(), held: false, told: !self.turn && !self.asks }
+    }
+
+    // Only while nothing else is in the way, so that the hold alone answers.
+    action deliver(self) -> Rest {
+        require self.held && !self.turn && !self.job && !self.asks && !self.draft;
+        Self { ..self.after(), answer: 1 }
+    }
+
+    action look_at_the_tab(self) -> Rest {
+        let quiet = if self.prompted { 4 } else { if self.draft { 3 } else { 1 } };
+        let found = if self.asks { 5 } else { if self.turn || self.job { 2 } else { quiet } };
+        Self { ..self.after(), look: found }
+    }
+
+    action conversation_moves(self) -> Rest {
+        require !self.moved;
+        Self { ..self.after(), moved: true }
+    }
+
+    action onod_follows_it_to_the_background(self) -> Rest {
+        require !self.followed;
+        Self { ..self.after(), followed: true }
+    }
+
+    action the_tab_takes_it_back(self) -> Rest {
+        require self.followed;
+        Self { ..self.after(), followed: false }
+    }
+
+    action transcript_is_written(self) -> Rest {
+        require !self.written;
+        Self { ..self.after(), written: true }
+    }
+
+    action transcript_is_deleted(self) -> Rest {
+        require self.written;
+        Self { ..self.after(), written: false }
+    }
+
+    action may_restart(self) -> Rest {
+        Self { ..self.after(), refused: self.moved || self.followed || !self.written || !self.hooked || self.elsewhere }
+    }
+
+    // Another tool writes the settings file, or `ono hooks install` does.
+    action settings_are_rewritten(self) -> Rest {
+        Self { ..self.after(), hooked: !self.hooked }
+    }
+
+    action hooks_are_installed_elsewhere(self) -> Rest {
+        Self { ..self.after(), elsewhere: !self.elsewhere }
+    }
+
+    action next(self) -> Rest {
+        any {
+            self.person_prompts(), self.agent_prompts(), self.turn_ends(), self.a_question_opens(), self.the_question_is_answered(), self.job_starts(), self.job_ends(), self.person_types(),
+            self.person_clears(), self.five_seconds(), self.hold(), self.release(), self.deliver(),
+            self.look_at_the_tab(), self.conversation_moves(), self.may_restart(),
+            self.transcript_is_written(), self.transcript_is_deleted(),
+            self.settings_are_rewritten(), self.hooks_are_installed_elsewhere(),
+            self.onod_follows_it_to_the_background(), self.the_tab_takes_it_back(),
+        }
+    }
+
+    // What a reopen needs, without a conversation that moves: that one never comes back, and would hide the rest.
+    action reopening(self) -> Rest {
+        any {
+            self.transcript_is_written(), self.transcript_is_deleted(), self.settings_are_rewritten(),
+            self.hooks_are_installed_elsewhere(), self.onod_follows_it_to_the_background(),
+            self.the_tab_takes_it_back(), self.may_restart(),
+        }
+    }
+
+    action agy_leaves_work(self) -> Rest {
+        Self { ..self.after(), left: true }
+    }
+
+    action agy_finishes(self) -> Rest {
+        Self { ..self.after(), left: false }
+    }
+
+    action agy_prompts(self) -> Rest {
+        Self { ..self.after() }
+    }
+
+    action agy_looks(self) -> Rest {
+        Self { ..self.after(), kept: self.left }
+    }
+
+    action agys(self) -> Rest {
+        any { self.agy_leaves_work(), self.agy_finishes(), self.agy_prompts(), self.agy_looks() }
+    }
+
+    fn is_quiet(self) -> Bool {
+        !self.turn && !self.job && !self.asks && !self.draft && !self.prompted
+    }
+
+    action close(self) -> Rest {
+        Self { ..self.after(), closed: self.is_quiet() }
+    }
+
+    // The shell starts between the look and the close.
+    action close_as_work_starts(self) -> Rest {
+        require !self.job;
+        Self { ..self.after(), closed: false, job: self.is_quiet() }
+    }
+
+    action rex_was_gone(self) -> Rest {
+        Self { ..self.after(), said: 1 }
+    }
+
+    action it_had_ended(self) -> Rest {
+        Self { ..self.after(), said: 2 }
+    }
+
+    action closing(self) -> Rest {
+        any {
+            self.person_types(), self.person_clears(), self.job_starts(), self.job_ends(), self.close(), self.close_as_work_starts(),
+            self.rex_was_gone(), self.it_had_ended(),
+        }
+    }
+
+    action the_worker_says_it_has_the_role(self) -> Rest {
+        Self { ..self.after(), worker: 0 }
+    }
+
+    action the_worker_says_another_has(self) -> Rest {
+        Self { ..self.after(), worker: 1 }
+    }
+
+    action the_worker_says_nobody_has(self) -> Rest {
+        Self { ..self.after(), worker: 2 }
+    }
+
+    // An open tab is offered the role if nobody has it, and the worker's word of it stands.
+    fn told_of_an_open_tab(self) -> Rest {
+        Self {
+            ..self.after(), open: true, claims: self.worker != 0, holds: self.worker,
+            finish: if self.worker == 2 { 2 } else { 0 }, named: true,
+        }
+    }
+
+    // One that is not open is offered nothing, and the conversation is woken first.
+    fn told_of_no_tab(self) -> Rest {
+        let finish = if self.worker == 1 { 1 } else { if self.worker == 2 { 3 } else { 0 } };
+        Self { ..self.after(), holds: self.worker, finish, named: true }
+    }
+
+    action the_tab_is_up(self) -> Rest { self.told_of_an_open_tab() }
+    action the_tab_waits(self) -> Rest { self.told_of_an_open_tab() }
+    action nothing_is_heard_of_the_agent(self) -> Rest { self.told_of_an_open_tab() }
+    action rex_says_nothing_of_the_tab(self) -> Rest { self.told_of_no_tab() }
+    action no_open_has_come(self) -> Rest { self.told_of_no_tab() }
+
+    // An ended session holds nothing, whatever the worker still says.
+    action the_tab_is_gone(self) -> Rest {
+        if self.worker == 0 {
+            Self { ..self.after(), holds: 3, finish: 3 }
+        } else {
+            Self { ..self.told_of_no_tab(), named: false }
+        }
+    }
+
+    action arriving(self) -> Rest {
+        any {
+            self.the_worker_says_it_has_the_role(), self.the_worker_says_another_has(),
+            self.the_worker_says_nobody_has(), self.the_tab_is_up(), self.the_tab_waits(),
+            self.nothing_is_heard_of_the_agent(), self.rex_says_nothing_of_the_tab(), self.no_open_has_come(),
+            self.the_tab_is_gone(),
+        }
+    }
+
+    fn a_delivery_is_kept_back(self) -> Bool {
+        self.answer == 1 ==> self.held
+    }
+}
+
+model restart { init = Rest::init; next = Rest::next; invariants = [Rest::a_delivery_is_kept_back]; deadlock = false; }
+
+model reopening { init = Rest::init; next = Rest::reopening; deadlock = false; }
+
+model agys { init = Rest::init; next = Rest::agys; deadlock = false; }
+
+model closing { init = Rest::init; next = Rest::closing; deadlock = false; }
+
+model arriving { init = Rest::init; next = Rest::arriving; deadlock = false; }
+
+test restart_drive {
+    model = restart;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "restart", "--", "restart"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 30;
+    expect = ok;
+}
+
+// Each control breaks one rule in the shipped code (mutant.mjs).
+
+test composer_is_not_looked_at {
+    ..restart_drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["restart", "composer_is_not_looked_at"];
+    expect = diverges;
+}
+
+test other_records_are_ignored {
+    ..composer_is_not_looked_at;
+    args = ["restart", "other_records_are_ignored"];
+}
+
+test a_fresh_prompt_is_ignored {
+    ..composer_is_not_looked_at;
+    args = ["restart", "a_fresh_prompt_is_ignored"];
+}
+
+test typing_goes_on_during_a_restart {
+    ..composer_is_not_looked_at;
+    args = ["restart", "typing_goes_on_during_a_restart"];
+}
+
+test lifting_the_hold_is_not_told {
+    ..composer_is_not_looked_at;
+    args = ["restart", "lifting_the_hold_is_not_told"];
+}
+
+test a_moved_conversation_is_restarted {
+    ..composer_is_not_looked_at;
+    args = ["restart", "a_moved_conversation_is_restarted"];
+}
+
+test a_missing_transcript_is_resumed {
+    ..composer_is_not_looked_at;
+    args = ["restart", "a_missing_transcript_is_resumed"];
+}
+
+test a_working_agent_is_closed {
+    ..composer_is_not_looked_at;
+    args = ["restart", "a_working_agent_is_closed"];
+}
+
+test reopening_drive {
+    ..restart_drive;
+    model = reopening;
+    coverage = partial;
+}
+
+test gone_hooks_are_not_noticed {
+    ..composer_is_not_looked_at;
+    model = reopening;
+    coverage = partial;
+    args = ["restart", "gone_hooks_are_not_noticed"];
+}
+
+test another_config_directory_is_not_noticed {
+    ..composer_is_not_looked_at;
+    model = reopening;
+    coverage = partial;
+    args = ["restart", "another_config_directory_is_not_noticed"];
+}
+
+test a_waiting_question_is_closed {
+    ..composer_is_not_looked_at;
+    args = ["restart", "a_waiting_question_is_closed"];
+}
+
+test agys_drive {
+    ..restart_drive;
+    model = agys;
+    coverage = partial;
+}
+
+test closing_drive {
+    ..restart_drive;
+    model = closing;
+    coverage = partial;
+}
+
+test arriving_drive {
+    ..restart_drive;
+    model = arriving;
+    coverage = partial;
+}
+
+test an_agents_own_turn_is_not_a_prompt {
+    ..composer_is_not_looked_at;
+    args = ["restart", "an_agents_own_turn_is_not_a_prompt"];
+}
+
+test a_prompt_ends_agys_work {
+    ..composer_is_not_looked_at;
+    model = agys;
+    coverage = partial;
+    args = ["restart", "a_prompt_ends_agys_work"];
+}
+
+test the_close_does_not_look_again {
+    ..composer_is_not_looked_at;
+    model = closing;
+    coverage = partial;
+    args = ["restart", "the_close_does_not_look_again"];
+}
+
+test a_lost_rex_is_told_as_an_end {
+    ..composer_is_not_looked_at;
+    model = closing;
+    coverage = partial;
+    args = ["restart", "a_lost_rex_is_told_as_an_end"];
+}
+
+test the_workers_claim_is_kept {
+    ..composer_is_not_looked_at;
+    model = arriving;
+    coverage = partial;
+    args = ["restart", "the_workers_claim_is_kept"];
+}
+
+test a_dead_session_holds_the_role {
+    ..composer_is_not_looked_at;
+    model = arriving;
+    coverage = partial;
+    args = ["restart", "a_dead_session_holds_the_role"];
+}
+
+test an_unopened_session_is_offered_the_role {
+    ..composer_is_not_looked_at;
+    model = arriving;
+    coverage = partial;
+    args = ["restart", "an_unopened_session_is_offered_the_role"];
+}
+
+test a_dead_successor_is_kept {
+    ..composer_is_not_looked_at;
+    model = arriving;
+    coverage = partial;
+    args = ["restart", "a_dead_successor_is_kept"];
+}
+
+test a_followed_session_is_restarted {
+    ..composer_is_not_looked_at;
+    model = reopening;
+    coverage = partial;
+    args = ["restart", "a_followed_session_is_restarted"];
+}

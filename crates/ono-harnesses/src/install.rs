@@ -568,3 +568,12 @@ fn shell_quote(path: &str) -> String {
         format!("'{}'", path.replace('\'', "'\\''"))
     }
 }
+
+/// Whether this text of a harness's hooks file still has ono's hooks in it. For most
+/// harnesses it is the person's own settings file, which outlasts them.
+pub fn has_hooks(text: &str, harness: &str) -> bool {
+    match harness {
+        "pi" => text.starts_with("// Installed by ono."),
+        _ => text.contains(&format!(" hook --harness {harness} --event ")),
+    }
+}

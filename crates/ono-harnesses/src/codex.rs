@@ -86,6 +86,11 @@ const MAX_TAIL: u64 = 64 * TAIL;
 /// The first line has the instructions in it.
 const MAX_FIRST_LINE: u64 = 16 * 1024 * 1024;
 
+/// Whether a resume with an effort and no model has a model to go on with.
+pub fn names_a_model(conversation: &str, transcript: &Path, home: &Path) -> bool {
+    model_of(conversation, transcript, home).is_ok()
+}
+
 /// The model that the conversation used last. Codex writes it down whoever runs it, so
 /// this also knows of other tabs, and of changes while onod was not running. Codex does
 /// not promise this format, so anything unexpected is an error and never an older model.

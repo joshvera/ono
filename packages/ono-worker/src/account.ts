@@ -3,7 +3,7 @@ import { DurableObject } from "cloudflare:workers";
 import type { DurableObjectState, WebSocket } from "@cloudflare/workers-types";
 import { adoptionIssue, explainAdoption } from "ono-mcp";
 import type {
-  Command, ContractError, Effect, HistoryPage, HistoryProblem, HistoryReader, HistoryRequest, HostFeature, Input, Queries, Result,
+  Command, ContractError, Effect, HistoryPage, HistoryProblem, HistoryReader, HistoryRequest, HostFeature, Input, Queries, Result, RestartAnswer
 } from "ono-otp/contract";
 import { introduced, RECHECK_HEADER } from "#worker/access";
 import type { Principal } from "#worker/access";
@@ -19,6 +19,7 @@ import { Questions } from "#worker/questions";
 import type { Question } from "#worker/questions";
 import { Store } from "#worker/store";
 import { unresolvedOf, view } from "#worker/view";
+import { restartable, restored } from "ono-otp/restart";
 
 /**
  * Kept with the socket, so it survives hibernation. A host has one socket for control, and one for
@@ -261,6 +262,11 @@ export class Account extends DurableObject {
       send(socket, { type: "decide_result", request: message.request, error: this.#settle(host, message.decision) });
       return;
     }
+    if (message.type === "restart") {
+      const answer = this.#restart(host, message.session, message.apply);
+      send(socket, { type: "restart_result", request: message.request, ...answer });
+      return;
+    }
     const result = this.#apply(message, socket);
     // Reports are never refused, only events are.
     if (!result.ok && message.type === "event") {
@@ -284,6 +290,21 @@ export class Account extends DurableObject {
   #settle(host: string, settle: Decision): string | null {
     if (!this.#isOn(host, settle.session)) return "There is no such session on this machine.";
     return this.#apply({ type: "settle", settle }).ok ? null : "Nobody has to decide about this prompt any more.";
+  }
+
+  /** For `ono restart`. A host restarts only its own sessions, and an `mcp` token has no way here. */
+  #restart(host: string, session: string, apply: boolean): RestartAnswer {
+    if (!this.#isOn(host, session)) return { successor: null, role: "unknown", error: "There is no such session on this machine." };
+    if (!apply) {
+      // Once it has ended, what onod asks is what has become of it.
+      const { state } = this.#machine;
+      return state.sessions.get(session)?.ended ? restored(state, session) : restartable(state, session);
+    }
+    const result = this.#apply({ type: "restart", session });
+    if (result.ok) return restored(this.#machine.state, session);
+    const { error } = result;
+    const why = "reason" in error && typeof error.reason === "string" ? error.reason : `The worker refused: ${error.code}.`;
+    return { ...restored(this.#machine.state, session), error: why };
   }
 
   #isOn(host: string, session: string): boolean {

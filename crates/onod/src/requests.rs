@@ -31,6 +31,9 @@ pub struct Plan {
     pub sent_ms: u64,
     /// The Rex server that it was sent to.
     pub instance: String,
+    /// An effort and no model were asked for. See `Place::effort_only`.
+    #[serde(default)]
+    pub effort_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +157,7 @@ mod tests {
             opened_as: OpenedAs::Split,
             sent_ms: 1,
             instance: "rex".into(),
+            effort_only: false,
         };
         requests.start("stored", "s", plan.clone()).unwrap();
         requests.start("lost", "t", plan.clone()).unwrap();

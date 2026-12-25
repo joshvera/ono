@@ -108,6 +108,17 @@ function anthropic(res, body, id) {
   };
   const usage = { input_tokens: 10, output_tokens: 5 };
   const text = { type: "text", text: REPLY };
+  const use = toolUse(id, body);
+  if (use) {
+    return stream(res, [
+      { type: "message_start", message: { ...message, content: [], stop_reason: null, usage } },
+      { type: "content_block_start", index: 0, content_block: { ...use, input: {} } },
+      { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify(use.input) } },
+      { type: "content_block_stop", index: 0 },
+      { type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 5 } },
+      { type: "message_stop" },
+    ]);
+  }
   if (!body.stream) {
     return json(res, { ...message, content: [text], stop_reason: "end_turn", usage });
   }
@@ -123,6 +134,15 @@ function anthropic(res, body, id) {
     },
     { type: "message_stop" },
   ]);
+}
+
+/** The tool call of the file `call`, as Claude Code wants it, made once. */
+function toolUse(id, body) {
+  if (!existsSync(call)) return undefined;
+  const { name, arguments: input } = JSON.parse(readFileSync(call, "utf8"));
+  if (!(body.tools ?? []).some((tool) => tool.name === name)) return undefined;
+  renameSync(call, `${call}.made`);
+  return { type: "tool_use", id: `toolu_${id}`, name, input };
 }
 
 function openai(res, body, id) {

@@ -8,7 +8,7 @@ use crate::{
 };
 use onod::{
     daemon,
-    decision::Decisions,
+    decision::{Decisions, Restarts},
     engine::{Settings, own_placeholder},
     ipc::{Request, Response},
     worker::{WorkerStatus, link::Approvals},
@@ -44,6 +44,7 @@ pub fn run(mut args: Args) -> Outcome {
                 placeholder: own_placeholder().map_err(|e| e.to_string())?,
                 approvals: Approvals::of_this_machine(),
                 decisions: Decisions::of_this_machine(),
+                restarts: Restarts::of_this_machine(),
             };
             daemon::run_with_default_rex(settings, &config::home()?, allow_default)
                 .map_err(|e| format!("onod: {e}"))?;

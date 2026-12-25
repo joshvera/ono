@@ -24,7 +24,7 @@ use config::State;
 use ono_harnesses::event::Settle;
 use onod::{
     daemon::Daemon,
-    decision::Decisions,
+    decision::{Decisions, Restarts},
     engine::Settings,
     ipc,
     worker::link::{Approval, Approvals, HostName, Link, Token, WorkerUrl},
@@ -239,6 +239,7 @@ impl Rig {
             placeholder: vec!["unused".into()],
             approvals: Approvals::at(approval, owner),
             decisions: Decisions::at(file.clone(), owner),
+            restarts: Restarts::at(etc.join("restart.json"), owner),
         })?;
         let program = std::env::current_exe()?;
         say(

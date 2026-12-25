@@ -1,5 +1,5 @@
 //! `ono settle`: a person settles what onod cannot, an open or a prompt.
-mod prompt;
+pub mod prompt;
 
 use crate::{Outcome, args::Args, client::Client, config::State};
 use onod::ipc::{Request, Response, StrayTab};

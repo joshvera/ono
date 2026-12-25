@@ -8,6 +8,7 @@
     "./request": "./src/request.ts",
     "./upgrade": "./src/upgrade.ts",
     "./queries": "./src/queries.ts",
+    "./restart": "./src/restart.ts",
     "./label": "./src/label.ts"
   },
   "imports": { "#otp/*": "./src/*.ts", "#drive/*": "./drive/*.ts" },

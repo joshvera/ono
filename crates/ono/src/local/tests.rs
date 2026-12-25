@@ -6,7 +6,10 @@ use super::{
     *,
 };
 use onod::{
-    config::HistoryExport, daemon::Daemon, decision::Decisions, engine::Settings,
+    config::HistoryExport,
+    daemon::Daemon,
+    decision::{Decisions, Restarts},
+    engine::Settings,
     worker::WorkerStatus,
 };
 use serde_json::{Value, json};
@@ -109,6 +112,7 @@ impl Computer {
             placeholder: vec!["/usr/bin/true".into()],
             approvals: self.place.approvals.clone(),
             decisions: Decisions::at(self.root.join("etc/1.settle.json"), u32::MAX),
+            restarts: Restarts::at(self.root.join("etc/1.restart.json"), u32::MAX),
         })
         .unwrap()
     }

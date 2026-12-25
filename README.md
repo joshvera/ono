@@ -187,6 +187,7 @@ When the worker has news, `onod` types a wake into the orchestrator's tab, the f
 | `ono trust add\|remove\|list` | Repositories in which new agents do not ask whether to trust the folder, linked worktrees included |
 | `ono hooks install\|status\|remove` | The hooks of each harness |
 | `ono link`, `ono local` | Which worker this machine belongs to, and running one here |
+| `ono restart PROJECT`, `ono restart --all-orchestrators` | Restart orchestrators so that they load new mods or MCP servers, with the same conversation and role. Waits until each is idle, and asks for an administrator's password |
 | `ono settle SESSION --read\|--retry\|--release` | Decide about a prompt that may not have arrived. Shows it, and asks for an administrator's password |
 | `ono settle SESSION --no-tab` | For the rare open that Rex never answered: say that it has no tab |
 
@@ -373,6 +374,7 @@ The status is that of the code on `main`. The headers of RFDs 0001 to 0003 still
 | [0007](docs/rfds/RFD0007-stuck-prompts.md) | The orchestrator hears of a stuck prompt | **Built.** One check with real agents is open ([checklist](docs/rfds/RFD0007-implementation-checklist.md)) |
 | [0008](docs/rfds/RFD0008-failure-causes.md) | Why a turn failed, and when a usage limit resets | **Built.** Not yet compared with a real limit ([checklist](docs/rfds/RFD0008-implementation-checklist.md)) |
 | [0009](docs/rfds/RFD0009-transcript-activity.md) | A busy worker is not silent | **Built.** Not yet tried with a real long turn |
+| [0010](docs/rfds/RFD0010-restart.md) | Restarting orchestrators | **Built.** Tried with Claude Code and a stand-in model, not with the other harnesses or a deployed worker |
 
 Research worth reading first. The rest is in [`docs/research/`](docs/research):
 

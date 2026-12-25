@@ -1,6 +1,6 @@
 //! A rig, the worker that it is linked to, and a project there.
 use super::{Rig, cloud::Cloud, until};
-use ono_harnesses::event::Harness;
+use ono_harnesses::event::{Harness, Role};
 use serde_json::{Value, json};
 use std::{
     fs, thread,
@@ -62,6 +62,13 @@ impl Team {
         let agent = self.open("boss");
         let role = json!({"projectId": self.project, "session": agent});
         self.cloud.tool("projects_orchestrate", &role);
+        // onod hears of the role after the worker has given it.
+        until("onod to have the role", PATIENCE, || {
+            let has_role = self.rig.session(session(&agent), |s| {
+                s.assignment().is_some_and(|a| a.role == Role::Orchestrator)
+            });
+            has_role.then_some(())
+        });
         agent
     }
 
