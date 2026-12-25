@@ -375,6 +375,7 @@ The status is that of the code on `main`. The headers of RFDs 0001 to 0003 still
 | [0008](docs/rfds/RFD0008-failure-causes.md) | Why a turn failed, and when a usage limit resets | **Built.** Not yet compared with a real limit ([checklist](docs/rfds/RFD0008-implementation-checklist.md)) |
 | [0009](docs/rfds/RFD0009-transcript-activity.md) | A busy worker is not silent | **Built.** Not yet tried with a real long turn |
 | [0010](docs/rfds/RFD0010-restart.md) | Restarting orchestrators | **Built.** Tried with Claude Code and a stand-in model, not with the other harnesses or a deployed worker |
+| [0011](docs/rfds/RFD0011-heavy.md) | One queue for the large jobs of a machine | **Draft.** Nothing is built |
 
 Research worth reading first. The rest is in [`docs/research/`](docs/research):
 

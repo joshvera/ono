@@ -1,0 +1,564 @@
+// RFD 0011, `heavy`: one job and the programs around it. Its reservation lasts exactly as long as anything of it runs, and it
+// never runs on without a guard, whichever of them is killed with kill -9.
+//
+// `front` is the program that the caller started. `guard` is its child, measures the job and stops it. `main` is the command and
+// `child` something that it started, perhaps in a session of its own. `noted` is whom the record on disk names, and `reserved` that
+// the record counts. The front leaves last, when nothing of the job is left, so a front that is gone was killed. Another program
+// of the queue (a waiter, the guard of another job, `heavy status`) looks at all records now and then.
+
+type Life =
+    | NotYet
+    | Runs
+    | Ended
+
+type Front =
+    | Present
+    // By SIGSTOP or Ctrl-Z.
+    | Halted
+    | Killed
+    | Left
+
+type Guard =
+    | Never
+    | Watches
+    | Stuck
+    | Dead
+
+type Process =
+    | Main
+    | Child
+
+type Told =
+    | Nothing
+    | ItsOwnEnd
+    | OverBudget
+
+// How often somebody kills or halts the front or a guard.
+const KILLS: Int;
+// The rules.
+const GUARD_BEFORE_JOB: Bool;
+const FRONT_REPLACES_A_DEAD_GUARD: Bool;
+const REPLACES_A_STUCK_GUARD: Bool;
+const ENDS_A_HALTED_FRONT: Bool;
+const STOPS_IT_WITHOUT_A_FRONT: Bool;
+const STOPS_WHAT_IS_LEFT: Bool;
+const OTHERS_TAKE_OVER: Bool;
+const RELEASED_WHEN_NOTHING_IS_LEFT: Bool;
+const REMEMBERS_ON_DISK: Bool;
+const CHECKS_WHO_IT_IS: Bool;
+const WRITES_THE_REASON_FIRST: Bool;
+const STOPS_OVER_BUDGET: Bool;
+// Assumptions.
+const SEES_WHAT_IS_STARTED: Bool;
+const ANOTHER_PROGRAM_LOOKS: Bool;
+
+struct Job {
+    reserved: Bool,
+    front: Front,
+    guard: Guard,
+    main: Life,
+    child: Life,
+    noted: Set<Process>,
+    over: Bool,
+    // In the record: why the guard stops it.
+    reason: Bool,
+    told: Told,
+    kills: 0..=3,
+    // Another program of the machine has got the process ID of the child, which has ended.
+    reused: Bool,
+    // History.
+    main_was_stopped: Bool,
+    stranger_was_stopped: Bool,
+}
+
+impl Job {
+    // It has been let in: the record is there.
+    action init() -> Job {
+        Job {
+            reserved: true,
+            front: Present,
+            guard: Never,
+            main: NotYet,
+            child: NotYet,
+            noted: {},
+            over: false,
+            reason: false,
+            told: Nothing,
+            kills: 0,
+            reused: false,
+            main_was_stopped: false,
+            stranger_was_stopped: false,
+        }
+    }
+
+    fn runs(self) -> Bool {
+        self.main == Runs || self.child == Runs
+    }
+
+    fn life(self, p: Process) -> Life {
+        match p {
+            Main => self.main,
+            Child => self.child,
+        }
+    }
+
+    // ─── The front ─────────────────────────────────────────────────────────
+
+    action start_guard(self) -> Job {
+        require self.front == Present && self.reserved;
+        require self.guard == Never || (self.guard == Dead && FRONT_REPLACES_A_DEAD_GUARD);
+        Self {
+            ..self,
+            guard: Watches,
+            // The main process is a child of the front, so that one is always found.
+            noted: if REMEMBERS_ON_DISK || self.main != Runs { self.noted } else { {Main} },
+        }
+    }
+
+    // The front finds it by the front's own ID, so there is no moment at which it is not known.
+    action start_job(self) -> Job {
+        require self.front == Present && self.main == NotYet;
+        require GUARD_BEFORE_JOB ==> self.guard == Watches;
+        Self {
+            ..self,
+            main: Runs,
+            noted: self.noted | {Main},
+        }
+    }
+
+    action front_ends_a_stuck_guard(self) -> Job {
+        require REPLACES_A_STUCK_GUARD && self.front == Present && self.guard == Stuck;
+        Self {
+            ..self,
+            guard: Dead,
+        }
+    }
+
+    // The caller gets the exit code of the command, or the reason in the record, which the front deletes.
+    action front_reports(self) -> Job {
+        require self.front == Present && self.main == Ended && !self.reserved;
+        Self {
+            ..self,
+            front: Left,
+            told: if self.reason { OverBudget } else { ItsOwnEnd },
+        }
+    }
+
+    // ─── The job ───────────────────────────────────────────────────────────
+
+    action start_child(self) -> Job {
+        require self.main == Runs && self.child == NotYet;
+        Self {
+            ..self,
+            child: Runs,
+            noted: if SEES_WHAT_IS_STARTED { self.noted | {Child} } else { self.noted },
+        }
+    }
+
+    // By itself, or by somebody's kill.
+    action main_ends(self) -> Job {
+        require self.main == Runs;
+        Self {
+            ..self,
+            main: Ended,
+        }
+    }
+
+    action child_ends(self) -> Job {
+        require self.child == Runs;
+        Self {
+            ..self,
+            child: Ended,
+        }
+    }
+
+    action goes_over_budget(self) -> Job {
+        require self.runs() && !self.over;
+        Self {
+            ..self,
+            over: true,
+        }
+    }
+
+    action process_id_is_reused(self) -> Job {
+        require self.child == Ended && !self.reused;
+        Self {
+            ..self,
+            reused: true,
+        }
+    }
+
+    // ─── Kills from outside ────────────────────────────────────────────────
+
+    action kill_front(self) -> Job {
+        require (self.front == Present || self.front == Halted) && self.kills < KILLS;
+        Self {
+            ..self,
+            front: Killed,
+            kills: self.kills + 1,
+        }
+    }
+
+    action halt_front(self) -> Job {
+        require self.front == Present && self.kills < KILLS;
+        Self {
+            ..self,
+            front: Halted,
+            kills: self.kills + 1,
+        }
+    }
+
+    action continue_front(self) -> Job {
+        require self.front == Halted;
+        Self {
+            ..self,
+            front: Present,
+        }
+    }
+
+    action kill_guard(self) -> Job {
+        require (self.guard == Watches || self.guard == Stuck) && self.kills < KILLS;
+        Self {
+            ..self,
+            guard: Dead,
+            kills: self.kills + 1,
+        }
+    }
+
+    action stop_guard(self) -> Job {
+        require self.guard == Watches && self.kills < KILLS;
+        Self {
+            ..self,
+            guard: Stuck,
+            kills: self.kills + 1,
+        }
+    }
+
+    // ─── The guard, or whoever takes over ──────────────────────────────────
+
+    fn has_no_front(self) -> Bool {
+        self.front == Killed || self.front == Left
+    }
+
+    // No front and no guard: any program of the queue does what the guard would do, under the lock of the state folder.
+    fn is_abandoned(self) -> Bool {
+        self.has_no_front() && (self.guard == Dead || self.guard == Never)
+    }
+
+    fn somebody_acts(self) -> Bool {
+        self.guard == Watches || (OTHERS_TAKE_OVER && ANOTHER_PROGRAM_LOOKS && self.is_abandoned())
+    }
+
+    action another_ends_a_stuck_guard(self) -> Job {
+        require REPLACES_A_STUCK_GUARD && OTHERS_TAKE_OVER && ANOTHER_PROGRAM_LOOKS;
+        require self.front != Present && self.guard == Stuck;
+        Self {
+            ..self,
+            guard: Dead,
+        }
+    }
+
+    // It has not replaced its dead guard.
+    action another_ends_a_halted_front(self) -> Job {
+        require ENDS_A_HALTED_FRONT && OTHERS_TAKE_OVER && ANOTHER_PROGRAM_LOOKS;
+        require self.front == Halted
+        && (self.guard == Dead || self.guard == Never)
+        && self.reserved;
+        Self {
+            ..self,
+            front: Killed,
+        }
+    }
+
+    action decide_over_budget(self) -> Job {
+        require STOPS_OVER_BUDGET
+        && self.guard == Watches
+        && self.over
+        && !self.reason
+        && self.runs();
+        if WRITES_THE_REASON_FIRST {
+            Self {
+                ..self,
+                reason: true,
+            }
+        } else {
+            Self {
+                ..self,
+                main: if self.main == Runs { Ended } else { self.main },
+                main_was_stopped: self.main == Runs,
+            }
+        }
+    }
+
+    fn has_to_stop(self) -> Bool {
+        self.reason
+        || (self.front == Killed && STOPS_IT_WITHOUT_A_FRONT)
+        // What the command left behind, after a moment in which it can end by itself.
+        || (self.main == Ended && STOPS_WHAT_IS_LEFT)
+    }
+
+    action stop(self, p: Process) -> Job {
+        require self.somebody_acts()
+        && self.has_to_stop()
+        && p in self.noted
+        && self.life(p) == Runs;
+        match p {
+            Main => Self {
+                ..self,
+                main: Ended,
+                main_was_stopped: true,
+            },
+            Child => Self {
+                ..self,
+                child: Ended,
+            },
+        }
+    }
+
+    action stop_by_process_id(self) -> Job {
+        require !CHECKS_WHO_IT_IS && self.somebody_acts() && self.has_to_stop();
+        require Child in self.noted && self.reused;
+        Self {
+            ..self,
+            stranger_was_stopped: true,
+        }
+    }
+
+    // It looks for whom the record names and for all that descends from them.
+    fn finds_nothing(self) -> Bool {
+        RELEASED_WHEN_NOTHING_IS_LEFT
+        ==> all p in self.noted {
+            self.life(p) != Runs
+        }
+    }
+
+    action release(self) -> Job {
+        require self.reserved && self.somebody_acts() && self.finds_nothing();
+        require self.main == Ended || self.has_no_front();
+        Self {
+            ..self,
+            reserved: false,
+            guard: Dead,
+        }
+    }
+
+    action next(self) -> Job {
+        any {
+            self.start_guard(),
+            self.start_job(),
+            self.front_ends_a_stuck_guard(),
+            self.front_reports(),
+            self.start_child(),
+            self.main_ends(),
+            self.child_ends(),
+            self.goes_over_budget(),
+            self.process_id_is_reused(),
+            self.kill_front(),
+            self.kill_guard(),
+            self.stop_guard(),
+            self.halt_front(),
+            self.continue_front(),
+            self.another_ends_a_stuck_guard(),
+            self.another_ends_a_halted_front(),
+            self.decide_over_budget(),
+            any p: Process {
+                self.stop(p)
+            },
+            self.stop_by_process_id(),
+            self.release(),
+        }
+    }
+
+    // ─── What has to hold ──────────────────────────────────────────────────
+
+    fn reserved_while_it_runs(self) -> Bool {
+        self.runs() ==> self.reserved
+    }
+
+    // One kill never leaves it without a program that looks after it.
+    fn one_kill_is_covered(self) -> Bool {
+        self.kills <= 1 && self.runs() ==> self.front == Present || self.guard == Watches
+    }
+
+    fn no_stranger_is_stopped(self) -> Bool {
+        !self.stranger_was_stopped
+    }
+
+    // The caller is told of a budget if, and only if, that ended its command.
+    fn the_caller_hears_why(self) -> Bool {
+        match self.told {
+            Nothing => true,
+            ItsOwnEnd => !self.main_was_stopped,
+            OverBudget => self.over,
+        }
+    }
+
+    fn it_never_runs_on_without_a_guard() -> Temporal {
+        leads_to(
+            fn(j: Job) {
+                j.runs() && j.guard != Watches
+            },
+            fn(j: Job) {
+                !j.runs() || j.guard == Watches
+            },
+        )
+    }
+
+    fn it_stops_without_a_front() -> Temporal {
+        leads_to(fn(j: Job) { j.front == Killed }, fn(j: Job) { !j.runs() })
+    }
+
+    fn it_stops_over_budget() -> Temporal {
+        leads_to(fn(j: Job) { j.over }, fn(j: Job) { !j.runs() })
+    }
+
+    fn the_reservation_ends() -> Temporal {
+        leads_to(fn(j: Job) { j.main == Ended || j.has_no_front() }, fn(j: Job) { !j.reserved })
+    }
+}
+
+model guard {
+    const KILLS = 3;
+    const GUARD_BEFORE_JOB = true;
+    const FRONT_REPLACES_A_DEAD_GUARD = true;
+    const REPLACES_A_STUCK_GUARD = true;
+    const ENDS_A_HALTED_FRONT = true;
+    const STOPS_IT_WITHOUT_A_FRONT = true;
+    const STOPS_WHAT_IS_LEFT = true;
+    const OTHERS_TAKE_OVER = true;
+    const RELEASED_WHEN_NOTHING_IS_LEFT = true;
+    const REMEMBERS_ON_DISK = true;
+    const CHECKS_WHO_IT_IS = true;
+    const WRITES_THE_REASON_FIRST = true;
+    const STOPS_OVER_BUDGET = true;
+    const SEES_WHAT_IS_STARTED = true;
+    const ANOTHER_PROGRAM_LOOKS = true;
+    init = Job::init;
+    next = Job::next;
+    invariants = [
+        Job::reserved_while_it_runs,
+        Job::one_kill_is_covered,
+        Job::no_stranger_is_stopped,
+        Job::the_caller_hears_why,
+    ];
+    deadlock = false;
+}
+
+model it_comes_to_an_end {
+    ..guard;
+    invariants = [];
+    properties = [
+        Job::it_never_runs_on_without_a_guard,
+        Job::it_stops_without_a_front,
+        Job::it_stops_over_budget,
+        Job::the_reservation_ends,
+    ];
+    // Of the programs of the queue. Nothing says that the job itself ever ends.
+    fairness = [
+        weakly_fair(fn(j: Job) { j.start_guard() }),
+        weakly_fair(fn(j: Job) { j.front_ends_a_stuck_guard() }),
+        weakly_fair(fn(j: Job) { j.front_reports() }),
+        weakly_fair(fn(j: Job) { j.another_ends_a_stuck_guard() }),
+        weakly_fair(fn(j: Job) { j.another_ends_a_halted_front() }),
+        weakly_fair(fn(j: Job) { j.decide_over_budget() }),
+        weakly_fair(fn(j: Job) { j.stop(Main) }),
+        weakly_fair(fn(j: Job) { j.stop(Child) }),
+        weakly_fair(fn(j: Job) { j.release() }),
+    ];
+}
+
+// Controls. Each one has to fail.
+model starts_the_job_first {
+    ..guard;
+    const GUARD_BEFORE_JOB = false;
+    expect = invariant(Job::one_kill_is_covered);
+}
+
+model a_dead_guard_is_not_replaced {
+    ..it_comes_to_an_end;
+    const FRONT_REPLACES_A_DEAD_GUARD = false;
+    properties = [Job::it_never_runs_on_without_a_guard];
+    expect = property(Job::it_never_runs_on_without_a_guard);
+}
+
+model a_halted_front_is_left_alone {
+    ..it_comes_to_an_end;
+    const ENDS_A_HALTED_FRONT = false;
+    properties = [Job::it_never_runs_on_without_a_guard];
+    expect = property(Job::it_never_runs_on_without_a_guard);
+}
+
+model a_stuck_guard_is_not_replaced {
+    ..it_comes_to_an_end;
+    const REPLACES_A_STUCK_GUARD = false;
+    properties = [Job::it_stops_over_budget];
+    expect = property(Job::it_stops_over_budget);
+}
+
+model runs_on_without_a_front {
+    ..it_comes_to_an_end;
+    const STOPS_IT_WITHOUT_A_FRONT = false;
+    properties = [Job::it_stops_without_a_front];
+    expect = property(Job::it_stops_without_a_front);
+}
+
+model leaves_what_is_left {
+    ..it_comes_to_an_end;
+    const STOPS_WHAT_IS_LEFT = false;
+    properties = [Job::the_reservation_ends];
+    expect = property(Job::the_reservation_ends);
+}
+
+model nobody_takes_over {
+    ..it_comes_to_an_end;
+    const OTHERS_TAKE_OVER = false;
+    properties = [Job::it_stops_without_a_front];
+    expect = property(Job::it_stops_without_a_front);
+}
+
+model goes_over_and_stays {
+    ..it_comes_to_an_end;
+    const STOPS_OVER_BUDGET = false;
+    properties = [Job::it_stops_over_budget];
+    expect = property(Job::it_stops_over_budget);
+}
+
+model frees_it_with_its_guards {
+    ..guard;
+    const RELEASED_WHEN_NOTHING_IS_LEFT = false;
+    expect = invariant(Job::reserved_while_it_runs);
+}
+
+model a_new_guard_knows_nothing {
+    ..guard;
+    const REMEMBERS_ON_DISK = false;
+    expect = invariant(Job::reserved_while_it_runs);
+}
+
+model goes_by_the_process_id {
+    ..guard;
+    const CHECKS_WHO_IT_IS = false;
+    expect = invariant(Job::no_stranger_is_stopped);
+}
+
+model stops_it_and_then_says_why {
+    ..guard;
+    const WRITES_THE_REASON_FIRST = false;
+    expect = invariant(Job::the_caller_hears_why);
+}
+
+// What the design does not cover: something that was started and never seen, and a job that has lost both its programs
+// while no other program of the queue runs.
+model something_is_never_seen {
+    ..guard;
+    const SEES_WHAT_IS_STARTED = false;
+    invariants = [Job::reserved_while_it_runs];
+    expect = invariant(Job::reserved_while_it_runs);
+}
+
+model nobody_else_is_there {
+    ..it_comes_to_an_end;
+    const ANOTHER_PROGRAM_LOOKS = false;
+    properties = [Job::it_stops_without_a_front];
+    expect = property(Job::it_stops_without_a_front);
+}
