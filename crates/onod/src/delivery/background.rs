@@ -40,9 +40,9 @@ impl Log {
             .map(Session::id)
             .collect()
     }
-    /// Whether onod typed this prompt in another session's tab.
+    /// Whether onod typed this prompt in the tab of another open session.
     pub fn is_anothers_prompt(&self, id: &str, prompt: &str) -> bool {
-        let mut others = self.sessions().filter(|s| s.id != id);
+        let mut others = self.sessions().filter(|s| s.id != id && !s.ended);
         others.any(|s| !s.texts_in(prompt).is_empty())
     }
     /// This process has just taken the prompt that onod typed. It is no other session's

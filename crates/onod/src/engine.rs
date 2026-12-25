@@ -1687,6 +1687,15 @@ impl Engine {
             self.refuse(harness, event, reason);
             return nothing;
         }
+        let goes_on = matches!(
+            parsed.moment,
+            Moment::Start | Moment::Clear | Moment::Prompt
+        );
+        if is_tabs_own && !goes_on && self.log.session(&id)?.background().is_some() {
+            // The end of an old job, for example. The session is the other process's.
+            self.refuse(harness, event, "its session goes on in the background");
+            return nothing;
+        }
         if parsed.asks_approval {
             // Without the worker nobody else may answer, so the agent asks in its tab.
             self.note(&format!("session {id} asks for an approval in its tab"));
@@ -1733,10 +1742,6 @@ impl Engine {
             ));
             self.log.goes_on_in(&id, agent)?;
         }
-        let goes_on = matches!(
-            parsed.moment,
-            Moment::Start | Moment::Clear | Moment::Prompt
-        );
         if is_tabs_own && goes_on {
             self.log.goes_on_in_its_tab(&id)?;
         }

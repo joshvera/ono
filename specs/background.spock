@@ -25,6 +25,7 @@ const OWN_PROMPT_UNTIES: Bool;
 const MOVE_IS_NOTED: Bool;
 const OWN_PROMPT_DROPS_THE_NOTE: Bool;
 const OWN_START_DROPS_THE_NOTE: Bool;
+const OTHER_OWN_HOOKS_ARE_LEFT: Bool;
 const MARKERS_OF_OTHERS_ARE_REFUSED: Bool;
 const UNSAVED_COPY_IS_LEFT: Bool;
 // The world. A hook can miss `onod`: it was down, or too slow for the harness.
@@ -155,7 +156,7 @@ impl Tab {
                 tied: if ties { Some(who) } else { if unties { None } else { self.tied } },
                 other_is_tied: self.other_is_tied && !(ties && who == Moved),
                 file: named,
-                noted: self.noted && !(who == Own && OWN_PROMPT_DROPS_THE_NOTE),
+                noted: self.noted && named == self.file && !(who == Own && OWN_PROMPT_DROPS_THE_NOTE),
                 // A stranger's answer goes to the stranger.
                 holds: self.holds || !self.is_stranger(who) && !believes,
                 believes: true,
@@ -290,6 +291,16 @@ impl Tab {
         }
     }
 
+    // The tab's own process still ends something that it had begun, such as a job, while the tab shows the copy.
+    action own_process_ends_a_job(self) -> Tab {
+        require !self.ended && self.tied != None && self.shown != Own && !self.hook_due && !self.other_waits;
+        Self {
+            ..self,
+            file: if OTHER_OWN_HOOKS_ARE_LEFT { self.file } else { Old },
+            believes: self.believes && OTHER_OWN_HOOKS_ARE_LEFT,
+        }
+    }
+
     action daemon_starts_it_again(self) -> Tab {
         require !self.ended && self.shown == Moved && !self.hook_due && self.copy_is_saved && !self.other_waits;
         Self {
@@ -364,6 +375,7 @@ impl Tab {
             self.works_in_the_copy(),
             self.works_in_the_old_one(),
             self.compacts_the_old_one(),
+            self.own_process_ends_a_job(),
             self.daemon_starts_it_again(),
             self.compact(true),
             self.compact(false),
@@ -443,6 +455,7 @@ model background {
     const MOVE_IS_NOTED = true;
     const OWN_PROMPT_DROPS_THE_NOTE = true;
     const OWN_START_DROPS_THE_NOTE = true;
+    const OTHER_OWN_HOOKS_ARE_LEFT = true;
     const MARKERS_OF_OTHERS_ARE_REFUSED = true;
     const UNSAVED_COPY_IS_LEFT = true;
     const PROMPT_HOOKS_CAN_MISS = true;
@@ -555,6 +568,13 @@ model the_note_outlives_the_way_back {
 model the_note_outlives_a_start {
     ..background;
     const OWN_START_DROPS_THE_NOTE = false;
+    invariants = [Tab::a_resume_opens_the_right_one];
+    expect = invariant(Tab::a_resume_opens_the_right_one);
+}
+
+model a_job_of_the_own_process_brings_the_old_one_back {
+    ..background;
+    const OTHER_OWN_HOOKS_ARE_LEFT = false;
     invariants = [Tab::a_resume_opens_the_right_one];
     expect = invariant(Tab::a_resume_opens_the_right_one);
 }

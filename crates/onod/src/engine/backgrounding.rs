@@ -65,15 +65,17 @@ fn hosted(name: &str, mut tools: Vec<Kin>) -> Kin {
     )
 }
 /// `claude -p`, in each way that an agent can start it.
-const NESTED: [&str; 4] = [
+const NESTED: [&str; 6] = [
     "in a tool",
     "detached",
     "instead of its shell",
     "in a terminal",
+    "below script",
+    "twice instead of a shell",
 ];
 fn nested() -> Vec<Kin> {
     let agent = |name, terminal| kin(name, "claude", terminal, vec![hook_of(name)]);
-    let [tool, detached, replacing, terminal] = NESTED;
+    let [tool, detached, replacing, terminal, scripted, twice] = NESTED;
     let shell = kin(
         "a shell",
         "zsh",
@@ -83,11 +85,17 @@ fn nested() -> Vec<Kin> {
     let mut leaving = kin("a leaving shell", "zsh", Terminal::None, vec![]);
     leaving.children.push(agent(detached, Terminal::None));
     leaving.leaves = true;
+    let script = agent(scripted, Terminal::Own);
+    let script = kin("script", "script", Terminal::None, vec![script]);
+    let first = agent(twice, Terminal::None);
+    let first = kin("the first", "claude", Terminal::None, vec![first]);
     vec![
         shell,
         leaving,
         agent(replacing, Terminal::None),
         agent(terminal, Terminal::Own),
+        script,
+        first,
     ]
 }
 impl Kin {
@@ -159,7 +167,7 @@ impl Family {
         let dir = state.join("family");
         std::fs::create_dir_all(dir.join("new")).unwrap();
         let dir = dir.canonicalize().unwrap();
-        for program in ["claude", "sh", "zsh", "ono"] {
+        for program in ["claude", "sh", "zsh", "ono", "script"] {
             std::fs::copy(std::env::current_exe().unwrap(), dir.join(program)).unwrap();
         }
         std::fs::write(dir.join("stay"), "").unwrap();
@@ -249,7 +257,11 @@ impl Host {
     /// A tab in which Claude Code runs as the process of that name in the family. It keeps
     /// what is typed, and reports what it is told to.
     fn open(&mut self, id: &str) {
-        let tab = self.tab_of(id);
+        self.open_after(id, None);
+    }
+    fn open_after(&mut self, id: &str, old: Option<&str>) {
+        let mut tab = self.tab_of(id);
+        tab.resumed_from = old.map(str::to_owned);
         std::fs::create_dir_all(&tab.cwd).unwrap();
         let script = format!(
             "#!/bin/sh\ncd '{}'\nstty -icanon -echo\nexec 3<&0\ncat <&3 >>typed &\n{COMPOSER}\
@@ -663,8 +675,10 @@ fn a_resume_opens_the_conversation_that_went_on() {
     for agent in NESTED {
         host.hook(agent, "SessionStart", OTHER, "fork");
     }
-    // No conversation has such an ID.
-    host.hook("copy", "SessionStart", "../../../x", "fork");
+    // No conversation has such an ID, though there are files where it leads.
+    let outside = "../../../x";
+    host.saves(outside, OLD, turn);
+    host.hook("copy", "SessionStart", outside, "fork");
     host.end("s");
     assert_eq!(host.resumes("s").as_deref(), Ok(OLD));
 }
@@ -696,4 +710,54 @@ fn a_resumed_session_without_a_hook_is_resumed_like_the_one_before_it() {
         assert_eq!(host.resumes(id).as_deref(), Ok(COPY), "{id}");
         before = id.into();
     }
+}
+
+/// A job of the old conversation can end after the move, for example.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn what_the_tabs_own_agent_still_finishes_changes_nothing() {
+    let mut host = Host::moved_and_tied(vec![hosted("copy", vec![])]);
+    let news = "<task-notification>done</task-notification>";
+    for (event, more) in [("Stop", ""), ("UserPromptSubmit", news)] {
+        assert!(host.refuses(|h| h.hook("s", event, OLD, more)), "{event}");
+        assert_eq!(host.conversation("s"), Some(COPY), "{event}");
+    }
+    assert!(!host.refuses(|h| h.hook("copy", "Stop", COPY, "")));
+    host.end("s");
+    assert_eq!(host.resumes("s").as_deref(), Ok(COPY));
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_move_is_noted_for_the_last_session_that_had_the_conversation() {
+    for ends_first in [false, true] {
+        let mut host = Host::start(true, vec![hosted("copy", vec![])]);
+        host.hook("s", "SessionStart", OLD, "startup");
+        host.end("s");
+        host.open_after("t", Some("s"));
+        host.hook("t", "SessionStart", OLD, "resume");
+        host.saves(COPY, OLD, Some("{}\n"));
+        if ends_first {
+            host.end("t");
+        }
+        host.hook("copy", "SessionStart", COPY, "fork");
+        if !ends_first {
+            host.end("t");
+        }
+        assert_eq!(host.resumes("t").as_deref(), Ok(COPY), "{ends_first}");
+        assert_eq!(host.resumes("s").as_deref(), Ok(OLD), "{ends_first}");
+    }
+}
+
+/// A person can send a prompt again that the conversation had in an earlier tab.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn the_marker_of_an_ended_session_is_no_other_tabs() {
+    let mut host = Host::moved_and_tied(vec![hosted("copy", vec![])]);
+    host.end("s");
+    host.open("t");
+    let prompt = host.types("t", "second");
+    host.prompt("copy", COPY, &prompt);
+    host.turn("t");
+    assert!(!host.refuses(|h| h.prompt("copy", COPY, &marked("first"))));
 }
