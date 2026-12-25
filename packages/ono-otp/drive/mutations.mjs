@@ -181,7 +181,7 @@ export function breakRule(name) {
 export const limitWorkers = room => patch("room", ["compose", "const WORKERS = 8;", `const WORKERS = ${room};`]);
 
 /** Patch the shipped source as it loads. Nothing on disk changes, and a stale mutation is an error. */
-function patch(name, [file, before, after]) {
+export function patch(name, [file, before, after]) {
   registerHooks({
     load(url, context, nextLoad) {
       const loaded = nextLoad(url, context);

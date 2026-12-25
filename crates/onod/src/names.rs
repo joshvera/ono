@@ -82,6 +82,9 @@ pub struct Stored {
     /// How many renames have been reported, and whether the last has no answer yet.
     pub renames: u32,
     pub untaken: bool,
+    /// `wanted` is a person's last rename, perhaps with the emoji that the worker has
+    /// kept. Nobody has asked for a write of it.
+    pub is_theirs: bool,
     pub lost_labels: Vec<Lost>,
     pub window: Option<Window>,
     pub holds: Holds,
@@ -101,6 +104,13 @@ enum Sight {
     Nowhere,
 }
 
+/// The revisions between what was known before a write and the write itself.
+#[derive(Debug, Clone, Copy)]
+struct Buried {
+    after: u64,
+    until: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(from = "Stored", into = "Stored")]
 pub struct Names {
@@ -112,6 +122,10 @@ pub struct Names {
     waits: bool,
     /// Labels that wait for an answer or a read.
     held: Vec<WindowLabel>,
+    /// What writes that nobody asked for may have gone over, until its events have come.
+    buried: Vec<Buried>,
+    /// Renames that the worker has not been told of yet, each with its count.
+    news: Vec<(u32, Label)>,
 }
 impl From<Stored> for Names {
     fn from(stored: Stored) -> Self {
@@ -204,6 +218,12 @@ impl Names {
         self.stored.untaken.then_some((*renames, wanted))
     }
 
+    /// Every rename since the last time. Several can wait for one answer, and the last does
+    /// not say what the others did: a cleared label takes the emoji away.
+    pub fn take_news(&mut self) -> Vec<(u32, Label)> {
+        mem::take(&mut self.news)
+    }
+
     // ─── Rex ─────────────────────────────────────────────────────────────────
 
     /// The connection to Rex is gone, or onod has started.
@@ -211,6 +231,7 @@ impl Names {
         self.sight = Sight::Unread;
         self.waits = false;
         self.held.clear();
+        self.buried.clear();
         if let Some(Writing { label, era }) = self.stored.writing.take() {
             let until_ms = awake_ms + LATE_MS;
             self.stored.lost_labels.push(Lost {
@@ -274,10 +295,14 @@ impl Names {
     }
 
     fn place(&mut self, at: &WindowLabel) {
-        self.stored.window = Some(Window {
+        let here = Some(Window {
             id: at.window.clone(),
             session: at.session.clone(),
         });
+        if self.stored.window != here {
+            self.stored.window = here;
+            self.buried.clear();
+        }
     }
 
     fn compare(&mut self, at: WindowLabel, taken: bool) {
@@ -292,6 +317,7 @@ impl Names {
             self.look(at.label);
             return;
         }
+        self.buried.clear();
         // A window that nobody has named takes the agent's name. One with a name keeps
         // it until somebody gives a new one on either side.
         self.stored.holds = match &at.label {
@@ -307,20 +333,42 @@ impl Names {
         if label == self.stored.agreed {
             return;
         }
-        let ours = self.stored.lost_labels.iter().any(|l| l.label == label);
-        if ours || self.is_guest() {
+        if self.is_lost(&label) || self.is_guest() {
             self.stored.agreed = label;
         } else {
             self.report(label);
         }
     }
 
+    /// Whether it may be that of a write without an answer.
+    fn is_lost(&self, label: &Label) -> bool {
+        self.stored.lost_labels.iter().any(|l| l.label == *label)
+    }
+
     fn report(&mut self, label: Label) {
         self.stored.agreed = label.clone();
-        self.stored.wanted = label;
+        self.stored.wanted = label.clone();
         self.stored.renames += 1;
+        self.news.push((self.stored.renames, label));
         self.stored.untaken = true;
+        self.stored.is_theirs = true;
         self.stored.holds = Holds::Yes;
+        self.buried.clear();
+    }
+
+    /// A person has renamed the tab again, just before onod wrote their last name to it.
+    /// The tab shows that one now, but nobody asked for it, so the rename counts.
+    fn dig_up(&mut self, at: WindowLabel) {
+        let is_buried = |b: &Buried| b.after < at.revision && at.revision < b.until;
+        let was_buried = self.buried.iter().any(is_buried);
+        self.buried.retain(|b| at.revision < b.until);
+        if was_buried && !self.is_guest() && !self.is_lost(&at.label) {
+            let shown = self.stored.agreed.clone();
+            let left = mem::take(&mut self.buried);
+            self.report(at.label);
+            self.stored.agreed = shown;
+            self.buried = left;
+        }
     }
 
     /// The first name and the first read are both there. An agent without a name gets
@@ -365,14 +413,16 @@ impl Names {
     }
 
     fn hear(&mut self, at: WindowLabel) {
-        let here = Window {
-            id: at.window,
-            session: at.session,
-        };
         // In another session the count is another one, and the read after a move has it.
-        if self.stored.window.as_ref() == Some(&here) && at.revision > self.seen {
+        let is_here = |w: &Window| (&w.id, &w.session) == (&at.window, &at.session);
+        if !self.stored.window.as_ref().is_some_and(is_here) {
+            return;
+        }
+        if at.revision > self.seen {
             self.seen = at.revision;
             self.look(at.label);
+        } else {
+            self.dig_up(at);
         }
     }
 
@@ -424,7 +474,7 @@ impl Names {
     }
 
     /// Rex's answer to the write. The labels that came meanwhile are older than its
-    /// revision, or somebody else's.
+    /// revision, or somebody else's. An older one counts only if nobody asked for the write.
     pub fn answered(&mut self, answer: Result<u64, LabelError<io::Error>>, now: Now<'_>) {
         // The end of the connection follows, and with it `gap`.
         if matches!(answer, Err(LabelError::Unanswered(_))) {
@@ -436,6 +486,14 @@ impl Names {
         match answer {
             Ok(revision) => {
                 self.stored.agreed = label;
+                if self.stored.is_theirs {
+                    self.buried.push(Buried {
+                        after: self.seen,
+                        until: revision,
+                    });
+                } else {
+                    self.buried.clear();
+                }
                 self.seen = revision;
             }
             Err(LabelError::BadLabel(_)) => self.stored.bad = Some(label),
@@ -454,6 +512,9 @@ impl Names {
             return;
         }
         let is_new = label != self.stored.wanted;
+        // In the answer to a rename it is what the worker has made of that. Otherwise
+        // somebody has renamed the agent.
+        self.stored.is_theirs &= self.stored.untaken || !is_new;
         self.stored.wanted = label;
         self.stored.renames = taken;
         self.stored.untaken = false;
@@ -612,6 +673,140 @@ mod tests {
             names.labeled(&at(Some("Asked"), 9), now);
             assert_eq!(names.untaken().is_none(), is_ours, "{what}");
         }
+    }
+
+    /// An agent called `🔥 Old`, whose tab a person has called `ono` at revision 2, and
+    /// the worker's answer: the emoji stays.
+    fn corrected(era: &Era) -> Names {
+        let mut names = Names::opened(Some("🔥 Old".into()), false);
+        let now = Now { awake_ms: 0, era };
+        names.found(Some(at(Some("🔥 Old"), 1)), false, now);
+        names.labeled(&at(Some("ono"), 2), now);
+        assert_eq!(names.untaken(), Some((1, &Some("ono".into()))));
+        names.told(Some("🔥 ono".into()), 1);
+        names
+    }
+
+    fn writes(names: &mut Names, era: &Era, label: Option<&str>) {
+        let write = names.write(era).expect("a write");
+        assert_eq!(write.label.as_deref(), label);
+    }
+
+    /// Rex took each of these renames before the write, and says so before or after its answer.
+    #[test]
+    fn a_rename_that_a_correction_has_buried_is_reported() {
+        let era = era("rex", "boot");
+        let now = Now {
+            awake_ms: 0,
+            era: &era,
+        };
+        for is_early in [true, false] {
+            let mut names = corrected(&era);
+            writes(&mut names, &era, Some("🔥 ono"));
+            let renames = [at(Some("first"), 3), at(None, 4)];
+            let own = at(Some("🔥 ono"), 5);
+            if is_early {
+                renames.iter().for_each(|label| names.labeled(label, now));
+                names.answered(Ok(5), now);
+            } else {
+                names.answered(Ok(5), now);
+                renames.iter().for_each(|label| names.labeled(label, now));
+            }
+            names.labeled(&own, now);
+            assert_eq!(names.untaken(), Some((3, &None)), "{is_early}");
+            assert_eq!(names.stored().agreed.as_deref(), Some("🔥 ono"));
+            names.told(None, 3);
+            writes(&mut names, &era, None);
+        }
+    }
+
+    /// Its pane was in no window for a while, and another agent had the window.
+    #[test]
+    fn what_was_buried_before_another_agent_had_the_window_is_forgotten() {
+        let era = era("rex", "boot");
+        let now = Now {
+            awake_ms: 0,
+            era: &era,
+        };
+        let mut names = corrected(&era);
+        writes(&mut names, &era, Some("🔥 ono"));
+        names.labeled(&at(Some("two"), 3), now);
+        names.moved();
+        names.answered(Ok(4), now);
+        names.found(None, false, now);
+        names.lose_window();
+        names.moved();
+        names.found(Some(at(Some("Theirs"), 9)), false, now);
+        assert_eq!(names.untaken(), None);
+        assert!(!names.wants_write());
+    }
+
+    /// The write of the first one that came up buries the second.
+    #[test]
+    fn a_rename_can_be_buried_by_two_writes_in_a_row() {
+        let era = era("rex", "boot");
+        let now = Now {
+            awake_ms: 0,
+            era: &era,
+        };
+        let mut names = corrected(&era);
+        writes(&mut names, &era, Some("🔥 ono"));
+        names.answered(Ok(5), now);
+        names.labeled(&at(None, 3), now);
+        names.told(None, 2);
+        writes(&mut names, &era, None);
+        names.answered(Ok(6), now);
+        names.labeled(&at(Some("last"), 4), now);
+        assert_eq!(names.untaken(), Some((3, &Some("last".into()))));
+        // Its own two are no renames.
+        names.labeled(&at(Some("🔥 ono"), 5), now);
+        names.labeled(&at(None, 6), now);
+        assert_eq!(names.untaken(), Some((3, &Some("last".into()))));
+    }
+
+    #[test]
+    fn what_agents_update_writes_over_stays_so() {
+        let era = era("rex", "boot");
+        let now = Now {
+            awake_ms: 0,
+            era: &era,
+        };
+        let mut names = corrected(&era);
+        // Somebody has renamed the agent since, so that name is nobody's correction.
+        names.told(Some("🔥 Ours".into()), 1);
+        writes(&mut names, &era, Some("🔥 Ours"));
+        names.labeled(&at(Some("Theirs"), 3), now);
+        names.answered(Ok(4), now);
+        assert_eq!(names.untaken(), None);
+        assert!(!names.wants_write());
+    }
+
+    /// Whose write it is has to be on file, since the write can come after a restart.
+    #[test]
+    fn a_correction_is_still_one_after_a_restart() {
+        let era = era("rex", "boot");
+        let now = Now {
+            awake_ms: 0,
+            era: &era,
+        };
+        let mut names = restarted(&corrected(&era), 0);
+        names.found(Some(at(Some("ono"), 2)), false, now);
+        writes(&mut names, &era, Some("🔥 ono"));
+        names.labeled(&at(Some("Theirs"), 3), now);
+        names.answered(Ok(4), now);
+        assert_eq!(names.untaken(), Some((2, &Some("Theirs".into()))));
+        // Another window has its own labels, whatever their revisions are.
+        let mut names = corrected(&era);
+        writes(&mut names, &era, Some("🔥 ono"));
+        names.answered(Ok(5), now);
+        names.moved();
+        let there = |label: &str, revision| WindowLabel {
+            window: "another".into(),
+            ..at(Some(label), revision)
+        };
+        names.found(Some(there("Another", 6)), false, now);
+        names.labeled(&there("Before", 4), now);
+        assert_eq!(names.untaken(), None);
     }
 
     #[test]
