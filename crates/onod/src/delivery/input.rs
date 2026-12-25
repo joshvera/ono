@@ -127,24 +127,29 @@ impl Session {
         }
         self.stops.get(turn).copied()
     }
-    fn confirmation(&mut self, report: Report, link: bool) -> io::Result<()> {
+    fn confirmation(&mut self, report: Report, link: bool, now: u64) -> io::Result<()> {
         if let Slot::Submitted { key, after: None } = &self.slot {
             let key = key.clone();
             // It waits in Claude Code for the end of a turn that is not its own.
             let link = link && !self.queued;
+            let has_run = std::mem::take(&mut self.ran_unexplained) && !self.queued;
+            let is_over = matches!(
+                report.status,
+                Status::Idle | Status::Resting | Status::Done | Status::Error
+            );
             if report.status == Status::Working {
                 if link && let Some(turn) = self.turn().map(str::to_owned) {
                     let spot = self.spot.take();
                     self.link(key, turn, spot);
                 }
                 self.slot = Slot::Free;
+            } else if has_run && is_over {
+                // That was its turn. Its text goes back to the composer, but not at once.
+                self.slot = Slot::Free;
+                self.refused = true;
+                self.refused_look_at = now.saturating_add(LOOK_AGAIN_MS);
             } else {
-                if link
-                    && matches!(
-                        report.status,
-                        Status::Idle | Status::Resting | Status::Done | Status::Error
-                    )
-                {
+                if link && is_over {
                     self.expecting = Some((key.clone(), self.spot.take()))
                 }
                 self.slot = Slot::Submitted {
@@ -317,6 +322,7 @@ impl Log {
             s.text = Some(Typed::new(&text, &closing));
             let now = clock.awake_ms();
             s.entered_at = Some(now);
+            s.ran_unexplained = false;
             if let Slot::Typing { due, enters, .. } = &mut s.slot {
                 *enters = 1;
                 *due = now.saturating_add(HOOK_MS);
@@ -360,11 +366,22 @@ impl Log {
                 })?;
             }
         }
-        if !self.session(id)?.ended && (prompt.is_some() || moment == Moment::AgentPrompt) {
-            self.takes_prompt(id, moment == Moment::AgentPrompt, tab, clock)?;
+        let mut read = None;
+        let by_itself = moment == Moment::AgentPrompt;
+        let s = self.session(id)?;
+        if !s.ended && (prompt.is_some() || by_itself) {
+            // What runs from now on is not the turn of an earlier prompt. In a turn, Claude
+            // Code keeps a job's prompt, and the others have hooks for their own steps.
+            if !by_itself || s.harness == Harness::Claude && !s.queued {
+                self.remember(id, |s| {
+                    s.expecting = None;
+                    s.ran_unexplained &= !by_itself;
+                })?;
+            }
+            read = self.takes_prompt(id, by_itself, tab, clock)?;
         }
         // It begins a turn too, before Rex says that the agent works.
-        if matches!(moment, Moment::AgentPrompt) && !self.session(id)?.ended {
+        if by_itself && !self.session(id)?.ended {
             self.hears_of_rest(id, &moment, prompt.is_some(), clock)?;
         }
         if self.session(id)?.ended
@@ -393,7 +410,7 @@ impl Log {
         let ignored = s.ignored(text, &credited);
         self.note(ignored);
         self.update(id, |s| {
-            s.expecting = None;
+            s.ran_unexplained &= confirmed;
             for key in &credited {
                 s.take(key);
             }
@@ -422,10 +439,15 @@ impl Log {
         })?;
         if confirmed || is_persons && self.session(id)?.hold.is_some() {
             let prior = self.session(id)?.hold.clone();
-            if let Ok(report) = self.checked_read(id, tab, clock, deadline)? {
+            // The turn can be over by a second look, if another hook refuses the prompt.
+            let read = match read {
+                Some(read) => read,
+                None => self.checked_read(id, tab, clock, deadline)?,
+            };
+            if let Ok(report) = read {
                 self.update(id, |s| {
                     if confirmed {
-                        return s.confirmation(report, true);
+                        return s.confirmation(report, true, clock.awake_ms());
                     }
                     if s.hold == prior
                         && report.status == Status::Working
@@ -442,30 +464,32 @@ impl Log {
     }
 
     /// Claude Code can be prompted while its turn is open, if it rests beside its shells.
-    /// The others never report that.
+    /// The others never report that. Returns what the tab said, if this has read it.
     fn takes_prompt(
         &mut self,
         id: &str,
         by_itself: bool,
         tab: &mut impl Tab,
         clock: &impl Clock,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<Result<Report, Unread>>> {
         let s = self.session(id)?;
         if s.harness != Harness::Claude || s.queued {
-            return Ok(());
+            return Ok(None);
         }
         // The end of the turn before can still be on its way.
         let deadline = clock.awake_ms().saturating_add(READ_MS);
-        let is_read = self.checked_read(id, tab, clock, deadline)?.is_ok();
+        let read = self.checked_read(id, tab, clock, deadline)?;
+        let is_read = read.is_ok();
         let s = self.session(id)?;
         let is_resting = main(&s.records).is_some_and(|r| r.status == Status::Resting);
         if s.ended || is_read && s.turn.is_none() && !is_resting {
-            return Ok(());
+            return Ok(Some(read));
         }
         self.update(id, |s| {
             s.doubt_due = Some(clock.awake_ms().saturating_add(HOOK_MS));
             s.observe(Observation::Prompted { by_itself, is_read }, clock)
-        })
+        })?;
+        Ok(Some(read))
     }
     /// The read at the hook can have failed, or nothing came after the prompt. Its turn
     /// would show by now, so whatever Rex says holds.
@@ -480,8 +504,13 @@ impl Log {
             return self.remember(id, |s| (s.doubt_due, s.went_on) = (None, false));
         }
         let read = self.checked_read(id, tab, clock, now.saturating_add(READ_MS))?;
+        let now = clock.awake_ms();
         if read.is_err() {
             return self.remember(id, |s| s.doubt_due = Some(now.saturating_add(HOOK_MS)));
+        }
+        // The read can have told that the agent goes on. That hook has its time too.
+        if self.session(id)?.doubt_due.is_some_and(|due| now < due) {
+            return Ok(());
         }
         self.update(id, |s| {
             s.doubt_due = None;
@@ -567,7 +596,7 @@ impl Log {
             if let Ok(report) = self.checked_read(id, tab, clock, deadline)? {
                 self.update(id, |s| {
                     s.unavailable = false;
-                    s.confirmation(report, false)
+                    s.confirmation(report, false, clock.awake_ms())
                 })?;
             }
             return Ok(());
@@ -643,6 +672,7 @@ impl Log {
                 self.update(id, |s| {
                     if presses {
                         s.entered_at = Some(clock.awake_ms());
+                        s.ran_unexplained = false;
                     }
                     if let Slot::Typing {
                         due,

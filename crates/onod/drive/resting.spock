@@ -34,8 +34,16 @@ struct Tab {
     late: Option<Says>,
     doubt: Doubt,
     went_on: Bool,
+    // How many more times two and a half seconds may pass before what Rex says holds.
+    left: 0..=2,
     // The next turn is that of the prompt just taken.
     expecting: Bool,
+    // The agent rested at the Enter and has worked since, and no hook has said why.
+    ran: Bool,
+    // A person's text is in the composer.
+    draft: Bool,
+    // Nothing is typed until a look has found the composer empty.
+    refused: Bool,
     // A hook has named a prompt since onod started.
     heard: Bool,
     turn: Bool,
@@ -54,12 +62,21 @@ struct Tab {
 }
 
 impl Tab {
-    action init() -> Tab {
+    fn at_first() -> Tab {
         Tab {
-            view: Idle, late: None, doubt: Nothing, went_on: false, expecting: false, heard: false, turn: false, stopped: false,
-            gate: true, slot: Free, answer: Silence, began: false, goes_on: false, ended: false, ready: false, linked: false,
-            keeps_the_tab: false,
+            view: Idle, late: None, doubt: Nothing, went_on: false, left: 0, expecting: false, ran: false, draft: false,
+            refused: false, heard: false, turn: false, stopped: false, gate: true, slot: Free, answer: Silence, began: false,
+            goes_on: false, ended: false, ready: false, linked: false, keeps_the_tab: false,
         }
+    }
+
+    action init() -> Tab {
+        Tab::at_first()
+    }
+
+    // Its first turn is over but for a shell.
+    action beside_shells() -> Tab {
+        Tab { ..Tab::at_first(), view: Rests, turn: true }
     }
 
     fn after(self) -> Tab {
@@ -74,14 +91,14 @@ impl Tab {
     }
 
     fn refresh(self) -> Tab {
-        let gate = self.slot == Free && (self.view == Idle || self.rests());
+        let gate = self.slot == Free && !self.refused && (self.view == Idle || self.rests());
         Self { ..self, gate, ready: self.ready || gate && !self.gate }
     }
 
     fn begin(self) -> Tab {
         Self {
             ..self, turn: true, stopped: false, went_on: false, gate: false, began: true,
-            linked: self.linked || self.expecting, expecting: false,
+            linked: self.linked || self.expecting, expecting: false, refused: false,
         }
     }
 
@@ -89,11 +106,18 @@ impl Tab {
         Self { ..self, turn: false, stopped: false, went_on: false, gate: false, ended: true }
     }
 
-    // Any later `working` is the turn of a prompt that was taken.
+    // The hook that says why the agent works has five seconds to come.
     fn hears(self, says: Says) -> Tab {
+        let now = self.takes_in(says);
+        if self.view == Rests && says == Works && (now.went_on || now.doubt == Any) { Self { ..now, left: 2 } } else { now }
+    }
+
+    // Any later `working` is the turn of a prompt that was taken.
+    fn takes_in(self, says: Says) -> Tab {
         let now = Self {
             ..self, view: says, late: None, doubt: if self.doubt == Known { Nothing } else { self.doubt },
             slot: if self.slot == Taken && says == Works { Free } else { self.slot },
+            ran: self.ran || self.slot == Sent && self.view == Rests && says == Works,
         };
         match says {
             Idle => if self.turn { now.end().refresh() } else { now.refresh() },
@@ -105,7 +129,7 @@ impl Tab {
                 now.begin().refresh()
             } else {
                 if self.view == Rests {
-                    Self { ..now, went_on: self.rests(), goes_on: true, gate: false }.refresh()
+                    Self { ..now, went_on: self.rests(), goes_on: true, gate: false, refused: false }.refresh()
                 } else {
                     now.refresh()
                 }
@@ -146,19 +170,31 @@ impl Tab {
 
     // `idle` at once, and nothing goes back to the composer.
     action person_clears(self) -> Tab {
-        require self.late == None && self.rests() && self.slot == Free;
+        require self.late == None && self.view == Rests && self.gate;
         self.after().hears(Idle)
+    }
+
+    action person_drafts(self) -> Tab {
+        require self.slot == Free && !self.draft;
+        Self { ..self.after(), draft: true }
+    }
+
+    action person_deletes_that(self) -> Tab {
+        require self.slot == Free && self.draft;
+        Self { ..self.after(), draft: false }
     }
 
     // ─── Hooks ───────────────────────────────────────────────────────────────
 
+    // What runs from now on is not the turn of an earlier prompt.
     fn takes_a_prompt(self, by_itself: Bool, is_read: Bool) -> Tab {
-        let now = if is_read { self.after().reads() } else { self.after() };
+        let new = Self { ..self.after(), expecting: false, ran: self.ran && !by_itself };
+        let now = if is_read { new.reads() } else { new };
         if is_read && !now.turn && now.view != Rests {
             now
         } else {
             let is_over = now.turn && !by_itself && (now.view == Rests || now.went_on);
-            let doubted = Self { ..now, went_on: false, doubt: if is_read { Known } else { Any } };
+            let doubted = Self { ..now, went_on: false, doubt: if is_read { Known } else { Any }, left: 2 };
             if is_over {
                 let over = doubted.end();
                 if now.view == Works { over.begin().refresh() } else { over.refresh() }
@@ -169,8 +205,8 @@ impl Tab {
     }
 
     action person_prompts(self, is_read: Bool) -> Tab {
-        require self.slot == Free;
-        Self { ..self.takes_a_prompt(false, is_read), heard: true }
+        require self.slot != Sent;
+        Self { ..self.takes_a_prompt(false, is_read), heard: true, ran: false }
     }
 
     action a_job_prompts(self, is_read: Bool) -> Tab {
@@ -179,8 +215,8 @@ impl Tab {
 
     // During a turn. Claude Code keeps it, and gives it the ID of the one that runs.
     action persons_prompt_is_kept(self) -> Tab {
-        require self.slot == Free && self.heard;
-        self.after()
+        require self.slot != Sent && self.heard;
+        Self { ..self.after(), expecting: false, ran: false }
     }
 
     fn confirms(self, is_read: Bool, links: Bool) -> Tab {
@@ -188,9 +224,14 @@ impl Tab {
             Self { ..self, slot: Unread }.refresh()
         } else {
             if self.view == Works {
-                Self { ..self, slot: Free, linked: self.linked || links && self.turn }.refresh()
+                Self { ..self, slot: Free, ran: false, linked: self.linked || links && self.turn }.refresh()
             } else {
-                Self { ..self, slot: Taken, expecting: links }.refresh()
+                // Its turn is over already if another hook has refused it. Then its text goes back to the composer.
+                if self.ran {
+                    Self { ..self, slot: Free, ran: false, refused: true }.refresh()
+                } else {
+                    Self { ..self, slot: Taken, expecting: links }.refresh()
+                }
             }
         }
     }
@@ -200,11 +241,21 @@ impl Tab {
         Self { ..self.takes_a_prompt(false, is_read).confirms(is_read, true), heard: true }
     }
 
+    // Another hook refuses it as soon as onod has read the tab for this one.
+    action prompt_is_refused(self) -> Tab {
+        let last = match self.late {
+            Some(says) => says,
+            None => self.view,
+        };
+        require self.slot == Sent && last == Works;
+        Self { ..self.takes_a_prompt(false, true).confirms(true, true), heard: true, late: Some(Idle) }
+    }
+
     // A job had ended just before the Enter.
     action prompt_is_kept(self, is_read: Bool) -> Tab {
         require self.slot == Sent && self.heard;
         let now = if is_read { self.after().reads() } else { self.after() };
-        now.confirms(is_read, false)
+        Self { ..now, expecting: false, ran: false }.confirms(is_read, false)
     }
 
     // ─── Everything else ─────────────────────────────────────────────────────
@@ -215,10 +266,11 @@ impl Tab {
             Self { ..self.after(), answer: Busy }
         } else {
             let now = Self { ..self.after(), slot: Sent, gate: false }.reads();
-            if now.view == Idle || now.rests() {
-                Self { ..now, answer: Typed }
+            let is_at_rest = now.view == Idle || now.rests();
+            if is_at_rest && !now.draft {
+                Self { ..now, ran: false, answer: Typed }
             } else {
-                Self { ..now, slot: Free, answer: Busy }.refresh()
+                Self { ..now, slot: Free, ran: false, refused: is_at_rest, answer: Busy }.refresh()
             }
         }
     }
@@ -234,23 +286,46 @@ impl Tab {
         Self { ..now, stopped: now.stopped || presses, answer: if presses { Pressed } else { Refused } }
     }
 
-    // What Rex says after that long holds, whatever a hook has said.
-    action five_seconds(self) -> Tab {
+    // What Rex says after five seconds holds, whatever a hook has said. If the read for that finds the agent at work, the hook
+    // of that has its time too.
+    fn settles(self) -> Tab {
+        let now = Self { ..self, left: 0 };
+        if self.doubt == Any || self.doubt == Known && self.view == Rests {
+            let read = now.reads();
+            if read.left != 0 { read } else { Self { ..read, went_on: false, doubt: Nothing }.refresh() }
+        } else {
+            Self { ..now, went_on: false }
+        }
+    }
+
+    // Looks whether the person's text has gone.
+    fn looks_again(self) -> Tab {
+        if self.refused && self.slot == Free && (self.view == Idle || self.rests()) {
+            let now = self.reads();
+            if (now.view == Idle || now.rests()) && !now.draft { Self { ..now, refused: false }.refresh() } else { now }
+        } else {
+            self
+        }
+    }
+
+    // Two and a half seconds, or five.
+    action time_passes(self, half: Bool) -> Tab {
         require self.slot != Sent;
-        let now = Self { ..self.after(), went_on: false };
-        let is_open = self.doubt == Any || self.doubt == Known && self.view == Rests;
-        let settled = if is_open { Self { ..now.reads(), doubt: Nothing }.refresh() } else { now };
-        if settled.slot == Unread { settled.reads().confirms(true, false) } else { settled }
+        let now = self.after();
+        let is_due = self.left == 1 || self.left == 2 && !half;
+        let then = if is_due { now.settles() } else { Self { ..now, left: if self.left == 2 { 1 } else { 0 } } };
+        if then.slot == Unread { then.reads().confirms(true, false) } else { then.looks_again() }
     }
 
     // It reads the tab again. A report that it has missed can be about another turn.
     fn finds(self, doubt: Doubt) -> Tab {
-        let now = Self { ..self.after(), gate: false, doubt };
+        let now = Self { ..self.after(), gate: false, doubt, expecting: false };
         match self.late {
             None => now.refresh(),
             Some(says) => {
                 let new = Self {
                     ..now, late: None, view: says, went_on: false, doubt: if doubt == Known { Nothing } else { doubt },
+                    left: if self.view == Rests && says == Works && doubt == Any { 2 } else { now.left },
                 };
                 if says == Idle { new.end().refresh() } else { new.begin().refresh() }
             },
@@ -265,26 +340,37 @@ impl Tab {
     // A rest is on file as work.
     action onod_starts_again(self) -> Tab {
         require self.slot == Free;
-        Self { ..self, went_on: false, heard: false }.finds(Nothing)
+        Self { ..self, went_on: false, left: 0, heard: false }.finds(Nothing)
     }
 
     // `ono restart` asks whether anything would be lost with the tab.
     action looks_whether_to_close(self) -> Tab {
         require self.slot == Free;
         let now = self.after().reads();
-        Self { ..now, keeps_the_tab: now.rests() }
+        Self { ..now, keeps_the_tab: now.rests() && !now.refused }
     }
 
     action next(self) -> Tab {
         any {
             self.the_report_comes(), self.person_clears(), self.persons_prompt_is_kept(), self.deliver(),
-            self.stop_comes(), self.five_seconds(), self.onod_loses_rex(), self.onod_starts_again(),
-            self.looks_whether_to_close(),
+            self.stop_comes(), self.onod_loses_rex(), self.onod_starts_again(), self.looks_whether_to_close(),
+            self.prompt_is_refused(), self.person_drafts(), self.person_deletes_that(),
+            any half: Bool { self.time_passes(half) },
             any says: Says { self.rex_says(says), self.rex_will_say(says) },
             any is_read: Bool {
                 self.person_prompts(is_read), self.a_job_prompts(is_read), self.prompt_is_taken(is_read),
                 self.prompt_is_kept(is_read),
             },
+        }
+    }
+
+    // Only what can keep a tab at rest from being free, or make it unclear whose work runs.
+    action goes_on(self) -> Tab {
+        any {
+            self.the_report_comes(), self.deliver(), self.stop_comes(), self.person_drafts(),
+            any says: Says { self.rex_says(says), self.rex_will_say(says) },
+            any half: Bool { self.time_passes(half) },
+            any is_read: Bool { self.person_prompts(is_read), self.a_job_prompts(is_read), self.prompt_is_taken(is_read) },
         }
     }
 
@@ -303,6 +389,10 @@ impl Tab {
     fn esc_follows_no_unexplained_work(self) -> Bool {
         self.answer == Pressed ==> self.view == Works && !self.went_on && self.doubt != Any
     }
+
+    fn a_doubt_ends(self) -> Bool {
+        self.went_on || self.doubt == Any ==> self.left != 0
+    }
 }
 
 model resting {
@@ -310,9 +400,15 @@ model resting {
     next = Tab::next;
     invariants = [
         Tab::nothing_is_typed_during_work, Tab::an_open_gate_is_told, Tab::a_link_names_a_new_turn,
-        Tab::esc_follows_no_unexplained_work,
+        Tab::esc_follows_no_unexplained_work, Tab::a_doubt_ends,
     ];
     deadlock = false;
+}
+
+model beside_shells {
+    ..resting;
+    init = Tab::beside_shells;
+    next = Tab::goes_on;
 }
 
 // onod shows neither the report that it has handled last nor its doubts. Only what follows from them is compared.
@@ -327,6 +423,12 @@ test resting_drive {
     seeds = 128;
     steps = 40;
     expect = ok;
+}
+
+test beside_shells_drive {
+    ..resting_drive;
+    model = beside_shells;
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "resting", "--", "beside_shells"];
 }
 
 // Each control breaks one rule in the shipped code (mutant.mjs).
@@ -374,13 +476,6 @@ test a_doubt_is_never_settled {
     args = ["resting", "a_doubt_is_never_settled"];
 }
 
-test going_on_is_never_forgotten {
-    ..a_rest_counts_as_work;
-    args = ["resting", "going_on_is_never_forgotten"];
-    // It takes several steps in one order.
-    seeds = 512;
-}
-
 test a_kept_prompt_is_linked {
     ..a_rest_counts_as_work;
     args = ["resting", "a_kept_prompt_is_linked"];
@@ -409,4 +504,53 @@ test a_stop_does_not_wait_for_the_hook {
 test a_stop_does_not_wait_after_a_failed_read {
     ..a_rest_counts_as_work;
     args = ["resting", "a_stop_does_not_wait_after_a_failed_read"];
+}
+
+test a_hook_looks_twice {
+    ..a_rest_counts_as_work;
+    args = ["resting", "a_hook_looks_twice"];
+}
+
+test a_person_gets_the_turn_of_a_prompt {
+    ..a_rest_counts_as_work;
+    args = ["resting", "a_person_gets_the_turn_of_a_prompt"];
+}
+
+// These take several steps in one order.
+
+test going_on_is_never_forgotten {
+    ..a_rest_counts_as_work;
+    model = beside_shells;
+    args = ["beside_shells", "going_on_is_never_forgotten"];
+    seeds = 512;
+}
+
+test work_does_not_start_the_time_anew {
+    ..going_on_is_never_forgotten;
+    args = ["beside_shells", "work_does_not_start_the_time_anew"];
+}
+
+test nor_does_work_that_the_read_finds {
+    ..going_on_is_never_forgotten;
+    args = ["beside_shells", "nor_does_work_that_the_read_finds"];
+}
+
+test work_before_the_hook_is_forgotten {
+    ..going_on_is_never_forgotten;
+    args = ["beside_shells", "work_before_the_hook_is_forgotten"];
+}
+
+test a_job_gets_the_turn_of_a_prompt {
+    ..going_on_is_never_forgotten;
+    args = ["beside_shells", "a_job_gets_the_turn_of_a_prompt"];
+}
+
+test a_refused_text_is_typed_over {
+    ..going_on_is_never_forgotten;
+    args = ["beside_shells", "a_refused_text_is_typed_over"];
+}
+
+test a_draft_outlasts_the_work_after_it {
+    ..going_on_is_never_forgotten;
+    args = ["beside_shells", "a_draft_outlasts_the_work_after_it"];
 }

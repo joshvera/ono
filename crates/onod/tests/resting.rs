@@ -386,6 +386,198 @@ fn a_hook_that_came_unread_keeps_a_stop_away_from_the_next_prompt() {
     assert_eq!(h.tab.escapes, 0);
 }
 
+/// At rest beside another shell, 50 ms before what is known of the job's hook is five
+/// seconds old. Rex did not answer when that hook came.
+fn beside_a_shell_after_an_unread_hook() -> (Host, String) {
+    let (mut h, turn) = beside_a_shell();
+    h.tab.timeout = true;
+    notified(&mut h, "n1");
+    h.tab.timeout = false;
+    h.report(Status::Working);
+    h.tick(4_000);
+    h.report(Status::Resting);
+    h.tick(950);
+    (h, turn)
+}
+
+#[test]
+fn a_stop_waits_five_seconds_for_the_hook_of_the_next_prompt_whatever_came_unread_before() {
+    let (mut h, turn) = beside_a_shell_after_an_unread_hook();
+    // A person's prompt.
+    h.report(Status::Working);
+    for ms in [50, 4_949] {
+        h.tick(ms);
+        assert_eq!(h.stop(&turn), StopResult::Unavailable);
+        assert_eq!(h.tab.escapes, 0);
+    }
+    // There was none.
+    h.tick(1);
+    assert_eq!(h.stop(&turn), StopResult::Sent);
+}
+
+#[test]
+fn a_stop_waits_for_the_hook_of_a_prompt_that_onod_learns_of_as_it_settles_its_doubt() {
+    let (mut h, turn) = beside_a_shell_after_an_unread_hook();
+    h.queue(RecordId::Main, Status::Working);
+    h.tick(50);
+    assert!(h.tab.pending.is_empty());
+    assert_eq!(h.stop(&turn), StopResult::Unavailable);
+    assert_eq!(h.tab.escapes, 0);
+    h.tick(5_000);
+    assert_eq!(h.stop(&turn), StopResult::Sent);
+}
+
+/// Another hook of Claude Code's refuses the prompt, and it waits for no other hook then.
+#[test]
+fn a_prompt_that_is_refused_at_rest_holds_neither_the_tab_nor_a_later_turn() {
+    #[derive(Debug, PartialEq)]
+    enum Refused {
+        AfterTheRead,
+        BeforeTheRead,
+        BeforeTheHook,
+    }
+    for refused in [
+        Refused::AfterTheRead,
+        Refused::BeforeTheRead,
+        Refused::BeforeTheHook,
+    ] {
+        for (hook_first, has_turn) in [(true, true), (false, true), (true, false)] {
+            let (mut h, _) = beside_a_shell();
+            if !has_turn {
+                // A person's prompt has ended it. Rex has heard nothing of that one.
+                prompted(&mut h, "p1", "a person's");
+                h.tick(5_000);
+                assert_eq!(h.s().turn(), None);
+            }
+            assert_eq!(h.send("a"), busy(BusyState::Typing));
+            let text = h.tab.pastes[0].clone();
+            h.queue(RecordId::Main, Status::Working);
+            if refused == Refused::AfterTheRead {
+                h.tab.upon_read = Some(Status::Done);
+            } else {
+                h.queue(RecordId::Main, Status::Done);
+            }
+            if refused == Refused::BeforeTheHook {
+                h.flush();
+            }
+            assert!(prompted(&mut h, "p2", &text));
+            h.flush();
+            assert_eq!(h.s().turn(), None);
+            assert_eq!(h.s().slot(), &Slot::Free, "{refused:?}");
+            let own = linked(&mut h);
+            if refused == Refused::AfterTheRead {
+                assert_eq!(own.len(), 1);
+            } else {
+                assert_eq!(own, []);
+                // Claude Code puts the text back a moment later.
+                assert!(!h.s().gate_open());
+                h.tab.composer = text;
+                h.tick(2_000);
+                assert_eq!(h.send("b"), busy(BusyState::Composer));
+                h.tab.composer.clear();
+                h.tick(2_000);
+            }
+            assert!(h.s().gate_open(), "{refused:?}");
+            // The shell ends, and Claude Code goes on by itself.
+            if hook_first {
+                notified(&mut h, "n1");
+            }
+            h.report(Status::Working);
+            if !hook_first {
+                notified(&mut h, "n1");
+            }
+            assert!(h.s().turn().is_some());
+            assert_eq!(linked(&mut h), own, "{refused:?}");
+        }
+    }
+}
+
+#[test]
+fn no_other_prompt_gets_the_turn_of_one_that_never_began() {
+    for is_a_jobs in [true, false] {
+        let (mut h, _) = beside_a_shell();
+        assert_eq!(h.send("a"), busy(BusyState::Typing));
+        let text = h.tab.pastes[0].clone();
+        assert!(prompted(&mut h, "p2", &text));
+        // Rex has heard nothing of it. The read for the next hook finds that one at work.
+        h.queue(RecordId::Main, Status::Working);
+        if is_a_jobs {
+            notified(&mut h, "n1");
+        } else {
+            prompted(&mut h, "p3", "a person's");
+        }
+        assert!(h.s().turn().is_some());
+        assert_eq!(linked(&mut h), [], "a job's: {is_a_jobs}");
+        assert_eq!(h.s().slot(), &Slot::Free);
+    }
+}
+
+#[test]
+fn a_job_that_ends_in_the_turn_of_a_prompt_does_not_take_that_from_it() {
+    let (mut h, first) = beside_a_shell();
+    assert_eq!(h.send("a"), busy(BusyState::Typing));
+    let text = h.tab.pastes[0].clone();
+    assert!(prompted(&mut h, "p2", &text));
+    // Claude Code keeps the job's notice, so it has the ID of the prompt that runs.
+    notified(&mut h, "p2");
+    h.report(Status::Working);
+    let own = h.s().turn().unwrap().to_owned();
+    assert_ne!(own, first);
+    assert_eq!(linked(&mut h), [("a".into(), own)]);
+}
+
+#[test]
+fn a_persons_text_shuts_the_gate_only_until_the_next_rest() {
+    let (mut h, turn) = beside_a_shell();
+    h.tab.composer = "a draft".into();
+    assert_eq!(h.send("a"), busy(BusyState::Composer));
+    assert!(!h.s().gate_open());
+    notified(&mut h, "n1");
+    let before = events(&h).len();
+    h.report(Status::Working);
+    assert_eq!(h.send("b"), busy(BusyState::Working));
+    h.report(Status::Resting);
+    // As at the end of any other work. The worker takes silence for work.
+    assert_eq!(
+        since(&h, before),
+        [Lifecycle::Continued { turn }, Lifecycle::Ready]
+    );
+    assert!(h.s().gate_open());
+    assert_eq!(h.send("b"), busy(BusyState::Composer));
+}
+
+/// A prompt that was given up on at rest, with its text still in the composer.
+fn given_up_beside_a_shell() -> Host {
+    let (mut h, _) = beside_a_shell();
+    h.tab.swallows = true;
+    assert_eq!(h.send("a"), busy(BusyState::Typing));
+    h.tab.blind = true;
+    h.seconds(20);
+    h.tab.blind = false;
+    assert_eq!(h.s().slot(), &Slot::Unconfirmed(key()));
+    h
+}
+
+#[test]
+fn a_clear_at_rest_does_not_settle_a_prompt_that_was_given_up() {
+    let mut h = given_up_beside_a_shell();
+    h.report(Status::Idle);
+    h.tab.composer.clear();
+    h.seconds(20);
+    // Nothing has run that could have taken it.
+    assert_eq!(h.s().slot(), &Slot::Unconfirmed(key()));
+}
+
+#[test]
+fn work_after_a_rest_can_settle_a_prompt_that_was_given_up() {
+    let mut h = given_up_beside_a_shell();
+    h.report(Status::Working);
+    h.tab.composer.clear();
+    h.report(Status::Done);
+    h.seconds(20);
+    assert_eq!(h.s().slot(), &Slot::Free);
+}
+
 #[test]
 fn a_shell_keeps_a_tab_from_being_closed_although_a_prompt_could_be_typed() {
     let (mut h, _) = beside_a_shell();

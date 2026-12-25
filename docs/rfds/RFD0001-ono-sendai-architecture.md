@@ -225,6 +225,10 @@ The turn stays open, since a job that ends is no end of the work that waits for 
 
 **A hook can come before the `working` of its prompt**, also of one that Claude Code gives itself. So each prompt hook puts the rest that `onod` knows in doubt, and only a newer report counts. `onod` first reads the tab and handles every report up
 to that. If Rex does not answer, any rest is in doubt. After five seconds the turn would have shown, so `onod` reads the tab again and takes what it says. A lost event stream settles no doubt.
+If the agent goes on meanwhile, the five seconds start anew, also if only that second read tells of it: the hook that says why can still be on its way.
+
+**Another hook can refuse the prompt.** Claude Code then waits for no other one. Its record says `working` and at once `done`, although the shells run on, and both can come before `onod`'s hook, or between two looks at the tab. So `onod` looks once for each hook. If the agent has
+worked since the Enter, no hook has said why, and that is over when the prompt's own hook comes, it was the turn of this prompt. The tab is free again and the prompt has no link. Claude Code puts the text back into the composer, so nothing is typed until that is empty.
 
 **Claude Code keeps a prompt that comes during a turn**, and its hook has the `prompt_id` of the one that runs. Such a prompt ends no turn and is linked to none.
 
@@ -235,10 +239,11 @@ The limits:
 - If the agent goes on and no hook has said why, a prompt within the next five seconds counts as the one that set it going, and ends the turn. After that it does not.
 - An `interrupt` that is sent at rest and finds the agent at work again asks for a stop of that turn, unless the message has gone to another session with the role. If `onod` cannot press Esc yet, because it has not heard both the hook of the shell's end and its `working`, the message waits like a `followUp`.
 - If Rex did not answer at a hook, the prompt can be counted to the turn before. So is one whose hook comes more than five seconds after its `working`, or after `onod` has started again in between. A stop of that turn then stops the prompt.
+- A prompt that is refused counts as delivered, and its text stays in the composer until a person clears it. What waits behind it is reported as stuck. If Rex never says `working` for it, or does not answer at the hook, the tab stays `submitted`, and that is reported too. A refusal in a tab without shells gives a hold, as before.
 - An `onod` from before this took such a rest for work. The first read by a newer one opens the gate, although the report is still the same.
 - An `ono-worker` from before `continued` gets an `unblocked` for a record that nobody knows in its place, as for `failure_explained` ([RFD 0008](RFD0008-failure-causes.md)). It then shows an agent that goes on by itself as `idle` until its next event, and does not notice if it hangs. Nothing is typed into it, since `onod` decides that. Deploying `ono-worker` first avoids this.
 
-**A stop waits for the hook.** An agent that works again after a rest can do so for a person's prompt, and then Esc would stop that. So `onod` presses nothing until a hook has said why it goes on, or five seconds have passed, and answers `unavailable`. It does the same for five seconds after a hook that came while Rex did not answer.
+**A stop waits for the hook.** An agent that works again after a rest can do so for a person's prompt, and then Esc would stop that. So `onod` presses nothing until a hook has said why it goes on, or five seconds have passed since it did, and answers `unavailable`. It does the same for five seconds after a hook that came while Rex did not answer.
 
 A stop at rest answers `unavailable` too, since Esc would do nothing, unless that turn got an Esc before. `ono-worker` says so itself, without asking `onod`, or `host_offline` if the machine is. `ono restart` still leaves the tab alone, because closing it would end the shells.
 
@@ -397,7 +402,7 @@ set whatever the delivery state is, and closes the gate too ("Text that comes ba
   Rex's events travel separately, so a report that arrives after the hook can still be about an earlier
   turn. So when the hook confirms the attempt, `onod` reads the tab's record from Rex, **before it answers
   the hook**. All four agents wait for the answer, so the turn cannot finish first and even a very short one
-  is seen. The read has half a second; then the hook gets its answer anyway. Pi reports `working` only after its hook,
+  is seen. The exception is a prompt that another hook of Claude Code's refuses: it does not wait for `onod`'s then ("A turn that rests beside its shells"). The read has half a second; then the hook gets its answer anyway. Pi reports `working` only after its hook,
   so there the read says that it rests, and the next `working` frees the tab.
   - If it says `working`, the turn has started and the tab is `free`.
   - Otherwise the tab is `submitted` until a `working` with a newer `updated_at` than that read. Older
@@ -1129,9 +1134,9 @@ with `launchctl bootstrap`. The agents are Rex's children and not `onod`'s, so a
 
 ## 7. What the models check
 
-`node tools/spock/check.mjs` runs 619 models with Spock v0.18.0. Twenty-nine of them belong to
+`node tools/spock/check.mjs` runs 623 models with Spock v0.18.0. Twenty-nine of them belong to
 [RFD 0002](RFD0002-supervision-and-model-selection.md), sixty to [RFD 0003](RFD0003-tab-adoption-and-rename-sync.md), forty-three to [RFD 0004](RFD0004-wake-batching.md), sixty-four to [RFD 0005](RFD0005-role-timer-and-silence.md), forty-six to [RFD 0007](RFD0007-stuck-prompts.md), thirty to [RFD 0008](RFD0008-failure-causes.md)
-and forty to [`agents_history`](../research/2026-12-23-agents-history.md), and are described there. Forty-four are about `ono settle`, see [below](#ono-settle), twenty-three about [a turn that rests beside its shells](#what-the-models-check-about-a-rest), twenty-two about [sessions in the background](../research/2026-12-24-claude-in-the-background.md) and seventeen about [`ono restart`](RFD0010-restart.md). Of the other 201, twenty-six are searched in full and hold:
+and forty to [`agents_history`](../research/2026-12-23-agents-history.md), and are described there. Forty-four are about `ono settle`, see [below](#ono-settle), twenty-seven about [a turn that rests beside its shells](#what-the-models-check-about-a-rest), twenty-two about [sessions in the background](../research/2026-12-24-claude-in-the-background.md) and seventeen about [`ono restart`](RFD0010-restart.md). Of the other 201, twenty-six are searched in full and hold:
 
 | Model | States | Shows |
 |---|--:|---|
@@ -1363,8 +1368,8 @@ and an agent that replaces `onod` or takes its token, which section 6 does not s
 ### What the models check about a rest
 
 [`specs/resting.spock`](../../specs/resting.spock) has one tab with up to four turns and two queued prompts, a person who types, clears and is refused, shells and subagents that end, hooks before and after their records, reads that fail, lost streams and restarts of `onod`.
-`resting` is searched in full (171,734 states): nothing is typed into a turn that a hook or Rex has told of, a turn has one prompt, a job that ends is no end of a turn, a stop never reaches the next prompt before its hook, a turn that runs can be stopped once its hook has come or five seconds have passed, and once all is heard a worker is `idle` if and only if it can take a prompt.
-`queued_prompts_are_delivered` (46,319) shows that a prompt does not wait for shells, and `one_that_was_stuck_is_freed` (1,024) that a newer `onod` frees a worker that an older one took for busy. Seventeen drop one rule each:
+`resting` is searched in full (255,586 states): nothing is typed into a turn that a hook or Rex has told of, a turn has one prompt, a job that ends is no end of a turn, a stop never reaches the next prompt before its hook, a turn that runs can be stopped once its hook has come or five seconds have passed, no prompt waits for a turn that is over, and once all is heard a worker is `idle` if and only if it can take a prompt.
+`queued_prompts_are_delivered` (66,037) shows that a prompt does not wait for shells, and `one_that_was_stuck_is_freed` (1,094) that a newer `onod` frees a worker that an older one took for busy. Twenty-one drop one rule each:
 
 | Rule removed | What breaks |
 |---|---|
@@ -1385,6 +1390,10 @@ and an agent that replaces `onod` or takes its token, which section 6 does not s
 | The same report is read anew after a restart | a worker that was stuck stays so |
 | A stop waits until a hook has said why the agent goes on | Esc stops a prompt that nobody meant |
 | It also waits after a hook that came while Rex did not answer | the same |
+| The five seconds start anew when the agent goes on | the same |
+| Also if only the read after five seconds tells of that | the same |
+| Work between the Enter and the hook is remembered | a tab waits for the turn of a refused prompt, and the next turn counts as that prompt's |
+| `onod` looks at the tab once for each hook | the same |
 
 Three are witnesses. It takes for granted that the `working` of a prompt and its hook come within five seconds of each other, and both before an `onod` that starts again has read the tab; that the hook of a kept prompt comes after the one of the prompt that runs; that nobody types within five seconds of a hook that was lost; and that no notice of Claude Code's own is refused. Of the hooks, only those of Claude Code's own prompts get lost in it.
 `crates/onod/drive/resting.spock` and `packages/ono-otp/drive/resting.spock` replay the halves of `onod` and `ono-otp` against the shipped code. What Claude Code does is tested with the real one in `crates/ono/tests/resting.rs`, on macOS.

@@ -27,7 +27,7 @@ enum Request {
 #[derive(Deserialize, Clone, Copy)]
 #[serde(untagged)]
 enum Argument {
-    IsRead(bool),
+    Is(bool),
     Says(Says),
 }
 
@@ -88,12 +88,21 @@ struct Driver {
 }
 
 impl Driver {
-    fn new() -> Self {
+    /// The first turn may be over already, but for a shell.
+    fn new(beside_shells: bool) -> Self {
         let mut host = Host::new(Harness::Claude);
         host.report(Status::Idle);
+        if beside_shells {
+            host.report(Status::Working);
+            host.report(Status::Resting);
+        }
         let mut driver = Self {
             host,
-            said: Says::Idle,
+            said: if beside_shells {
+                Says::Rests
+            } else {
+                Says::Idle
+            },
             is_late: false,
             native: None,
             count: 0,
@@ -200,24 +209,32 @@ impl Driver {
                 self.queue(Says::Idle, Status::Idle);
                 self.host.flush();
             }
-            ("person_prompts", [Argument::IsRead(is_read)]) if is_free => {
+            ("person_prompts", [Argument::Is(is_read)]) if !is_sent => {
                 let native = self.names_prompt();
                 self.host.log.prompted("s", &native)?;
                 self.hook(Moment::Prompt, Some("a person's"), *is_read)?;
             }
-            ("a_job_prompts", [Argument::IsRead(is_read)]) => {
+            ("a_job_prompts", [Argument::Is(is_read)]) => {
                 let native = self.names_prompt();
                 self.host.log.unprompted("s", Some(&native))?;
                 self.hook(Moment::AgentPrompt, None, *is_read)?;
             }
-            ("persons_prompt_is_kept", []) if is_free => {
+            ("persons_prompt_is_kept", []) if !is_sent => {
                 let Some(native) = self.native.clone() else {
                     return Ok(false);
                 };
                 self.host.log.prompted("s", &native)?;
                 self.hook(Moment::Prompt, Some("a person's"), true)?;
             }
-            ("prompt_is_taken" | "prompt_is_kept", [Argument::IsRead(is_read)]) if is_sent => {
+            ("prompt_is_refused", []) if is_sent && self.said == Says::Works => {
+                let native = self.names_prompt();
+                let text = self.host.tab.pastes.last().ok_or("no paste")?.clone();
+                self.host.log.prompted("s", &native)?;
+                self.host.tab.upon_read = Some(Status::Done);
+                self.said = Says::Idle;
+                self.hook(Moment::Prompt, Some(&text), true)?;
+            }
+            ("prompt_is_taken" | "prompt_is_kept", [Argument::Is(is_read)]) if is_sent => {
                 let native = match action {
                     "prompt_is_taken" => self.names_prompt(),
                     _ => match self.native.clone() {
@@ -252,7 +269,15 @@ impl Driver {
                     Answer::Refused
                 };
             }
-            ("five_seconds", []) if !is_sent => self.host.tick(5_000),
+            ("time_passes", [Argument::Is(half)]) if !is_sent => {
+                self.host.tick(if *half { 2_500 } else { 5_000 })
+            }
+            ("person_drafts", []) if is_free && self.host.tab.composer.is_empty() => {
+                self.host.tab.composer = "a draft".into();
+            }
+            ("person_deletes_that", []) if is_free && !self.host.tab.composer.is_empty() => {
+                self.host.tab.composer.clear();
+            }
             ("onod_loses_rex", []) if is_free => {
                 self.host.log.gap("s")?;
                 self.host.tab.pending.clear();
@@ -279,12 +304,13 @@ impl Driver {
 }
 
 fn main() -> Result<(), Failure> {
-    let mut driver = Driver::new();
+    let beside_shells = std::env::args().any(|arg| arg == "beside_shells");
+    let mut driver = Driver::new(beside_shells);
     for line in io::stdin().lock().lines() {
         let took = match serde_json::from_str(&line?)? {
             Request::Quit => break,
             Request::Reset => {
-                driver = Driver::new();
+                driver = Driver::new(beside_shells);
                 true
             }
             Request::Step { action, args } => {

@@ -31,7 +31,8 @@ same fault, `turn` was refused as `busy`, and `interrupt` asked for a stop and t
 
 **A prompt during a turn**, also one that Claude Code has started by itself, is kept until that turn is over. Its hook comes at once, with the `prompt_id` of the prompt that runs. When it is run, it has a third ID, and no hook says so.
 
-**A prompt that another hook refuses** at rest gives `working`, and `done` about 30 ms later.
+**A prompt that another hook refuses** at rest gives `working`, and `done` about 30 ms later, although the shell runs on. Claude Code does not wait for its other hooks then. With `onod`'s hook delayed by 0, 20 and 300 ms, one run each, `done` came before that hook every time.
+The text goes back into the composer. Without a shell the record says `idle` instead of `done`.
 
 ## Not measured
 

@@ -386,6 +386,11 @@ pub struct Session {
     /// restart, Rex is read anew.
     #[serde(skip)]
     went_on: bool,
+    /// It has worked since onod's last Enter for the attempt in `Slot::Typing`, and no hook
+    /// has said why. If that is over when this prompt's hook comes, it was its turn: another
+    /// hook of Claude Code's has refused the prompt, and it waits for no other one then.
+    #[serde(skip)]
+    ran_unexplained: bool,
     #[serde(skip)]
     doubt: Option<Doubt>,
     /// When a read may settle that doubt, on the awake clock.
@@ -473,6 +478,7 @@ impl Session {
             expecting: None,
             sent: None,
             went_on: false,
+            ran_unexplained: false,
             doubt: None,
             doubt_due: None,
             heard: None,
@@ -802,7 +808,7 @@ impl Session {
             self.slot = Slot::Unconfirmed(key);
             self.looks = Looks::default();
             self.freeing = Freeing {
-                worked: self.turn.is_some(),
+                worked: self.turn.is_some() && !self.rests(),
                 ..Freeing::default()
             };
         }

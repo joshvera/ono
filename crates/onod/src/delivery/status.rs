@@ -412,9 +412,13 @@ impl Session {
         };
         let (next, events) = transition(self.harness, self.status(), observation, inputs, shut);
         let held = sets_hold(self.harness, &next, &events);
-        if next.went_on && !self.went_on {
-            // The hook that says why has five seconds as well.
-            self.doubt_due = Some(clock.awake_ms().saturating_add(input::HOOK_MS));
+        let shows = |records, status| main(records).is_some_and(|r| r.status == status);
+        if shows(&self.records, Status::Resting) && shows(&next.records, Status::Working) {
+            self.ran_unexplained |= matches!(self.slot, Slot::Typing { .. });
+            if next.went_on || next.doubt == Some(Doubt::Any) {
+                // The hook that says why has five seconds as well.
+                self.doubt_due = Some(clock.awake_ms().saturating_add(input::HOOK_MS));
+            }
         }
         (self.went_on, self.doubt) = (next.went_on, next.doubt);
         let current = match next.turn {
@@ -469,9 +473,9 @@ impl Session {
         // `refresh` says it again if the gate is open all the same.
         self.gate &= !takes_back_ready(&events);
         // The prompt that ends a turn is that of the next one, and its hook has put the
-        // ID on the one that was open.
+        // ID on the one that was open, if it has one.
         let ends = |e: &Lifecycle| matches!(e, Lifecycle::TurnEnded { .. });
-        let native = (is_prompted && events.iter().any(ends))
+        let native = (is_prompted && self.heard.is_some() && events.iter().any(ends))
             .then(|| old.as_ref()?.native.clone())
             .flatten();
         for mut event in events {
@@ -497,9 +501,7 @@ impl Session {
                         .map(|t| t.id.clone())
                         .ok_or_else(|| io::Error::other("working without a turn"))?;
                     self.append(id.clone(), event)?;
-                    self.freeing.worked = self.is_held();
-                    // Its end opens the gate as usual.
-                    self.refused = false;
+                    self.sees_work();
                     if let Some((key, spot)) = self.expecting.take() {
                         self.link(key, id, spot)
                     }
@@ -518,9 +520,14 @@ impl Session {
                     stranded,
                     evidence,
                 } => return self.end(reason, stranded, evidence),
-                // Nobody would acknowledge it, and an onod from before this one does not
-                // start while it is on file.
-                Lifecycle::Continued { .. } if self.adoption() == Some(Adoption::Found) => {}
+                Lifecycle::Continued { .. } => {
+                    self.sees_work();
+                    // Nobody would acknowledge it, and an onod from before this one does
+                    // not start while it is on file.
+                    if self.adoption() != Some(Adoption::Found) {
+                        self.emit(event)?;
+                    }
+                }
                 other => self.emit(other)?,
             }
         }
@@ -531,6 +538,11 @@ impl Session {
             }
         }
         self.refresh()
+    }
+    /// The agent works. The end of that opens the gate as usual, and can free a held tab.
+    fn sees_work(&mut self) {
+        self.freeing.worked = self.is_held();
+        self.refused = false;
     }
     /// An agent that has come to rest is reported as such after a while. Its `Stop` hook
     /// says when that began, unless it was lost or onod has started again since.

@@ -5,11 +5,12 @@
 #![cfg(unix)]
 mod support;
 
-use ono_harnesses::event::Harness;
+use ono_harnesses::event::{BusyState, Harness};
+use onod::delivery::Slot;
 use serde_json::{Value, json};
-use std::{thread, time::Duration};
+use std::{fs, thread, time::Duration};
 use support::{
-    Rig,
+    Rig, mail,
     team::{PATIENCE, Team, session},
     until,
 };
@@ -109,4 +110,57 @@ fn a_worker_that_waits_for_its_subagent_is_given_nothing() {
     stays_queued(&team, &agent, "second");
     team.rig.release_model();
     team.until_state(&agent, "second", "completed");
+}
+
+/// Claude Code waits for no other hook once one has refused, so onod's can come after the end.
+fn refuses_beside_a_shell(rig: &Rig, late_by: &str) {
+    let file = rig.config().join("settings.json");
+    let mut settings: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let refuse = rig.file("refuse");
+    let hooks = settings["hooks"]["UserPromptSubmit"]
+        .as_array_mut()
+        .unwrap();
+    let own = hooks[0]["hooks"][0]["command"].as_str().unwrap().to_owned();
+    hooks[0]["hooks"][0]["command"] = json!(format!("sleep {late_by}; exec {own}"));
+    hooks.push(json!({"hooks": [{
+        "type": "command", "command": format!("test ! -e {} || exit 2", refuse.display()),
+    }]}));
+    fs::write(&file, settings.to_string()).unwrap();
+
+    rig.allow_jobs();
+    let id = rig.open();
+    rig.until_ready(&id);
+    rig.call_tool(&shell(60));
+    rig.say(&id, "Start something.");
+    rig.wait(&id, "a rest beside the shell", || {
+        let is_resting = rig.screen(&id).contains("shell still running");
+        (is_resting && rig.session(&id, |s| s.gate_open())).then_some(())
+    });
+    fs::write(&refuse, "").unwrap();
+    rig.deliver(&mail(&id, "a", "This is refused."));
+    rig.wait(&id, "the refused prompt to let go of the tab", || {
+        rig.session(&id, |s| matches!(s.slot(), Slot::Free))
+            .then_some(())
+    });
+    // Its text is in the composer again, and nothing is typed behind it, however often onod looks.
+    for _ in 0..50 {
+        let waits_for = rig.session(&id, |s| s.waiting_for());
+        assert_eq!(waits_for, Some(BusyState::Composer), "{}", rig.explain(&id));
+        thread::sleep(Duration::from_millis(100));
+    }
+    fs::remove_file(&refuse).unwrap();
+    // All of its lines, unlike Ctrl+U.
+    rig.press(&id, "ctrl+c");
+    rig.until_ready(&id);
+    rig.deliver(&mail(&id, "b", "And now this."));
+    rig.wait_for_model("And now this.");
+    assert!(!rig.received("This is refused."));
+}
+
+#[test]
+#[ignore = "needs rex, node and claude"]
+fn a_prompt_that_another_hook_refuses_beside_a_shell_does_not_hold_the_tab() {
+    for late_by in ["0", "0.3"] {
+        refuses_beside_a_shell(&Rig::start(Harness::Claude), late_by);
+    }
 }

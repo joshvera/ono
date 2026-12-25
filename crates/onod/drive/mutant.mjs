@@ -44,12 +44,12 @@ const rules = {
   reconnect_tells_nothing: ["log", "self.managed().flat_map(Session::holds).collect()", "Vec::new()"],
   lifting_is_not_told: ["mod", "out.push(HostReport::TabHold {\n                change: ClearState::Freed { key },\n            });", "();"],
   hold_is_told_only_to_mail: ["mod", "out.push(HostReport::TabHold {\n                change: ClearState::Active(h),\n            });", "();"],
-  link_from_a_late_read: ["input", "s.confirmation(report, false)", "s.confirmation(report, true)"],
+  link_from_a_late_read: ["input", "s.confirmation(report, false,", "s.confirmation(report, true,"],
   link_survives_a_gap: ["status", "self.expecting = None;\n        self.abandon(why);", "self.abandon(why);"],
   link_survives_another_prompt: ["input", "s.expecting = None;", "();"],
   new_idle_proves_the_turn: ["status", "Status::Blocked { .. } | Status::Done | Status::Error", "Status::Idle | Status::Blocked { .. } | Status::Done | Status::Error"],
   tab_is_free_once_taken: ["input", "report.status == Status::Working {\n                if link", "true {\n                if link"],
-  old_report_confirms_the_turn: ["input","if confirmed || is_persons","if confirmed { let old=main(&self.session(id)?.records).cloned(); if let Some(r)=old{self.update(id,|s|s.confirmation(r,true))?;} return Ok(true); } if is_persons"],
+  old_report_confirms_the_turn: ["input","if confirmed || is_persons","if confirmed { let old=main(&self.session(id)?.records).cloned(); if let Some(r)=old{self.update(id,|s|s.confirmation(r,true,clock.awake_ms()))?;} return Ok(true); } if is_persons"],
   settling_frees_the_tab: ["held","self.slot = Slot::Dirty(key.clone());","self.slot = Slot::Free;"],
   any_clear_frees_the_tab: ["held","Some(&key.attempt) == attempt","true"],
   any_hook_confirms: ["input","let mut found = self.texts_in(prompt);","let mut found: Vec<_> = self.receipts.iter().map(|r| r.key.clone()).collect();"],
@@ -151,7 +151,7 @@ const rules = {
   typing_goes_on_during_a_restart: ["input", "if s.held_for_restart {", "if false {"],
   lifting_the_hold_is_not_told: ["rest", "if was && !held && s.gate && !s.ended {", "if false {"],
   a_moved_conversation_is_restarted: ["rest", "if self.harness != Harness::Claude {", "if true {"],
-  an_agents_own_turn_is_not_a_prompt: ["input", "if matches!(moment, Moment::AgentPrompt) && !self.session(id)?.ended {", "if false {"],
+  an_agents_own_turn_is_not_a_prompt: ["input", "if by_itself && !self.session(id)?.ended {", "if false {"],
   a_prompt_ends_agys_work: ["rest", "Moment::Stopped { background } if session.harness == Harness::Agy => *background,", "Moment::Stopped { background } if session.harness == Harness::Agy => *background,\n            Moment::Prompt => false,"],
   the_close_does_not_look_again: ["report", "if let Some(why) = steps.known()? {", "if let Some(why) = None::<Unrest> {"],
   a_lost_rex_is_told_as_an_end: ["report", "} => reason.clone(),", "} if reason.is_empty() => reason.clone(),"],
@@ -208,16 +208,24 @@ const rules = {
   the_turn_that_went_on_takes_the_prompt: ["table", "let is_over = was_resting || state.went_on;", "let is_over = was_resting;"],
   a_job_ends_the_turn: ["table", "Some(Lifecycle::Continued { turn })", "{ drop(turn); Some(end_turn(state, Outcome::Completed, inputs)) }"],
   going_on_is_not_told: ["table", "Some(Lifecycle::Continued { turn })", "{ drop(turn); None }"],
-  a_notice_leaves_the_rest_open: ["input", "(prompt.is_some() || moment == Moment::AgentPrompt)", "prompt.is_some()"],
-  a_failed_read_counts_as_read: ["input", "let is_read = self.checked_read(id, tab, clock, deadline)?.is_ok();", "let _ = self.checked_read(id, tab, clock, deadline)?;\n        let is_read = true;"],
+  a_notice_leaves_the_rest_open: ["input", "if !s.ended && (prompt.is_some() || by_itself) {", "if !s.ended && prompt.is_some() {"],
+  a_failed_read_counts_as_read: ["input", "let is_read = read.is_ok();", "let is_read = true;"],
   a_doubt_is_never_settled: ["input", "s.observe(Observation::Checked, clock)", "Ok(())"],
   going_on_is_never_forgotten: ["input", "(s.doubt_due, s.went_on) = (None, false)", "s.doubt_due = None"],
   a_kept_prompt_is_linked: ["input", "let link = link && !self.queued;", ""],
   ready_is_not_said_again: ["status", "self.gate &= !takes_back_ready(&events);", "();"],
   the_same_report_stays_as_it_was_read: ["status", "&& !harness::is_same(r, old)", ""],
-  a_tab_with_shells_is_closed: ["rest", "if s.rests() {", "if false {"],
+  a_tab_with_shells_is_closed: ["rest", "if s.rests() {", "if s.rests() {\n            return Ok(None);\n        }\n        if false {"],
   a_stop_does_not_wait_for_the_hook: ["input", "self.went_on || self.doubt == Some(Doubt::Any)", "self.doubt == Some(Doubt::Any)"],
   a_stop_does_not_wait_after_a_failed_read: ["input", "self.went_on || self.doubt == Some(Doubt::Any)", "self.went_on"],
+  work_does_not_start_the_time_anew: ["status", "if next.went_on || next.doubt == Some(Doubt::Any) {", "if next.went_on {"],
+  nor_does_work_that_the_read_finds: ["input", "if self.session(id)?.doubt_due.is_some_and(|due| now < due) {", "if false {"],
+  work_before_the_hook_is_forgotten: ["input", "std::mem::take(&mut self.ran_unexplained) && !self.queued", "false"],
+  a_hook_looks_twice: ["input", "Some(read) => read,", "Some(_) => self.checked_read(id, tab, clock, deadline)?,"],
+  a_job_gets_the_turn_of_a_prompt: ["input", "if !by_itself || s.harness == Harness::Claude && !s.queued {", "if !by_itself {"],
+  a_refused_text_is_typed_over: ["input", "self.refused = true;\n                self.refused_look_at", "self.refused_look_at"],
+  a_person_gets_the_turn_of_a_prompt: ["input", "s.expecting = None;", "s.expecting = s.expecting.take().filter(|_| !by_itself);"],
+  a_draft_outlasts_the_work_after_it: ["status", "Lifecycle::Continued { .. } => {\n                    self.sees_work();", "Lifecycle::Continued { .. } => {"],
 };
 
 process.chdir(resolve(import.meta.dirname, "../../.."));
@@ -271,7 +279,7 @@ if (isOfOno) {
     .replace(/^onod = .*$/m, 'onod = { package = "' + pkg + '", path = "../onod" }'));
   tree("crates/ono/src").forEach(path => copy(path));
   copy("crates/ono/examples/settle.rs", "crates/ono/examples/" + example + ".rs");
-} else copy("crates/onod/examples/" + (["open", "names", "rename", "restart", "background", "resting"].includes(model) ? model : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
+} else copy("crates/onod/examples/" + (["open", "names", "rename", "restart", "background", "resting"].includes(model) ? model : model === "beside_shells" ? "resting" : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
 copy("crates/onod/tests/common/mod.rs");
 copy("crates/onod/tests/common/family.rs");
 const build = spawnSync("cargo", ["run", "-q", "--offline", "--manifest-path", root + "/Cargo.toml",
