@@ -166,9 +166,9 @@ Building them changed the guard's model in four places: the command is there, ha
 | Area | Tests |
 |---|---|
 | Who belongs to a job | a parent that ends at once, with and without the inherited file; several `exec` in a row before a fork; orphans in new sessions with an empty environment; a bystander that opens every file of the state folder and must survive |
-| Kernel answers | a check of itself that fails has to refuse the job; a signal to a process that has called `exec` or has ended |
-| Failures | `kill -9` and SIGSTOP of each part and of pairs; guards that fail at once, with and without a front that can look; a guard halted for longer than 5 seconds that then goes on; a deleted state folder; a full disk; a lost counter |
-| Clocks | a reader that was held up for longer than the limits must not stop anything; files of another boot |
+| Kernel answers | the check of itself; a signal to a process that has called `exec` or has ended, and to a later one with the same process ID. That a failed check refuses the job is not tested: it takes a macOS that answers differently |
+| Failures | `kill -9` and SIGSTOP of each part and of pairs; guards that fail at once; deleted files; a state folder that cannot be written; a lost counter |
+| Clocks | a pause of all programs that is longer than the limits stops nothing; files of another boot. A Mac that really sleeps is not tested |
 | Lock | a holder that is killed, and one that is halted: waiters name it |
 | Low memory | who goes first, ties, the 1 GB floor, a late guard, one that does not die; no start at "warning" |
 | Settings | limits lowered below a waiter, more than 12 jobs, one core, a damaged file |
