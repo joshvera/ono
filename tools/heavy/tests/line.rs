@@ -178,6 +178,27 @@ fn whoever_holds_the_lock_is_named_and_a_killed_holder_lets_go() {
 }
 
 #[test]
+fn status_needs_no_right_to_write_and_writes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let place = Place::new();
+    let allow = |mode| {
+        fs::set_permissions(place.state(), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    allow(0o500);
+    let output = place.heavy("status").output().unwrap();
+    allow(0o700);
+    assert!(output.status.success(), "{}", errors(&output));
+    let files = fs::read_dir(place.state()).unwrap();
+    let names: Vec<_> = files.map(|file| file.unwrap().file_name()).collect();
+    assert_eq!(names, ["settings.json"]);
+    // Nobody has used it yet.
+    fs::remove_dir_all(place.state()).unwrap();
+    let output = place.heavy("status").output().unwrap();
+    assert!(output.status.success(), "{}", errors(&output));
+    assert!(!place.state().exists());
+}
+
+#[test]
 fn status_shows_what_runs_and_what_waits() {
     let place = Place::new();
     let nothing = place.heavy("status").output().unwrap();

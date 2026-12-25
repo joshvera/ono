@@ -110,6 +110,11 @@ impl Job {
         self.guards.iter().find(is_present)
     }
 
+    /// When a guard last looked. While a guard is replaced, that is the one before.
+    pub fn used(&self) -> u64 {
+        self.guards.last().map_or(0, |guard| guard.used)
+    }
+
     pub fn peak(&self) -> u64 {
         let peaks = self.guards.iter().map(|guard| guard.peak);
         peaks.max().unwrap_or(0)
@@ -140,6 +145,16 @@ impl Folder {
             boot: system::boot()?,
             queue: Lock::open(&root.join("queue.lock"))?,
             low: Lock::open(&root.join("low.lock"))?,
+            root,
+        })
+    }
+
+    /// Makes nothing, for one that only shows what there is. Its locks cannot be taken.
+    pub fn open_to_read(root: PathBuf) -> io::Result<Folder> {
+        Ok(Folder {
+            boot: system::boot()?,
+            queue: Lock::open_to_ask(&root.join("queue.lock"))?,
+            low: Lock::open_to_ask(&root.join("low.lock"))?,
             root,
         })
     }
@@ -188,7 +203,12 @@ impl Folder {
     /// The numbers of the jobs, and their files.
     fn listed(&self) -> io::Result<BTreeMap<u64, Vec<PathBuf>>> {
         let mut found = BTreeMap::<u64, Vec<PathBuf>>::new();
-        for entry in fs::read_dir(&self.root)? {
+        let entries = match fs::read_dir(&self.root) {
+            // Nobody has made it, or somebody has deleted it.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(found),
+            entries => entries?,
+        };
+        for entry in entries {
             let path = entry?.path();
             let name = path.file_name().and_then(|name| name.to_str());
             let id = name
@@ -217,7 +237,7 @@ impl Folder {
         Ok(())
     }
 
-    /// The reservation first.
+    /// The reservation first. It is no error if they are gone, or the whole folder.
     pub fn remove(&self, id: u64) -> io::Result<()> {
         remove(&self.job_path(id))?;
         let files = self.listed()?.remove(&id).unwrap_or_default();

@@ -12,14 +12,18 @@ use std::{io, mem, ptr};
 
 #[derive(Debug)]
 pub struct Lock {
-    file: File,
+    /// Nothing if nobody has ever opened it to take it.
+    file: Option<File>,
 }
 
 /// Until it is dropped. Ctrl-Z waits for that.
 pub struct Held<'a> {
-    lock: &'a Lock,
-    mask: libc::sigset_t,
+    file: &'a File,
+    _stops: HeldBack,
 }
+
+/// The mask from before Ctrl-Z was held back.
+struct HeldBack(libc::sigset_t);
 
 #[cfg(target_os = "macos")]
 const KINDS: [i16; 2] = [libc::F_WRLCK, libc::F_UNLCK];
@@ -35,8 +39,7 @@ fn range(kind: i16) -> libc::flock {
     range
 }
 
-/// Returns the mask before.
-fn hold_back_stops() -> libc::sigset_t {
+fn hold_back_stops() -> HeldBack {
     // SAFETY: both sets are filled in before they are read.
     unsafe {
         let (mut stops, mut before) = (mem::zeroed(), mem::zeroed());
@@ -45,7 +48,7 @@ fn hold_back_stops() -> libc::sigset_t {
             libc::sigaddset(&mut stops, signal);
         }
         libc::pthread_sigmask(libc::SIG_BLOCK, &stops, &mut before);
-        before
+        HeldBack(before)
     }
 }
 
@@ -54,17 +57,28 @@ impl Lock {
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         let file = options.mode(0o600).open(path)?;
-        Ok(Lock { file })
+        Ok(Lock { file: Some(file) })
+    }
+
+    /// Only to ask who holds it. It is not made if it is not there.
+    pub fn open_to_ask(path: &Path) -> io::Result<Lock> {
+        match File::open(path) {
+            Ok(file) => Ok(Lock { file: Some(file) }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Lock { file: None }),
+            Err(error) => Err(error),
+        }
     }
 
     pub fn try_take(&self) -> io::Result<Option<Held<'_>>> {
-        let mask = hold_back_stops();
-        let held = Held { lock: self, mask };
+        let file = self.file.as_ref().ok_or(io::ErrorKind::NotFound)?;
+        let stops = hold_back_stops();
         // SAFETY: it reads one range.
-        let result =
-            unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_SETLK, &range(EXCLUSIVE)) };
+        let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &range(EXCLUSIVE)) };
         if result == 0 {
-            return Ok(Some(held));
+            return Ok(Some(Held {
+                file,
+                _stops: stops,
+            }));
         }
         let error = io::Error::last_os_error();
         match error.raw_os_error() {
@@ -105,19 +119,24 @@ impl Lock {
 
     /// The process ID of whoever holds it now. Not of this process.
     pub fn holder(&self) -> Option<i32> {
+        let file = self.file.as_ref()?;
         let mut range = range(EXCLUSIVE);
         // SAFETY: it reads and writes one range.
-        let result = unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_GETLK, &mut range) };
+        let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut range) };
         (result == 0 && range.l_type != NONE).then_some(range.l_pid)
     }
 }
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
-        // SAFETY: the first reads one range, the second a mask that the system gave.
-        unsafe {
-            libc::fcntl(self.lock.file.as_raw_fd(), libc::F_SETLK, &range(NONE));
-            libc::pthread_sigmask(libc::SIG_SETMASK, &self.mask, ptr::null_mut());
-        }
+        // SAFETY: it reads one range.
+        unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_SETLK, &range(NONE)) };
+    }
+}
+
+impl Drop for HeldBack {
+    fn drop(&mut self) {
+        // SAFETY: it reads a mask that the system gave.
+        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &self.0, ptr::null_mut()) };
     }
 }

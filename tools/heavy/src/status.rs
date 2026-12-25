@@ -64,7 +64,7 @@ impl Line {
             command: file.command.join(" "),
             memory: file.need.memory,
             cores: file.need.cores,
-            used: job.guard().map_or(0, |guard| guard.used),
+            used: job.used(),
             peak: job.peak(),
             seconds: journal::wall_clock().saturating_sub(since),
             pid: file
@@ -86,7 +86,7 @@ pub fn read(places: &Places) -> io::Result<Status> {
     let mut jobs = Vec::new();
     let mut held_up_by = None;
     if places.state.exists() {
-        let folder = Folder::open(places.state.clone())?;
+        let folder = Folder::open_to_read(places.state.clone())?;
         jobs = folder.jobs()?;
         // A waiter that was killed no longer waits.
         jobs.retain(|job| job.is_running() || job.file.stage == Stage::Waiting);
