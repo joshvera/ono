@@ -1,0 +1,699 @@
+// What a repository asks pr-watch not to tell, and a pass that waits for the checks that the base branch requires.
+//
+// One pull request, whose head moves. It has a check named as the one that its base can require, and one that is never
+// required. `look` is one poll of pr-watch. Every other action is a change on GitHub or in the configuration. A prompt
+// that is sent arrives: what waits for an orchestrator is the business of tools/pr-watch/test/news.test.mjs.
+//
+// "Half an hour" is one bit for each check that has ended: whether it did so lately.
+//
+// History, only to state properties: `certain`, `muted_away`, `muted_comments`, `muted_conflict`, `early`, `hasty`,
+// `told_old` and `late_missing`.
+//
+// The tests at the end replay the same model against the real code: tools/pr-watch/drive/driver.mjs.
+
+const HEADS: Int;
+// Whether there are comments and conflicts, and whether the pull request can be merged.
+const HAS_OTHERS: Bool;
+const HAS_MERGE: Bool;
+const COMMENTS: Int;
+// What the check that the base can require can be, and the other one.
+const REQUIRED: Set<Result>;
+const OPTIONAL: Set<Result>;
+// What the configuration can mute.
+const MUTABLE: Set<Kind>;
+// What pr-watch does.
+const WAITS_FOR_REQUIRED: Bool;
+const UNREADABLE_IS_NOTHING_REQUIRED: Bool;
+const SAYS_WHAT_IS_MISSING: Bool;
+const SAYS_IT_CANNOT_READ: Bool;
+const A_DOUBT_HAS_ITS_OWN_NAME: Bool;
+const SAYS_IT_AGAIN_AFTER_A_FAILURE: Bool;
+const WAITS_HALF_AN_HOUR: Bool;
+const MISSING_ONLY_BEFORE_A_PASS: Bool;
+const MUTED_IS_NOT_SENT: Bool;
+const MUTED_IS_WRITTEN_DOWN: Bool;
+
+type Result =
+    | Absent
+    | Running
+    | Passed
+    | Skipped
+    | Failed
+
+struct Check {
+    result: Result,
+    // Whether it ended less than half an hour ago.
+    is_fresh: Bool,
+}
+
+impl Check {
+    fn has_ended(self) -> Bool {
+        self.result == Passed || self.result == Skipped || self.result == Failed
+    }
+}
+
+type Failing =
+    | OfRequired
+    | OfOptional
+    | OfBoth
+
+// What a repository can mute.
+type Kind =
+    | Pass
+    | Fail
+    | PassAfter
+    | Missing
+    | Unverified
+    | Conflicting
+    | Activity
+    | Merged
+
+// What is told about one head. The names of `announced` in the state file are the first five. The last two of them have
+// the failure that they come after, because each is news again after another one.
+type Event =
+    | Passes
+    | Fails(Failing)
+    | PassesAfter(Failing)
+    | IsMissing(Option<Failing>)
+    | IsUnverified(Option<Failing>)
+    | Conflicts
+    | Comments
+    | IsMerged
+
+fn kind(e: Event) -> Kind {
+    match e {
+        Passes => Pass,
+        Fails(_) => Fail,
+        PassesAfter(_) => PassAfter,
+        IsMissing(_) => Missing,
+        IsUnverified(_) => Unverified,
+        Conflicts => Conflicting,
+        Comments => Activity,
+        IsMerged => Merged,
+    }
+}
+
+struct World {
+    head: 1..=HEADS,
+    required: Check,
+    optional: Check,
+    comments: 0..=COMMENTS,
+    conflicts: Bool,
+    merged: Bool,
+    // Whether the base branch requires the first check, and whether that can be asked.
+    protected: Bool,
+    readable: Bool,
+    // The configuration.
+    waits: Bool,
+    muted: Set<Kind>,
+    // The state file.
+    known: 1..=HEADS,
+    announced: Set<Event>,
+    failure: Option<Failing>,
+    seen_comments: 0..=COMMENTS,
+    seen_conflicts: Bool,
+    seen_merged: Bool,
+    // What the last look sent, and whether it says that what is required could not be read.
+    sent: Set<Event>,
+    doubted: Bool,
+    // Whether nothing changed since the last look.
+    looked: Bool,
+    // History. The first is every pass of this head that was told or muted without a doubt.
+    certain: Set<Event>,
+    muted_away: Set<(Int, Event)>,
+    muted_comments: 0..=COMMENTS,
+    muted_conflict: Bool,
+    early: Bool,
+    hasty: Bool,
+    told_old: Bool,
+    late_missing: Bool,
+}
+
+impl World {
+    action init() -> World {
+        let none = Check { result: Absent, is_fresh: false };
+        World {
+            head: 1,
+            required: none,
+            optional: none,
+            comments: 0,
+            conflicts: false,
+            merged: false,
+            protected: true,
+            readable: true,
+            waits: true,
+            muted: {},
+            known: 1,
+            announced: {},
+            failure: None,
+            seen_comments: 0,
+            seen_conflicts: false,
+            seen_merged: false,
+            sent: {},
+            doubted: false,
+            looked: false,
+            certain: {},
+            muted_away: {},
+            muted_comments: 0,
+            muted_conflict: false,
+            early: false,
+            hasty: false,
+            told_old: false,
+            late_missing: false,
+        }
+    }
+
+    // ─── What changes ──────────────────────────────────────────────────────
+
+    fn changed(self) -> World {
+        Self { ..self, sent: {}, doubted: false, looked: false }
+    }
+
+    action push(self) -> World {
+        require !self.merged && self.head < HEADS;
+        let none = Check { result: Absent, is_fresh: false };
+        Self { ..self.changed(), head: self.head + 1, required: none, optional: none }
+    }
+
+    action set_required(self, result: Result) -> World {
+        require !self.merged && result in REQUIRED && result != self.required.result;
+        let ended = result != Absent && result != Running;
+        Self { ..self.changed(), required: Check { result: result, is_fresh: ended } }
+    }
+
+    action set_optional(self, result: Result) -> World {
+        require !self.merged && result in OPTIONAL && result != self.optional.result;
+        let ended = result != Absent && result != Running;
+        Self { ..self.changed(), optional: Check { result: result, is_fresh: ended } }
+    }
+
+    action time_passes(self) -> World {
+        require self.required.is_fresh || self.optional.is_fresh;
+        Self {
+            ..self.changed(),
+            required: Check { ..self.required, is_fresh: false },
+            optional: Check { ..self.optional, is_fresh: false },
+        }
+    }
+
+    action comment(self) -> World {
+        require HAS_OTHERS && !self.merged && self.comments < COMMENTS;
+        Self { ..self.changed(), comments: self.comments + 1 }
+    }
+
+    action set_conflicts(self, conflicts: Bool) -> World {
+        require HAS_OTHERS && !self.merged && conflicts != self.conflicts;
+        Self { ..self.changed(), conflicts: conflicts }
+    }
+
+    action merge(self) -> World {
+        require HAS_MERGE && !self.merged;
+        Self { ..self.changed(), merged: true }
+    }
+
+    action set_protected(self, protected: Bool) -> World {
+        require protected != self.protected;
+        Self { ..self.changed(), protected: protected }
+    }
+
+    action set_readable(self, readable: Bool) -> World {
+        require readable != self.readable;
+        Self { ..self.changed(), readable: readable }
+    }
+
+    action set_waits(self, waits: Bool) -> World {
+        require waits != self.waits;
+        Self { ..self.changed(), waits: waits }
+    }
+
+    action mute(self, kind: Kind) -> World {
+        require kind in MUTABLE && !(kind in self.muted);
+        Self { ..self.changed(), muted: self.muted | {kind} }
+    }
+
+    action unmute(self, kind: Kind) -> World {
+        require kind in self.muted;
+        Self { ..self.changed(), muted: self.muted - {kind} }
+    }
+
+    // ─── What pr-watch does ────────────────────────────────────────────────
+
+    fn has_failed(self) -> Bool {
+        self.required.result == Failed || self.optional.result == Failed
+    }
+
+    // Nothing failed, nothing runs, and at least one passed.
+    fn is_green(self) -> Bool {
+        !self.has_failed()
+            && self.required.result != Running
+            && self.optional.result != Running
+            && (self.required.result == Passed || self.optional.result == Passed)
+    }
+
+    fn is_old(self) -> Bool {
+        !self.required.is_fresh && !self.optional.is_fresh
+    }
+
+    fn has_required(self) -> Bool {
+        self.required.result == Passed || self.required.result == Skipped
+    }
+
+    fn pass_event(self) -> Event {
+        match self.failure {
+            None => Passes,
+            Some(failing) => PassesAfter(failing),
+        }
+    }
+
+    // Into the state file.
+    fn writes(self, e: Event) -> World {
+        match e {
+            Conflicts => Self { ..self, seen_conflicts: true },
+            Comments => Self { ..self, seen_comments: self.comments },
+            IsMerged => Self { ..self, seen_merged: true, known: self.head },
+            Fails(failing) => Self { ..self, announced: self.announced | {e}, failure: Some(failing) },
+            _ => Self { ..self, announced: self.announced | {e} },
+        }
+    }
+
+    fn sends(self, e: Event, doubt: Bool) -> World {
+        let is_pass = e == self.pass_event();
+        let was_muted = match e {
+            Conflicts => self.muted_conflict,
+            Comments => self.comments <= self.muted_comments,
+            _ => (self.head, e) in self.muted_away,
+        };
+        let done = self.writes(e);
+        Self {
+            ..done,
+            sent: self.sent | {e},
+            doubted: self.doubted || doubt,
+            early: self.early || (is_pass && self.waits && self.protected && !self.has_required()),
+            hasty: self.hasty || ((doubt || kind(e) == Missing) && !self.is_old()),
+            told_old: self.told_old || was_muted,
+            late_missing: self.late_missing || (kind(e) == Missing && self.pass_event() in self.announced),
+        }
+    }
+
+    fn keeps_quiet_about(self, e: Event) -> World {
+        let done = if MUTED_IS_WRITTEN_DOWN { self.writes(e) } else { self };
+        match e {
+            Conflicts => Self { ..done, muted_conflict: true },
+            Comments => Self { ..done, muted_comments: self.comments },
+            _ => Self { ..done, muted_away: self.muted_away | {(self.head, e)} },
+        }
+    }
+
+    fn tells(self, e: Event, doubt: Bool) -> World {
+        let done = if kind(e) in self.muted && MUTED_IS_NOT_SENT { self.keeps_quiet_about(e) } else { self.sends(e, doubt) };
+        if e == self.pass_event() && !doubt { Self { ..done, certain: self.certain | {e} } } else { done }
+    }
+
+    fn says_missing(self) -> World {
+        let e = IsMissing(self.failure);
+        let is_told = e in self.announced || (!SAYS_IT_AGAIN_AFTER_A_FAILURE && IsMissing(None) in self.announced);
+        if SAYS_WHAT_IS_MISSING && (self.is_old() || !WAITS_HALF_AN_HOUR) && !is_told { self.tells(e, false) } else { self }
+    }
+
+    fn says_it_cannot_read(self) -> World {
+        let e = if A_DOUBT_HAS_ITS_OWN_NAME { IsUnverified(self.failure) } else { self.pass_event() };
+        if SAYS_IT_CANNOT_READ && (self.is_old() || !WAITS_HALF_AN_HOUR) && !(e in self.announced) {
+            self.tells(e, true)
+        } else {
+            self
+        }
+    }
+
+    fn judges_pass(self) -> World {
+        let name = self.pass_event();
+        let knows = self.readable || UNREADABLE_IS_NOTHING_REQUIRED;
+        let lacks = self.waits && knows && self.readable && self.protected && !self.has_required() && WAITS_FOR_REQUIRED;
+        if name in self.announced {
+            if lacks && !MISSING_ONLY_BEFORE_A_PASS { self.says_missing() } else { self }
+        } else if self.waits && !knows {
+            self.says_it_cannot_read()
+        } else if lacks {
+            self.says_missing()
+        } else {
+            self.tells(name, false)
+        }
+    }
+
+    fn judges_checks(self) -> World {
+        if self.has_failed() {
+            let failing =
+                if self.required.result != Failed {
+                    OfOptional
+                } else if self.optional.result != Failed {
+                    OfRequired
+                } else {
+                    OfBoth
+                };
+            if Fails(failing) in self.announced { self } else { self.tells(Fails(failing), false) }
+        } else if self.is_green() {
+            self.judges_pass()
+        } else {
+            self
+        }
+    }
+
+    fn turns_to_head(self) -> World {
+        if self.known == self.head {
+            self
+        } else {
+            Self { ..self, known: self.head, announced: {}, failure: None, certain: {} }
+        }
+    }
+
+    fn judges_conflicts(self) -> World {
+        if !self.conflicts {
+            Self { ..self, seen_conflicts: false, muted_conflict: false }
+        } else if self.seen_conflicts {
+            self
+        } else {
+            self.tells(Conflicts, false)
+        }
+    }
+
+    fn judges_comments(self) -> World {
+        if self.comments > self.seen_comments { self.tells(Comments, false) } else { self }
+    }
+
+    action look(self) -> World {
+        let now = Self { ..self, sent: {}, doubted: false, looked: true };
+        if self.seen_merged {
+            now
+        } else if self.merged {
+            now.tells(IsMerged, false)
+        } else {
+            now.turns_to_head().judges_checks().judges_conflicts().judges_comments()
+        }
+    }
+
+    action next(self) -> World {
+        any {
+            self.push(),
+            any result: Result {
+                self.set_required(result)
+            },
+            any result: Result {
+                self.set_optional(result)
+            },
+            self.time_passes(),
+            self.comment(),
+            any conflicts: Bool {
+                self.set_conflicts(conflicts)
+            },
+            self.merge(),
+            any protected: Bool {
+                self.set_protected(protected)
+            },
+            any readable: Bool {
+                self.set_readable(readable)
+            },
+            any waits: Bool {
+                self.set_waits(waits)
+            },
+            any kind: Kind {
+                self.mute(kind)
+            },
+            any kind: Kind {
+                self.unmute(kind)
+            },
+            self.look(),
+        }
+    }
+
+    // ─── What has to hold ──────────────────────────────────────────────────
+
+    // Where the repository waits for them, a pass means that the required check is in.
+    fn a_pass_waits_for_the_required(self) -> Bool {
+        !self.early
+    }
+
+    // Neither that a check is missing nor that it could not be asked is said within half an hour.
+    fn nothing_in_haste(self) -> Bool {
+        !self.hasty
+    }
+
+    fn nothing_muted_is_sent(self) -> Bool {
+        all e in self.sent { !(kind(e) in self.muted) }
+    }
+
+    // Also after it is muted no longer.
+    fn nothing_old_is_told(self) -> Bool {
+        !self.told_old
+    }
+
+    fn no_missing_check_after_a_pass(self) -> Bool {
+        !self.late_missing
+    }
+
+    // Once nothing stands in its way, the pass itself has been told or was muted, whatever was said before it.
+    fn a_certain_pass_is_told(self) -> Bool {
+        let is_certain = !self.waits || (self.readable && (!self.protected || self.has_required()));
+        (self.looked && !self.merged && self.is_green() && is_certain) ==> self.pass_event() in self.certain
+    }
+
+    // Half an hour after the checks ended without a failure, something has been said, whatever can be read, and since
+    // the last failure.
+    fn never_silent_for_ever(self) -> Bool {
+        (self.looked && !self.merged && self.is_green() && self.is_old())
+            ==> (self.pass_event() in self.announced
+                || IsMissing(self.failure) in self.announced
+                || IsUnverified(self.failure) in self.announced)
+    }
+
+    // Without the key, as before.
+    fn without_waiting_a_pass_is_told_at_once(self) -> Bool {
+        (self.looked && !self.merged && !self.waits && self.is_green()) ==> self.pass_event() in self.announced
+    }
+}
+
+// The wait for the required check, over a push, with one check that can fail.
+model gate {
+    const HEADS = 2;
+    const HAS_OTHERS = false;
+    const HAS_MERGE = false;
+    const COMMENTS = 0;
+    const REQUIRED = {Absent, Running, Passed, Skipped, Failed};
+    const OPTIONAL = {Absent, Running, Passed};
+    const MUTABLE = {Pass, Unverified};
+    const WAITS_FOR_REQUIRED = true;
+    const UNREADABLE_IS_NOTHING_REQUIRED = false;
+    const SAYS_WHAT_IS_MISSING = true;
+    const SAYS_IT_CANNOT_READ = true;
+    const A_DOUBT_HAS_ITS_OWN_NAME = true;
+    const SAYS_IT_AGAIN_AFTER_A_FAILURE = true;
+    const WAITS_HALF_AN_HOUR = true;
+    const MISSING_ONLY_BEFORE_A_PASS = true;
+    const MUTED_IS_NOT_SENT = true;
+    const MUTED_IS_WRITTEN_DOWN = true;
+    init = World::init;
+    next = World::next;
+    invariants = [
+        World::a_pass_waits_for_the_required,
+        World::nothing_in_haste,
+        World::nothing_muted_is_sent,
+        World::nothing_old_is_told,
+        World::no_missing_check_after_a_pass,
+        World::a_certain_pass_is_told,
+        World::never_silent_for_ever,
+        World::without_waiting_a_pass_is_told_at_once,
+    ];
+    deadlock = false;
+}
+
+// One failure after another, on one head.
+model failures {
+    ..gate;
+    const HEADS = 1;
+    const REQUIRED = {Absent, Passed, Failed};
+    const OPTIONAL = {Absent, Passed, Failed};
+    const MUTABLE = {};
+}
+
+// What `gate` does not mute. One head is enough here, because that one also pushes.
+model muted_checks {
+    ..failures;
+    const OPTIONAL = {Absent, Passed};
+    const MUTABLE = {Fail, PassAfter, Missing, Unverified};
+}
+
+model muted_others {
+    ..gate;
+    const HAS_OTHERS = true;
+    const HAS_MERGE = true;
+    const COMMENTS = 2;
+    const REQUIRED = {Absent, Passed};
+    const OPTIONAL = {Absent, Passed};
+    const MUTABLE = {Conflicting, Activity, Merged};
+}
+
+// Controls. Each one has to fail.
+model does_not_wait_for_required {
+    ..gate;
+    const WAITS_FOR_REQUIRED = false;
+    invariants = [World::a_pass_waits_for_the_required];
+    expect = invariant(World::a_pass_waits_for_the_required);
+}
+
+model takes_unreadable_for_nothing_required {
+    ..gate;
+    const UNREADABLE_IS_NOTHING_REQUIRED = true;
+    invariants = [World::a_pass_waits_for_the_required];
+    expect = invariant(World::a_pass_waits_for_the_required);
+}
+
+model never_says_what_is_missing {
+    ..gate;
+    const SAYS_WHAT_IS_MISSING = false;
+    invariants = [World::never_silent_for_ever];
+    expect = invariant(World::never_silent_for_ever);
+}
+
+model never_says_it_cannot_read {
+    ..gate;
+    const SAYS_IT_CANNOT_READ = false;
+    invariants = [World::never_silent_for_ever];
+    expect = invariant(World::never_silent_for_ever);
+}
+
+model tells_a_doubt_as_the_pass {
+    ..gate;
+    const A_DOUBT_HAS_ITS_OWN_NAME = false;
+    invariants = [World::a_certain_pass_is_told];
+    expect = invariant(World::a_certain_pass_is_told);
+}
+
+model says_it_once_for_each_head {
+    ..gate;
+    const SAYS_IT_AGAIN_AFTER_A_FAILURE = false;
+    invariants = [World::never_silent_for_ever];
+    expect = invariant(World::never_silent_for_ever);
+}
+
+model says_it_at_once {
+    ..gate;
+    const WAITS_HALF_AN_HOUR = false;
+    invariants = [World::nothing_in_haste];
+    expect = invariant(World::nothing_in_haste);
+}
+
+model misses_a_check_after_a_pass {
+    ..gate;
+    const MISSING_ONLY_BEFORE_A_PASS = false;
+    invariants = [World::no_missing_check_after_a_pass];
+    expect = invariant(World::no_missing_check_after_a_pass);
+}
+
+model sends_what_is_muted {
+    ..muted_checks;
+    const MUTED_IS_NOT_SENT = false;
+    invariants = [World::nothing_muted_is_sent];
+    expect = invariant(World::nothing_muted_is_sent);
+}
+
+model forgets_what_was_muted {
+    ..muted_checks;
+    const MUTED_IS_WRITTEN_DOWN = false;
+    invariants = [World::nothing_old_is_told];
+    expect = invariant(World::nothing_old_is_told);
+}
+
+// ─── The real code ─────────────────────────────────────────────────────────
+//
+// The four models above, replayed. The first argument of the driver is the model, so that it refuses what that one does.
+// Only the last one can take every action: the others do not merge.
+
+test gate_drive {
+    model = gate;
+    mode = drive;
+    runtime = node;
+    entry = "tools/pr-watch/drive/driver.mjs";
+    args = ["gate"];
+    seeds = 512;
+    steps = 80;
+    coverage = partial;
+    disabled_every = 4;
+    expect = ok;
+}
+
+test failures_drive {
+    ..gate_drive;
+    model = failures;
+    args = ["failures"];
+}
+
+test muted_checks_drive {
+    ..gate_drive;
+    model = muted_checks;
+    args = ["muted_checks"];
+}
+
+test muted_others_drive {
+    ..gate_drive;
+    model = muted_others;
+    args = ["muted_others"];
+    coverage = strict;
+}
+
+// Copies of the code with one rule broken: tools/pr-watch/drive/mutations.mjs.
+test does_not_wait_for_required {
+    ..gate_drive;
+    args = ["gate", "does_not_wait_for_required"];
+    seeds = 2048;
+    expect = diverges;
+}
+
+test takes_unreadable_for_nothing_required {
+    ..does_not_wait_for_required;
+    args = ["gate", "takes_unreadable_for_nothing_required"];
+}
+
+test never_says_what_is_missing {
+    ..does_not_wait_for_required;
+    args = ["gate", "never_says_what_is_missing"];
+}
+
+test never_says_it_cannot_read {
+    ..does_not_wait_for_required;
+    args = ["gate", "never_says_it_cannot_read"];
+}
+
+test tells_a_doubt_as_the_pass {
+    ..does_not_wait_for_required;
+    args = ["gate", "tells_a_doubt_as_the_pass"];
+}
+
+test says_it_once_for_each_head {
+    ..does_not_wait_for_required;
+    args = ["gate", "says_it_once_for_each_head"];
+}
+
+test says_it_at_once {
+    ..does_not_wait_for_required;
+    args = ["gate", "says_it_at_once"];
+}
+
+test misses_a_check_after_a_pass {
+    ..does_not_wait_for_required;
+    args = ["gate", "misses_a_check_after_a_pass"];
+}
+
+test skipped_is_not_enough {
+    ..does_not_wait_for_required;
+    args = ["gate", "skipped_is_not_enough"];
+}
+
+test sends_what_is_muted {
+    ..does_not_wait_for_required;
+    model = muted_checks;
+    args = ["muted_checks", "sends_what_is_muted"];
+}
+
+test forgets_what_was_muted {
+    ..does_not_wait_for_required;
+    model = muted_checks;
+    args = ["muted_checks", "forgets_what_was_muted"];
+}

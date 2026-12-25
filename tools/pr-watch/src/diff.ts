@@ -1,5 +1,11 @@
 // What is news about one pull request, or a commit of the default branch. Pure: the caller delivers each wake and then settles it.
-import type { BrokenCommit, Checks, Mergeable, Pr, ReviewState } from "#pr-watch/github";
+import type { BrokenCommit, Checks, Mergeable, OpenPr, Pr, ReviewState } from "#pr-watch/github";
+
+/** What can be news about a pull request, and so what a repository can mute. */
+export const KINDS = [
+  "checks-pass", "checks-fail", "checks-pass-after", "checks-missing", "checks-unverified", "conflicting", "activity", "merged", "closed",
+] as const;
+export type Kind = (typeof KINDS)[number];
 
 /** What the project was last told, or needs no telling. What waits for its delivery is not in here yet. */
 export type Snapshot = {
@@ -23,6 +29,7 @@ export type Notice = {
 };
 
 export type Wake = Notice & {
+  kind: Kind;
   /** To be merged into the snapshot once it is delivered. */
   settles: Partial<Snapshot>;
 };
@@ -36,13 +43,21 @@ const unseen = (headSha: string): Snapshot => ({
 
 const counted = (count: number) => count === 1 ? "1 new comment or review" : `${count} new comments or reviews`;
 
+type Result = { snapshot: Snapshot; wakes: Wake[] };
+
+/** What is muted is settled at once, as if it had been told. */
+const muting = (mute: ReadonlySet<Kind>, { snapshot, wakes }: Result): Result => ({
+  snapshot: settle(snapshot, wakes.filter(wake => mute.has(wake.kind))),
+  wakes: wakes.filter(wake => !mute.has(wake.kind)),
+});
+
 /** `last` is null for a pull request that is new. */
-export function diff(repo: string, last: Snapshot | null, pr: Pr): { snapshot: Snapshot; wakes: Wake[] } {
+export function diff(repo: string, last: Snapshot | null, pr: Pr, mute: ReadonlySet<Kind> = new Set()): Result {
   const short = pr.headSha.slice(0, 7);
-  const wake = (event: string, facts: string, settles: Wake["settles"]): Wake => ({
+  const wake = (kind: Kind, event: string, facts: string, settles: Wake["settles"]): Wake => ({
     // ono-worker takes letters, digits and _.:- only, so no "/" or "#".
     requestId: ["pr-watch", ...repo.split("/"), pr.number, short, event].join(":"),
-    event, text: `${repo}#${pr.number} at ${short}: ${facts} ${NOTE}`, settles,
+    kind, event, text: `${repo}#${pr.number} at ${short}: ${facts} ${NOTE}`, settles,
   });
 
   const before = last ?? unseen(pr.headSha);
@@ -50,7 +65,8 @@ export function diff(repo: string, last: Snapshot | null, pr: Pr): { snapshot: S
     if (last?.state === pr.state) return { snapshot: last, wakes: [] };
     // Nothing else about it matters any more.
     const facts = pr.state === "MERGED" ? "merged." : "closed without a merge.";
-    return { snapshot: before, wakes: [wake(pr.state.toLowerCase(), facts, { state: pr.state, headSha: pr.headSha })] };
+    const kind = pr.state === "MERGED" ? "merged" : "closed";
+    return muting(mute, { snapshot: before, wakes: [wake(kind, kind, facts, { state: pr.state, headSha: pr.headSha })] });
   }
 
   const { checks, activity, reviewState } = pr;
@@ -69,15 +85,12 @@ export function diff(repo: string, last: Snapshot | null, pr: Pr): { snapshot: S
   };
 
   const wakes: Wake[] = [];
-  const result = resultOf(checks, snapshot.announced);
-  if (result !== null && !snapshot.announced.includes(result)) {
-    const running = checks.running > 0 ? `, ${checks.running} still running` : "";
-    const facts = checks.state === "pass"
-      ? `checks passed (${checks.passed}/${checks.passed} passed).`
-      : `checks failed (${checks.failed} failed, ${checks.passed} passed${running}).`;
-    wakes.push(wake(result, `${facts} Mergeable: ${MERGEABLE_TEXT[pr.mergeable]}.`, { announced: [...snapshot.announced, result] }));
+  const result = resultOf(pr, snapshot.announced);
+  if (result !== null && !snapshot.announced.includes(result.event)) {
+    const { kind, event, facts } = result;
+    wakes.push(wake(kind, event, `${facts} Mergeable: ${MERGEABLE_TEXT[pr.mergeable]}.`, { announced: [...snapshot.announced, event] }));
   }
-  if (conflicts) wakes.push(wake("conflicting", "conflicts with its base branch.", { mergeable }));
+  if (conflicts) wakes.push(wake("conflicting", "conflicting", "conflicts with its base branch.", { mergeable }));
   if (grew) {
     const trusted = Math.max(0, activity.trusted - before.trusted);
     const outsiders = Math.max(0, activity.outsiders - before.outsiders);
@@ -86,19 +99,47 @@ export function diff(repo: string, last: Snapshot | null, pr: Pr): { snapshot: S
       ...(outsiders > 0 ? [`${counted(outsiders)} from outsiders — check with user.`] : []),
       `Review decision: ${reviewState.toLowerCase().replaceAll("_", " ")}.`,
     ];
-    wakes.push(wake(`activity-${activity.digest}`, facts.join(" "), { trusted: activity.trusted, outsiders: activity.outsiders }));
+    const settles = { trusted: activity.trusted, outsiders: activity.outsiders };
+    wakes.push(wake("activity", `activity-${activity.digest}`, facts.join(" "), settles));
   }
-  return { snapshot, wakes };
+  return muting(mute, { snapshot, wakes });
 }
 
-/** A name for the result of the checks, or null while there is none. After a failure, passing is news again. */
-function resultOf(checks: Checks, announced: readonly string[]): string | null {
+/**
+ * What the checks have to say, or null while that is nothing. After a failure, passing is news again. Where the base
+ * branch requires checks, a pass waits for them, but not without a word: see `isLongOver`.
+ */
+function resultOf({ checks, required }: OpenPr, announced: readonly string[]): { kind: Kind; event: string; facts: string } | null {
   switch (checks.state) {
     case "pending": return null;
-    case "fail": return `checks-fail-${checks.failing}`;
+    case "fail": {
+      const running = checks.running > 0 ? `, ${checks.running} still running` : "";
+      const facts = `checks failed (${checks.failed} failed, ${checks.passed} passed${running}).`;
+      return { kind: "checks-fail", event: `checks-fail-${checks.failing}`, facts };
+    }
     case "pass": {
       const failure = announced.findLast(one => one.startsWith("checks-fail-"));
-      return failure === undefined ? "checks-pass" : failure.replace("checks-fail-", "checks-pass-after-");
+      // Each is news again after another failure.
+      const named = (name: Kind) => failure?.replace("checks-fail", name) ?? name;
+      const kind = failure === undefined ? "checks-pass" : "checks-pass-after";
+      const event = named(kind);
+      // Whatever the base branch requires by now, this has been told.
+      if (announced.includes(event)) return null;
+      const pass = { kind, event, facts: `checks passed (${checks.passed}/${checks.passed} passed).` } as const;
+      if (required === null) return pass;
+      if ("unreadable" in required) {
+        if (!checks.isLongOver) return null;
+        const facts = "what its base branch requires could not be read, so a required check may be missing. " +
+          `Those that reported have ended (${checks.passed} passed, none failed).`;
+        // Not under the name of the pass: that is still to be told, once it is certain.
+        return { kind: "checks-unverified", event: named("checks-unverified"), facts };
+      }
+      if (required.missing === 0) return pass;
+      if (!checks.isLongOver) return null;
+      const { missing, total } = required;
+      const facts = `checks are not complete: ${missing} of ${total} required ${total === 1 ? "check" : "checks"} ` +
+        `${missing === 1 ? "has" : "have"} not reported, 30 minutes after the others ended (${checks.passed} passed).`;
+      return { kind: "checks-missing", event: named("checks-missing"), facts };
     }
   }
 }

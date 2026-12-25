@@ -33,6 +33,8 @@ Write `~/.config/ono-pr-watch/config.json`:
 | `repos.*.projectId` | | Whose orchestrator to tell. Several repositories can share one |
 | `repos.*.trustedActors` | nobody | GitHub logins. Everybody else is an outsider, bots too |
 | `repos.*.defaultBranch` | `false` | Whether a failed check on [the default branch](#the-default-branch) is news too |
+| `repos.*.mute` | nothing | News about pull requests that you [do not want](#less-news), such as `["merged", "closed"]` |
+| `repos.*.passWhen` | | With `"required"`, checks pass only once [all that the base branch requires](#passing-only-with-the-required-checks) have |
 
 Then try it, from the root of this repository:
 
@@ -51,6 +53,8 @@ All open pull requests of a repository are watched, and those that were merged o
 | `checks-pass` | Every check has passed or was skipped, for at least 30 seconds. Once for each head commit |
 | `checks-fail-<set>` | A check has failed. Once for each head commit and set of failed checks, without waiting for the others |
 | `checks-pass-after-<set>` | They pass after a failure on the same commit |
+| `checks-missing`, `checks-missing-<set>` | Only with `passWhen`: a required check still has not reported, [half an hour after the others](#passing-only-with-the-required-checks). With the set if there was a failure before |
+| `checks-unverified`, `checks-unverified-<set>` | Only with `passWhen`: what is required [could not be read](#passing-only-with-the-required-checks), half an hour after the checks ended. With the set if there was a failure before |
 | `conflicting` | It begins to conflict with its base |
 | `activity-<set>` | There are more comments or reviews than before |
 | `merged`, `closed` | It ended. Nothing else about it is told any more |
@@ -69,6 +73,51 @@ A notice about a pull request is one line:
 
 **It has nothing in it that a stranger can write**: no titles, branches, names of checks, logins or comments. An orchestrator reads a prompt as your
 words, and it can start other agents. What it then reads with `gh` is still a stranger's text.
+
+## Less news
+
+```json
+"joshvera/ono-sendai": { "projectId": "<from projects_list>", "mute": ["merged", "closed"], "passWhen": "required" }
+```
+
+`mute` takes `checks-pass`, `checks-fail`, `checks-pass-after`, `checks-missing`, `checks-unverified`, `conflicting`, `activity`,
+`merged` and `closed`, the names in the table without their `<set>`. Any other word is an error. What is muted is written to
+`state.json` as if it had been told, so unmuting it later tells nothing old. Nothing else about the pull request
+changes: after a muted failure, a pass is still `checks-pass-after`. `checks-pass` does not mute that one.
+The default branch has a key of its own, `defaultBranch`, and nothing here touches its news.
+
+## Passing only with the required checks
+
+Without `passWhen`, checks pass when everything that has reported so far is done. A required check can begin
+later than that, for example a job that waits for all the others. With `"passWhen": "required"`, `checks-pass` and
+`checks-pass-after` also wait until every check that the base branch requires has reported and passed, or was
+skipped, for that head. Branch protection and rulesets both count, and read access to the repository is enough to see
+them. Checks that are not required still have to end, and none may fail: the key only ever makes a pass come later.
+Failures, conflicts, activity and merges do not wait. A base branch that requires nothing passes as before, and so
+does a pass that was told before the requirement or the key was there.
+
+A pass is not held back without a word, unless you mute that word. Half an hour after the last check of a head ended:
+
+- If a required check has still not reported (its workflow was filtered out, it was renamed, or the service that
+  posts it is down), that is told once, as `checks-missing`.
+- If what the base branch requires could not be read, that is told once, as `checks-unverified`. Each look tries again;
+  the first failure is printed, and `--once` exits with 1.
+
+Neither is a pass, and neither uses it up: once the required checks are in and can be read, the pass is still told. After
+a failure of other checks on the same head, each is news again. If the first look of all cannot read what is required, what passed
+before it is told later, when it can be read: rather late than never.
+
+Without any check that passed there is no pass to hold back. If none has reported, or all were skipped, and the required
+check never starts, nothing is told, with or without the key.
+
+It costs two requests or more for each look and each base branch that has a pull request whose checks pass.
+
+What is not looked at:
+
+- Which app a required check has to come from. A check of the same name from another app counts.
+- Rulesets that require whole workflows, code scanning or deployments rather than named checks.
+- A private repository on a plan without rulesets may refuse the question about them. Then no pass
+  is ever told, only `checks-unverified`, half an hour late: leave the key out there.
 
 ## The default branch
 

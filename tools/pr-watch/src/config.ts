@@ -2,13 +2,19 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
-import { fields, integer, json, list, Malformed, map, matching, text } from "#pr-watch/parse";
+import { KINDS } from "#pr-watch/diff";
+import type { Kind } from "#pr-watch/diff";
+import { fields, integer, json, list, Malformed, map, matching, oneOf, text } from "#pr-watch/parse";
 
 export type Repo = {
   projectId: string;
   trustedActors: ReadonlySet<string>;
   /** Whether a failure on the default branch is news too. */
   defaultBranch: boolean;
+  /** News that is not told. It is written down as if it had been. */
+  mute: ReadonlySet<Kind>;
+  /** Whether checks pass only once all that the base branch requires have. */
+  passWhenRequired: boolean;
 };
 /** The program that watches this machine, and whose orchestrator to tell when it has gone silent. */
 export type HostWatch = { projectId: string; heartbeat: string };
@@ -51,12 +57,14 @@ function hostWatch(value: unknown): HostWatch {
 }
 
 function repo(value: unknown, at: string): Repo {
-  const { projectId, trustedActors = [], defaultBranch = false, ...rest } = fields(value, at);
+  const { projectId, trustedActors = [], defaultBranch = false, mute = [], passWhen, ...rest } = fields(value, at);
   const unknown = Object.keys(rest)[0];
   if (unknown !== undefined) throw new Malformed(`${at}.${unknown} is not known`);
   if (typeof defaultBranch !== "boolean") throw new Malformed(`${at}.defaultBranch must be true or false`);
   return {
     defaultBranch,
+    mute: new Set(list(oneOf(...KINDS))(mute, `${at}.mute`)),
+    passWhenRequired: passWhen !== undefined && oneOf("required")(passWhen, `${at}.passWhen`) === "required",
     projectId: projectIdOf(projectId, `${at}.projectId`),
     // GitHub does not tell logins apart by case.
     trustedActors: new Set(list(text)(trustedActors, `${at}.trustedActors`).map(login => login.toLowerCase())),
