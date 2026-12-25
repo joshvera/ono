@@ -17,6 +17,10 @@ const MEMORY: Int;
 const CORES: Int;
 const JOBS: Int;
 const HAS_LOW: Bool;
+// Somebody lowers the limit while jobs wait and run.
+const LOWERED_TO: Int;
+// A process can outlive SIGKILL for a while, for instance as it waits for a disk.
+const SOME_DO_NOT_DIE: Bool;
 // The rules.
 const COUNTS_WHAT_IS_RESERVED: Bool;
 const LOOKS_AND_STARTS_IN_ONE_STEP: Bool;
@@ -27,9 +31,13 @@ const EARLIEST_THAT_MAY: Bool;
 const PASSES_ONE_THAT_DOES_NOT_LOOK: Bool;
 const RELEASED_WHEN_NOTHING_IS_LEFT: Bool;
 const LOW_STOPS_ONE_AT_A_TIME: Bool;
+const REFUSES_WHAT_CANNOT_FIT: Bool;
+const WAITS_FOR_ONE_THAT_DOES_NOT_DIE: Bool;
 
 struct Queue {
     need: Map<Job, Need>,
+    // The limit that the settings give now.
+    memory: Int,
     // Those that wait, in the order in which they asked.
     line: Seq<Job>,
     away: Set<Job>,
@@ -42,6 +50,8 @@ struct Queue {
     // Memory of the machine is critically low, and whom the guards chose to stop for it.
     low: Bool,
     stopping: Set<Job>,
+    // Of those, who does not die.
+    hanging: Set<Job>,
     // History: who started while the present first was the first.
     passed: Set<Job>,
 }
@@ -73,6 +83,7 @@ impl Queue {
         let need = one_of(maps({j for j: Job}, NEEDS));
         Queue {
             need,
+            memory: MEMORY,
             line: [],
             away: {},
             cleared: {},
@@ -81,6 +92,7 @@ impl Queue {
             grown: {},
             low: false,
             stopping: {},
+            hanging: {},
             passed: {},
         }
     }
@@ -96,7 +108,7 @@ impl Queue {
 
     fn fits(self, j: Job, others: Set<Job>) -> Bool {
         let all_of_them = others | {j};
-        memory_of(self.need, all_of_them) <= MEMORY
+        memory_of(self.need, all_of_them) <= self.memory
         && (COUNTS_CORES ==> cores_of(self.need, all_of_them) <= CORES)
         && (COUNTS_JOBS ==> all_of_them.len() <= JOBS)
     }
@@ -212,6 +224,26 @@ impl Queue {
         self.started(j)
     }
 
+    // Its reservation is larger than the limit has become.
+    action refuse(self, j: Job) -> Queue {
+        require REFUSES_WHAT_CANNOT_FIT
+        && self.is_waiting(j)
+        && !(j in self.away)
+        && !self.fits(j, {});
+        self.after(Queue {
+            ..self,
+            line: Queue::without(self.line, j),
+        })
+    }
+
+    action lower_the_limit(self) -> Queue {
+        require self.memory > LOWERED_TO;
+        Queue {
+            ..self,
+            memory: LOWERED_TO,
+        }
+    }
+
     action look(self, j: Job) -> Queue {
         require !LOOKS_AND_STARTS_IN_ONE_STEP && !self.low;
         require !(j in self.away) && !(j in self.cleared) && self.is_next(j);
@@ -267,6 +299,7 @@ impl Queue {
             ..self,
             reserved: self.reserved - {j},
             stopping: self.stopping - {j},
+            hanging: self.hanging - {j},
             passed: self.passed - {j},
         }
     }
@@ -287,13 +320,25 @@ impl Queue {
         }
     }
 
-    // A guard decides this for its own job, under the same lock. The next one waits until this one is gone.
+    fn waits_for(self) -> Set<Job> {
+        if WAITS_FOR_ONE_THAT_DOES_NOT_DIE { self.stopping } else { self.stopping - self.hanging }
+    }
+
+    // A guard decides this for its own job, under a lock. The next one waits until this one is gone, or has not died in time.
     action stop_for_memory(self, j: Job) -> Queue {
         require self.low && j in self.reserved && j in self.alive && !(j in self.stopping);
-        require LOW_STOPS_ONE_AT_A_TIME ==> self.stopping.len() == 0;
+        require LOW_STOPS_ONE_AT_A_TIME ==> self.waits_for().len() == 0;
         Queue {
             ..self,
             stopping: self.stopping | {j},
+        }
+    }
+
+    action does_not_die(self, j: Job) -> Queue {
+        require SOME_DO_NOT_DIE && j in self.stopping && j in self.alive && !(j in self.hanging);
+        Queue {
+            ..self,
+            hanging: self.hanging | {j},
         }
     }
 
@@ -310,7 +355,10 @@ impl Queue {
                 self.end(j),
                 self.release(j),
                 self.stop_for_memory(j),
+                self.does_not_die(j),
+                self.refuse(j),
             },
+            self.lower_the_limit(),
             self.memory_runs_low(),
             self.memory_is_back(),
         }
@@ -344,7 +392,7 @@ impl Queue {
     }
 
     fn only_one_is_stopped_at_a_time(self) -> Bool {
-        self.stopping.len() <= 1
+        (self.stopping - self.hanging).len() <= 1
     }
 
     // Witness: somebody does pass.
@@ -352,7 +400,24 @@ impl Queue {
         self.passed.len() == 0
     }
 
-    // One that goes on looking gets its turn, although the others ask again and again.
+    // One that does not die does not keep the others from being stopped while memory stays low.
+    fn low_memory_is_answered() -> Temporal {
+        all j: Job {
+            leads_to(
+                fn(q: Queue) {
+                    q.low && j in q.hanging && (q.alive - q.stopping).len() > 0
+                },
+                fn(q: Queue) {
+                    !q.low
+                    || !(j in q.hanging)
+                    || q.stopping.len() > 1
+                    || (q.alive - q.stopping).len() == 0
+                },
+            )
+        }
+    }
+
+    // One that goes on looking gets its turn or is refused, although the others ask again and again.
     fn everybody_gets_a_turn() -> Temporal {
         all j: Job {
             leads_to(
@@ -389,6 +454,10 @@ model queue {
     const PASSES_ONE_THAT_DOES_NOT_LOOK = true;
     const RELEASED_WHEN_NOTHING_IS_LEFT = true;
     const LOW_STOPS_ONE_AT_A_TIME = true;
+    const LOWERED_TO = 4;
+    const SOME_DO_NOT_DIE = false;
+    const REFUSES_WHAT_CANNOT_FIT = true;
+    const WAITS_FOR_ONE_THAT_DOES_NOT_DIE = false;
     init = Queue::init;
     next = Queue::next;
     invariants = [
@@ -434,6 +503,38 @@ model everybody_gets_a_turn {
         },
         all j: Job {
             weakly_fair(fn(q: Queue) { q.release(j) })
+        },
+    ];
+}
+
+model the_limit_is_lowered {
+    ..everybody_gets_a_turn;
+    const LOWERED_TO = 3;
+    fairness = [
+        all j: Job {
+            strongly_fair(fn(q: Queue) { q.start(j) })
+        },
+        all j: Job {
+            strongly_fair(fn(q: Queue) { q.refuse(j) })
+        },
+        all j: Job {
+            weakly_fair(fn(q: Queue) { q.end(j) })
+        },
+        all j: Job {
+            weakly_fair(fn(q: Queue) { q.release(j) })
+        },
+    ];
+}
+
+model one_does_not_die {
+    ..queue;
+    const NEEDS = {Need { memory: 1, cores: 1 },};
+    const JOBS = 3;
+    const SOME_DO_NOT_DIE = true;
+    properties = [Queue::low_memory_is_answered];
+    fairness = [
+        all j: Job {
+            strongly_fair(fn(q: Queue) { q.stop_for_memory(j) })
         },
     ];
 }
@@ -509,4 +610,16 @@ model stops_all_when_memory_is_low {
     ..queue;
     const LOW_STOPS_ONE_AT_A_TIME = false;
     expect = invariant(Queue::only_one_is_stopped_at_a_time);
+}
+
+model waits_for_what_can_never_fit {
+    ..the_limit_is_lowered;
+    const REFUSES_WHAT_CANNOT_FIT = false;
+    expect = property(Queue::everybody_gets_a_turn);
+}
+
+model waits_for_one_that_does_not_die {
+    ..one_does_not_die;
+    const WAITS_FOR_ONE_THAT_DOES_NOT_DIE = true;
+    expect = property(Queue::low_memory_is_answered);
 }

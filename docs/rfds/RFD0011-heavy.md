@@ -2,7 +2,7 @@
 
 - Status: Draft. Nothing is built
 - Date: 2026-12-25
-- Models: [`heavy-queue`](../../specs/heavy-queue.spock) (who may start), [`heavy-guard`](../../specs/heavy-guard.spock) (one job and its guards), [`heavy-switch`](../../specs/heavy-switch.spock) (taking over from an older queue)
+- Models: [`heavy-queue`](../../specs/heavy-queue.spock) (who may start), [`heavy-guard`](../../specs/heavy-guard.spock) (one job and its guards)
 
 ## Summary
 
@@ -13,27 +13,34 @@ caller ── heavy (the front) ─┬─ guard     measures the job, stops it, 
                              └─ command   and all that it starts
 ```
 
-**The main decision: a reservation is a record on disk, and only a program that has looked and found nothing left of the job releases it.** A lock that the kernel drops frees the memory on paper while an orphan still uses it. With a record, whatever is killed, the mistake is a reservation that lasts too long, and the next look corrects that.
+**The main decision: a reservation is a file on disk, and only a program that has looked and found nothing left of the job releases it.** A lock that the kernel drops frees the memory on paper while an orphan still uses it. With a file, whatever is killed, the mistake is a reservation that lasts too long, and the next look corrects that.
 
 ## 1. Who may start
 
-- **By reservation.** A job reserves 20 GB (12 GB for `cargo build`, `check`, `clippy` and `test --no-run`) and 4 cores, or what `--memory` and `--cores` say. It starts when the sums for memory, cores and jobs stay within the limits. What is free at the moment never lets a job in.
-- **In order.** Waiters look twice a second under one file lock, and the first that may start does so in the same step.
-- **Passing.** A later job may start before the first one if, whichever running jobs end first, the first never has to wait for it. With at most six running, that is 64 cases to try. If a job never ends, the first and those that would delay it wait for it. `heavy status` shows its age.
+- **By reservation.** A job reserves 20 GB (12 GB for `cargo build`, `check`, `clippy` and `test --no-run`) and 4 cores, or what `--memory` and `--cores` say, or else `HEAVY_GB` and `HEAVY_CPUS`. It starts when the sums for memory, cores and jobs stay within the limits. What is free at the moment never lets a job in.
+- **In order.** Waiters look twice a second under one lock, and the first that may start does so in the same step.
+- **Passing.** A later job may start before the first one if, whichever running jobs end first, the first never has to wait for it. With six running, that is 64 cases to try. Above 12 running, nobody passes.
 - **One that does not look** (killed, or stopped with Ctrl-Z) is passed after 10 seconds. If it comes back, it has its old place.
-- **A request larger than the limits** is refused at once.
+- **A request larger than the limits** is refused at once, with 87. So is one that waits when somebody lowers the limits below it.
+- **Short memory.** No job starts while the kernel reports "warning" or less than 20% available. That is well before the point at which jobs are stopped (section 4), or a new job would be the next to be stopped.
 
-**Defaults come from the machine,** so nobody has to configure it: half of the memory, three quarters of the cores and 6 jobs. A job gets 5/16 of that memory (3/16 for cargo) and a third of those cores. With 128 GB and 16 cores, that is 64 GB, 12 cores, 20 GB, 12 GB and 4 cores. `~/.config/heavy/settings.json` changes any of them and is read at each look.
+**Passing can leave room unused.** Say 56 of 64 GB are reserved, the first job wants 10 GB, and one of 8 GB waits behind it. If 20, 20 and 16 GB run, the small one passes: whichever ends, the first still fits. If 20, 20, 8 and 8 GB run, it does not: when an 8 GB job ends, the first could start, unless the small one has taken that room. A looser rule lets small jobs hold up a large one for ever (the model shows it). The better remedy is a reservation that fits: some jobs reserve 20 GB and use less than 2. So the log keeps the peak use of each job. If a job used less than half of its reservation while others waited, `heavy` says so in one line when it ends.
+
+**Defaults come from the machine:** half of its memory, three quarters of its cores and 6 jobs. A job gets the numbers above, but at most a third of the limits. All are rounded down, and none is below 1. `~/.config/heavy/settings.json` changes any of them and is read at each look. If it makes no sense, `heavy` refuses to start jobs and says why. Guards then keep the last settings that did.
 
 ## 2. Front and guard
 
-1. The front writes the record and starts the guard. The command starts only once the guard has measured something, so a sandbox that forbids measuring refuses the job.
-2. The guard, in a session of its own, looks about 7 times a second.
-3. If the guard dies, or has not looked for 2 seconds, the front ends it and starts another. The record says which processes are known. After three guards in a row that ended at once, the front stops the job itself, by the handle that it holds on the command, and returns 86.
-4. If the front is gone, it was killed, because it always leaves last. The guard stops the job.
-5. If both are gone, or the front has not replaced its guard for 5 seconds, any other `heavy` program stops the job and releases it. Waiters look at all records twice a second, the guards of other jobs once a second, `heavy status` when it is called.
+1. The front writes its file and starts the guard. The guard checks that it can read what it needs from this kernel (section 3) and that it can measure. If not, the job is refused with 86.
+2. The front starts the command halted. The guard notes it, and only then does the command run.
+3. The guard, in a session of its own, looks about 7 times a second.
+4. If the guard dies, or has not looked for 2 seconds, the front kills it, waits until it is gone, and starts another.
+5. After three guards in a row that ended at once, the front stops the job itself: the command, then every process that the files name. It then looks for more. **Only if that look works and finds nothing does it release the reservation.** Otherwise the files stay, and the next `heavy` that can look finishes the work. The caller gets 86 either way.
+6. If the front is gone, it was killed or could not finish, because it always leaves last. The guard stops the job.
+7. If both are gone, or a halted front has not replaced its dead guard for 5 seconds, a waiter or the guard of another job ends what is left of them, stops the job and releases it. Waiters look at all files twice a second, guards once a second. While its guard lives, a halted front is left alone: Ctrl-Z halts both the command and the front.
 
-After a reboot, no record counts.
+**No program compares its clock with that of another.** Each file has a count that grows with each look of its writer. A writer is late when somebody has seen the same count for the whole time, on a clock of their own, while looking at least once a second. If the machine slept or the reader itself was held up, the reader starts over. So nobody's job is stopped because a laptop was closed.
+
+After a reboot, no file counts. The files name the boot by the ID that the kernel gives it (`kern.bootsessionuuid`, on Linux `boot_id`), not by its time, which can shift.
 
 ## 3. Which processes belong to a job
 
@@ -42,14 +49,33 @@ Measured on macOS 27.2:
 | Way to know | Result |
 |---|---|
 | Parent process | lost when the parent ends |
-| A mark in the environment | **not readable for programs of the system**, `/bin/sh` and `/bin/sleep` among them |
-| A file that the job inherits | many programs close it. Unless the file is deleted once it is open, any program that opens it looks like part of the job |
+| A mark in the environment | not readable for programs of the system, `/bin/sh` and `/bin/sleep` among them |
+| A file that the job inherits | kept through `exec` and new sessions, but some programs close it |
 | The kernel's unique ID of a process | stays the same through `exec` |
-| The "original parent version" that the kernel keeps | **still names the parent after that has ended**, also in a new session and after `exec` |
+| The unique ID of its parent | becomes 1 if the parent ends and the process then calls `exec` |
+| The kernel's *version* of a process | **changes with each `exec`.** `/bin/sh` alone has two before it runs anything |
+| The version of its original parent | stays, also after the parent has ended, in a new session and after `exec` |
 
-So the guard follows descent by unique ID and original parent. The kernel tells it of each fork, and it then looks at that process's children: it saw a middle process that ended at once in 40 of 40 tries, on a Mac with little to do. The environment mark (`HEAVY_JOB`) is only a second net.
+A process belongs to the job if any of these holds:
 
-It never goes by process ID alone. Right before each signal it checks the unique ID. Nothing compares wall-clock times, which can be set back. And one look that finds nothing proves nothing, because a process can start while the list is read: it takes four in a row.
+1. **Who started it.** Its parent has a known unique ID, or its original parent had a known version. The guard keeps every version that it has seen of each process, in its file. The kernel reports each fork and `exec` to a thread of the guard that does nothing else.
+2. **The inherited file.** It is deleted as soon as it is open, so no other program can open it.
+3. **The mark in the environment,** `HEAVY_JOB`, with a random part.
+
+Neither of the first two is enough. The case that decides is a process that starts another and ends at once:
+
+| The new process keeps the file | The thread | Found by who started it | Found by the file |
+|---|---|---|---|
+| yes | only waits for the kernel | 200 of 200 | 200 of 200 |
+| yes | comes 1.5 ms late | **0 of 100** | 100 of 100 |
+
+What is left is a process that closed the file, hides its environment, and whose parent came and went while no guard looked (section 10).
+
+**This needs a call that Apple does not document** (`proc_pidinfo` with flavor 17). Each guard first compares its answers for itself and for a child with what it knows. If a new macOS changes them, `heavy` refuses all jobs with 86 rather than stop the wrong program.
+
+**Signals never go by process ID alone.** On macOS they go through `proc_signal_with_audittoken`, which is in the public headers and checks ID and version in one step. If the version has changed, the guard compares the unique ID and tries again. On Linux, a `pidfd` does the same. This holds for guards and fronts as well as for the job, so the files name both parts of each.
+
+One look that finds nothing proves nothing, because a process can start while the list is read: it takes four in a row.
 
 Memory is the physical footprint. It counts compressed and swapped memory. Unchanged pages of files are left out, pages shared after a fork count once, and shared anonymous memory counts in each process (all measured).
 
@@ -60,23 +86,25 @@ On Linux, the first version reads `/proc` and makes the front the parent of all 
 | Reason | How | Exit code |
 |---|---|---|
 | It uses more than it reserved | at once | 88 |
-| The memory of the machine is critically low | one job at a time: the one that uses most, and none that uses under 1 GB. The next follows only if that one is gone and memory is still critically low 5 seconds later | 89 |
+| The memory of the machine is critically low | one job at a time, at once | 89 |
 | Its front was killed | at once | |
 | The command has ended and left something running | after 2 seconds SIGTERM, 3 seconds later SIGKILL | that of the command |
 
-"At once" is SIGSTOP to all, again until no new process turns up, then SIGKILL. The guard writes the reason into the record first, so a guard that dies in between loses neither the reason nor the decision.
+"At once" is SIGSTOP to all, again until no new process turns up, then SIGKILL. The guard writes the reason first, so a guard that dies in between loses neither the reason nor the decision.
 
-"Critically low" is the kernel's own "critical", or less than 8% available. Until it is over, no job starts either.
+**Whatever is stopped is named,** on stderr and in the log: name, process ID and memory of each process, and why. So somebody whose background step has vanished can find out.
+
+**Critically low** is the kernel's own "critical", or less than 8% available. The job that uses most goes first, because that frees most. On a tie, it is the one that uses the larger part of its reservation, then the younger one. A job that uses under 1 GB is left alone. Each guard decides this for its own job, under a lock that only guards take. A job whose guard is late does not count: its number is old, and its front replaces the guard within 2 seconds. If memory is still critically low, the next one goes 2 seconds after the first is gone, or 5 seconds after it was killed if it has not died by then.
 
 **What it cannot do:** a program that fills memory as fast as it can takes about 1 GB between two looks. The half of the machine that is not given out is there for that, and for everything that does not go through `heavy`.
 
 ## 5. What the caller sees
 
-- Arguments, folder, stdin, stdout, stderr and other open files go to the command untouched. It stays in the caller's process group, so a terminal works as usual.
+- Arguments, folder, stdin, stdout, stderr and other open files go to the command untouched. It gets one more open file, with a high number (section 3). It stays in the caller's process group, so a terminal works as usual.
 - INT, TERM, HUP, QUIT, USR1 and USR2 are passed on, except when the terminal has already sent them to both. If the command is stopped or continued, so is the front.
 - The exit code is that of the command. If a signal ended it, the front ends by the same signal, or with 128 + n where that would file a crash report against `heavy`.
-- Own codes: 86 internal error, 87 refused, 88 over budget, 89 machine low, 126 and 127 as in a shell. `heavy` writes only to stderr: one line if it has to wait, and one if it stops something or lowers a variable.
-- `heavy` inside a job runs the command directly, within the outer reservation. It would otherwise wait for itself. It knows by descent, so also if the mark in the environment was cleared. A mark that names no living job, or makes no sense, is ignored.
+- Own codes: 86 internal error, 87 refused, 88 over budget, 89 machine low, 126 and 127 as in a shell. `heavy` writes only to stderr: when it has to wait, stops something, lowers a variable, or could have done with half.
+- `heavy` inside a job runs the command directly, within the outer reservation. It would otherwise wait for itself. It knows by section 3, so also if the mark in the environment was cleared. It first waits until it has seen the outer guard look. If that does not happen within 5 seconds, or the outer job is being stopped or its command has ended, it returns 86. A mark that names no living job is ignored.
 
 The job is told what it has. A smaller value of the caller stays, a larger one is lowered:
 
@@ -86,77 +114,93 @@ The job is told what it has. A smaller value of the caller stays, a larger one i
 | `CARGO_BUILD_JOBS`, `LEAN_NUM_THREADS` | the cores, whatever the memory | 4 |
 | `SPOCK_MAX_MEMORY` | 80% of the memory | 16G |
 
-`heavy status` lists running and waiting jobs with project, reservation, use, age and command. The project is the name of the Git repository around the folder, found by reading `.git`, also from a worktree. `--json` prints the same for programs and tests.
+`heavy status` lists running and waiting jobs with project, reservation, use, age and command, says why the first one waits, and marks jobs that nobody guards. It changes nothing. The project is the name of the Git repository around the folder, found by reading one small file, also from a worktree. `--json` prints the same for programs and tests.
 
 ## 6. Files
 
-`~/.local/state/heavy/`, readable only by its user: a lock, a counter, one record per job and a short log of what was stopped. Records are replaced whole. No guard needs the lock to stop a job that is over its budget.
+`~/.local/state/heavy/`, readable only by its user: a lock, a counter, the files of each job and a log.
 
-- The home folder is that of the account, not `$HOME`: a caller with another `$HOME` would get a queue of its own, unseen by the others. `--state` is for tests.
-- If the folder cannot be written or a record cannot be read, `heavy` refuses and says why. It never runs a job outside the queue.
-- A guard whose record was deleted writes it again.
-- **A lost counter reuses no number:** the next one is above the counter and above every record. Each record also has a random part, which the mark carries, so a mark of an earlier life matches nothing.
-- **The lock is held only to read and write records,** never while waiting for anything. Ctrl-Z waits until it is released. If a `heavy` was stopped by SIGSTOP while it held the lock, whoever has waited 5 seconds sends it SIGCONT.
+**Each file has one writer,** which replaces it whole:
+
+- The file of the front: what the job reserves, whether it waits or runs, and who front and guard are. **The job counts for as long as this file is there and no guard has written "released".**
+- One file for each guard that the job has had: its count of looks, the use, the processes it has seen, why the job is stopped, and "released". Readers take all of them together.
+
+A guard that was replaced can still finish a write. That does no harm: it touches no other file, and what it says stays true (it saw this process, it found nothing left). A guard file without a front file counts for nothing.
+
+- **Who deletes them:** the front, once it has read the reason. If the front is gone, a waiter or another guard, under the lock.
+- **If the front's file is gone,** because somebody deleted it, the guard stops the job. It never writes it again: no job runs without a reservation.
+- **The home folder** is that of the account, not `$HOME`: a caller with another `$HOME` would get a queue of its own, unseen by the others. `--state` is for tests.
+- **If the folder cannot be written** or a file cannot be read, `heavy` refuses and says why. It never runs a job outside the queue. A guard that runs already still watches and stops its job.
+- **A lost counter reuses no number:** the next one is above the counter and above every file. Each job also has a random part, which the marks carry.
+- **The lock** is an `fcntl` lock. It ends with its holder, is not passed on to the command, and the kernel says who holds it (with `flock`, it does not). It is held only to read and write files, never while waiting for anything, and Ctrl-Z waits until it is released. No guard needs it to stop a job that is over its budget.
 
 ## 7. Taking over from an older queue
 
-An older queue may still have jobs that run, and others that wait and will take a free slot at any time. Two kinds are covered.
+**The two never run jobs at the same time, and `heavy` knows nothing of the older one.** The switch is made once, at a quiet moment, in the script that everybody calls. Both steps replace it by rename:
 
-**Slots** (a job holds a lock file while it runs). The settings list the lock files and the share of the machine that each stands for:
+1. **Drain.** The script passes a call from inside an old job (it has the old mark) on to the old queue, so that this job can finish. It refuses every other call with 87 and says why.
+2. Wait until no program of the old queue runs and none of its lock files is held. Look only after step 1: whoever started the old script before that shows up here.
+3. **Switch.** The script becomes one line:
 
-```json
-{ "old_slots": [{ "lock": "/path/to/slot-2.lock", "memory_gb": 32, "cores": 6, "jobs": 3 }] }
+```sh
+[ "$*" = --status ] && exec heavy status; exec heavy run -- "$@"
 ```
 
-A new job takes a *shared* lock on every listed slot that is free, and its limits are the shares of those it got. New jobs can hold a slot together, and an old one cannot get it (tried with `lockf`). The job inherits these locks, so they outlast its guards. The list can change at any time without risk:
-
-1. Install `heavy`, and list one slot. The other one stays with the old jobs, so that they are not starved.
-2. Replace the old script, by rename, with a wrapper: `exec heavy run -- "$@"`. Shells that already run the old one keep it.
-3. When no old script runs any more, list both slots. Later, remove the list.
-
-**A queue with records of its own** that counts locked slots. As the two older queues do not know of each other, a new job starts only when it holds all slots and that queue is empty. It locks first and looks second, so one of the two always sees the other. It only asks whether a slot is taken until it could start, because even a short lock can turn away an old job that tries at that moment.
-
-**Known gap:** if `lockf` itself is killed with `kill -9`, its slot looks free although its job runs on. That is so today.
+Callers notice nothing: `HEAVY_GB`, `HEAVY_CPUS`, `--status` and exit code 88 mean what they did. To go back, do the same the other way round.
 
 ## 8. Code shared with host-watch
 
-`host-watch`, on a branch of its own, already reads all processes and their footprints. The shared part becomes a library, `crates/processes`: list, unique ID, parent and original parent, footprint, the tree below a process, memory pressure, and keeping a program's own memory out of swap. macOS and Linux are one module each.
+`host-watch`, on a branch of its own, already reads all processes and their footprints. What both need becomes a small library, `crates/processes`: the list of processes, their parents and footprints, memory pressure, and keeping a program's own memory out of swap. Unique IDs, versions, fork events and signals stay in `heavy`, which alone needs them. macOS and Linux are one module each.
 
-Neither waits for the other. `host-watch` merges with the code it has. This work brings the library, starting from that code. A small change afterwards moves `host-watch` to it.
+Neither waits for the other. `host-watch` merges with the code it has. A small change afterwards moves it to the library.
 
 ## 9. How it is tested
 
-- **Models** (done). Each rule in them can be switched off, and then a model has to fail: 29 such models beside 7 that hold. Two more show known gaps (an orphan that was never seen, and no other `heavy` program that looks), and two that waiting jobs do pass and that old and new jobs do run side by side. They do not cover the lock itself, the counter, signals, exit codes, how descent is read from the kernel, or which job goes first when memory is low.
-- **Drive tests** (with the code) replay `heavy-queue` and `heavy-guard` against the real code for admission, records and guards, with a made-up process table in place of the system, and mutants that have to diverge. `heavy-switch` is replayed with real lock files.
-- **End to end** (with the code), with the real program, on Linux in CI and on macOS at the head of the pull request: `kill -9` and SIGSTOP of each part and of pairs, orphans in new sessions with an empty environment, guards that fail by themselves, a lost counter, a nested call without its mark, streams, signals, a terminal, twenty jobs at once, and a bystander that opens every file of the state folder and must survive.
-- Limits are a few hundred MB, and "the machine is low" is read from a file. No test puts the machine under pressure.
+**Models** (done). Each rule in them can be switched off, and then a model has to fail: 27 such models beside 9 that hold. Two more show known gaps (a process that nobody saw start, and no other `heavy` that looks), and one shows that waiting jobs do pass.
 
-## 10. Changes to the requirements
+**Drive tests** (with the code) replay both models against the real code for admission, files and guards, with a made-up process table in place of the system, and mutants that have to diverge.
 
-| Asked | Changed to | Why |
-|---|---|---|
-| Never admit by what is free | the same, but nothing starts while memory is critically low | a new job would be the next to be stopped |
-| First come, first served | among those that still look | one stopped waiter would hold up everybody |
-| Stop a job over budget or when the machine is low | also what a command leaves behind | one forgotten background process would keep 20 GB reserved for ever |
-| No job runs on without a guard | if front and guard are both killed, until the next `heavy` program looks: about a second if another job runs or waits, otherwise at the next call | macOS has no way to tie a process to another, and a daemon was not wanted |
-| As if the caller had run it | the front returns up to 5 seconds late if something was left behind | if it left first, one `kill -9` of the guard would leave the rest unguarded. The model found this |
+**End to end** (with the code), with the real program, on Linux in CI and on macOS at the head of the pull request. The models do not cover these:
 
-## 11. Not covered
+| Area | Tests |
+|---|---|
+| Who belongs to a job | a parent that ends at once, with and without the inherited file; several `exec` in a row before a fork; orphans in new sessions with an empty environment; a bystander that opens every file of the state folder and must survive |
+| Kernel answers | a check of itself that fails has to refuse the job; a signal to a process that has called `exec` or has ended |
+| Failures | `kill -9` and SIGSTOP of each part and of pairs; guards that fail at once, with and without a front that can look; a guard halted for longer than 5 seconds that then goes on; a deleted state folder; a full disk; a lost counter |
+| Clocks | a reader that was held up for longer than the limits must not stop anything; files of another boot |
+| Lock | a holder that is killed, and one that is halted: waiters name it |
+| Low memory | who goes first, ties, the 1 GB floor, a late guard, one that does not die; no start at "warning" |
+| Settings | limits lowered below a waiter, more than 12 jobs, one core, a damaged file |
+| Caller | streams, signals, a terminal, Ctrl-Z and `fg`, exit codes, `HEAVY_GB` and `HEAVY_CPUS`, twenty jobs at once |
+| Inside a job | without its mark, under a dead guard, after the command has ended |
+| What is stopped | its name and process ID are on stderr and in the log |
+| Switch-over | against a stand-in for the older queue, with a running job that calls the script again and one that was about to ask |
 
-- An orphan whose parent ended before the guard could see it, if the environment mark cannot be read either (a program of the system, or one that was started with an empty environment). It would run on unreserved.
+Limits are a few hundred MB, and "memory is low" is read from a file. No test puts the machine under pressure.
+
+## 10. Not covered
+
+- **A process that nobody saw start:** its parent came and went while no guard looked, it has closed the inherited file, and its environment is empty or hidden. It would run on unreserved. macOS has one mark that nothing loses, the "responsible process", but setting it makes macOS ask for permissions in the name of the command and not of the terminal, and it ends with the first process.
+- **If front and guard are both killed** and no other `heavy` runs, the job runs on until the next one is called. Its reservation stays.
+- **A `heavy` that is halted with SIGSTOP** in the moment in which it holds the lock holds up all waiters. After 5 seconds, they say which process it is. Nothing wakes it by itself. Guards go on.
 - A shared server that a job starts (a build cache, a terminal multiplexer) is part of that job. So is all that it later starts for others, and all of it ends with the job. Start it outside.
 - Memory that several processes share is counted once for each.
 - Jobs of other users, and programs started without `heavy`.
 - A lower priority for jobs. It was not asked for, and some sandboxes forbid it.
 
-## 12. Open questions
+## 11. Changes to the requirements
 
-1. **Stop what a command leaves behind?** Three ways:
+| Asked | Changed to | Why |
+|---|---|---|
+| Never admit by what is free | the same, but nothing starts while memory is short | a new job would be the next to be stopped |
+| First come, first served | among those that still look | one stopped waiter would hold up everybody |
+| Stop a job over budget or when the machine is low | also what a command leaves behind | one forgotten background process would keep 20 GB reserved for ever |
+| No job runs on without a guard | if front and guard are both killed, until another `heavy` looks | macOS has no way to tie a process to another, and a daemon was not wanted |
+| As if the caller had run it | the front returns up to 5 seconds late if something was left behind, and the command inherits one more open file | if the front left first, one `kill -9` of the guard would leave the rest unguarded. Without the file, a guard that is 1.5 ms late misses processes |
+| Old and new jobs together stay within the limits | they never run together | far simpler, and the older queue can be drained |
 
-   | | For | Against |
-   |---|---|---|
-   | **Stop it after 5 seconds** (proposed) | the reservation always ends, and nothing runs on unseen | a shared server ends, with all that it has started for others |
-   | Keep the reservation until it ends | stops nothing | a few servers fill the queue for ever |
-   | Release it when the rest has used under 200 MB for 60 seconds | a small server lives on | nobody watches it any more, however large it grows. A larger one still keeps the reservation. The caller waits a minute, or one `kill -9` leaves the rest unguarded |
-2. **Is the older queue with records in use when this is installed?** If not, that half of section 7 is not built.
-3. **Who goes first when memory is critically low?** Proposed: the job that uses most, because that frees most. The alternative is the one that uses the largest part of its reservation.
+## 12. Decided
+
+1. **What a command leaves behind is stopped after 5 seconds.** To keep the reservation until it ends would let one small helper hold 20 GB for ever. To release it when the rest is small would leave a server that nobody watches, however large it grows.
+2. **When memory is critically low, the job that uses most goes first.** To take the one that uses the largest part of its reservation could stop a job of 2 GB while one of 30 GB runs on.
+3. **There is no shared operation with an older queue.** An earlier draft shared its locks. That needed a model of its own and failed if a job closed the files it had inherited.

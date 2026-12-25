@@ -1,10 +1,12 @@
 // RFD 0011, `heavy`: one job and the programs around it. Its reservation lasts exactly as long as anything of it runs, and it
 // never runs on without a guard, whichever of them is killed with kill -9.
 //
-// `front` is the program that the caller started. `guard` is its child, measures the job and stops it. `main` is the command and
-// `child` something that it started, perhaps in a session of its own. `noted` is whom the record on disk names, and `reserved` that
-// the record counts. The front leaves last, when nothing of the job is left, so a front that is gone was killed. Another program
-// of the queue (a waiter, the guard of another job, `heavy status`) looks at all records now and then.
+// `front` is the program that the caller started. `guard` is its child, measures the job and stops it. `main` is the command. It
+// starts `middle`, and that starts `last`, perhaps in a session of its own. `noted` is whom the files on disk name, and `reserved`
+// that they count. The front leaves last, so a front that is gone was killed or could not finish. Another program of the queue (a
+// waiter, the guard of another job) looks at all files now and then.
+//
+// A look finds a process if it knows who started it, or if the process still shows the mark of the job.
 
 type Life =
     | NotYet
@@ -26,7 +28,8 @@ type Guard =
 
 type Process =
     | Main
-    | Child
+    | Middle
+    | Last
 
 type Reason =
     | NoReason
@@ -51,12 +54,17 @@ const STOPS_IT_WITHOUT_A_FRONT: Bool;
 const STOPS_WHAT_IS_LEFT: Bool;
 const OTHERS_TAKE_OVER: Bool;
 const RELEASED_WHEN_NOTHING_IS_LEFT: Bool;
+const LOOKS_BEFORE_IT_RELEASES: Bool;
 const REMEMBERS_ON_DISK: Bool;
+const EACH_FILE_HAS_ONE_WRITER: Bool;
 const CHECKS_WHO_IT_IS: Bool;
 const WRITES_THE_REASON_FIRST: Bool;
 const STOPS_OVER_BUDGET: Bool;
 // Assumptions.
-const SEES_WHAT_IS_STARTED: Bool;
+const SEES_EACH_FORK: Bool;
+const KEEPS_ITS_MARK: Bool;
+const STARTS_WHILE_UNGUARDED: Bool;
+const GUARDS_CAN_FAIL: Bool;
 const ANOTHER_PROGRAM_LOOKS: Bool;
 
 struct Job {
@@ -64,16 +72,22 @@ struct Job {
     front: Front,
     guard: Guard,
     main: Life,
-    child: Life,
+    middle: Life,
+    last: Life,
     noted: Set<Process>,
     over: Bool,
-    // In the record: why it is stopped.
+    // On disk: why it is stopped.
     reason: Reason,
     // From now on every guard ends at once, by an error of its own.
     guards_fail: Bool,
+    // What makes the guards fail does not keep the front from looking.
+    front_can_look: Bool,
+    // A guard was ended while it wrote, and that write is still to come.
+    late: Bool,
     told: Told,
     kills: 0..=3,
-    // Another program of the machine has got the process ID of the child, which has ended.
+    halts: 0..=3,
+    // Another program of the machine has got the process ID of the last one, which has ended.
     reused: Bool,
     // History.
     main_was_stopped: Bool,
@@ -81,20 +95,24 @@ struct Job {
 }
 
 impl Job {
-    // It has been let in: the record is there.
+    // It has been let in: its file is there.
     action init() -> Job {
         Job {
             reserved: true,
             front: Present,
             guard: Never,
             main: NotYet,
-            child: NotYet,
+            middle: NotYet,
+            last: NotYet,
             noted: {},
             over: false,
             reason: NoReason,
             guards_fail: false,
+            front_can_look: true,
+            late: false,
             told: Nothing,
             kills: 0,
+            halts: 0,
             reused: false,
             main_was_stopped: false,
             stranger_was_stopped: false,
@@ -102,13 +120,31 @@ impl Job {
     }
 
     fn runs(self) -> Bool {
-        self.main == Runs || self.child == Runs
+        self.main == Runs || self.middle == Runs || self.last == Runs
     }
 
     fn life(self, p: Process) -> Life {
         match p {
             Main => self.main,
-            Child => self.child,
+            Middle => self.middle,
+            Last => self.last,
+        }
+    }
+
+    fn becomes(self, p: Process, life: Life) -> Job {
+        match p {
+            Main => Self {
+                ..self,
+                main: life,
+            },
+            Middle => Self {
+                ..self,
+                middle: life,
+            },
+            Last => Self {
+                ..self,
+                last: life,
+            },
         }
     }
 
@@ -121,11 +157,11 @@ impl Job {
             ..self,
             guard: Watches,
             // The main process is a child of the front, so that one is always found.
-            noted: if REMEMBERS_ON_DISK || self.main != Runs { self.noted } else { {Main} },
+            noted: if REMEMBERS_ON_DISK || self.main == NotYet { self.noted } else { {Main} },
         }
     }
 
-    // The front finds it by the front's own ID, so there is no moment at which it is not known.
+    // It is started halted, noted, and only then let go.
     action start_job(self) -> Job {
         require self.front == Present && self.main == NotYet;
         require GUARD_BEFORE_JOB ==> self.guard == Watches;
@@ -141,6 +177,7 @@ impl Job {
         Self {
             ..self,
             guard: Dead,
+            late: true,
         }
     }
 
@@ -153,9 +190,8 @@ impl Job {
         }
     }
 
-    // The caller gets the exit code of the command, or the reason in the record, which the front deletes.
-    action front_reports(self) -> Job {
-        require self.front == Present && self.main == Ended && !self.reserved;
+    // The caller gets the exit code of the command, or the reason that is on disk.
+    fn front_leaves(self) -> Job {
         Self {
             ..self,
             front: Left,
@@ -168,32 +204,51 @@ impl Job {
         }
     }
 
+    action front_reports(self) -> Job {
+        require self.front == Present && self.main == Ended && !self.reserved;
+        self.front_leaves()
+    }
+
+    // It has stopped all that it knows of, but cannot look for more. The reservation stays, for others to end.
+    action front_leaves_the_rest(self) -> Job {
+        require self.front_acts() && !self.front_can_look && self.reserved;
+        require self.main == Ended
+        && all p in self.noted {
+            self.life(p) != Runs
+        };
+        self.front_leaves()
+    }
+
     // ─── The job ───────────────────────────────────────────────────────────
 
-    action start_child(self) -> Job {
-        require self.main == Runs && self.child == NotYet;
+    fn noted_with(self, p: Process) -> Set<Process> {
+        if SEES_EACH_FORK && self.guard == Watches { self.noted | {p} } else { self.noted }
+    }
+
+    action start_middle(self) -> Job {
+        require self.main == Runs && self.middle == NotYet;
+        require self.guard == Watches || STARTS_WHILE_UNGUARDED;
         Self {
             ..self,
-            child: Runs,
-            noted: if SEES_WHAT_IS_STARTED { self.noted | {Child} } else { self.noted },
+            middle: Runs,
+            noted: self.noted_with(Middle),
+        }
+    }
+
+    action start_last(self) -> Job {
+        require self.middle == Runs && self.last == NotYet;
+        require self.guard == Watches || STARTS_WHILE_UNGUARDED;
+        Self {
+            ..self,
+            last: Runs,
+            noted: self.noted_with(Last),
         }
     }
 
     // By itself, or by somebody's kill.
-    action main_ends(self) -> Job {
-        require self.main == Runs;
-        Self {
-            ..self,
-            main: Ended,
-        }
-    }
-
-    action child_ends(self) -> Job {
-        require self.child == Runs;
-        Self {
-            ..self,
-            child: Ended,
-        }
+    action ends(self, p: Process) -> Job {
+        require self.life(p) == Runs;
+        self.becomes(p, Ended)
     }
 
     action goes_over_budget(self) -> Job {
@@ -205,7 +260,7 @@ impl Job {
     }
 
     action process_id_is_reused(self) -> Job {
-        require self.child == Ended && !self.reused;
+        require !CHECKS_WHO_IT_IS && self.last == Ended && !self.reused;
         Self {
             ..self,
             reused: true,
@@ -214,8 +269,12 @@ impl Job {
 
     // ─── Kills from outside ────────────────────────────────────────────────
 
+    fn may_be_hit(self) -> Bool {
+        self.kills + self.halts < KILLS
+    }
+
     action kill_front(self) -> Job {
-        require (self.front == Present || self.front == Halted) && self.kills < KILLS;
+        require (self.front == Present || self.front == Halted) && self.may_be_hit();
         Self {
             ..self,
             front: Killed,
@@ -223,21 +282,22 @@ impl Job {
         }
     }
 
-    action guards_begin_to_fail(self) -> Job {
-        require !self.guards_fail && self.guard != Never;
+    action guards_begin_to_fail(self, front_can_look: Bool) -> Job {
+        require GUARDS_CAN_FAIL && !self.guards_fail && self.guard != Never;
         Self {
             ..self,
             guards_fail: true,
+            front_can_look: front_can_look,
             guard: Dead,
         }
     }
 
     action halt_front(self) -> Job {
-        require self.front == Present && self.kills < KILLS;
+        require self.front == Present && self.may_be_hit();
         Self {
             ..self,
             front: Halted,
-            kills: self.kills + 1,
+            halts: self.halts + 1,
         }
     }
 
@@ -250,7 +310,7 @@ impl Job {
     }
 
     action kill_guard(self) -> Job {
-        require (self.guard == Watches || self.guard == Stuck) && self.kills < KILLS;
+        require (self.guard == Watches || self.guard == Stuck) && self.may_be_hit();
         Self {
             ..self,
             guard: Dead,
@@ -259,11 +319,30 @@ impl Job {
     }
 
     action stop_guard(self) -> Job {
-        require self.guard == Watches && self.kills < KILLS;
+        require self.guard == Watches && self.may_be_hit();
         Self {
             ..self,
             guard: Stuck,
             kills: self.kills + 1,
+        }
+    }
+
+    // It writes what it knew: that the job runs, and nothing found since.
+    action late_write(self) -> Job {
+        require self.late;
+        if EACH_FILE_HAS_ONE_WRITER {
+            Self {
+                ..self,
+                late: false,
+            }
+        } else {
+            Self {
+                ..self,
+                late: false,
+                reserved: true,
+                noted: {Main},
+                reason: NoReason,
+            }
         }
     }
 
@@ -273,9 +352,13 @@ impl Job {
         self.front == Killed || self.front == Left
     }
 
-    // No front and no guard: any program of the queue does what the guard would do, under the lock of the state folder.
+    // No front and no guard: a waiter or the guard of another job does what the guard would do.
     fn is_abandoned(self) -> Bool {
         self.has_no_front() && (self.guard == Dead || self.guard == Never)
+    }
+
+    fn another_acts(self) -> Bool {
+        OTHERS_TAKE_OVER && ANOTHER_PROGRAM_LOOKS && self.is_abandoned()
     }
 
     // It does what a guard would do, once no guard lives.
@@ -287,9 +370,11 @@ impl Job {
     }
 
     fn somebody_acts(self) -> Bool {
-        self.guard == Watches
-        || self.front_acts()
-        || (OTHERS_TAKE_OVER && ANOTHER_PROGRAM_LOOKS && self.is_abandoned())
+        self.guard == Watches || self.front_acts() || self.another_acts()
+    }
+
+    fn somebody_looks(self) -> Bool {
+        self.guard == Watches || (self.front_acts() && self.front_can_look) || self.another_acts()
     }
 
     action another_ends_a_stuck_guard(self) -> Job {
@@ -298,10 +383,11 @@ impl Job {
         Self {
             ..self,
             guard: Dead,
+            late: true,
         }
     }
 
-    // It has not replaced its dead guard.
+    // It has not replaced its dead guard. While its guard lives, a halted front is left alone.
     action another_ends_a_halted_front(self) -> Job {
         require ENDS_A_HALTED_FRONT && OTHERS_TAKE_OVER && ANOTHER_PROGRAM_LOOKS;
         require self.front == Halted
@@ -310,6 +396,8 @@ impl Job {
         Self {
             ..self,
             front: Killed,
+            halts: self.halts - 1,
+            kills: self.kills + 1,
         }
     }
 
@@ -340,43 +428,54 @@ impl Job {
         || (self.main == Ended && STOPS_WHAT_IS_LEFT)
     }
 
+    // Main is the front's own child, so whoever looks knows who started Middle.
+    fn is_found(self, p: Process) -> Bool {
+        self.life(p) == Runs
+        && (
+            KEEPS_ITS_MARK || p != Last || Last in self.noted || Middle in self.noted
+            || self.middle == Runs
+        )
+    }
+
+    action find(self, p: Process) -> Job {
+        require self.somebody_looks() && self.is_found(p) && !(p in self.noted);
+        Self {
+            ..self,
+            noted: self.noted | {p},
+        }
+    }
+
     action stop(self, p: Process) -> Job {
         require self.somebody_acts()
         && self.has_to_stop()
         && p in self.noted
         && self.life(p) == Runs;
-        match p {
-            Main => Self {
-                ..self,
-                main: Ended,
-                main_was_stopped: true,
-            },
-            Child => Self {
-                ..self,
-                child: Ended,
-            },
+        let stopped = self.becomes(p, Ended);
+        Self {
+            ..stopped,
+            main_was_stopped: self.main_was_stopped || p == Main,
         }
     }
 
     action stop_by_process_id(self) -> Job {
         require !CHECKS_WHO_IT_IS && self.somebody_acts() && self.has_to_stop();
-        require Child in self.noted && self.reused;
+        require Last in self.noted && self.reused;
         Self {
             ..self,
             stranger_was_stopped: true,
         }
     }
 
-    // It looks for whom the record names and for all that descends from them.
     fn finds_nothing(self) -> Bool {
-        RELEASED_WHEN_NOTHING_IS_LEFT
-        ==> all p in self.noted {
-            self.life(p) != Runs
+        all p: Process {
+            LOOKS_BEFORE_IT_RELEASES || p in self.noted ==> !self.is_found(p)
         }
     }
 
     action release(self) -> Job {
-        require self.reserved && self.somebody_acts() && self.finds_nothing();
+        require self.reserved && self.somebody_acts();
+        require LOOKS_BEFORE_IT_RELEASES ==> self.somebody_looks();
+        require RELEASED_WHEN_NOTHING_IS_LEFT ==> self.finds_nothing();
         require self.main == Ended || self.has_no_front();
         Self {
             ..self,
@@ -391,24 +490,24 @@ impl Job {
             self.start_job(),
             self.front_ends_a_stuck_guard(),
             self.front_gives_up(),
-            self.guards_begin_to_fail(),
+            self.guards_begin_to_fail(true),
+            self.guards_begin_to_fail(false),
             self.front_reports(),
-            self.start_child(),
-            self.main_ends(),
-            self.child_ends(),
+            self.front_leaves_the_rest(),
+            self.start_middle(),
+            self.start_last(),
             self.goes_over_budget(),
             self.process_id_is_reused(),
             self.kill_front(),
             self.kill_guard(),
             self.stop_guard(),
+            self.late_write(),
             self.halt_front(),
             self.continue_front(),
             self.another_ends_a_stuck_guard(),
             self.another_ends_a_halted_front(),
             self.decide_over_budget(),
-            any p: Process {
-                self.stop(p)
-            },
+            any p: Process { self.ends(p), self.find(p), self.stop(p), },
             self.stop_by_process_id(),
             self.release(),
         }
@@ -420,13 +519,28 @@ impl Job {
         self.runs() ==> self.reserved
     }
 
-    fn failures(self) -> Int {
-        self.kills + (if self.guards_fail { 1 } else { 0 })
+    fn released_for_good(self, next: Job) -> Bool {
+        next.reserved ==> self.reserved
     }
 
-    // One kill, or guards that fail by themselves, never leave it without a program that looks after it.
+    // A front that goes on after a halt has not failed.
+    fn failures(self) -> Int {
+        self.kills + (if self.guards_fail { 1 } else { 0 }) + (
+            if self.front == Halted {
+                1
+            } else {
+                0
+            }
+        )
+    }
+
+    // One kill, or guards that fail by themselves, never leave it without a program that looks after it. Where no program
+    // can look at all, nobody can do better than to keep the reservation.
     fn one_failure_is_covered(self) -> Bool {
-        self.failures() <= 1 && self.runs() ==> self.front == Present || self.guard == Watches
+        self.failures() <= 1
+        && self.front_can_look
+        && self.runs()
+        ==> self.front == Present || self.guard == Watches
     }
 
     fn no_stranger_is_stopped(self) -> Bool {
@@ -478,11 +592,16 @@ model guard {
     const STOPS_WHAT_IS_LEFT = true;
     const OTHERS_TAKE_OVER = true;
     const RELEASED_WHEN_NOTHING_IS_LEFT = true;
+    const LOOKS_BEFORE_IT_RELEASES = true;
     const REMEMBERS_ON_DISK = true;
+    const EACH_FILE_HAS_ONE_WRITER = true;
     const CHECKS_WHO_IT_IS = true;
     const WRITES_THE_REASON_FIRST = true;
     const STOPS_OVER_BUDGET = true;
-    const SEES_WHAT_IS_STARTED = true;
+    const SEES_EACH_FORK = true;
+    const KEEPS_ITS_MARK = true;
+    const STARTS_WHILE_UNGUARDED = true;
+    const GUARDS_CAN_FAIL = true;
     const ANOTHER_PROGRAM_LOOKS = true;
     init = Job::init;
     next = Job::next;
@@ -492,12 +611,27 @@ model guard {
         Job::no_stranger_is_stopped,
         Job::the_caller_hears_why,
     ];
+    step_properties = [Job::released_for_good];
     deadlock = false;
+}
+
+// The guard comes too late to every fork: the mark is enough.
+model finds_them_by_their_mark {
+    ..guard;
+    const SEES_EACH_FORK = false;
+}
+
+// The mark is lost: who started whom is enough, as long as nothing is started between two guards.
+model finds_them_by_who_started_them {
+    ..guard;
+    const KEEPS_ITS_MARK = false;
+    const STARTS_WHILE_UNGUARDED = false;
 }
 
 model it_comes_to_an_end {
     ..guard;
     invariants = [];
+    step_properties = [];
     properties = [
         Job::it_never_runs_on_without_a_guard,
         Job::it_stops_without_a_front,
@@ -510,11 +644,16 @@ model it_comes_to_an_end {
         weakly_fair(fn(j: Job) { j.front_ends_a_stuck_guard() }),
         weakly_fair(fn(j: Job) { j.front_gives_up() }),
         weakly_fair(fn(j: Job) { j.front_reports() }),
+        weakly_fair(fn(j: Job) { j.front_leaves_the_rest() }),
         weakly_fair(fn(j: Job) { j.another_ends_a_stuck_guard() }),
         weakly_fair(fn(j: Job) { j.another_ends_a_halted_front() }),
         weakly_fair(fn(j: Job) { j.decide_over_budget() }),
-        weakly_fair(fn(j: Job) { j.stop(Main) }),
-        weakly_fair(fn(j: Job) { j.stop(Child) }),
+        all p: Process {
+            weakly_fair(fn(j: Job) { j.find(p) })
+        },
+        all p: Process {
+            weakly_fair(fn(j: Job) { j.stop(p) })
+        },
         weakly_fair(fn(j: Job) { j.release() }),
     ];
 }
@@ -588,10 +727,23 @@ model frees_it_with_its_guards {
     expect = invariant(Job::reserved_while_it_runs);
 }
 
-model a_new_guard_knows_nothing {
+model frees_it_without_a_look {
     ..guard;
+    const LOOKS_BEFORE_IT_RELEASES = false;
+    expect = invariant(Job::reserved_while_it_runs);
+}
+
+model a_new_guard_knows_nothing {
+    ..finds_them_by_who_started_them;
     const REMEMBERS_ON_DISK = false;
     expect = invariant(Job::reserved_while_it_runs);
+}
+
+model a_guard_that_was_replaced_writes_again {
+    ..guard;
+    const EACH_FILE_HAS_ONE_WRITER = false;
+    invariants = [];
+    expect = step_property(Job::released_for_good);
 }
 
 model goes_by_the_process_id {
@@ -606,11 +758,11 @@ model stops_it_and_then_says_why {
     expect = invariant(Job::the_caller_hears_why);
 }
 
-// What the design does not cover: something that was started and never seen, and a job that has lost both its programs
-// while no other program of the queue runs.
+// What the design does not cover: a process that has lost its mark, and whose parent was started and ended while no guard
+// looked, and a job that has lost both its programs while no other program of the queue runs.
 model something_is_never_seen {
     ..guard;
-    const SEES_WHAT_IS_STARTED = false;
+    const KEEPS_ITS_MARK = false;
     invariants = [Job::reserved_while_it_runs];
     expect = invariant(Job::reserved_while_it_runs);
 }
