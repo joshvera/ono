@@ -134,6 +134,7 @@ const rules = {
   typing_goes_on_during_a_restart: ["input", "if s.held_for_restart {", "if false {"],
   lifting_the_hold_is_not_told: ["rest", "if was && !held && s.gate && !s.ended {", "if false {"],
   a_moved_conversation_is_restarted: ["rest", "if self.harness != Harness::Claude {", "if true {"],
+  a_missing_transcript_is_resumed: ["rest", "match transcript.try_exists() {", "match transcript.try_exists().map(|_| true) {"],
 };
 
 process.chdir(resolve(import.meta.dirname, "../../.."));

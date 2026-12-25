@@ -36,6 +36,8 @@ Before the password, `ono` lists the orchestrators that match, and for each one 
 | Started by hand (also if adopted) | `ono` does not know how to resume it and does not close a person's tab |
 | No conversation yet | nothing to resume |
 | Working folder gone, harness without hooks or program | the reopen would fail |
+| The harness is now opened with another config directory | its conversation is not there |
+| No transcript | `--resume` finds nothing. Claude Code writes none before the first prompt (found by trying: the restart closed such a session and left the role vacant), and deletes old ones |
 | Not connected to a worker, or one that does not know `restart` | the role could not be restored |
 | The worker says no: not the role's holder, project gone or archived | the same |
 | A prompt to it waits for a person's decision | ending a session gives such an attempt up and sends the prompt again: only `ono settle` may decide that |
@@ -53,6 +55,12 @@ Found in use. The left arrow on an empty composer moves the conversation to a ba
 The one thing that tells is `parkedJobId` in `$CLAUDE_CONFIG_DIR/sessions/<pid>.json`, the record of the tab's process. It stays after re-entering the fork, after a turn in it and after `claude stop`. `onod` refuses a restart when a running process's record names the session's conversation and has it, and says how to finish by hand. It does not stop or resume the fork: `onod` does not know that conversation, and the job is not its to stop. The record is not documented, so a later Claude Code could drop it without notice. The ignored test with a real Claude Code would show that.
 
 `/bg` differs: the tab's program ends, so the session has ended and there is nothing to restart. Its role is vacant, as with any ended orchestrator.
+
+## 2b. Never by hand
+
+A conversation resumed by hand (`claude --resume` in a tab) is a session that `ono` cannot wake, close or resume, also once adopted, and the old one stays ended with the role vacant. So a restart refuses before the close whatever it can see would stop the reopen, and no message tells a person to resume by hand. What it cannot see (the tab does not open, Rex or the worker goes away after the close) can still leave the role vacant. The ended session is then one that `agents_wake` opens, which the message says, with a warning not to do it by hand.
+
+**Timers** belong to the project and go on while the role is vacant: one that falls due waits as a message, shown as `waiting` by `projects_get`, and goes to whoever holds the role next. It leaves the list once that agent has it. Only archiving the project or cancelling removes one.
 
 ## 3. At rest
 

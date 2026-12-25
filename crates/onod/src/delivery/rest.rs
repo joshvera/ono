@@ -43,9 +43,29 @@ impl std::fmt::Display for Unrest {
 }
 
 impl Session {
-    /// Why resuming the conversation that onod knows would leave its work behind. Claude
-    /// Code's background sessions are not onod's to stop or to resume.
-    pub fn moved_away(&self) -> Option<String> {
+    /// Why the conversation that onod knows cannot be opened again, or why opening it would
+    /// leave its work behind. None if nothing that onod can see speaks against it.
+    pub fn resume_refusal(&self) -> Option<String> {
+        self.moved_away().or_else(|| self.lacks_transcript())
+    }
+
+    /// Claude Code names the file before it writes it, and `--resume` finds nothing until
+    /// it has. It also deletes old ones.
+    fn lacks_transcript(&self) -> Option<String> {
+        let transcript = self.conversation()?.transcript.as_ref()?;
+        match transcript.try_exists() {
+            Ok(true) => None,
+            Ok(false) => Some(
+                "there is no transcript to resume its conversation from (none is written before \
+                 the first prompt)"
+                    .into(),
+            ),
+            Err(e) => Some(format!("cannot tell whether its transcript is there: {e}")),
+        }
+    }
+
+    /// Claude Code's background sessions are not onod's to stop or to resume.
+    fn moved_away(&self) -> Option<String> {
         if self.harness != Harness::Claude {
             return None;
         }
@@ -57,11 +77,11 @@ impl Session {
             Ok(Some(Parked { job })) => {
                 let job = job.as_deref().unwrap_or("<id>");
                 Some(format!(
-                    "Claude Code moved its conversation to the background session {job}, which a \
-                     restart would leave running and not resume. To restart it by hand, run \
-                     `claude stop {job}`, resume that session's conversation in a new tab with \
-                     `claude --resume` (`claude agents --json --all` has its full ID), and give \
-                     the new session the role"
+                    "Claude Code moved its conversation to the background session {job}, which ono \
+                     cannot resume (`claude stop {job}` ends it). Do not resume it with `claude \
+                     --resume`: ono could not wake, close or resume that session, and the role \
+                     would be vacant. To get an orchestrator that ono can restart, start a new one \
+                     with agents_create and give it the role with projects_orchestrate"
                 ))
             }
             Err(e) => Some(format!("cannot tell whether its conversation moved: {e}")),

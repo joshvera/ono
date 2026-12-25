@@ -95,6 +95,8 @@ fn an_approved_restart_resumes_the_conversation_with_the_role_once() {
     let team = Team::new();
     let boss = team.orchestrator();
     let old = session(&boss).to_owned();
+    team.prompt(&boss, "first", "build it");
+    team.until_state(&boss, "first", "completed");
     team.until_acknowledged();
 
     let candidates = plan(&team);
@@ -177,6 +179,8 @@ fn a_draft_in_the_composer_keeps_the_tab_open_and_is_not_touched() {
     let boss = team.orchestrator();
     let id = session(&boss).to_owned();
     team.until_status(&boss, "idle");
+    team.prompt(&boss, "first", "build it");
+    team.until_state(&boss, "first", "completed");
     team.until_acknowledged();
     let (rex, block) = team.rig.pane(&id);
     let typed = team
@@ -190,7 +194,8 @@ fn a_draft_in_the_composer_keeps_the_tab_open_and_is_not_touched() {
             .then_some(())
     });
 
-    approve_for(&team, "draft", &[&id], 3);
+    // Past the five seconds after a prompt.
+    approve_for(&team, "draft", &[&id], 8);
     let left = outcome(restart(&team, "draft"));
     let why = left.error.clone().unwrap();
     assert!(why.contains("composer"), "{why}");
@@ -446,4 +451,56 @@ fn a_conversation_that_moves_during_the_wait_keeps_the_tab_open() {
     assert!(why.contains("claude stop 3342c65f"), "{why}");
     assert_eq!((left.role, left.closed), (Holder::Same, false));
     assert!(!team.rig.session(session(&boss), |s| s.ended()));
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn what_would_make_the_reopen_fail_is_refused_before_the_close() {
+    let team = Team::new();
+    let boss = team.orchestrator();
+    let id = session(&boss).to_owned();
+    team.until_status(&boss, "idle");
+    let why = || plan(&team)[0].refusal.clone().unwrap_or_default();
+    let file = team.rig.settings().state.join("config.json");
+    let good = fs::read_to_string(&file).unwrap();
+    let mut config: Value = serde_json::from_str(&good).unwrap();
+
+    config["path"] = json!("/no/such/directory");
+    fs::write(&file, config.to_string()).unwrap();
+    assert!(why().contains("not on the PATH"), "{}", why());
+
+    let mut config: Value = serde_json::from_str(&good).unwrap();
+    let name = config["harnesses"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    config["harnesses"][&name]["config_dir"] = json!("/another");
+    fs::write(&file, config.to_string()).unwrap();
+    assert!(why().contains("its conversation is in"), "{}", why());
+
+    approve_for(&team, "preflight", &[&id], 3);
+    let left = outcome(restart(&team, "preflight"));
+    assert!(left.error.is_some(), "{left:?}");
+    assert_eq!((left.role, left.closed), (Holder::Same, false));
+    assert!(!team.rig.session(&id, |s| s.ended()));
+    fs::write(&file, good).unwrap();
+}
+
+#[test]
+#[ignore = "needs rex, node and claude"]
+fn a_real_claude_that_has_no_transcript_yet_is_not_restarted() {
+    let team = Team::of(Rig::start(Harness::Claude));
+    let boss = team.orchestrator();
+    let id = session(&boss).to_owned();
+    team.until_status(&boss, "idle");
+    team.until_acknowledged();
+    approve_for(&team, "fresh", &[&id], 10);
+    let left = outcome(restart(&team, "fresh"));
+    let why = left.error.clone().unwrap_or_default();
+    assert!(why.contains("no transcript"), "{left:?}");
+    assert_eq!((left.role, left.closed), (Holder::Same, false));
+    assert!(!team.rig.session(&id, |s| s.ended()));
 }

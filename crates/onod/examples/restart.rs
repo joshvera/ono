@@ -34,6 +34,7 @@ struct View {
     prompted: bool,
     held: bool,
     moved: bool,
+    written: bool,
     look: u8,
     refused: bool,
     answer: u8,
@@ -51,7 +52,9 @@ impl Driver {
     fn new() -> Result<Self, Box<dyn std::error::Error>> {
         let mut host = Host::new(Harness::Claude);
         host.report(Status::Idle);
-        let conversation = serde_json::from_value(serde_json::json!({"id": CONVERSATION}))?;
+        let conversation = serde_json::from_value(serde_json::json!({
+            "id": CONVERSATION, "transcript": host.dir.0.join("transcript.jsonl"),
+        }))?;
         host.log
             .converse("s", conversation, &Moment::Start, false)?;
         host.log.drain_reports();
@@ -143,7 +146,15 @@ impl Driver {
                 fs::write(records.join(format!("{pid}.json")), record.to_string())?;
                 next.moved = true;
             }
-            "may_restart" => next.refused = h.s().moved_away().is_some(),
+            "transcript_is_written" if !next.written => {
+                fs::write(h.dir.0.join("transcript.jsonl"), "{}\n")?;
+                next.written = true;
+            }
+            "transcript_is_deleted" if next.written => {
+                fs::remove_file(h.dir.0.join("transcript.jsonl"))?;
+                next.written = false;
+            }
+            "may_restart" => next.refused = h.s().resume_refusal().is_some(),
             _ => return Ok("refused"),
         }
         self.seen = next;

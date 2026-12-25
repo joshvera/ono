@@ -1,6 +1,7 @@
 // `ono restart`: the step that wakes an orchestrator and gives it the role again (RFD 0010).
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { project } from "ono-otp/queries";
 import { restartable, restored } from "../src/restart.ts";
 import { Account } from "./helpers.mjs";
 
@@ -111,4 +112,22 @@ test("a prompt that a person has to decide about stops a restart", () => {
   const { key } = a.delivery();
   a.must({ type: "unresolved", key });
   assert.match(restartable(a.state, a.orchestrator).error, /ono settle/);
+});
+
+test("a project's timers go on while the role is vacant, and wait for whoever holds it next", () => {
+  const a = Account.team();
+  const timers = () => project(a.state, { projectId: a.projectId }).value.timers.map(({ name, state }) => `${name} ${state}`);
+  a.run("projects_timer_set", { projectId: a.projectId, name: "merges", minutes: 45, note: "look" });
+  a.end(a.orchestrator);
+  assert.deepEqual(timers(), ["merges running"]);
+  a.pass(46);
+  assert.deepEqual(timers(), ["merges waiting"]);
+  a.pass(2000);
+  assert.deepEqual(timers(), ["merges waiting"]);
+  restart(a);
+  const { successor } = restored(a.state, a.orchestrator);
+  a.ready(successor);
+  // It has left the list once the holder has it.
+  const [{ key, mail }] = a.state.inFlight;
+  assert.deepEqual([key.session, mail.source.name, timers()], [successor, "merges", ["merges unconfirmed"]]);
 });

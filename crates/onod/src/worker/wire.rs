@@ -261,17 +261,7 @@ impl HostCommand {
 impl Open {
     fn tab(self, config: &Config) -> Result<OpenTab, String> {
         let name = config::name(self.harness);
-        let entry = config.harnesses.get(name).ok_or_else(|| {
-            format!(
-                "ono's hooks for {name} are not installed on this machine: run `ono hooks install`"
-            )
-        })?;
-        let path = config
-            .path
-            .as_ref()
-            .ok_or("this machine has no PATH for agents: run `ono link` again")?;
-        let program = config::find_program(name, path.as_ref())
-            .ok_or_else(|| format!("{name} is not on the PATH that `ono link` was run with"))?;
+        let (entry, path, program) = config.launcher(name)?;
         let rest = self.workspace.strip_prefix("file://");
         let cwd = rest
             .and_then(|rest| rest.find('/').map(|at| &rest[at..]))
@@ -299,7 +289,7 @@ impl Open {
             resumed_from: self.resumed_from,
             label: self.label,
             program: Some(program),
-            env: BTreeMap::from([("PATH".into(), path.clone())]),
+            env: BTreeMap::from([("PATH".into(), path.to_owned())]),
         })
     }
 }

@@ -145,6 +145,22 @@ impl Config {
         }
     }
 
+    /// What an open of this harness needs from here: its entry, the `PATH` and the program.
+    pub(crate) fn launcher(&self, name: &str) -> Result<(&HarnessConfig, &str, PathBuf), String> {
+        let entry = self.harnesses.get(name).ok_or_else(|| {
+            format!(
+                "ono's hooks for {name} are not installed on this machine: run `ono hooks install`"
+            )
+        })?;
+        let path = self
+            .path
+            .as_ref()
+            .ok_or("this machine has no PATH for agents: run `ono link` again")?;
+        let program = find_program(name, path.as_ref())
+            .ok_or_else(|| format!("{name} is not on the PATH that `ono link` was run with"))?;
+        Ok((entry, path, program))
+    }
+
     pub fn save(&self, state: &Path) -> Result<(), String> {
         let file = file(state);
         let write = || -> io::Result<()> {

@@ -254,6 +254,11 @@ fn describe(outcome: &Outcome) -> String {
             "    projects_orchestrate {{\"projectId\": \"{project}\", \"session\": \"{}\", \"mode\": \"assign\"}}",
             opened.unwrap_or_default()
         ));
+        lines.push(
+            "  Do not resume its conversation in a tab by hand: ono cannot wake, close or resume \
+             a session opened that way."
+                .into(),
+        );
     }
     lines.join("\n")
 }
@@ -282,7 +287,13 @@ mod tests {
         assert!(kept.contains("old still has it") && !kept.contains("agents_wake"));
         assert!(!kept.contains('\u{1b}'), "{kept:?}");
         let vacant = describe(&outcome(Holder::Vacant, true, None));
-        for part in ["VACANT", "agents_wake", "projects_orchestrate", "assign"] {
+        for part in [
+            "VACANT",
+            "agents_wake",
+            "projects_orchestrate",
+            "assign",
+            "by hand: ono cannot",
+        ] {
             assert!(vacant.contains(part), "{vacant}");
         }
         // The conversation is open already, so it is not to be woken again.

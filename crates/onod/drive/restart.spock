@@ -13,6 +13,8 @@ struct Rest {
     held: Bool,
     // Claude Code has parked the conversation in a background session.
     moved: Bool,
+    // The transcript that `--resume` reads is there.
+    written: Bool,
     look: 0..=4,
     refused: Bool,
     answer: 0..=1,
@@ -24,7 +26,7 @@ impl Rest {
     action init() -> Rest {
         Rest {
             turn: false, job: false, draft: false, prompted: false, held: false,
-            moved: false, look: 0, refused: false, answer: 0, told: false,
+            moved: false, written: false, look: 0, refused: false, answer: 0, told: false,
         }
     }
 
@@ -95,8 +97,18 @@ impl Rest {
         Self { ..self.after(), moved: true }
     }
 
+    action transcript_is_written(self) -> Rest {
+        require !self.written;
+        Self { ..self.after(), written: true }
+    }
+
+    action transcript_is_deleted(self) -> Rest {
+        require self.written;
+        Self { ..self.after(), written: false }
+    }
+
     action may_restart(self) -> Rest {
-        Self { ..self.after(), refused: self.moved }
+        Self { ..self.after(), refused: self.moved || !self.written }
     }
 
     action next(self) -> Rest {
@@ -104,6 +116,7 @@ impl Rest {
             self.person_prompts(), self.turn_ends(), self.job_starts(), self.job_ends(), self.person_types(),
             self.person_clears(), self.five_seconds(), self.hold(), self.release(), self.deliver(),
             self.look_at_the_tab(), self.conversation_moves(), self.may_restart(),
+            self.transcript_is_written(), self.transcript_is_deleted(),
         }
     }
 
@@ -160,4 +173,9 @@ test lifting_the_hold_is_not_told {
 test a_moved_conversation_is_restarted {
     ..composer_is_not_looked_at;
     args = ["restart", "a_moved_conversation_is_restarted"];
+}
+
+test a_missing_transcript_is_resumed {
+    ..composer_is_not_looked_at;
+    args = ["restart", "a_missing_transcript_is_resumed"];
 }
