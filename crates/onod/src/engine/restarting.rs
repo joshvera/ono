@@ -1,7 +1,10 @@
 //! What the engine tells `ono restart` about its sessions (RFD 0010). The sequence itself
 //! is in `daemon/restart.rs`.
 use super::*;
-use crate::config::Config;
+use crate::{
+    config::Config,
+    restarted::{Closing, Successor},
+};
 use crate::{
     decision::RestartApproval,
     delivery::Unrest,
@@ -189,17 +192,31 @@ pub(crate) enum Refused {
     Busy,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Successor {
-    /// No command to open it has come.
-    NotYet,
-    Opening,
-    Waits(BusyState),
-    /// The tab is open, and no hook of its agent has been heard.
-    Unheard,
-    Up,
-    /// Its tab did not open, or it has ended.
-    Gone,
+/// The engine's part of a restart's close.
+pub(crate) struct CloseOf<'a> {
+    pub engine: &'a mut Engine,
+    pub command: &'a HostCommand,
+}
+
+impl Closing for CloseOf<'_> {
+    type Done = Next;
+
+    fn look(&mut self) -> io::Result<Option<Unrest>> {
+        self.engine.unrest(&self.command.session)
+    }
+
+    fn hear(&mut self) -> io::Result<()> {
+        self.engine.pump()
+    }
+
+    fn known(&mut self) -> io::Result<Option<Unrest>> {
+        let (log, clock) = (&self.engine.log, &self.engine.clock);
+        log.unrest_known(&self.command.session, clock)
+    }
+
+    fn close(&mut self) -> io::Result<Next> {
+        self.engine.begin_heard(self.command)
+    }
 }
 
 #[cfg(test)]

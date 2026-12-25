@@ -18,7 +18,7 @@ pub mod trust;
 
 pub use agy::Agy;
 pub use claude::Claude;
-pub use codex::Codex;
+pub use codex::{Codex, names_a_model};
 pub use composer::{Screen, Typed};
 pub use context::assignment_text;
 pub use hook::{HarnessError, Hook};

@@ -6,8 +6,9 @@ use crate::{
     daemon::{Shared, WORKER_ANSWERS, change, gone, wait_for_hello},
     decision::MAX_WAIT_S,
     delivery::Unrest,
-    engine::{Action, HostCommand, Next, Question, Refused, Restarted, Successor, Told, new_id},
+    engine::{Action, CloseOf, HostCommand, Next, Question, Refused, Restarted, Told, new_id},
     ipc::{self, Candidate, Holder, Outcome, Response, Targets},
+    restarted::{Successor, close_at_rest, not_closed},
 };
 use ono_harnesses::event::HostReport;
 use std::{
@@ -141,12 +142,14 @@ fn one(
         project_name: String::new(),
         successor: None,
         closed: false,
+        opened: false,
         role: Holder::Unknown,
         error: None,
     };
     let targets = Targets::AllOrchestrators;
     let found = shared.engine()?.restart_candidates(&targets);
     let Some(candidate) = found.into_iter().find(|c| c.session == session) else {
+        outcome.role = role_now(shared, session)?;
         outcome.error = Some("it is not an open orchestrator any more".into());
         return Ok(outcome);
     };
@@ -209,12 +212,14 @@ fn close(
         action: Action::Delete { erase: false },
     };
     let mut rested = false;
+    // However short the wait is, the tab is looked at.
+    let mut looked = false;
     let mut last = Unrest::Unread;
     loop {
         stream.set_nonblocking(true)?;
         let refused = if gone(stream) {
             Some("ono went away, so nothing was closed".to_owned())
-        } else if Instant::now() >= deadline {
+        } else if looked && !rested && Instant::now() >= deadline {
             Some(format!("it was not at rest in time: {last}"))
         } else {
             None
@@ -224,6 +229,7 @@ fn close(
             return Ok(false);
         }
         if !rested {
+            looked = true;
             match change(shared, |engine| engine.unrest(session))? {
                 None => {
                     rested = true;
@@ -249,16 +255,24 @@ fn close(
         if gone(stream) {
             continue;
         }
-        let refusal = shared.engine()?.restart_refusal(session, caller);
-        if let Some(why) = refusal {
-            outcome.error = Some(why);
-            return Ok(false);
-        }
-        // The last look and the close are one step, so nothing of onod's comes between.
-        let next = change(shared, |engine| match engine.unrest(session)? {
-            Some(why) => Ok(Err(why)),
-            None => engine.begin(&command).map(Ok),
+        // The last checks and the close are one step, so nothing of onod's comes between.
+        let next = change(shared, |engine| {
+            if let Some(why) = engine.restart_refusal(session, caller) {
+                return Ok(Err(why));
+            }
+            let steps = &mut CloseOf {
+                engine,
+                command: &command,
+            };
+            close_at_rest(steps).map(Ok)
         })?;
+        let next = match next {
+            Ok(next) => next,
+            Err(why) => {
+                outcome.error = Some(why);
+                return Ok(false);
+            }
+        };
         match next {
             Err(why) => last = why,
             Ok(Next::Rex(work)) => {
@@ -278,8 +292,8 @@ fn close(
                 }
                 return Ok(true);
             }
-            Ok(Next::Done(_)) => {
-                outcome.error = Some("it ended by itself".into());
+            Ok(Next::Done(report)) => {
+                outcome.error = Some(not_closed(&report));
                 return Ok(false);
             }
             Ok(Next::Wait | Next::Unknown) => shared.wait_for_change(AGAIN)?,
@@ -343,11 +357,14 @@ fn await_successor(
             matches!(state, Successor::Up | Successor::Gone).then_some(())
         })?;
         match ask(shared, session, false)? {
-            Ok(said) if said.successor.is_none() => {
-                (outcome.role, outcome.successor) = (said.role, None);
-                outcome.error =
-                    Some("the new tab did not open, or has ended: see onod's log".into());
-                return Ok(());
+            // The worker no longer has it: it has dropped it, and may have made another.
+            Ok(said) if said.successor.as_deref() != Some(successor) => {
+                outcome.role = match said.successor {
+                    Some(_) => Holder::Unknown,
+                    None => said.role,
+                };
+                state = Successor::Gone;
+                break;
             }
             Ok(said) => outcome.role = said.role,
             Err(_) => outcome.role = Holder::Unknown,
@@ -364,34 +381,8 @@ fn await_successor(
             thread::sleep(AGAIN);
         }
     }
-    let failed = match state {
-        Successor::Up => without_the_role(outcome.role),
-        Successor::Gone => Some("the new tab has ended: see onod's log".to_owned()),
-        Successor::Opening => Some(format!(
-            "Rex has not said that the new tab opened: see `ono ls`, or `ono settle --no-tab {successor}`"
-        )),
-        Successor::NotYet => Some("the worker's command to open it has not come".to_owned()),
-        Successor::Waits(why) => Some(format!("the new tab is open, but {}", Unrest::Busy(why))),
-        Successor::Unheard => Some(
-            "the new tab is open, but onod has heard nothing from its agent: see that ono's \
-             hooks run there"
-                .to_owned(),
-        ),
-    };
-    outcome.error = outcome.error.take().or(failed);
+    outcome.arrived(state);
     Ok(())
-}
-
-/// What is wrong with a new tab that is up. A restart is done only if it has the role.
-fn without_the_role(role: Holder) -> Option<String> {
-    let why = match role {
-        Holder::New => return None,
-        Holder::Other => "another session has the role",
-        Holder::Same => "the old session has the role",
-        Holder::Vacant => "nobody has the role",
-        Holder::Unknown => "the worker did not say who has the role",
-    };
-    Some(format!("the new tab is up, but {why}"))
 }
 
 /// Asks `ready` after each change until it answers or the time is over.
@@ -443,18 +434,5 @@ fn until_told(shared: &Shared, request: &str) -> io::Result<Option<Result<Told, 
             return Ok(None);
         }
         shared.wait_for_change(AGAIN)?;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_new_tab_without_the_role_is_no_success() {
-        assert_eq!(without_the_role(Holder::New), None);
-        for role in [Holder::Same, Holder::Other, Holder::Vacant, Holder::Unknown] {
-            assert!(without_the_role(role).is_some(), "{role:?}");
-        }
     }
 }

@@ -7,6 +7,7 @@ use crate::{
 };
 use ono_harnesses::{
     install::has_hooks,
+    names_a_model,
     parked::{self, Parked},
 };
 use std::path::Path;
@@ -73,7 +74,21 @@ impl Session {
                 opened.display()
             ));
         }
-        self.resume_refusal()
+        self.lacks_model(&entry.config_dir)
+            .or_else(|| self.resume_refusal())
+    }
+
+    fn lacks_model(&self, config_dir: &Path) -> Option<String> {
+        if self.harness != Harness::Codex || !self.place().is_some_and(|p| p.effort_only) {
+            return None;
+        }
+        let conversation = self.conversation.as_ref()?;
+        let transcript = conversation.transcript.as_deref()?;
+        (!names_a_model(&conversation.id, transcript, config_dir)).then(|| {
+            "it was opened with an effort and no model, and its transcript names no model to \
+             resume it with"
+                .into()
+        })
     }
 
     /// Why the conversation that onod knows cannot be opened again, or why opening it would
@@ -143,15 +158,15 @@ impl Log {
         clock: &impl Clock,
     ) -> io::Result<()> {
         // Pi can tell of a person's prompt as a start that has it.
-        if has_prompt || matches!(moment, Moment::Prompt) {
+        if has_prompt || matches!(moment, Moment::Prompt | Moment::AgentPrompt) {
             let now = clock.awake_ms();
             self.remember(id, |s| s.prompted_at = Some(now))?;
         }
         // Claude Code says `working` for as long as anything of its own runs.
         let session = self.session(id)?;
         let background = match moment {
+            // Only a stop says whether it goes on. A turn that is interrupted says nothing.
             Moment::Stopped { background } if session.harness == Harness::Agy => *background,
-            Moment::Prompt | Moment::Start => false,
             _ => session.background,
         };
         if background != session.background {
@@ -163,24 +178,11 @@ impl Log {
         Ok(())
     }
 
-    /// Looks at the tab now. None if nothing that onod can see would be lost by closing it.
-    pub fn unrest(
-        &mut self,
-        id: &str,
-        tab: &mut impl Tab,
-        clock: &impl Clock,
-    ) -> io::Result<Option<Unrest>> {
-        let deadline = clock.awake_ms().saturating_add(READ_MS);
-        if self.session(id)?.ended {
-            return Ok(Some(Unrest::Ended));
-        }
-        let read = self.checked_read(id, tab, clock, deadline)?;
+    /// What stands in the way of a close by what is known of the session, without reading its tab.
+    pub fn unrest_known(&self, id: &str, clock: &impl Clock) -> io::Result<Option<Unrest>> {
         let s = self.session(id)?;
         if s.ended {
             return Ok(Some(Unrest::Ended));
-        }
-        if read.is_err() {
-            return Ok(Some(Unrest::Unread));
         }
         if let Some(busy) = s.busy() {
             return Ok(Some(Unrest::Busy(busy)));
@@ -202,6 +204,32 @@ impl Log {
         {
             return Ok(Some(Unrest::JustPrompted));
         }
+        Ok(None)
+    }
+
+    /// Looks at the tab now. None if nothing that onod can see would be lost by closing it.
+    pub fn unrest(
+        &mut self,
+        id: &str,
+        tab: &mut impl Tab,
+        clock: &impl Clock,
+    ) -> io::Result<Option<Unrest>> {
+        let deadline = clock.awake_ms().saturating_add(READ_MS);
+        if self.session(id)?.ended {
+            return Ok(Some(Unrest::Ended));
+        }
+        let read = self.checked_read(id, tab, clock, deadline)?;
+        let s = self.session(id)?;
+        if s.ended {
+            return Ok(Some(Unrest::Ended));
+        }
+        if read.is_err() {
+            return Ok(Some(Unrest::Unread));
+        }
+        if let Some(why) = self.unrest_known(id, clock)? {
+            return Ok(Some(why));
+        }
+        let s = self.session(id)?;
         let harness = s.harness;
         let Some(screen) = tab.screen(clock.awake_ms().saturating_add(READ_MS)) else {
             return Ok(Some(Unrest::Unread));

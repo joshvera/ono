@@ -202,6 +202,10 @@ pub struct Place {
     /// the shell around it goes on.
     #[serde(default)]
     pub by_hand: Option<ProcessIdentity>,
+    /// It was opened with an effort and no model, so Codex resumes it only if its
+    /// transcript names the model.
+    #[serde(default)]
+    pub effort_only: bool,
 }
 /// Who follows an agent that a person started (RFD 0003, section 1). It says nothing of
 /// one that onod opened.

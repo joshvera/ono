@@ -4,6 +4,7 @@ use crate::{Outcome as Run, admin, args::Args, client::Client, config::State, se
 use onod::{
     decision::{MAX_WAIT_S, RESTART_WITHIN_MS, RestartApproval, Restarts},
     ipc::{Candidate, Holder, Outcome, Request, Response, Targets},
+    restarted::Finish,
 };
 use std::{
     path::Path,
@@ -153,7 +154,7 @@ fn show(plan: &[Candidate]) {
         match &candidate.refusal {
             None => println!("restart  {name}  {session}"),
             Some(why) => println!(
-                "refused  {name}  {session}: {}. It keeps the role.",
+                "refused  {name}  {session}: {}. Nothing is closed.",
                 prompt::printable(why)
             ),
         }
@@ -177,7 +178,13 @@ fn restart(
     let broke = loop {
         match response {
             Ok(Some(Response::NotApproved)) => return Ok(None),
-            Ok(Some(Response::Restarted { outcome })) => {
+            Ok(Some(Response::Restarted { mut outcome })) => {
+                // onod has no name for one that was no longer an orchestrator.
+                let planned = plan.iter().find(|c| c.session == outcome.session);
+                if let Some(planned) = planned.filter(|_| outcome.project_name.is_empty()) {
+                    outcome.project_name.clone_from(&planned.project_name);
+                    outcome.project_id.clone_from(&planned.project_id);
+                }
                 all_done &= outcome.error.is_none();
                 println!("{}", describe(&outcome));
                 reported.push(outcome.session.clone());
@@ -209,6 +216,7 @@ fn unheard(candidate: &Candidate) -> Outcome {
         project_name: candidate.project_name.clone(),
         successor: None,
         closed: true,
+        opened: false,
         role: Holder::Unknown,
         error: Some("it is not known how this ended. If its tab is closed, finish by hand".into()),
     }
@@ -226,34 +234,45 @@ fn describe(outcome: &Outcome) -> String {
             new_or()
         );
     };
+    let finish = outcome.finish();
     let mut lines = vec![format!("{name}: {}", prompt::printable(error))];
     lines.push(match outcome.role {
         Holder::Same if outcome.closed => {
             format!("  role: {old} still has it, though its tab may yet close")
         }
         Holder::Same => format!("  role: {old} still has it, and was not closed"),
-        Holder::New => format!("  role: {} has it", new_or()),
-        Holder::Other => match &new {
+        Holder::New if outcome.opened => format!("  role: {} has it", new_or()),
+        Holder::New => format!(
+            "  role: {} has it, though its tab may not be open",
+            new_or()
+        ),
+        Holder::Other => match new.as_ref().filter(|_| outcome.opened) {
             Some(new) => format!(
                 "  role: another session has it. The conversation is open again as {new}, a worker"
             ),
+            None if finish == Finish::Wake => {
+                "  role: another session has it. The conversation is not known to be open".into()
+            }
             None => "  role: another session has it".into(),
         },
         Holder::Vacant => "  role: VACANT".into(),
         Holder::Unknown => "  role: not known, see `ono ls`".into(),
     });
-    if outcome.closed && matches!(outcome.role, Holder::Vacant | Holder::Unknown) {
+    if finish != Finish::Nothing {
         let project = prompt::printable(&outcome.project_id);
         lines.push("  To finish by hand, with ono's MCP tools:".into());
-        let mut opened = new.clone();
-        if opened.is_none() {
-            lines.push(format!("    agents_wake {{\"agentId\": \"{old}\"}}"));
-            opened = Some("<the session it returns>".into());
+        let opened = match finish {
+            Finish::Assign(successor) => Some(prompt::printable(successor)),
+            _ => {
+                lines.push(format!("    agents_wake {{\"agentId\": \"{old}\"}}"));
+                (finish == Finish::WakeThenAssign).then(|| "<the session it returns>".into())
+            }
+        };
+        if let Some(opened) = opened {
+            lines.push(format!(
+                "    projects_orchestrate {{\"projectId\": \"{project}\", \"session\": \"{opened}\", \"mode\": \"assign\"}}"
+            ));
         }
-        lines.push(format!(
-            "    projects_orchestrate {{\"projectId\": \"{project}\", \"session\": \"{}\", \"mode\": \"assign\"}}",
-            opened.unwrap_or_default()
-        ));
         lines.push(
             "  Do not resume its conversation in a tab by hand: ono cannot wake, close or resume \
              a session opened that way."
@@ -276,6 +295,7 @@ mod tests {
             project_name: "star\u{1b}[2J".into(),
             successor: successor.map(str::to_owned),
             closed,
+            opened: successor.is_some(),
             role,
             error: Some("why".into()),
         }

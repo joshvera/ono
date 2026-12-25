@@ -120,6 +120,9 @@ pub struct Outcome {
     pub successor: Option<String>,
     /// Whether the tab was closed, or may have been.
     pub closed: bool,
+    /// Whether the successor's tab is known to be open.
+    #[serde(default)]
+    pub opened: bool,
     pub role: Holder,
     /// None if all of it was done.
     pub error: Option<String>,

@@ -405,6 +405,7 @@ impl Driver {
                     opened_as: OpenedAs::Split,
                     sent_ms: self.always,
                     instance: self.rex.borrow().instance().into(),
+                    effort_only: false,
                 };
                 self.sent_ms = self.always;
                 self.opens().start(&request, SESSION, plan).unwrap();

@@ -566,6 +566,7 @@ fn lost_open(rig: &mut Rig, session: &str) {
         opened_as: ono_rex::OpenedAs::Tab,
         sent_ms: 0,
         instance: "an earlier one".into(),
+        effort_only: false,
     };
     let mut requests = Requests::open(&state, &log).unwrap();
     requests

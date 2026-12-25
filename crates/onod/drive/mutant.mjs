@@ -19,6 +19,7 @@ const files = {
   daemon: "crates/onod/src/daemon.rs",
   prompt: "crates/ono/src/settle/prompt.rs",
   // The status table that onod asks about turns and the gate.
+  report: "crates/onod/src/restarted.rs",
   table: "crates/ono-harnesses/src/status.rs",
 };
 // [module, unique expression, replacement]
@@ -139,6 +140,14 @@ const rules = {
   typing_goes_on_during_a_restart: ["input", "if s.held_for_restart {", "if false {"],
   lifting_the_hold_is_not_told: ["rest", "if was && !held && s.gate && !s.ended {", "if false {"],
   a_moved_conversation_is_restarted: ["rest", "if self.harness != Harness::Claude {", "if true {"],
+  an_agents_own_turn_is_not_a_prompt: ["input", "if matches!(moment, Moment::AgentPrompt) && !self.session(id)?.ended {", "if false {"],
+  a_prompt_ends_agys_work: ["rest", "Moment::Stopped { background } if session.harness == Harness::Agy => *background,", "Moment::Stopped { background } if session.harness == Harness::Agy => *background,\n            Moment::Prompt => false,"],
+  the_close_does_not_look_again: ["report", "if let Some(why) = steps.known()? {", "if let Some(why) = None::<Unrest> {"],
+  a_lost_rex_is_told_as_an_end: ["report", "} => reason.clone(),", "} if reason.is_empty() => reason.clone(),"],
+  the_workers_claim_is_kept: ["report", "(_, failed) if !self.opened => failed,", "(_, failed) if false => failed,"],
+  a_dead_successor_is_kept: ["report", "            self.successor = None;\n", ""],
+  a_dead_session_holds_the_role: ["report", "self.role = Holder::Unknown;", ""],
+  an_unopened_session_is_offered_the_role: ["report", "self.successor.as_deref().filter(|_| self.opened)", "self.successor.as_deref()"],
   a_waiting_question_is_closed: ["rest", "if let Some(busy) = s.busy() {\n            return Ok(Some(Unrest::Busy(busy)));\n        }", ""],
   a_working_agent_is_closed: ["rest", "if let Some(busy) = s.busy() {\n            return Ok(Some(Unrest::Busy(busy)));\n        }\n        // Not only the main record: each of them is something that runs or asks.\n        let works = s.records.values().any(|r| r.status == Status::Working);\n        if works || s.turn.is_some() {", "if false {"],
   gone_hooks_are_not_noticed: ["rest", ".is_ok_and(|text| has_hooks(&text, name)) {", ".is_ok_and(|text| has_hooks(&text, name)) && false {"],

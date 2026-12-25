@@ -8,6 +8,8 @@ use ono_rex::{RecordId, Status};
 use onod::{
     config::{Config, HarnessConfig},
     delivery::Unrest,
+    ipc::{Holder, Outcome},
+    restarted::{Closing, Finish, Successor, close_at_rest, not_closed},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -46,13 +48,97 @@ struct View {
     refused: bool,
     answer: u8,
     told: bool,
+    left: bool,
+    kept: bool,
+    closed: bool,
+    said: u8,
+    worker: u8,
+    open: bool,
+    claims: bool,
+    holds: u8,
+    finish: u8,
+    named: bool,
 }
 
 const CONVERSATION: &str = "c";
 const HOOKS: &str = "ono hook --harness claude --event Stop";
 
+/// A close of the host's session, during whose last look its shell may start to work.
+struct Close<'a> {
+    host: &'a mut Host,
+    work_starts: bool,
+    started: bool,
+}
+
+impl Closing for Close<'_> {
+    type Done = ();
+
+    fn look(&mut self) -> io::Result<Option<Unrest>> {
+        let h = &mut *self.host;
+        h.log.unrest("s", &mut h.tab, &h.time)
+    }
+
+    fn hear(&mut self) -> io::Result<()> {
+        if self.work_starts {
+            self.started = true;
+            let shell = RecordId::Named("shell".into());
+            self.host.queue(shell, Status::Working);
+            self.host.flush();
+        }
+        Ok(())
+    }
+
+    fn known(&mut self) -> io::Result<Option<Unrest>> {
+        self.host.log.unrest_known("s", &self.host.time)
+    }
+
+    fn close(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// What is said of a restart whose new session came out this way.
+fn told(view: &View, how: Successor) -> View {
+    let (role, error) = match view.worker {
+        1 => (Holder::Other, Some("reopened as a worker")),
+        2 => (Holder::Vacant, Some("reopened as a worker")),
+        _ => (Holder::New, None),
+    };
+    let mut outcome = Outcome {
+        session: "s".into(),
+        project_id: "p".into(),
+        project_name: "p".into(),
+        successor: Some("t".into()),
+        closed: true,
+        opened: false,
+        role,
+        error: error.map(str::to_owned),
+    };
+    outcome.arrived(how);
+    let error = outcome.error.as_deref().unwrap_or_default();
+    View {
+        open: outcome.opened,
+        named: outcome.successor.is_some(),
+        claims: error.contains("reopened"),
+        holds: match outcome.role {
+            Holder::New => 0,
+            Holder::Other => 1,
+            Holder::Vacant => 2,
+            Holder::Same | Holder::Unknown => 3,
+        },
+        finish: match outcome.finish() {
+            Finish::Nothing => 0,
+            Finish::Wake => 1,
+            Finish::Assign(_) => 2,
+            Finish::WakeThenAssign => 3,
+        },
+        ..view.clone()
+    }
+}
+
 struct Driver {
     host: Host,
+    agy: Host,
     seen: View,
 }
 
@@ -71,11 +157,14 @@ impl Driver {
         let program = host.dir.0.join("claude");
         fs::write(&program, "#!/bin/sh\n")?;
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755))?;
+        let mut agy = Host::new(Harness::Agy);
+        agy.tab.harness = Some(Harness::Agy);
+        agy.report(Status::Done);
         let seen = View {
             hooked: true,
             ..View::default()
         };
-        Ok(Self { host, seen })
+        Ok(Self { host, agy, seen })
     }
 
     fn readies(&self) -> usize {
@@ -89,10 +178,79 @@ impl Driver {
             refused: false,
             answer: 0,
             told: false,
+            kept: false,
+            closed: false,
+            said: 0,
+            open: false,
+            claims: false,
+            holds: 0,
+            finish: 0,
+            named: false,
             ..self.seen.clone()
         };
         let h = &mut self.host;
         match action {
+            "agent_prompts" => {
+                h.log
+                    .hook("s", Moment::AgentPrompt, None, &mut h.tab, &h.time)?;
+                next.prompted = true;
+            }
+            "agy_leaves_work" | "agy_finishes" | "agy_prompts" => {
+                let agy = &mut self.agy;
+                let moment = match action {
+                    "agy_prompts" => Moment::Prompt,
+                    _ => Moment::Stopped {
+                        background: action == "agy_leaves_work",
+                    },
+                };
+                agy.log.hook("s", moment, None, &mut agy.tab, &agy.time)?;
+                if action != "agy_prompts" {
+                    next.left = action == "agy_leaves_work";
+                }
+            }
+            "agy_looks" => {
+                let agy = &mut self.agy;
+                let found = agy.log.unrest("s", &mut agy.tab, &agy.time)?;
+                next.kept = found == Some(Unrest::Background);
+            }
+            "close_as_work_starts" if next.job => return Ok("refused"),
+            "close" | "close_as_work_starts" => {
+                let work_starts = action == "close_as_work_starts";
+                let close = &mut Close {
+                    host: h,
+                    work_starts,
+                    started: false,
+                };
+                next.closed = close_at_rest(close)?.is_ok();
+                next.job |= close.started;
+            }
+            "rex_was_gone" | "it_had_ended" => {
+                let result = match action {
+                    "rex_was_gone" => HostResult::Failed {
+                        reason: "Rex is not connected".into(),
+                    },
+                    _ => HostResult::Ok,
+                };
+                let report = HostReport::HostResult {
+                    request: "r".into(),
+                    session: "s".into(),
+                    result,
+                };
+                next.said = if not_closed(&report) == "Rex is not connected" {
+                    1
+                } else {
+                    2
+                };
+            }
+            "the_worker_says_it_has_the_role" => next.worker = 0,
+            "the_worker_says_another_has" => next.worker = 1,
+            "the_worker_says_nobody_has" => next.worker = 2,
+            "the_tab_is_up" => next = told(&next, Successor::Up),
+            "the_tab_waits" => next = told(&next, Successor::Waits(BusyState::Starting)),
+            "nothing_is_heard_of_the_agent" => next = told(&next, Successor::Unheard),
+            "rex_says_nothing_of_the_tab" => next = told(&next, Successor::Opening),
+            "no_open_has_come" => next = told(&next, Successor::NotYet),
+            "the_tab_is_gone" => next = told(&next, Successor::Gone),
             "person_prompts" if !next.turn && !next.held => {
                 h.tab.composer.clear();
                 h.hook("go on");

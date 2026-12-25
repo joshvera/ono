@@ -2,12 +2,18 @@ mod common;
 use common::*;
 use ono_harnesses::{Moment, event::*};
 use ono_rex::*;
+use onod::config::{Config, HarnessConfig};
 use onod::decision::{Decisions, Restarts};
+use onod::delivery::Place;
 use onod::delivery::{Abandoned, Ignored, Note, Receipt, Slot, Unread, Unrest};
 use onod::engine::{Engine, Settings};
 use onod::log::Log;
+use onod::names::Names;
 use onod::process::ProcessIdentity;
+use onod::restarted::{Closing, close_at_rest};
 use onod::worker::link::Approvals;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
 fn ready() -> Host {
@@ -895,4 +901,111 @@ fn background_work_that_only_agy_or_codex_tells_of_keeps_a_tab_from_rest() {
     assert_eq!(unrest(&mut h), None);
     h.tab.above = "1 background terminal running · /ps to view".into();
     assert_eq!(unrest(&mut h), Some(Unrest::Background));
+}
+
+#[test]
+fn a_turn_that_the_agent_starts_itself_is_a_fresh_prompt() {
+    let mut h = Host::new(Harness::Claude);
+    h.report(Status::Idle);
+    assert_eq!(unrest(&mut h), None);
+    hook(&mut h, Moment::AgentPrompt);
+    assert_eq!(unrest(&mut h), Some(Unrest::JustPrompted));
+}
+
+#[test]
+fn only_a_later_stop_says_that_agys_background_work_is_over() {
+    for moment in [Moment::Prompt, Moment::Start, Moment::AgentPrompt] {
+        let mut h = Host::new(Harness::Agy);
+        h.tab.harness = Some(Harness::Agy);
+        h.report(Status::Done);
+        hook(&mut h, Moment::Stopped { background: true });
+        hook(&mut h, moment.clone());
+        h.time.0 += 5000;
+        assert_eq!(unrest(&mut h), Some(Unrest::Background), "{moment:?}");
+        hook(&mut h, Moment::Stopped { background: false });
+        assert_eq!(unrest(&mut h), None);
+    }
+}
+
+/// A session at rest, whose shell starts to work while the close looks at it.
+struct Late(Host);
+
+impl Closing for Late {
+    type Done = ();
+
+    fn look(&mut self) -> io::Result<Option<Unrest>> {
+        Ok(unrest(&mut self.0))
+    }
+
+    fn hear(&mut self) -> io::Result<()> {
+        self.0
+            .queue(RecordId::Named("shell".into()), Status::Working);
+        self.0.flush();
+        Ok(())
+    }
+
+    fn known(&mut self) -> io::Result<Option<Unrest>> {
+        self.0.log.unrest_known("s", &self.0.time)
+    }
+
+    fn close(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn what_comes_in_during_the_last_look_keeps_the_tab_open() {
+    let mut h = Host::new(Harness::Claude);
+    h.report(Status::Idle);
+    assert_eq!(
+        close_at_rest(&mut Late(h)).unwrap(),
+        Err(Unrest::Busy(BusyState::Working))
+    );
+}
+
+#[test]
+fn codex_with_an_effort_and_no_model_to_go_on_with_is_not_closed() {
+    let dir = Directory::create();
+    let mut log = Log::open(&dir.0).unwrap();
+    let place = Place {
+        tab: tab_in(0).0,
+        cwd: dir.0.clone(),
+        config_dir: Some(dir.0.clone()),
+        resumed_from: None,
+        by_hand: None,
+        effort_only: true,
+    };
+    log.place("s", Harness::Codex, "boot", place, Names::default())
+        .unwrap();
+    let transcript = dir.0.join("rollout.jsonl");
+    std::fs::write(
+        &transcript,
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"c\"}}\n",
+    )
+    .unwrap();
+    let conversation = serde_json::from_value(serde_json::json!({
+        "id": "c", "transcript": transcript,
+    }))
+    .unwrap();
+    log.converse("s", conversation, &Moment::Start, false)
+        .unwrap();
+    let hooks = dir.0.join("hooks.json");
+    std::fs::write(&hooks, "ono hook --harness codex --event Stop").unwrap();
+    let program = dir.0.join("codex");
+    std::fs::write(&program, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let entry = HarnessConfig {
+        config_dir: dir.0.clone(),
+        hooks,
+    };
+    let config = Config {
+        harnesses: [("codex".to_owned(), entry)].into(),
+        path: Some(dir.0.display().to_string()),
+        ..Config::default()
+    };
+    let why = log.session("s").unwrap().reopen_refusal(&config);
+    assert!(
+        why.as_ref().is_some_and(|w| w.contains("no model")),
+        "{why:?}"
+    );
 }

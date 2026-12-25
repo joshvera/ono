@@ -399,6 +399,7 @@ mod tests {
             opened_as: OpenedAs::Tab,
             sent_ms: 0,
             instance: "rex".into(),
+            effort_only: false,
         };
         opens.start("r", "s", plan).unwrap();
         let lost = OpenError::Unanswered(io::ErrorKind::TimedOut.into());

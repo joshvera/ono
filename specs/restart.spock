@@ -20,6 +20,7 @@ const LOOKS_AT_THE_ROLE: Bool;
 const NOT_WITH_UNDECIDED: Bool;
 const SEES_A_MOVED_CONVERSATION: Bool;
 const CHECKS_THAT_IT_CAN_REOPEN: Bool;
+const SAYS_WHETHER_IT_IS_OPEN: Bool;
 // An assumption.
 const NOBODY_ACTS_IN_THE_GAP: Bool;
 
@@ -58,6 +59,7 @@ type Said =
     | Unchanged
     | Restored
     | Taken
+    | TakenNotOpen
     | IsVacant
 
 struct World {
@@ -311,7 +313,15 @@ impl World {
             phase: Over,
             successor: Absent,
             role,
-            said: if !SAYS_WHERE_THE_ROLE_IS { Restored } else if role == Vacant { IsVacant } else { Taken },
+            said: if !SAYS_WHERE_THE_ROLE_IS {
+                Restored
+            } else if role == Vacant {
+                IsVacant
+            } else if SAYS_WHETHER_IT_IS_OPEN {
+                TakenNotOpen
+            } else {
+                Taken
+            },
         }
     }
 
@@ -388,7 +398,8 @@ impl World {
             Restored => after.role == Successor && after.successor == Up,
             Unchanged => after.old == Open,
             IsVacant => after.role == Vacant,
-            Taken => after.role == Another,
+            Taken => after.role == Another && after.successor == Up,
+            TakenNotOpen => after.role == Another,
             Nothing => true,
         }
     }
@@ -414,6 +425,7 @@ model restart {
     const NOT_WITH_UNDECIDED = true;
     const SEES_A_MOVED_CONVERSATION = true;
     const CHECKS_THAT_IT_CAN_REOPEN = true;
+    const SAYS_WHETHER_IT_IS_OPEN = true;
     const NOBODY_ACTS_IN_THE_GAP = true;
     init = World::init;
     next = World::next;
@@ -539,4 +551,10 @@ model closes_what_it_cannot_reopen {
     const CHECKS_THAT_IT_CAN_REOPEN = false;
     invariants = [World::nothing_is_closed_that_cannot_be_reopened];
     expect = invariant(World::nothing_is_closed_that_cannot_be_reopened);
+}
+
+model says_a_failed_tab_is_open {
+    ..restart;
+    const SAYS_WHETHER_IT_IS_OPEN = false;
+    expect = step_property(World::what_is_said_is_true);
 }

@@ -144,6 +144,7 @@ fn a_marker_that_two_sessions_were_given_names_neither() {
     let mut h = by_hand(Status::Idle);
     let place = Place {
         by_hand: agent(),
+        effort_only: false,
         ..h.s().place().unwrap().clone()
     };
     h.log

@@ -537,3 +537,19 @@ fn a_new_claude_whose_hooks_do_not_run_is_no_success() {
     assert!(why.contains("heard nothing"), "{done:?}");
     assert_eq!((done.role, done.closed), (Holder::New, true));
 }
+
+#[test]
+fn a_wait_of_no_time_still_looks_at_the_tab() {
+    let team = Team::new();
+    let boss = team.orchestrator();
+    let id = session(&boss).to_owned();
+    team.prompt(&boss, "first", "build it");
+    team.until_state(&boss, "first", "completed");
+    team.until_status(&boss, "idle");
+    team.until_acknowledged();
+    thread::sleep(Duration::from_secs(6));
+
+    approve_for(&team, "at-once", &[&id], 0);
+    let done = outcome(restart(&team, "at-once"));
+    assert_eq!((done.role, done.error.as_deref()), (Holder::New, None));
+}

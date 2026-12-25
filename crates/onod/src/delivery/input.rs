@@ -343,6 +343,10 @@ impl Log {
                 })?;
             }
         }
+        // It begins a turn too, before Rex says that the agent works.
+        if matches!(moment, Moment::AgentPrompt) && !self.session(id)?.ended {
+            self.hears_of_rest(id, &moment, prompt.is_some(), clock)?;
+        }
         if self.session(id)?.ended
             || matches!(
                 moment,

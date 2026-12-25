@@ -86,7 +86,7 @@ What `onod` cannot see is lost by a restart: session-scoped schedules (Claude Co
 
 While it waits, **`onod` types nothing new into the sessions of this restart that it is working on**: a delivery is answered `busy(closing)`, or a busy orchestrator would never be at rest. Its mail waits in the mailbox, and goes to the role afterwards. This hold is separate from the gate, and from `closing` (a tab out of sight). When it is lifted without a close and the gate is open, `onod` reports `ready` again, so that the worker sends what waited.
 
-It waits `--wait` seconds for each session (default 600, at most 3600). The checks of section 2 are made again right before the close. If `ono` goes away while `onod` waits (Ctrl+C), nothing is closed.
+It waits `--wait` seconds for each session (default 600, at most 3600). The checks of section 2 are made again right before the close, and what Rex has said during the last look is taken in and checked once more. However short the wait, the tab is looked at. If `ono` goes away while `onod` waits (Ctrl+C), nothing is closed.
 
 **A gap remains**, as with a paste: a person who types between the last look and the close loses that text.
 
@@ -101,6 +101,8 @@ It waits `--wait` seconds for each session (default 600, at most 3600). The chec
 From step 2 on, `onod` finishes by itself, whether or not `ono` is still there, and writes the outcome to its log.
 
 ## 5. What is said when it fails
+
+Nothing is said to be open unless its tab is known to be. Otherwise the commands begin with `agents_wake`, and `ono` does not repeat the worker's word that the conversation was reopened.
 
 Every failure says where the role stands: **held by the same session**, **held by the new one**, **held by another**, **vacant**, or **not known**.
 
@@ -130,7 +132,7 @@ The commands to finish by hand are `agents_wake` with the old session, then `pro
 
 Not tried: the password itself (`sudo` and `/etc/ono-sendai`), a restart of Codex, `agy` or Pi, the footer of Codex in a restart (only its reading has a test), `agy`'s `fullyIdle`, `--all-orchestrators` with several, and a deployed worker.
 
-Two drive tests replay models against the shipped code, and each has mutants of that code that have to diverge. [`crates/onod/drive/restart.spock`](../../crates/onod/drive/restart.spock) steps the delivery log: what rest is, what is kept back during a restart, and what keeps the conversation from being reopened (moved, no transcript, hooks gone, another config directory). [`packages/ono-otp/drive/restart.spock`](../../packages/ono-otp/drive/restart.spock) steps the worker's restore. Neither replays the sequence between them (close, wait, ask, open), which the tests above run. Nor do they cover held text or an unconfirmed prompt, subagents, background work of agy or Codex, any harness but Claude Code, a missing program, or a new agent that no hook is heard of (only an ignored test with a real Claude Code does, so CI does not).
+Two drive tests replay models against the shipped code, and each has mutants of that code that have to diverge. [`crates/onod/drive/restart.spock`](../../crates/onod/drive/restart.spock) steps the delivery log: what rest is, what is kept back during a restart, what keeps the conversation from being reopened (moved, no transcript, hooks gone, another config directory), a turn that the agent starts itself, work that agy leaves running, the check that is made again at the close, and what is said when the new tab does not come up. [`packages/ono-otp/drive/restart.spock`](../../packages/ono-otp/drive/restart.spock) steps the worker's restore. Neither replays the sequence between them (close, wait, ask, open), which the tests above run. The check at the close is replayed with the delivery log in place of the engine. Nor do they cover held text or an unconfirmed prompt, subagents, background work of agy or Codex, any harness but Claude Code, a missing program, or a new agent that no hook is heard of (only an ignored test with a real Claude Code does, so CI does not).
 
 ## 7. Not included
 

@@ -274,6 +274,7 @@ impl Host {
             config_dir: Some(dir.0.clone()),
             resumed_from: None,
             by_hand,
+            effort_only: false,
         };
         log.place("s", h, "boot", place, Names::default()).unwrap();
         Self {

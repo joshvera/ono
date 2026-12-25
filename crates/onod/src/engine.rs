@@ -43,7 +43,7 @@ pub(crate) use adoption::Adopted;
 mod deciding;
 mod restarting;
 pub(crate) use deciding::{Question, Restarted, Told};
-pub(crate) use restarting::{Refused, Successor};
+pub(crate) use restarting::{CloseOf, Refused};
 
 const NOT_CONNECTED: &str = "Rex is not connected";
 const RECONNECT_MS: u64 = 1000;
@@ -682,6 +682,7 @@ impl Engine {
             config_dir: None,
             resumed_from: None,
             by_hand: Some(agent),
+            effort_only: false,
         };
         self.log
             .place(&id, harness, &self.boot, place, Names::default())?;
@@ -1287,11 +1288,16 @@ impl Engine {
     /// Carries out a command once. A repeated request gets the stored answer.
     /// A failure is stored only if repeating the command could do harm or no good.
     pub fn begin(&mut self, command: &HostCommand) -> io::Result<Next> {
+        // Whether Rex is there has to be known before anything is written down.
+        self.pump()?;
+        self.begin_heard(command)
+    }
+
+    /// As `begin`, after what Rex has said has been taken in.
+    pub(crate) fn begin_heard(&mut self, command: &HostCommand) -> io::Result<Next> {
         let HostCommand {
             request, session, ..
         } = command;
-        // Whether Rex is there has to be known before anything is written down.
-        self.pump()?;
         if let Some((session, result)) = self.opens.outcome(request) {
             return Ok(done(request, &session, result));
         }
@@ -1326,6 +1332,7 @@ impl Engine {
                             config_dir: open.config_dir.clone(),
                             resumed_from: open.resumed_from.clone(),
                             label: open.label.clone(),
+                            effort_only: open.effort.is_some() && open.model.is_none(),
                         };
                         self.opens.start(request, session, plan)?;
                         self.answer_trust(open);
@@ -1439,6 +1446,7 @@ impl Engine {
             resumed_from,
             label,
             opened_as,
+            effort_only,
             ..
         } = plan.clone();
         let place = Place {
@@ -1447,6 +1455,7 @@ impl Engine {
             config_dir: Some(config_dir),
             resumed_from,
             by_hand: None,
+            effort_only,
         };
         let names = Names::opened(label, opened_as == OpenedAs::Split);
         self.log.place(session, harness, &self.boot, place, names)?;
