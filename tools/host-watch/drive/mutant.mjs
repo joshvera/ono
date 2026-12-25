@@ -29,6 +29,7 @@ if (!Object.hasOwn(rules, fault)) throw new Error("no rule is called " + fault);
 const [changed, before, after] = rules[fault];
 const root = resolve("target/host-watch-drive", fault);
 const crate = "tools/host-watch";
+const shared = "crates/processes";
 const read = path => readFileSync(path, "utf8");
 function put(path, data) {
   const to = resolve(root, path);
@@ -38,7 +39,7 @@ function put(path, data) {
 }
 // A name of its own, so that no copy runs what was compiled for another.
 const name = "host-watch-" + fault.replaceAll("_", "-");
-put("Cargo.toml", read("Cargo.toml").replace(/^members = .*$/m, `members = ["${crate}"]`));
+put("Cargo.toml", read("Cargo.toml").replace(/^members = .*$/m, `members = ["${crate}", "${shared}"]`));
 put("Cargo.lock", read("Cargo.lock"));
 put(crate + "/Cargo.toml", read(crate + "/Cargo.toml").replace('name = "host-watch"', `name = "${name}"`) + '\n[lib]\nname = "host_watch"\n');
 for (const file of readdirSync(crate + "/src")) {
@@ -49,6 +50,8 @@ for (const file of readdirSync(crate + "/src")) {
   }
   put(`${crate}/src/${file}`, source);
 }
+put(shared + "/Cargo.toml", read(shared + "/Cargo.toml"));
+for (const file of readdirSync(shared + "/src")) put(`${shared}/src/${file}`, read(`${shared}/src/${file}`));
 put(`${crate}/examples/${fault}.rs`, read(crate + "/examples/drive.rs"));
 const { status } = spawnSync(
   "cargo",
