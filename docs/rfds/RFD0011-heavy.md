@@ -165,7 +165,7 @@ Callers notice nothing: `HEAVY_GB`, `HEAVY_CPUS`, `--status` and exit code 88 me
 
 A drive finds only what its made-up system can do, and an earlier one was kinder than a kernel. Now it tells of forks in any order, late, and only below processes that the present guard follows. Parents end before a list shows them, process IDs are used again, and another job in the folder has lost its front. The folder cannot be written for a while, and the machine sleeps. The guards that choose who goes when memory is low are the real ones, and those that should not go decide first.
 
-Building them changed the guard's model in four places: the command is there, halted, before it runs; a front whose guards all fail refuses a job that has not begun; a guard decides about a budget only by what it has noted; and a process ID can be used again at any time.
+Building them changed the guard's model in four places: the command is there, halted, before it runs; a front whose guards all fail refuses a job that has not begun; a guard decides about a budget only by what it has noted; and a process ID can be used again at any time. The review of the code added a fifth: the state folder can become impossible to write, for a while or for good, and what a front and the guards do then (section 6).
 
 **End to end,** with the real program, on Linux in CI and on macOS at the head of the pull request. The models do not cover these:
 
