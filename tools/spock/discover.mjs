@@ -23,8 +23,9 @@ export const drives = [
   ...find("packages/*/drive/*.spock"),
 ];
 
-// These take minutes each. All others together take less than one.
-const largeSpecs = ["specs/delivery.spock", "specs/ono-otp.spock"];
+// Each needs more memory than CI gives it, about 17 GiB, and swaps: the same models of role-timer.spock have taken 4
+// minutes and 16. All others together take about 5.
+const largeSpecs = ["specs/delivery.spock", "specs/ono-otp.spock", "specs/role-timer.spock"];
 
 /** One shard for each file in `alone`, and one named `rest` for the others. */
 function shards(files, alone) {
