@@ -35,7 +35,8 @@ Before the password, `ono` lists the orchestrators that match, and for each one 
 | Claude Code has moved the conversation to a background session (section 2a) | resuming it would leave the newer conversation, and whatever it runs, behind |
 | Started by hand (also if adopted) | `ono` does not know how to resume it and does not close a person's tab |
 | No conversation yet | nothing to resume |
-| Working folder gone, harness without hooks or program | the reopen would fail |
+| Working folder gone, harness without program | the reopen would fail |
+| The hooks file no longer has ono's hooks in it | the new agent would run unheard, and `onod` could not resume it later |
 | The harness is now opened with another config directory | its conversation is not there |
 | No transcript | `--resume` finds nothing. Claude Code writes none before the first prompt (found by trying: the restart closed such a session and left the role vacant), and deletes old ones |
 | Not connected to a worker, or one that does not know `restart` | the role could not be restored |
@@ -113,6 +114,7 @@ Every failure says where the role stands: **held by the same session**, **held b
 | the tab does not open, or the new session ends | vacant | why |
 | Rex does not answer the open | held by the new one | `ono settle --no-tab` |
 | the new session does not come up | held by the new one | what it waits for |
+| no hook of a new Claude Code is heard (they are disabled in the project's settings, say) | held by the new one | that its hooks do not run |
 | another session has the role | held by another | the conversation is open again as a worker |
 | `onod` stops | not known | the commands |
 

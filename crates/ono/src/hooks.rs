@@ -4,7 +4,10 @@ use crate::{
     args::Args,
     config::{self, State},
 };
-use ono_harnesses::{event::Harness, install::Installer};
+use ono_harnesses::{
+    event::Harness,
+    install::{Installer, has_hooks},
+};
 use onod::config::{self as names, Config, HarnessConfig};
 use std::{fs, path::Path, process::ExitCode};
 
@@ -116,11 +119,7 @@ pub fn check(config: &Config) -> Vec<(String, bool)> {
 fn find(file: &Path, name: &str) -> Result<(), String> {
     let text = fs::read_to_string(file).map_err(|e| format!("cannot read the hooks ({e})"))?;
     let ono = std::env::current_exe().map_err(|e| e.to_string())?;
-    let ours = match name {
-        "pi" => text.starts_with("// Installed by ono."),
-        _ => text.contains(&format!(" hook --harness {name} --event ")),
-    };
-    if !ours {
+    if !has_hooks(&text, name) {
         return Err("ono's hooks are missing".into());
     }
     if !text.contains(&*ono.to_string_lossy()) {

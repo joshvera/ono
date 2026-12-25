@@ -7,7 +7,7 @@ use crate::{
     delivery::Unrest,
     ipc::{Candidate, Targets},
 };
-use ono_harnesses::event::Role;
+use ono_harnesses::{event::Role, install::has_hooks};
 use std::path::Path;
 
 /// The ID of the last approval that has started a restart, in the state directory.
@@ -88,9 +88,12 @@ impl Engine {
             Ok((entry, ..)) => entry,
             Err(why) => return Some(why),
         };
-        if !entry.hooks.is_file() {
+        // The file is often the person's own settings, which outlasts ono's part of it.
+        if !std::fs::read_to_string(&entry.hooks).is_ok_and(|text| has_hooks(&text, name)) {
             let hooks = entry.hooks.display();
-            return Some(format!("{hooks} with ono's hooks for {name} is gone"));
+            return Some(format!(
+                "ono's hooks for {name} are not in {hooks}: run `ono hooks install`"
+            ));
         }
         let real = |dir: &Path| dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
         if let Some(opened) = session.place().and_then(|p| p.config_dir.as_deref())
@@ -139,6 +142,12 @@ impl Engine {
         if let Ok(session) = self.log.session(id) {
             if session.ended() {
                 return Successor::Gone;
+            }
+            // Claude Code's hooks name the conversation as it starts. Without them onod
+            // would neither see the agent work nor be able to resume it.
+            let is_claude = session.harness() == Harness::Claude;
+            if is_claude && session.conversation().is_none() {
+                return Successor::Unheard;
             }
             return match session.waiting_for() {
                 Some(
@@ -212,6 +221,8 @@ pub(crate) enum Successor {
     NotYet,
     Opening,
     Waits(BusyState),
+    /// The tab is open, and no hook of its agent has been heard.
+    Unheard,
     Up,
     /// Its tab did not open, or it has ended.
     Gone,

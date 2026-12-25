@@ -481,6 +481,13 @@ fn what_would_make_the_reopen_fail_is_refused_before_the_close() {
     fs::write(&file, config.to_string()).unwrap();
     assert!(why().contains("its conversation is in"), "{}", why());
 
+    let mut config: Value = serde_json::from_str(&good).unwrap();
+    let hooks = team.rig.file("../other.json");
+    fs::write(&hooks, "{}").unwrap();
+    config["harnesses"][&name]["hooks"] = json!(hooks);
+    fs::write(&file, config.to_string()).unwrap();
+    assert!(why().contains("hooks for"), "{}", why());
+
     approve_for(&team, "preflight", &[&id], 3);
     let left = outcome(restart(&team, "preflight"));
     assert!(left.error.is_some(), "{left:?}");
@@ -503,4 +510,30 @@ fn a_real_claude_that_has_no_transcript_yet_is_not_restarted() {
     assert!(why.contains("no transcript"), "{left:?}");
     assert_eq!((left.role, left.closed), (Holder::Same, false));
     assert!(!team.rig.session(&id, |s| s.ended()));
+}
+
+#[test]
+#[ignore = "needs rex, node and claude; takes two minutes"]
+fn a_new_claude_whose_hooks_do_not_run_is_no_success() {
+    let team = Team::of(Rig::start(Harness::Claude));
+    let boss = team.orchestrator();
+    let id = session(&boss).to_owned();
+    team.prompt(&boss, "first", "build it");
+    team.until_state(&boss, "first", "completed");
+    team.until_acknowledged();
+    // In the project's own settings, which onod does not read. The running agent has
+    // taken its hooks already.
+    let settings = team.rig.file(".claude");
+    fs::create_dir_all(&settings).unwrap();
+    fs::write(
+        settings.join("settings.json"),
+        r#"{"disableAllHooks":true}"#,
+    )
+    .unwrap();
+
+    approve_for(&team, "unheard", &[&id], 30);
+    let done = outcome(restart(&team, "unheard"));
+    let why = done.error.clone().unwrap_or_default();
+    assert!(why.contains("heard nothing"), "{done:?}");
+    assert_eq!((done.role, done.closed), (Holder::New, true));
 }

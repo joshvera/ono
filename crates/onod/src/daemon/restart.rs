@@ -372,6 +372,11 @@ fn await_successor(
         )),
         Successor::NotYet => Some("the worker's command to open it has not come".to_owned()),
         Successor::Waits(why) => Some(format!("the new tab is open, but {}", Unrest::Busy(why))),
+        Successor::Unheard => Some(
+            "the new tab is open, but onod has heard nothing from its agent: see that ono's \
+             hooks run there"
+                .to_owned(),
+        ),
     };
     outcome.error = outcome.error.take().or(failed);
     Ok(())
