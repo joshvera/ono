@@ -1,0 +1,466 @@
+// How host-watch tells an orchestrator about one problem, such as a disk that is nearly full: at most once for
+// each change, never again while it lasts, and not lost while ono can be reached.
+//
+// `problem` is what is really the case, and counts how often it has begun. `book` is what host-watch has in memory and
+// `disk` its state file. Each time that it sees a problem begin, the incident gets a new number. In the program that is
+// the time, so a number that was lost with a crash is not given again. A change is 2n for "n began" and 2n + 1 for "n is
+// over". It is also the request ID, by which ono-worker knows a second try, so `inbox` is a set.
+//
+// The tests at the end replay the same model against the real code: tools/host-watch/examples/drive.rs.
+
+const INCIDENTS: Int;
+const NUMBERS: Int;
+const TROUBLES: Int;
+const PROMPTS_PER_HOUR: Int;
+const SAVES_BEFORE_SENDING: Bool;
+const REMEMBERS_WHAT_WAS_NOT_TOLD: Bool;
+const SETTLES_WHAT_WAS_SENT: Bool;
+const SAME_ID_FOR_A_SECOND_TRY: Bool;
+const COUNTS_A_LOST_ANSWER: Bool;
+const DISK_CAN_BE_FULL: Bool;
+
+type Number = 0..=NUMBERS;
+type Change = 0..=(2 * NUMBERS + 1);
+
+struct Book {
+    // The incident that is open, or 0.
+    open: Number,
+    // The latest whose beginning was told.
+    told: Number,
+    // Those that are over, and nobody was told that.
+    past: Set<Number>,
+    // The changes that were sent in the last hour, or may have been.
+    sent: Set<Change>,
+}
+
+fn latest(numbers: Set<Number>) -> Number {
+    choose n in numbers { all m in numbers { m <= n } }
+}
+
+impl Book {
+    // How things are now, not how they were. 0 is nothing.
+    fn news(self) -> Int {
+        if self.open != 0 {
+            if self.told == self.open { 0 } else { 2 * self.open }
+        } else if self.past == {} {
+            0
+        } else {
+            2 * latest(self.past) + 1
+        }
+    }
+
+    // A notice also speaks of what came before it.
+    fn covered(self) -> Set<Number> {
+        if self.open != 0 { self.past | {self.open} } else { self.past }
+    }
+
+    fn settle(self, change: Int) -> Book {
+        let n = change / 2;
+        if change % 2 == 0 {
+            // It can be over by now, and that is still to be told.
+            Book {
+                ..self,
+                told: if SETTLES_WHAT_WAS_SENT { n } else { self.open },
+                past: { p for p in self.past if p >= n },
+            }
+        } else {
+            Book { ..self, past: { p for p in self.past if p > n } }
+        }
+    }
+}
+
+struct World {
+    problem: 0..=INCIDENTS,
+    is_there: Bool,
+    // Which beginning each number stands for.
+    numbered: Seq<Int>,
+    up: Bool,
+    book: Book,
+    disk: Book,
+    // The prompt that waits for its answer, or 0.
+    asked: Change,
+    arrived: Bool,
+    troubles: 0..=TROUBLES,
+    // What the orchestrator has.
+    inbox: Set<Change>,
+    knows: Number,
+    heard: Set<Number>,
+    prompts: Int,
+    // History.
+    saved: Set<Number>,
+    twice: Bool,
+}
+
+impl World {
+    action init() -> World {
+        let empty = Book { open: 0, told: 0, past: {}, sent: {} };
+        World {
+            problem: 0,
+            is_there: false,
+            numbered: [],
+            up: true,
+            book: empty,
+            disk: empty,
+            asked: 0,
+            arrived: false,
+            troubles: 0,
+            inbox: {},
+            knows: 0,
+            heard: {},
+            prompts: 0,
+            saved: {},
+            twice: false,
+        }
+    }
+
+    action problem_begins(self) -> World {
+        require !self.is_there && self.problem < INCIDENTS;
+        Self { ..self, is_there: true, problem: self.problem + 1 }
+    }
+
+    action problem_ends(self) -> World {
+        require self.is_there;
+        Self { ..self, is_there: false }
+    }
+
+    action look(self) -> World {
+        require self.up && self.is_there != (self.book.open != 0);
+        if self.is_there {
+            require self.numbered.len() < NUMBERS;
+            Self {
+                ..self,
+                numbered: self.numbered.push(self.problem),
+                book: Book { ..self.book, open: self.numbered.len() + 1 },
+            }
+        } else {
+            let is_forgotten = !REMEMBERS_WHAT_WAS_NOT_TOLD && self.book.told != self.book.open;
+            Self {
+                ..self,
+                book: Book {
+                    ..self.book,
+                    open: 0,
+                    past: if is_forgotten { self.book.past } else { self.book.past | {self.book.open} },
+                },
+            }
+        }
+    }
+
+    fn saves(self) -> World {
+        Self { ..self, disk: self.book, saved: self.saved | self.book.covered() }
+    }
+
+    action save(self) -> World {
+        require self.up && self.book != self.disk;
+        self.saves()
+    }
+
+    // The prompt goes out. It arrives, or it does not.
+    action send(self, arrives: Bool, is_saved: Bool) -> World {
+        require is_saved || DISK_CAN_BE_FULL || !SAVES_BEFORE_SENDING;
+        require self.up && self.asked == 0;
+        let change = self.book.news();
+        require change != 0;
+        require arrives || self.troubles < TROUBLES;
+        // A second try is no second prompt.
+        require change in self.book.sent || self.book.sent.len() < PROMPTS_PER_HOUR;
+        let counted = Self {
+            ..self,
+            asked: change,
+            arrived: arrives,
+            troubles: if arrives { self.troubles } else { self.troubles + 1 },
+            book: Book { ..self.book, sent: self.book.sent | {change} },
+        };
+        let ready = if is_saved { counted.saves() } else { counted };
+        if arrives { ready.arrives(change) } else { ready }
+    }
+
+    fn arrives(self, change: Int) -> World {
+        let n = change / 2;
+        if change in self.inbox {
+            Self { ..self, twice: self.twice || !SAME_ID_FOR_A_SECOND_TRY }
+        } else {
+            Self {
+                ..self,
+                inbox: self.inbox | {change},
+                knows: if change % 2 == 0 { n } else { 0 },
+                heard: self.heard | self.book.covered(),
+                prompts: self.prompts + 1,
+                twice:
+                    self.twice
+                    || exists c in self.inbox {
+                        c % 2 == change % 2 && self.numbered[c / 2 - 1] == self.numbered[n - 1]
+                    },
+            }
+        }
+    }
+
+    fn is_answered(self) -> World {
+        Self { ..self, asked: 0, arrived: false }
+    }
+
+    action answer(self) -> World {
+        require self.asked != 0 && self.arrived;
+        let done = self.is_answered();
+        Self { ..done, book: self.book.settle(self.asked) }
+    }
+
+    // No answer in time, or a refusal. ono-worker also refuses when a machine is late, so the prompt can have arrived.
+    action lose_the_answer(self) -> World {
+        require self.asked != 0 && (!self.arrived || self.troubles < TROUBLES);
+        let done = self.is_answered();
+        let sent = if COUNTS_A_LOST_ANSWER { self.book.sent } else { self.book.sent - {self.asked} };
+        Self { ..done, troubles: if self.arrived { self.troubles + 1 } else { self.troubles }, book: Book { ..self.book, sent } }
+    }
+
+    action crash(self) -> World {
+        require self.up && self.troubles < TROUBLES;
+        let done = self.is_answered();
+        Self { ..done, troubles: self.troubles + 1, up: false, book: self.disk }
+    }
+
+    action boot(self) -> World {
+        require !self.up;
+        Self { ..self, up: true }
+    }
+
+    action hour_passes(self) -> World {
+        require self.asked == 0 && (self.book.sent != {} || self.disk.sent != {});
+        Self {
+            ..self,
+            prompts: 0,
+            book: Book { ..self.book, sent: {} },
+            disk: Book { ..self.disk, sent: {} },
+        }
+    }
+
+    action next(self) -> World {
+        any {
+            self.problem_begins(),
+            self.problem_ends(),
+            self.look(),
+            self.save(),
+            any arrives: Bool {
+                any is_saved: Bool {
+                    self.send(arrives, is_saved)
+                }
+            },
+            self.answer(),
+            self.lose_the_answer(),
+            self.crash(),
+            self.boot(),
+            self.hour_passes(),
+        }
+    }
+
+    // ─── What has to hold ──────────────────────────────────────────────────
+
+    fn is_quiet(self) -> Bool {
+        self.up && self.asked == 0 && self.book.news() == 0
+    }
+
+    // Also not after a crash, and not under another number.
+    fn each_change_is_told_once(self) -> Bool {
+        !self.twice
+    }
+
+    fn at_most_so_many_prompts_an_hour(self) -> Bool {
+        self.prompts <= PROMPTS_PER_HOUR
+    }
+
+    // With nothing more to tell, the orchestrator knows how things are.
+    fn quiet_means_known(self) -> Bool {
+        self.is_quiet() ==> self.knows == self.book.open
+    }
+
+    // Also one that was over before anybody could be told.
+    fn no_incident_is_lost(self) -> Bool {
+        self.is_quiet() ==> self.saved <= self.heard
+    }
+
+    fn news_is_told() -> Temporal {
+        leads_to(fn(w: World) { w.up && w.book.news() != 0 }, fn(w: World) { w.is_quiet() })
+    }
+}
+
+model host_watch {
+    const INCIDENTS = 3;
+    const NUMBERS = 4;
+    const TROUBLES = 3;
+    const PROMPTS_PER_HOUR = 2;
+    const SAVES_BEFORE_SENDING = true;
+    const REMEMBERS_WHAT_WAS_NOT_TOLD = true;
+    const SETTLES_WHAT_WAS_SENT = true;
+    const SAME_ID_FOR_A_SECOND_TRY = true;
+    const COUNTS_A_LOST_ANSWER = true;
+    const DISK_CAN_BE_FULL = false;
+    init = World::init;
+    next = World::next;
+    invariants = [
+        World::each_change_is_told_once,
+        World::at_most_so_many_prompts_an_hour,
+        World::quiet_means_known,
+        World::no_incident_is_lost,
+    ];
+    deadlock = false;
+}
+
+model news_is_told {
+    ..host_watch;
+    const INCIDENTS = 2;
+    const NUMBERS = 3;
+    const TROUBLES = 2;
+    properties = [World::news_is_told];
+    fairness = [
+        weakly_fair(fn(w: World) { w.look() }),
+        weakly_fair(fn(w: World) { w.send(true, true) }),
+        weakly_fair(fn(w: World) { w.answer() }),
+        weakly_fair(fn(w: World) { w.lose_the_answer() }),
+        weakly_fair(fn(w: World) { w.boot() }),
+        weakly_fair(fn(w: World) { w.hour_passes() }),
+    ];
+}
+
+// Controls. Each one has to fail.
+model sends_before_it_saves {
+    ..host_watch;
+    const SAVES_BEFORE_SENDING = false;
+    invariants = [World::each_change_is_told_once];
+    expect = invariant(World::each_change_is_told_once);
+}
+
+// A limit, not a mistake: if the disk is too full for the state file, news still goes out, and a crash can repeat it.
+model a_crash_while_the_disk_is_full {
+    ..host_watch;
+    const DISK_CAN_BE_FULL = true;
+    invariants = [World::each_change_is_told_once];
+    expect = invariant(World::each_change_is_told_once);
+}
+
+model another_id_for_a_second_try {
+    ..host_watch;
+    const SAME_ID_FOR_A_SECOND_TRY = false;
+    invariants = [World::each_change_is_told_once];
+    expect = invariant(World::each_change_is_told_once);
+}
+
+model forgets_what_was_not_told {
+    ..host_watch;
+    const REMEMBERS_WHAT_WAS_NOT_TOLD = false;
+    invariants = [World::no_incident_is_lost];
+    expect = invariant(World::no_incident_is_lost);
+}
+
+model settles_what_is_open_now {
+    ..host_watch;
+    const SETTLES_WHAT_WAS_SENT = false;
+    invariants = [World::quiet_means_known];
+    expect = invariant(World::quiet_means_known);
+}
+
+model a_lost_answer_does_not_count {
+    ..host_watch;
+    const COUNTS_A_LOST_ANSWER = false;
+    invariants = [World::at_most_so_many_prompts_an_hour];
+    expect = invariant(World::at_most_so_many_prompts_an_hour);
+}
+
+// ─── The real code ─────────────────────────────────────────────────────────
+
+model driven {
+    ..host_watch;
+    const INCIDENTS = 4;
+    const NUMBERS = 5;
+    const TROUBLES = 4;
+}
+
+// So that a second try at the end of the hour is common.
+model driven_at_one_an_hour {
+    ..driven;
+    const PROMPTS_PER_HOUR = 1;
+}
+
+test host_watch_drive {
+    model = driven;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "host-watch", "--example", "drive", "--", "2"];
+    seeds = 64;
+    steps = 60;
+    coverage = strict;
+    disabled_every = 4;
+    expect = ok;
+}
+
+test host_watch_drive_at_one_an_hour {
+    ..host_watch_drive;
+    model = driven_at_one_an_hour;
+    args = ["run", "-q", "--locked", "-p", "host-watch", "--example", "drive", "--", "1"];
+}
+
+// Copies of the code with one rule broken: tools/host-watch/drive/mutant.mjs.
+test sends_before_it_saves {
+    ..host_watch_drive;
+    runtime = node;
+    entry = "tools/host-watch/drive/mutant.mjs";
+    args = ["sends_before_it_saves", "2"];
+    seeds = 128;
+    expect = diverges;
+}
+
+test a_crash_forgets_what_was_told {
+    ..sends_before_it_saves;
+    args = ["a_crash_forgets_what_was_told", "2"];
+}
+
+test a_lost_answer_is_taken_for_a_yes {
+    ..sends_before_it_saves;
+    args = ["a_lost_answer_is_taken_for_a_yes", "2"];
+}
+
+test forgets_what_was_not_told {
+    ..sends_before_it_saves;
+    args = ["forgets_what_was_not_told", "2"];
+}
+
+test settles_what_is_open_now {
+    ..sends_before_it_saves;
+    args = ["settles_what_is_open_now", "2"];
+}
+
+test forgets_an_end_during_the_prompt {
+    ..sends_before_it_saves;
+    args = ["forgets_an_end_during_the_prompt", "2"];
+}
+
+test an_end_settles_later_incidents {
+    ..sends_before_it_saves;
+    args = ["an_end_settles_later_incidents", "2"];
+}
+
+test tells_again_while_it_lasts {
+    ..sends_before_it_saves;
+    args = ["tells_again_while_it_lasts", "2"];
+}
+
+test tells_how_it_was {
+    ..sends_before_it_saves;
+    args = ["tells_how_it_was", "2"];
+}
+
+test prompts_are_not_counted {
+    ..sends_before_it_saves;
+    args = ["prompts_are_not_counted", "2"];
+}
+
+test a_second_try_is_a_second_prompt {
+    ..sends_before_it_saves;
+    model = driven_at_one_an_hour;
+    args = ["a_second_try_is_a_second_prompt", "1"];
+    expect = refused_enabled;
+}
+
+test the_hour_never_ends {
+    ..sends_before_it_saves;
+    args = ["the_hour_never_ends", "2"];
+}

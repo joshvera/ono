@@ -3,4 +3,5 @@ packages:
   - packages/ono-mcp
   - packages/ono-worker
   - packages/ono-web
+  - tools/host-watch
   - tools/pr-watch
