@@ -147,10 +147,11 @@ struct Record {
     #[serde(default)]
     id: String,
     updated_at: String,
+    // Only a rest needs these two. Whatever else is in them must not cost the report.
     #[serde(default)]
-    effective_app: String,
+    effective_app: Value,
     #[serde(default)]
-    msg: Option<String>,
+    msg: Value,
     #[serde(flatten)]
     state: State,
 }
@@ -217,7 +218,7 @@ pub(crate) fn report(value: Value) -> Result<(RecordId, Report)> {
     let record: Record = serde_json::from_value(value)?;
     let rests = record.id.is_empty()
         && record.effective_app == "claude-code"
-        && record.msg.as_deref().is_some_and(counts_shells);
+        && record.msg.as_str().is_some_and(counts_shells);
     let status = match record.state {
         State::Idle => Status::Idle,
         State::Working if rests => Status::Resting,
@@ -285,6 +286,8 @@ mod tests {
             // The shell's own record.
             json!({ "id": "b5wsia321" }),
             json!({ "effective_app": "codex" }),
+            json!({ "effective_app": null }),
+            json!({ "msg": 1 }),
         ] {
             assert_eq!(reported(fields.clone()), Status::Working, "{fields}");
         }
