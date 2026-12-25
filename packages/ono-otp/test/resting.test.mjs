@@ -176,6 +176,63 @@ test("one at rest that a person's text keeps from being prompted is not silent",
   assert.doesNotMatch(account.given.join(), /Supervision: silent/);
 });
 
+/** What else can shut the gate of one at rest. */
+const shutting = {
+  "is on its way": () => {},
+  "is on its way, and then meets a person's text": () => {},
+  "was given up on, and settled by a person": (account, key) => {
+    account.must({ type: "unresolved", key });
+    account.must({ type: "settle", settle: { ...key, action: "release" } });
+    account.must({ type: "settled", key, gateOpen: false });
+    account.must({ type: "tab_hold", state: "dirty", key: { session: key.session, attempt: key.attempt } });
+  },
+};
+
+/** At rest for ten minutes, with a prompt that keeps the next one out, and the orchestrator on another host. */
+function shutAtRest(how) {
+  const account = resting({ prompted: true });
+  const { key } = account.delivery();
+  shutting[how](account, key);
+  return Object.assign(account, { key });
+}
+const stuckBehind = account => [...account.state.stuck.values()].map(({ cause }) => cause);
+
+for (const how of Object.keys(shutting)) {
+  test(`one at rest is not silent once its rest is reported while a prompt ${how}`, () => {
+    const account = shutAtRest(how);
+    account.tell(account.worker, { type: "resting", turn: account.turn });
+    if (how.endsWith("text")) {
+      account.must({ type: "composer_refusal", session: account.worker, refused: true });
+      account.busy(account.key, "composer");
+    }
+    assert.equal(account.state.sessions.get(account.worker).silence, null);
+    if (how !== "is on its way") assert.deepEqual(stuckBehind(account), ["composer"]);
+    account.pass(4 * 60);
+    assert.doesNotMatch(account.given.join(), /Supervision: silent/);
+  });
+
+  test(`a delete that fails starts no silence of one at rest while a prompt ${how}`, () => {
+    const account = shutAtRest(how);
+    account.run("agents_delete", { agentId: account.worker, mode: "archive" });
+    const [{ request }] = account.sent("host_command");
+    account.must({ type: "host_result", request, session: account.worker, result: { type: "failed", reason: "no" } });
+    assert.equal(account.state.sessions.get(account.worker).silence, null);
+  });
+}
+
+test("a turn that begins while a delete is on its way is silent from the time that the delete has failed", () => {
+  const account = resting();
+  account.run("agents_delete", { agentId: account.worker, mode: "archive" });
+  const [{ request }] = account.sent("host_command");
+  account.tell(account.worker, { type: "continued", turn: account.turn });
+  account.pass(60);
+  account.must({ type: "host_result", request, session: account.worker, result: { type: "failed", reason: "no" } });
+  account.pass(29);
+  assert.doesNotMatch(account.given.join(), /Supervision: silent/);
+  account.pass(1);
+  assert.match(account.given.join(), /Supervision: silent/);
+});
+
 test("the turn that a prompt ends at rest completes for the orchestrator", () => {
   const account = resting({ prompted: true });
   const { key } = account.delivery();

@@ -23,11 +23,20 @@ function set(draft: Draft, worker: string, silence: NonNullable<Session["silence
   draft.session(worker, { silence });
 }
 
-/** The worker has just done something. If it is not in a turn, there is nothing to wait for. */
+/**
+ * The worker has just done something. If it is not in a turn, there is nothing to wait for. While a delete is on its way,
+ * it may be: that can still fail.
+ */
 export function begin(draft: Draft, worker: string): void {
   const session = draft.next.sessions.get(worker);
   if (!session) return;
-  set(draft, worker, sessionStatus(session) === "working" ? { since: draft.now, notBefore: draft.now } : null);
+  const isInTurn = sessionStatus({ ...session, archived: false }) === "working";
+  set(draft, worker, isInTurn ? { since: draft.now, notBefore: draft.now } : null);
+}
+
+/** The same, if it was not known to be at rest. Whatever has shut its gate since then does not mean that it works. */
+export function renew(draft: Draft, worker: string): void {
+  if (draft.next.sessions.get(worker)?.silence !== null) begin(draft, worker);
 }
 
 /** Not the same as looking at the status: the next delivery shuts the gate, and a turn that is long over shows again. */

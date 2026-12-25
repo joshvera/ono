@@ -302,7 +302,7 @@ function hostResult(draft: Draft, input: Extract<HostReport, { type: "host_resul
     case "agents_delete":
       if (result.type === "failed") {
         draft.session(session, { archived: false });
-        silence.begin(draft, session);
+        silence.renew(draft, session);
       } else if (command.args.mode === "erase") {
         const target = draft.next.sessions.get(session);
         if (!target) return undefined;

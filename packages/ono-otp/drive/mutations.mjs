@@ -175,6 +175,8 @@ Object.assign(mutations, {
   // drive/resting.spock
   one_that_goes_on_stays_ready: ["events", 'case "continued":\n      draft.session(worker, { ready: false });', 'case "continued":'],
   going_on_starts_no_clock: ["events", 'case "continued":\n      draft.session(worker, { ready: false });\n      silence.begin(draft, worker);', 'case "continued":\n      draft.session(worker, { ready: false });'],
+  a_reported_rest_counts_as_work: ["events", 'case "resting":\n      silence.renew(draft, worker);', 'case "resting":\n      if (session.silence !== null || !draft.next.refusals.has(worker)) silence.begin(draft, worker);'],
+  a_failed_delete_counts_as_work: ["host", "draft.session(session, { archived: false });\n        silence.renew(draft, session);", "draft.session(session, { archived: false });\n        silence.begin(draft, session);"],
   going_on_is_a_signal: ["signals", '    case "continued":\n', '    case "continued": return { kind: "completed", detail: "stopped" };\n'],
   a_cancel_at_rest_waits_for_an_answer: ["queries", 'isUnanswered && rests(state, stop) ? "unavailable" : ', ""],
   a_late_interrupt_stops_nothing: ["host", "if (turn !== undefined && ", "if (false && "],

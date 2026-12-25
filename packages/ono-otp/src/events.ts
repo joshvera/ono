@@ -63,8 +63,7 @@ function apply(draft: Draft, session: Session, { id, sequence, event }: Event): 
       if (session.blocks.size === 1 && session.blocks.has(event.record)) silence.begin(draft, worker);
       break;
     case "resting":
-      // Unless a person's text is in the composer of one that was ready. That is told as stuck.
-      if (session.silence !== null || !draft.next.refusals.has(worker)) silence.begin(draft, worker);
+      silence.renew(draft, worker);
       break;
     // It was ready beside its background jobs. One has ended, and nobody has to prompt it.
     case "continued":

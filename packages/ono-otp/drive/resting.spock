@@ -18,6 +18,14 @@ type Answer =
     // onod is asked, and says.
     | Asked
 
+// Why the tab takes no prompt although the agent rests.
+type Shut =
+    | Open
+    // A person writes in the composer.
+    | Draft
+    // It has a prompt that onod gave up on. A person has said that it is to be sent again.
+    | Ours
+
 struct Resting {
     agent: Agent,
     ready: Bool,
@@ -30,6 +38,9 @@ struct Resting {
     urgent: 0..=3,
     out_is_urgent: Bool,
     meant: Bool,
+    shut: Shut,
+    // A prompt to the session itself, and not to its role, is known to wait for that.
+    stuck: Bool,
     // The clock of `silent` runs.
     counts: Bool,
     // Of the open turn: that it rests has been reported, and somebody has asked to stop it.
@@ -46,8 +57,8 @@ impl Resting {
     action init() -> Resting {
         Resting {
             agent: Quiet, ready: true, has_role: true, waits: 0, out: false, is_its: false, urgent: 0, out_is_urgent: false,
-            meant: false, counts: false, reported: false, stopping: false, gives: false, stops: false, tells: false,
-            answer: Nothing,
+            meant: false, shut: Open, stuck: false, counts: false, reported: false, stopping: false, gives: false,
+            stops: false, tells: false, answer: Nothing,
         }
     }
 
@@ -69,7 +80,22 @@ impl Resting {
     }
 
     fn begins(self) -> Resting {
-        Self { ..self, agent: Works, ready: false, counts: true, reported: false, stopping: false }
+        Self {
+            ..self, agent: Works, ready: false, shut: Open, stuck: false, counts: true, reported: false, stopping: false,
+        }
+    }
+
+    // onod is not to have that prompt any more. By now it can be the next orchestrator's.
+    fn takes_back(self) -> Resting {
+        Self {
+            ..self.after(), out: false, is_its: false, waits: if self.is_its { self.waits + 1 } else { self.waits },
+            urgent: if self.is_its && self.out_is_urgent { self.urgent + 1 } else { self.urgent }, out_is_urgent: false,
+            meant: false,
+        }
+    }
+
+    fn is_shut_by(self, shut: Shut) -> Resting {
+        Self { ..self, shut, stuck: !self.has_role && self.waits > 0 }
     }
 
     action asks(self, interrupts: Bool) -> Resting {
@@ -79,7 +105,7 @@ impl Resting {
             ..self.after(), waits: self.waits + 1, urgent: if interrupts { self.urgent + 1 } else { self.urgent }, stops,
             stopping: self.stopping || stops,
         };
-        if self.ready { now.opens() } else { now }
+        if self.ready { now.opens() } else { if self.shut == Open { now } else { now.is_shut_by(self.shut) } }
     }
 
     action turn_begins(self) -> Resting {
@@ -93,10 +119,31 @@ impl Resting {
         Self { ..self.after(), agent: Rests, counts: false }.opens()
     }
 
-    // A shell has ended. A prompt can be on its way.
+    // A shell has ended. A prompt can be on its way. After work, onod looks at the composer anew. One with its own text stays
+    // shut, and then it does not even say `ready` for the next rest. That is a limit, and left out here.
     action goes_on_by_itself(self) -> Resting {
-        require self.agent == Rests;
-        Self { ..self.after(), agent: Works, ready: false, counts: true }
+        require self.agent == Rests && self.shut != Ours;
+        Self { ..self.after(), agent: Works, ready: false, shut: Open, stuck: false, counts: true }
+    }
+
+    action a_text_is_in_the_way(self) -> Resting {
+        require self.out && self.agent != Works;
+        self.takes_back().is_shut_by(Draft)
+    }
+
+    action onod_gives_up(self) -> Resting {
+        require self.out && self.is_its && self.agent == Rests;
+        self.takes_back().is_shut_by(Ours)
+    }
+
+    action composer_is_empty_again(self) -> Resting {
+        require self.shut != Open;
+        Self { ..self.after(), shut: Open, stuck: false }.opens()
+    }
+
+    action a_delete_fails(self) -> Resting {
+        require !self.has_role;
+        self.after()
     }
 
     action turn_ends(self) -> Resting {
@@ -104,10 +151,10 @@ impl Resting {
         Self { ..self.after(), agent: Quiet, counts: false, reported: false, stopping: false, tells: true }.opens()
     }
 
-    // After ten minutes at rest.
+    // After ten minutes at rest, whatever has shut the tab since.
     action rest_is_reported(self) -> Resting {
         require self.agent == Rests && !self.reported;
-        Self { ..self.after(), reported: true, counts: !self.ready, tells: true }
+        Self { ..self.after(), reported: true, tells: true }
     }
 
     action prompt_is_taken(self) -> Resting {
@@ -120,11 +167,7 @@ impl Resting {
     action prompt_comes_too_late(self) -> Resting {
         require self.out && self.agent == Works;
         let stops = self.meant && !self.stopping;
-        Self {
-            ..self.after(), out: false, is_its: false, waits: if self.is_its { self.waits + 1 } else { self.waits },
-            urgent: if self.is_its && self.out_is_urgent { self.urgent + 1 } else { self.urgent }, out_is_urgent: false,
-            meant: false, stops, stopping: self.stopping || stops,
-        }
+        Self { ..self.takes_back(), stops, stopping: self.stopping || stops }
     }
 
     // What has no answer is said again. The agent may have gone on since, and the turn is still the same.
@@ -157,12 +200,17 @@ impl Resting {
             any interrupts: Bool { self.asks(interrupts) },
             self.turn_begins(), self.comes_to_rest(), self.goes_on_by_itself(), self.turn_ends(),
             self.rest_is_reported(), self.prompt_is_taken(), self.prompt_comes_too_late(), self.cancels(),
-            self.connects_again(), self.role_goes_to_another(),
+            self.connects_again(), self.role_goes_to_another(), self.a_text_is_in_the_way(), self.onod_gives_up(),
+            self.composer_is_empty_again(), self.a_delete_fails(),
         }
     }
 
     fn nothing_waits_at_rest(self) -> Bool {
-        self.agent != Works && !self.out ==> self.ready && self.waits == 0
+        self.agent != Works && !self.out && self.shut == Open ==> self.ready && self.waits == 0
+    }
+
+    fn only_work_counts(self) -> Bool {
+        self.counts ==> self.agent == Works
     }
 
     fn one_that_works_is_not_idle(self) -> Bool {
@@ -178,7 +226,7 @@ impl Resting {
     }
 
     fn only_work_is_stopped(self) -> Bool {
-        self.stops ==> self.agent == Works || self.out
+        self.stops ==> self.agent == Works || self.out || self.shut != Open
     }
 }
 
@@ -187,7 +235,7 @@ model resting {
     next = Resting::next;
     invariants = [
         Resting::nothing_waits_at_rest, Resting::one_that_works_is_not_idle, Resting::only_work_is_stopped,
-        Resting::an_interrupt_stops_the_turn_that_it_meant,
+        Resting::an_interrupt_stops_the_turn_that_it_meant, Resting::only_work_counts,
     ];
     step_properties = [Resting::nothing_new_is_given_during_work];
     deadlock = false;
@@ -217,6 +265,18 @@ test one_that_goes_on_stays_ready {
 test going_on_starts_no_clock {
     ..resting_drive;
     args = ["resting", "going_on_starts_no_clock"];
+    expect = diverges;
+}
+
+test a_reported_rest_counts_as_work {
+    ..resting_drive;
+    args = ["resting", "a_reported_rest_counts_as_work"];
+    expect = diverges;
+}
+
+test a_failed_delete_counts_as_work {
+    ..resting_drive;
+    args = ["resting", "a_failed_delete_counts_as_work"];
     expect = diverges;
 }
 
@@ -253,6 +313,7 @@ test a_late_interrupt_stops_whatever_runs {
 test a_late_interrupt_stops_the_last_orchestrator {
     ..resting_drive;
     args = ["resting", "a_late_interrupt_stops_the_last_orchestrator"];
+    seeds = 512;
     expect = diverges;
 }
 

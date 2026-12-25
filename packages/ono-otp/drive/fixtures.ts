@@ -799,6 +799,12 @@ function resting(): Fixture {
     const sent = attempt();
     return sent !== undefined && recipient(world.state, sent.mail.target) === worker;
   };
+  const ownText = () => world.state.uncleared.find(({ key }) => key.session === worker);
+  const shut = () => ownText() ? "Ours" : world.state.refusals.has(worker) ? "Draft" : "Open";
+  const isRefused = (refused: boolean) => {
+    world.must({ type: "composer_refusal", session: worker, refused });
+    note();
+  };
   hears({ type: "ready" });
   heard = [];
 
@@ -818,6 +824,7 @@ function resting(): Fixture {
       } else if (action === "turn_begins" && turn === null) {
         turn = hears({ type: "working" });
         isResting = false;
+        if (shut() === "Draft") isRefused(false);
       } else if (action === "cancels") {
         world.command({ name: "agents_cancel", args: { agentId: worker } });
         note();
@@ -828,9 +835,33 @@ function resting(): Fixture {
       } else if (action === "comes_to_rest" && works && !pending) {
         isResting = true;
         hears({ type: "ready" });
-      } else if (action === "goes_on_by_itself" && turn !== null && isResting) {
+      } else if (action === "goes_on_by_itself" && turn !== null && isResting && shut() !== "Ours") {
         isResting = false;
         hears({ type: "continued", turn });
+        if (shut() === "Draft") isRefused(false);
+      } else if (action === "a_text_is_in_the_way" && pending && !works) {
+        out = null;
+        isRefused(true);
+        world.must({ type: "reply", key: pending, result: { type: "busy", state: "composer" } });
+        note();
+      } else if (action === "onod_gives_up" && pending && isIts() && turn !== null && isResting) {
+        out = null;
+        world.must({ type: "unresolved", key: pending });
+        world.must({ type: "settle", settle: { ...pending, action: "release" } });
+        world.must({ type: "settled", key: pending, gateOpen: false });
+        world.must({ type: "tab_hold", state: "dirty", key: { session: worker, attempt: pending.attempt } });
+        note();
+      } else if (action === "composer_is_empty_again" && shut() !== "Open") {
+        const hold = ownText();
+        if (hold) world.must({ type: "tab_hold", state: "freed", key: hold.key });
+        else isRefused(false);
+        hears({ type: "ready" });
+      } else if (action === "a_delete_fails" && !hasRole()) {
+        world.command({ name: "agents_delete", args: { agentId: worker, mode: "archive" } });
+        const [request] = world.state.pendingHostCommands.keys();
+        if (request === undefined) throw new Error("onod was not asked");
+        world.must({ type: "host_result", request, session: worker, result: { type: "failed", reason: "no" } });
+        note();
       } else if (action === "turn_ends" && turn !== null && works && !pending) {
         hears(completed(turn));
         turn = null;
@@ -881,6 +912,8 @@ function resting(): Fixture {
         urgent: waiting().filter(({ delivery }) => delivery === "interrupt").length,
         out_is_urgent: interrupt !== undefined,
         meant: isIts() && interrupt?.atRestIn !== undefined && interrupt.atRestIn === now.activeTurn,
+        shut: shut(),
+        stuck: [...world.state.stuck.values()].some(({ worker: id, cause }) => id === worker && cause === "composer"),
         counts: now.silence !== null,
         reported: isReported(),
         stopping: world.state.stops.some(({ stop, result }) => stop.turn === now.activeTurn && result === null),

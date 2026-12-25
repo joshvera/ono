@@ -52,7 +52,7 @@ So it is not enough to look at the status: `silence` has to become `null`, and a
 
 **A session from before this change** has no `silence` at all, so nothing is due. If it is `working` when its host connects, its silence begins then, or with its next event if that comes first. This is only for a missing `silence`. One that is `null` was ended, and stays so until the next turn.
 
-**A worker that rests** has been reported as such after ten minutes ([RFD 0002](RFD0002-supervision-and-model-selection.md)). One that is `ready` beside its shells ([RFD 0001](RFD0001-ono-sendai-architecture.md#a-turn-that-rests-beside-its-shells)) is not silent, however long they run, also if a person's text in its composer keeps prompts out. That is reported as stuck. If it stays `working`, as while a subagent runs, it is reported as silent 30 minutes later, once. For a development server that is one message too many. Without it, an agent that
+**A worker that rests** has been reported as such after ten minutes ([RFD 0002](RFD0002-supervision-and-model-selection.md)). One that is `ready` beside its shells ([RFD 0001](RFD0001-ono-sendai-architecture.md#a-turn-that-rests-beside-its-shells)) is not silent, however long they run. That also holds while it takes no prompt, because one is on its way, a person's text is in its composer or `onod` holds the tab. Neither `resting` nor a delete that fails begins the clock then. What waits is reported as stuck. If it stays `working`, as while a subagent runs, it is reported as silent 30 minutes later, once. For a development server that is one message too many. Without it, an agent that
 goes on after its rest and then hangs would never be reported, since going on is no event.
 
 ### The signal
