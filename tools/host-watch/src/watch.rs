@@ -15,11 +15,12 @@ use crate::rule::{Pressure, Rule, Rules, Sign, disk};
 use crate::teller::{Store, Teller};
 use crate::{GIB, lock};
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -31,6 +32,7 @@ pub const CHECK_EVERY: Duration = Duration::from_secs(60);
 /// In rounds.
 const LINE_EVERY: u64 = 2;
 const DISK_EVERY: u64 = 10;
+const BEAT_EVERY: u64 = 10;
 const KEEPS: Duration = Duration::from_secs(60);
 /// After that a line every ten seconds has to do, or a slow leak would push its own beginning out of the record.
 const DETAILED_FOR: Duration = Duration::from_secs(1_800);
@@ -94,7 +96,7 @@ struct Row<'a> {
     gib: f64,
     parents: &'a [Name],
     #[serde(skip_serializing_if = "Option::is_none")]
-    folder: Option<&'a Path>,
+    folder: Option<Cow<'a, str>>,
 }
 
 #[derive(Serialize)]
@@ -133,7 +135,7 @@ fn row(program: &Program) -> Row<'_> {
         name,
         gib: in_gib(*size),
         parents,
-        folder: folder.as_deref(),
+        folder: folder.as_deref().map(Path::to_string_lossy),
     }
 }
 
@@ -152,6 +154,44 @@ fn seen(snapshot: &Snapshot, used: Option<u64>) -> Seen<'_> {
 
 type Latest = Arc<Mutex<Option<Arc<Snapshot>>>>;
 
+/// What could not be read or touched, so that each trouble is said once.
+struct Troubles {
+    said: HashMap<&'static str, String>,
+    record: Arc<Backlog>,
+}
+
+impl Troubles {
+    fn new(record: &Arc<Backlog>) -> Troubles {
+        Troubles {
+            said: HashMap::new(),
+            record: Arc::clone(record),
+        }
+    }
+
+    fn known<T>(&mut self, what: &'static str, found: io::Result<T>) -> Option<T> {
+        match found {
+            Ok(value) => {
+                self.said.remove(what);
+                Some(value)
+            }
+            Err(error) => {
+                let why = format!("{what}: {error}");
+                if self.said.get(what) != Some(&why) {
+                    eprintln!("host-watch: {why}");
+                    self.record.add(&Event {
+                        at: moment(),
+                        event: "trouble",
+                        rule: None,
+                        text: Some(&why),
+                    });
+                }
+                self.said.insert(what, why);
+                None
+            }
+        }
+    }
+}
+
 /// Everything that the round has to do with.
 pub struct Watch<M> {
     machine: M,
@@ -163,14 +203,12 @@ pub struct Watch<M> {
     rex: Arc<Probe>,
     ono: Arc<Probe>,
     check_every: Duration,
-    heartbeat: PathBuf,
     rounds: u64,
     free_disk: Option<u64>,
     /// The lines of the last minute that were not written.
     kept: VecDeque<(Duration, Vec<u8>)>,
     detailed_until: Duration,
-    /// By reading, so that each trouble is said once.
-    troubles: HashMap<&'static str, String>,
+    troubles: Troubles,
 }
 
 impl<M: Machine> Watch<M> {
@@ -180,18 +218,18 @@ impl<M: Machine> Watch<M> {
         self.rounds += 1;
         let mut signs = Vec::new();
         let swap = self.machine.swap_used();
-        let swap = self.known("swap", swap);
+        let swap = self.troubles.known("swap", swap);
         signs.extend(
             swap.map(|used| self.rules.swap(awake, used))
                 .into_iter()
                 .flatten(),
         );
         let pressure = self.machine.pressure();
-        let pressure = self.known("pressure", pressure);
+        let pressure = self.troubles.known("pressure", pressure);
         signs.extend(pressure.map(|pressure| self.rules.pressure(awake, pressure)));
         if is_tenth {
             let free = self.machine.free_disk();
-            self.free_disk = self.known("disk", free);
+            self.free_disk = self.troubles.known("disk", free);
             signs.extend(self.free_disk.map(disk).into_iter().flatten());
         }
         signs.extend(
@@ -233,10 +271,6 @@ impl<M: Machine> Watch<M> {
         } else if is_tenth && let Some((_, line)) = self.kept.pop_back() {
             self.record.add_line(&line);
         }
-        if is_tenth {
-            let touched = touch(&self.heartbeat);
-            self.known("heartbeat", touched);
-        }
     }
 
     fn is_open(&self, rule: Rule) -> bool {
@@ -270,7 +304,7 @@ impl<M: Machine> Watch<M> {
         snapshot: Option<&Snapshot>,
     ) {
         let used = self.machine.memory_used();
-        let used = self.known("memory", used);
+        let used = self.troubles.known("memory", used);
         let reading = Reading {
             at: now,
             free_gib: self.free_disk.map(in_gib),
@@ -302,29 +336,6 @@ impl<M: Machine> Watch<M> {
             self.record.add_line(&line);
         }
     }
-
-    fn known<T>(&mut self, what: &'static str, found: io::Result<T>) -> Option<T> {
-        match found {
-            Ok(value) => {
-                self.troubles.remove(what);
-                Some(value)
-            }
-            Err(error) => {
-                let why = format!("{what}: {error}");
-                if self.troubles.get(what) != Some(&why) {
-                    eprintln!("host-watch: {why}");
-                    self.record.add(&Event {
-                        at: moment(),
-                        event: "trouble",
-                        rule: None,
-                        text: Some(&why),
-                    });
-                }
-                self.troubles.insert(what, why);
-                None
-            }
-        }
-    }
 }
 
 /// By its path, so that one that was removed is there again.
@@ -338,6 +349,19 @@ fn touch(path: &Path) -> io::Result<()> {
     file.set_modified(SystemTime::now())
 }
 
+/// Shows other programs that the round goes on. On a thread of its own, because a disk in distress can make it hang.
+fn keep_beating(path: &Path, rounds: &AtomicU64, mut troubles: Troubles) {
+    let mut next = 1;
+    loop {
+        let now = rounds.load(Ordering::Relaxed);
+        if now >= next {
+            next = now + BEAT_EVERY;
+            troubles.known("heartbeat", touch(path));
+        }
+        thread::sleep(SECOND);
+    }
+}
+
 /// What is read and asked. The tests have some of their own.
 pub struct Parts<M, P, O> {
     pub machine: M,
@@ -348,6 +372,8 @@ pub struct Parts<M, P, O> {
     /// Shows a notification.
     pub show: Box<dyn FnMut(&str) -> bool + Send>,
     pub check_every: Duration,
+    /// How long the teller waits after a try that failed.
+    pub try_every: Duration,
 }
 
 fn start(name: &str, stack: Option<usize>, run: impl FnOnce() + Send + 'static) -> io::Result<()> {
@@ -367,6 +393,13 @@ fn keep_checking(probe: &Probe, clock: Clock, every: Duration, mut check: impl F
     }
 }
 
+/// So that the first notice can name them. Not for long, because reading them can hang.
+fn wait_for_programs(latest: &Latest, clock: Clock) {
+    while lock(latest).is_none() && clock.awake() < FRESH {
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Runs until the process ends. Returns only if it cannot start.
 pub fn run<M, P, O>(config: &Config, folder: &Path, parts: Parts<M, P, O>) -> io::Result<()>
 where
@@ -382,6 +415,7 @@ where
         is_ono_usable,
         mut show,
         check_every,
+        try_every,
     } = parts;
     let clock = Clock(Instant::now());
     let (mut store, mut book) = Store::open(folder.join("state.json"));
@@ -459,7 +493,9 @@ where
         record: Arc::clone(&record),
         roots: config.project_roots.clone(),
         is_cut_off,
+        try_every,
         next_try: Duration::ZERO,
+        failures: 0,
         trouble: None,
         is_unsaved: false,
     };
@@ -470,26 +506,36 @@ where
         }
     })?;
 
+    let (beats, path, troubles) = (
+        Arc::clone(&rounds),
+        folder.join("heartbeat"),
+        Troubles::new(&record),
+    );
+    start("heartbeat", None, move || {
+        keep_beating(&path, &beats, troubles)
+    })?;
+
+    let programs = Arc::clone(&latest);
     let mut watch = Watch {
         machine,
         rules: Rules::default(),
         book,
         facts,
         latest,
+        troubles: Troubles::new(&record),
         record,
         rex: rex_probe,
         ono: ono_probe,
         check_every,
-        heartbeat: folder.join("heartbeat"),
         rounds: 0,
         free_disk: None,
         kept: VecDeque::new(),
         detailed_until: Duration::ZERO,
-        troubles: HashMap::new(),
     };
     let done = Arc::clone(&rounds);
     start("watch", Some(SMALL_STACK), move || {
         keep_stack_in_ram();
+        wait_for_programs(&programs, clock);
         loop {
             watch.round(moment(), clock.awake());
             done.fetch_add(1, Ordering::Relaxed);
@@ -551,12 +597,11 @@ mod tests {
             rex: Arc::default(),
             ono: Arc::default(),
             check_every: CHECK_EVERY,
-            heartbeat: folder.join("heartbeat"),
             rounds: 0,
             free_disk: None,
             kept: VecDeque::new(),
             detailed_until: Duration::ZERO,
-            troubles: HashMap::new(),
+            troubles: Troubles::new(&record),
         };
         for second in 0..seconds {
             *lock(&used) = swap(second);
@@ -584,6 +629,21 @@ mod tests {
             line.contains("swapGib").then_some(at)
         };
         (text.lines().filter_map(reading).collect(), text)
+    }
+
+    #[test]
+    fn a_folder_with_an_odd_name_does_not_lose_the_line() {
+        use std::os::unix::ffi::OsStringExt;
+        let program = Program {
+            pid: 7,
+            size: GIB,
+            name: Name::clean(b"lean"),
+            parents: vec![],
+            folder: Some(std::ffi::OsString::from_vec(b"/code/\xff".to_vec()).into()),
+            works_for: None,
+        };
+        let line = serde_json::to_string(&row(&program)).unwrap();
+        assert!(line.contains("/code/\u{fffd}"), "{line}");
     }
 
     #[test]

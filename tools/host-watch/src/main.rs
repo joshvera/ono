@@ -2,6 +2,7 @@ use host_watch::checks::{rex_is_usable, show};
 use host_watch::config::{Config, expand};
 use host_watch::machine::{Mac, MacPrograms};
 use host_watch::ono::Client;
+use host_watch::teller::TRY_EVERY;
 use host_watch::watch::{CHECK_EVERY, Parts, run};
 use std::fs::{DirBuilder, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -85,6 +86,7 @@ fn watch(options: Options) -> Result<(), String> {
         is_ono_usable: Box::new(move || checked.check()),
         show: Box::new(show),
         check_every: CHECK_EVERY,
+        try_every: TRY_EVERY,
     };
     run(&config, &folder, parts).map_err(|error| error.to_string())
 }

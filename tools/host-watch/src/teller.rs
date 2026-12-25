@@ -15,7 +15,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// After a try that failed, and while the role is vacant or the hour is full.
-const PAUSE: Duration = Duration::from_secs(30);
+pub const TRY_EVERY: Duration = Duration::from_secs(30);
+/// In a row. One can be a short trouble of the network, and is nothing to show to a person.
+const CUT_OFF_AFTER: u32 = 3;
 
 /// The book on disk.
 pub struct Store {
@@ -124,9 +126,12 @@ pub struct Teller<O> {
     pub facts: Arc<Mutex<Facts>>,
     pub record: Arc<Backlog>,
     pub roots: Vec<PathBuf>,
-    /// Whether the last try failed, for the notifications of macOS.
+    /// Whether the last few tries failed, for the notifications of macOS.
     pub is_cut_off: Arc<AtomicBool>,
+    pub try_every: Duration,
     pub next_try: Duration,
+    /// In a row.
+    pub failures: u32,
     /// So that an hour without ono is one line.
     pub trouble: Option<String>,
     /// The same for a state that cannot be saved.
@@ -141,7 +146,7 @@ impl<O: Ono> Teller<O> {
             let text = self.text(&news);
             self.write("would-tell", Some(&news), None, Some(&text));
         }
-        let book = lock(&self.book).clone();
+        let mut book = lock(&self.book).clone();
         let saved = self.store.save(&book);
         match saved {
             Ok(()) => self.is_unsaved = false,
@@ -151,22 +156,38 @@ impl<O: Ono> Teller<O> {
             }
             Err(_) => {}
         }
-        if awake < self.next_try || !book.has_news() {
+        if awake < self.next_try {
             return;
         }
-        self.next_try = awake + PAUSE;
-        match self.tell(now) {
+        // Only the copy, so that ono-worker is not asked in vain.
+        let result = match book.take(now, PROMPTS_PER_HOUR) {
+            Next::Nothing => return,
+            Next::Capped => Ok(self.is_capped()),
+            Next::Tell(_) => self.tell(now),
+        };
+        self.failures = if result.is_err() {
+            self.failures + 1
+        } else {
+            0
+        };
+        let is_cut_off = self.failures >= CUT_OFF_AFTER;
+        self.is_cut_off.store(is_cut_off, Ordering::Relaxed);
+        self.next_try = awake + self.try_every;
+        match result {
             Ok(true) => {
                 self.next_try = Duration::ZERO;
-                self.is_cut_off.store(false, Ordering::Relaxed);
                 self.trouble = None;
             }
-            Ok(false) => self.is_cut_off.store(false, Ordering::Relaxed),
-            Err(why) => {
-                self.is_cut_off.store(true, Ordering::Relaxed);
-                self.is_troubled(why);
-            }
+            Ok(false) => {}
+            Err(why) => self.is_troubled(why),
         }
+    }
+
+    fn is_capped(&mut self) -> bool {
+        self.is_troubled(format!(
+            "{PROMPTS_PER_HOUR} prompts were sent in the last hour"
+        ));
+        false
     }
 
     /// False if there is nobody to tell, or no more prompt for this hour.
@@ -183,12 +204,7 @@ impl<O: Ono> Teller<O> {
         let news = match take(&self.book, &mut self.store, now, PROMPTS_PER_HOUR) {
             Next::Tell(news) => news,
             Next::Nothing => return Ok(true),
-            Next::Capped => {
-                self.is_troubled(format!(
-                    "{PROMPTS_PER_HOUR} prompts were sent in the last hour"
-                ));
-                return Ok(false);
-            }
+            Next::Capped => return Ok(self.is_capped()),
         };
         let text = self.text(&news);
         let result = self.ono.prompt(&agent, &news.request_id(), &text);

@@ -1,6 +1,6 @@
 //! host-watch as it is, on a machine that is made up, for the tests. The arguments are the configuration, the state
 //! directory and how the machine is at first. Lines on stdin change it later:
-//! `free 58`, `swap 40`, `pressure critical`, `rex bad`, `programs hang`. What would be a notification goes to stdout.
+//! `free 58`, `swap 40`, `pressure critical`, `rex bad`, `programs hang`, `disk hang`. What would be a notification goes to stdout.
 
 use host_watch::GIB;
 use host_watch::config::Config;
@@ -21,6 +21,7 @@ struct State {
     pressure: Pressure,
     rex: String,
     programs: String,
+    disk: String,
 }
 
 #[derive(Clone)]
@@ -46,6 +47,7 @@ impl MadeUp {
             }
             "rex" => value.clone_into(&mut state.rex),
             "programs" => value.clone_into(&mut state.programs),
+            "disk" => value.clone_into(&mut state.disk),
             _ => panic!("{line}"),
         }
     }
@@ -66,6 +68,7 @@ impl Machine for MadeUp {
         Ok(self.read(|state| state.pressure))
     }
     fn free_disk(&mut self) -> io::Result<u64> {
+        self.hangs_while(|state| state.disk == "hang");
         Ok(self.read(|state| state.free))
     }
     fn memory_used(&mut self) -> io::Result<u64> {
@@ -105,6 +108,7 @@ fn main() -> io::Result<()> {
         pressure: Pressure::Normal,
         rex: "good".to_owned(),
         programs: "good".to_owned(),
+        disk: "good".to_owned(),
     };
     let machine = MadeUp(Arc::new(Mutex::new(state)));
     args.for_each(|line| machine.change(&line));
@@ -134,6 +138,7 @@ fn main() -> io::Result<()> {
             true
         }),
         check_every: Duration::from_millis(500),
+        try_every: Duration::from_millis(500),
     };
     run(&config, Path::new(&folder), parts)
 }

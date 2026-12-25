@@ -169,12 +169,12 @@ fn swap_that_is_given_back_first_can_still_jump() {
 fn pressure_has_to_stay_critical_for_five_seconds_and_normal_for_five_minutes() {
     let mut rules = Rules::default();
     let mut sign = |second, pressure| rules.pressure(Duration::from_secs(second), pressure).1;
-    assert_eq!(sign(0, Pressure::Critical), Sign::Between);
-    assert_eq!(sign(4, Pressure::Critical), Sign::Between);
-    assert_eq!(sign(5, Pressure::Warning), Sign::Between);
-    assert_eq!(sign(6, Pressure::Critical), Sign::Between);
+    assert_eq!(sign(0, Pressure::Critical), Sign::Unclear);
+    assert_eq!(sign(4, Pressure::Critical), Sign::Unclear);
+    assert_eq!(sign(5, Pressure::Warning), Sign::Unclear);
+    assert_eq!(sign(6, Pressure::Critical), Sign::Unclear);
     assert_eq!(sign(11, Pressure::Critical), Sign::Begins);
-    assert_eq!(sign(12, Pressure::Normal), Sign::Between);
+    assert_eq!(sign(12, Pressure::Normal), Sign::Unclear);
     assert_eq!(sign(311, Pressure::Normal), Sign::Between);
     assert_eq!(sign(311, Pressure::Warning), Sign::Between);
     assert_eq!(sign(312, Pressure::Normal), Sign::Between);
@@ -187,10 +187,10 @@ fn rex_fails_twice_and_ono_three_times_before_it_is_a_problem() {
     let rex: Vec<Sign> = [true, false, true, false, false, true, true]
         .map(|good| rules.rex(good).1)
         .to_vec();
-    use Sign::{Begins, Between, Ends};
+    use Sign::{Begins, Between, Ends, Unclear};
     assert_eq!(
         rex,
-        [Between, Between, Between, Between, Begins, Between, Ends]
+        [Unclear, Between, Between, Between, Begins, Between, Ends]
     );
     let ono: Vec<Sign> = [false, false, true, false, false, false, true, true]
         .map(|good| rules.ono(good).1)
@@ -198,7 +198,17 @@ fn rex_fails_twice_and_ono_three_times_before_it_is_a_problem() {
     assert_eq!(
         ono,
         [
-            Between, Between, Between, Between, Between, Begins, Between, Ends
+            Unclear, Between, Between, Between, Between, Begins, Between, Ends
         ]
     );
+}
+
+#[test]
+fn after_a_start_it_takes_five_minutes_to_know_that_swap_grows_no_more() {
+    let mut rules = Rules::default();
+    // Slowly, so that it is neither a jump nor over.
+    let mut sign = |second: u64| rules.swap(Duration::from_secs(second), second * GIB / 300)[0].1;
+    let signs: Vec<Sign> = (0..=300).map(&mut sign).collect();
+    assert!(signs[..300].iter().all(|sign| *sign == Sign::Unclear));
+    assert_eq!(signs[300], Sign::Between);
 }

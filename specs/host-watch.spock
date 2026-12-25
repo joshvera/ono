@@ -6,6 +6,9 @@
 // the time, so a number that was lost with a crash is not given again. A change is 2n for "n began" and 2n + 1 for "n is
 // over". It is also the request ID, by which ono-worker knows a second try, so `inbox` is a set.
 //
+// What the state file says can be long over when the program starts again. So it tells nothing before it has looked:
+// `known` is whether this run has, and `steady` whether the problem has neither begun nor ended since it started.
+//
 // The tests at the end replay the same model against the real code: tools/host-watch/examples/drive.rs.
 
 const INCIDENTS: Int;
@@ -18,6 +21,7 @@ const SETTLES_WHAT_WAS_SENT: Bool;
 const SAME_ID_FOR_A_SECOND_TRY: Bool;
 const COUNTS_A_LOST_ANSWER: Bool;
 const DISK_CAN_BE_FULL: Bool;
+const LOOKS_BEFORE_TELLING: Bool;
 
 type Number = 0..=NUMBERS;
 type Change = 0..=(2 * NUMBERS + 1);
@@ -75,6 +79,8 @@ struct World {
     // Which beginning each number stands for.
     numbered: Seq<Int>,
     up: Bool,
+    known: Bool,
+    steady: Bool,
     book: Book,
     disk: Book,
     // The prompt that waits for its answer, or 0.
@@ -89,6 +95,7 @@ struct World {
     // History.
     saved: Set<Number>,
     twice: Bool,
+    misled: Bool,
 }
 
 impl World {
@@ -99,6 +106,8 @@ impl World {
             is_there: false,
             numbered: [],
             up: true,
+            known: false,
+            steady: true,
             book: empty,
             disk: empty,
             asked: 0,
@@ -110,32 +119,37 @@ impl World {
             prompts: 0,
             saved: {},
             twice: false,
+            misled: false,
         }
     }
 
     action problem_begins(self) -> World {
         require !self.is_there && self.problem < INCIDENTS;
-        Self { ..self, is_there: true, problem: self.problem + 1 }
+        Self { ..self, is_there: true, problem: self.problem + 1, steady: false }
     }
 
     action problem_ends(self) -> World {
         require self.is_there;
-        Self { ..self, is_there: false }
+        Self { ..self, is_there: false, steady: false }
     }
 
     action look(self) -> World {
-        require self.up && self.is_there != (self.book.open != 0);
-        if self.is_there {
+        require self.up;
+        let seen = Self { ..self, known: true };
+        if self.is_there == (self.book.open != 0) {
+            require !self.known;
+            seen
+        } else if self.is_there {
             require self.numbered.len() < NUMBERS;
             Self {
-                ..self,
+                ..seen,
                 numbered: self.numbered.push(self.problem),
                 book: Book { ..self.book, open: self.numbered.len() + 1 },
             }
         } else {
             let is_forgotten = !REMEMBERS_WHAT_WAS_NOT_TOLD && self.book.told != self.book.open;
             Self {
-                ..self,
+                ..seen,
                 book: Book {
                     ..self.book,
                     open: 0,
@@ -154,11 +168,15 @@ impl World {
         self.saves()
     }
 
+    fn news(self) -> Int {
+        if self.known || !LOOKS_BEFORE_TELLING { self.book.news() } else { 0 }
+    }
+
     // The prompt goes out. It arrives, or it does not.
     action send(self, arrives: Bool, is_saved: Bool) -> World {
         require is_saved || DISK_CAN_BE_FULL || !SAVES_BEFORE_SENDING;
         require self.up && self.asked == 0;
-        let change = self.book.news();
+        let change = self.news();
         require change != 0;
         require arrives || self.troubles < TROUBLES;
         // A second try is no second prompt.
@@ -190,6 +208,7 @@ impl World {
                     || exists c in self.inbox {
                         c % 2 == change % 2 && self.numbered[c / 2 - 1] == self.numbered[n - 1]
                     },
+                misled: self.misled || (self.steady && (change % 2 == 0) != self.is_there),
             }
         }
     }
@@ -215,12 +234,12 @@ impl World {
     action crash(self) -> World {
         require self.up && self.troubles < TROUBLES;
         let done = self.is_answered();
-        Self { ..done, troubles: self.troubles + 1, up: false, book: self.disk }
+        Self { ..done, troubles: self.troubles + 1, up: false, known: false, steady: false, book: self.disk }
     }
 
     action boot(self) -> World {
         require !self.up;
-        Self { ..self, up: true }
+        Self { ..self, up: true, steady: true }
     }
 
     action hour_passes(self) -> World {
@@ -255,7 +274,7 @@ impl World {
     // ─── What has to hold ──────────────────────────────────────────────────
 
     fn is_quiet(self) -> Bool {
-        self.up && self.asked == 0 && self.book.news() == 0
+        self.up && self.known && self.asked == 0 && self.book.news() == 0
     }
 
     // Also not after a crash, and not under another number.
@@ -265,6 +284,11 @@ impl World {
 
     fn at_most_so_many_prompts_an_hour(self) -> Bool {
         self.prompts <= PROMPTS_PER_HOUR
+    }
+
+    // Nobody is told of a problem that was over before this run started, or that one is over that was there all the time.
+    fn nothing_is_told_unseen(self) -> Bool {
+        !self.misled
     }
 
     // With nothing more to tell, the orchestrator knows how things are.
@@ -293,11 +317,13 @@ model host_watch {
     const SAME_ID_FOR_A_SECOND_TRY = true;
     const COUNTS_A_LOST_ANSWER = true;
     const DISK_CAN_BE_FULL = false;
+    const LOOKS_BEFORE_TELLING = true;
     init = World::init;
     next = World::next;
     invariants = [
         World::each_change_is_told_once,
         World::at_most_so_many_prompts_an_hour,
+        World::nothing_is_told_unseen,
         World::quiet_means_known,
         World::no_incident_is_lost,
     ];
@@ -307,7 +333,8 @@ model host_watch {
 model news_is_told {
     ..host_watch;
     const INCIDENTS = 2;
-    const NUMBERS = 3;
+    // Each crash can take one that was not saved.
+    const NUMBERS = 4;
     const TROUBLES = 2;
     properties = [World::news_is_told];
     fairness = [
@@ -334,6 +361,13 @@ model a_crash_while_the_disk_is_full {
     const DISK_CAN_BE_FULL = true;
     invariants = [World::each_change_is_told_once];
     expect = invariant(World::each_change_is_told_once);
+}
+
+model tells_before_it_looks {
+    ..host_watch;
+    const LOOKS_BEFORE_TELLING = false;
+    invariants = [World::nothing_is_told_unseen];
+    expect = invariant(World::nothing_is_told_unseen);
 }
 
 model another_id_for_a_second_try {
@@ -404,8 +438,18 @@ test sends_before_it_saves {
     runtime = node;
     entry = "tools/host-watch/drive/mutant.mjs";
     args = ["sends_before_it_saves", "2"];
-    seeds = 128;
+    seeds = 1024;
     expect = diverges;
+}
+
+test tells_before_it_looks {
+    ..sends_before_it_saves;
+    args = ["tells_before_it_looks", "2"];
+}
+
+test takes_the_state_file_for_a_look {
+    ..sends_before_it_saves;
+    args = ["takes_the_state_file_for_a_look", "2"];
 }
 
 test a_crash_forgets_what_was_told {

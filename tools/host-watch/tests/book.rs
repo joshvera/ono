@@ -150,3 +150,35 @@ fn a_person_is_shown_each_incident_once_and_little_space_only_if_ono_cannot_be_r
     assert_eq!(shown(&mut book, true), [Rule::DiskLow]);
     assert!(shown(&mut book, true).is_empty());
 }
+
+#[test]
+fn after_a_restart_each_rule_waits_until_it_is_known_how_things_are() {
+    let mut before = told(&Rule::ALL);
+    for rule in [Rule::DiskUrgent, Rule::Ono, Rule::Rex] {
+        before.look(rule, Sign::Begins, 100);
+    }
+    before.look(Rule::Rex, Sign::Ends, 200);
+    let saved = serde_json::to_string(&before).unwrap();
+    let mut book: Book = serde_json::from_str(&saved).unwrap();
+    book.set_told(&Rule::ALL);
+    book.look(Rule::Ono, Sign::Unclear, 300);
+    assert_eq!(book.take(300, 6), Next::Nothing);
+    assert!(book.take_for_a_person(true).is_empty());
+    // Between its limits it is still open.
+    book.look(Rule::DiskUrgent, Sign::Between, 300);
+    let news = next(&mut book, 300);
+    assert_eq!(
+        (news.rule, news.change),
+        (Rule::DiskUrgent, Change::Began(100))
+    );
+    book.settle(&news);
+    assert_eq!(book.take_for_a_person(true), [news]);
+    assert_eq!(book.take(300, 6), Next::Nothing);
+    book.look(Rule::Ono, Sign::Ends, 400);
+    let news = next(&mut book, 400);
+    let over = Past {
+        since: 100,
+        until: 400,
+    };
+    assert_eq!((news.rule, news.change), (Rule::Ono, Change::Ended(over)));
+}

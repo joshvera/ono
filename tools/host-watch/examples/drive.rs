@@ -52,6 +52,8 @@ struct View {
     is_there: bool,
     numbered: Vec<u32>,
     up: bool,
+    known: bool,
+    steady: bool,
     book: BookView,
     disk: BookView,
     asked: usize,
@@ -63,6 +65,7 @@ struct View {
     prompts: usize,
     saved: BTreeSet<usize>,
     twice: bool,
+    misled: bool,
 }
 
 /// The state file, as far as the model knows it.
@@ -103,6 +106,9 @@ struct Driver {
     store: Store,
     book: Mutex<Book>,
     up: bool,
+    /// Whether this run has looked.
+    known: bool,
+    steady: bool,
     problem: u32,
     is_there: bool,
     /// The beginning that each incident of the book stands for, and its name.
@@ -116,6 +122,7 @@ struct Driver {
     prompts: usize,
     saved: BTreeSet<usize>,
     twice: bool,
+    misled: bool,
 }
 
 fn open(folder: &Path) -> (Store, Mutex<Book>) {
@@ -136,6 +143,8 @@ impl Driver {
             store,
             book,
             up: true,
+            known: false,
+            steady: true,
             problem: 0,
             is_there: false,
             incidents: Vec::new(),
@@ -148,6 +157,7 @@ impl Driver {
             prompts: 0,
             saved: BTreeSet::new(),
             twice: false,
+            misled: false,
         }
     }
 
@@ -212,6 +222,8 @@ impl Driver {
             is_there: self.is_there,
             numbered: self.incidents.iter().map(|(_, problem)| *problem).collect(),
             up: self.up,
+            known: self.known,
+            steady: self.steady,
             book: self.in_memory(),
             disk: self.on_disk(),
             asked: self
@@ -226,6 +238,7 @@ impl Driver {
             prompts: self.prompts,
             saved: self.saved.clone(),
             twice: self.twice,
+            misled: self.misled,
         }
     }
 
@@ -234,10 +247,10 @@ impl Driver {
         let may_fail = self.troubles < TROUBLES;
         match action.rsplit("::").next().unwrap() {
             "problem_begins" if !self.is_there && self.problem < INCIDENTS => {
-                self.is_there = true;
+                (self.is_there, self.steady) = (true, false);
                 self.problem += 1;
             }
-            "problem_ends" if self.is_there => self.is_there = false,
+            "problem_ends" if self.is_there => (self.is_there, self.steady) = (false, false),
             "look"
                 if self.up
                     && (!self.is_there
@@ -252,8 +265,10 @@ impl Driver {
                 match change {
                     Some(Change::Began(since)) => self.incidents.push((since, self.problem)),
                     Some(Change::Ended(_)) => {}
-                    None => return "refused",
+                    None if self.known => return "refused",
+                    None => {}
                 }
+                self.known = true;
             }
             "save" if self.up && self.in_memory() != self.on_disk() => {
                 let book = self.lock().clone();
@@ -288,9 +303,10 @@ impl Driver {
             "crash" if self.up && may_fail => {
                 (self.store, self.book) = open(&self.folder);
                 (self.asked, self.arrived, self.up) = (None, false, false);
+                (self.known, self.steady) = (false, false);
                 self.troubles += 1;
             }
-            "boot" if !self.up => self.up = true,
+            "boot" if !self.up => (self.up, self.steady) = (true, true),
             "hour_passes"
                 if self.asked.is_none()
                     && !(self.in_memory().sent.is_empty() && self.on_disk().sent.is_empty()) =>
@@ -325,6 +341,7 @@ impl Driver {
         let problem = |change: usize| self.incidents[change / 2 - 1].1;
         let is_same = |other: usize| other % 2 == change % 2 && problem(other) == problem(change);
         self.twice |= self.inbox.iter().any(|other| is_same(self.change(other)));
+        self.misled |= self.steady && change.is_multiple_of(2) != self.is_there;
         self.inbox.push(id);
         self.knows = if change.is_multiple_of(2) {
             change / 2

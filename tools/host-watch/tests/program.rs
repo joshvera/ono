@@ -1,9 +1,12 @@
 //! All threads together, on a made-up machine (examples/made_up.rs), with a stand-in for ono-worker on loopback.
 //! test/worker.test.mjs does the same with the real ono-worker.
 
+use host_watch::ono::Client;
+use host_watch::rule::{Rule, Sign};
+use host_watch::teller::Store;
 use serde::Deserialize;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -63,19 +66,21 @@ fn answer(stream: TcpStream, mood: Mood, prompts: &Mutex<Vec<Prompt>>) -> std::i
     let (mut length, mut is_known) = (0, false);
     loop {
         let mut line = String::new();
-        reader.read_line(&mut line)?;
+        if reader.read_line(&mut line)? == 0 {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
         let line = line.trim_end().to_ascii_lowercase();
         if line.is_empty() {
             break;
         }
-        length = line
-            .strip_prefix("content-length: ")
-            .map_or(length, |length| length.parse().unwrap());
+        if let Some(given) = line.strip_prefix("content-length: ") {
+            length = given.parse().map_err(Error::other)?;
+        }
         is_known |= line == format!("authorization: bearer {TOKEN}");
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
-    let content = match serde_json::from_slice::<Call>(&body).unwrap().params {
+    let content = match serde_json::from_slice::<Call>(&body)?.params {
         Params::Project(_) if mood == Mood::Vacant => r#"{"project":{"orchestrator":"vacant"}}"#,
         Params::Project(_) => r#"{"project":{"orchestrator":{"id":"agent-1"}}}"#,
         Params::Prompt(prompt) => {
@@ -225,6 +230,14 @@ impl Folder {
 
     fn record(&self) -> String {
         fs::read_to_string(self.0.join("state/record.jsonl")).unwrap_or_default()
+    }
+
+    /// As an earlier run left it: this problem was there, and nobody was told or shown it.
+    fn was_left_with(&self, rule: Rule) {
+        let (mut store, mut book) = Store::open(self.0.join("state/state.json"));
+        book.set_told(&[rule]);
+        book.look(rule, Sign::Begins, 1_000);
+        store.save(&book).unwrap();
     }
 
     fn beat(&self) -> Option<SystemTime> {
@@ -400,4 +413,78 @@ fn silent_rules_only_write_what_they_would_have_told() {
     );
     assert!(worker.told().is_empty());
     assert!(program.shown().is_empty());
+}
+
+#[test]
+fn after_a_restart_nobody_is_told_of_the_disk_before_it_was_read() {
+    let worker = Worker::start();
+    let folder = Folder::new(&worker, DISK);
+    folder.was_left_with(Rule::DiskUrgent);
+    let mut program = Program::start_with(&folder.0, &["disk hang"]);
+    thread::sleep(Duration::from_secs(3));
+    assert!(worker.told().is_empty(), "{:?}", worker.prompts());
+    assert!(program.shown().is_empty(), "{:?}", program.shown());
+    program.set("disk good");
+    eventually("the end is told", || !worker.told().is_empty());
+    let prompts = worker.prompts();
+    assert_eq!(worker.told(), ["disk-urgent ended"], "{prompts:?}");
+    assert!(prompts[0].text.contains("500.0 GiB free"), "{prompts:?}");
+    assert!(program.shown().is_empty(), "{:?}", program.shown());
+}
+
+#[test]
+fn after_a_restart_an_outage_that_is_over_is_not_told_as_one_that_lasts() {
+    let worker = Worker::start();
+    let folder = Folder::new(&worker, r#""ono""#);
+    folder.was_left_with(Rule::Ono);
+    let program = Program::start(&folder.0);
+    eventually("something is told", || !worker.told().is_empty());
+    assert_eq!(worker.told(), ["ono ended"], "{:?}", worker.prompts());
+    assert!(program.shown().is_empty(), "{:?}", program.shown());
+}
+
+#[test]
+fn a_problem_that_is_there_at_the_start_is_told_with_its_programs() {
+    let worker = Worker::start();
+    let folder = Folder::new(&worker, r#""swap-high""#);
+    let mut program = Program::start_with(&folder.0, &["swap 40", "programs hang"]);
+    thread::sleep(Duration::from_secs(2));
+    program.set("programs good");
+    eventually("it is told", || !worker.told().is_empty());
+    let text = &worker.prompts()[0].text;
+    assert!(text.contains("`lean` (PID 4242"), "{text}");
+}
+
+#[test]
+fn a_heartbeat_that_hangs_stops_nothing_else() {
+    let worker = Worker::start();
+    let folder = Folder::new(&worker, DISK);
+    let path = folder.0.join("state/heartbeat");
+    let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    // Whoever opens it to write waits for a reader, and there is none.
+    // SAFETY: the path is a string that ends with a zero, and nothing else is read.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let mut program = Program::start(&folder.0);
+    thread::sleep(Duration::from_secs(1));
+    program.set("free 58");
+    eventually("low is told", || worker.told() == ["disk-low began"]);
+}
+
+/// A program that is killed can leave one behind at any point.
+#[test]
+fn a_connection_that_breaks_off_does_not_stop_the_stand_in() {
+    let worker = Worker::start();
+    let folder = Folder::new(&worker, DISK);
+    for part in [
+        "",
+        "POST / HT",
+        "POST / HTTP/1.1\r\ncontent-length: 9\r\n\r\n{",
+        "content-length: x\r\n\r\n",
+    ] {
+        let mut stream = TcpStream::connect(("127.0.0.1", worker.port)).unwrap();
+        stream.write_all(part.as_bytes()).unwrap();
+    }
+    let endpoint = format!("http://127.0.0.1:{}", worker.port);
+    let client = Client::new(endpoint, "p1".to_owned(), folder.0.join("tokens.json"));
+    assert!(client.check());
 }

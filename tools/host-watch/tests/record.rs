@@ -93,3 +93,27 @@ fn a_line_that_was_cut_short_does_not_spoil_the_next() {
     backlog.write_to(&Files::new(&folder.0, 1_000)).unwrap();
     assert_eq!(folder.read("record.jsonl"), "1\n2\n{\"at\":17\n3\n");
 }
+
+#[test]
+fn a_long_line_does_not_hold_up_the_others() {
+    let folder = Folder::new();
+    let backlog = Backlog::new(1 << 20);
+    let long = "7".repeat(100_000);
+    backlog.add_line(b"1\n");
+    backlog.add_line(format!("{long}\n").as_bytes());
+    backlog.add_line(b"2\n");
+    let files = Files::new(&folder.0, 1_000_000);
+    backlog.write_to(&files).unwrap();
+    assert!(folder.read("record.jsonl") == format!("1\n{long}\n2\n"));
+}
+
+#[test]
+fn the_end_of_a_line_that_was_cut_short_counts_too() {
+    let folder = Folder::new();
+    fs::write(folder.0.join("record.jsonl"), "x".repeat(995)).unwrap();
+    let backlog = Backlog::new(500);
+    backlog.add(&1_000);
+    backlog.write_to(&Files::new(&folder.0, 1_000)).unwrap();
+    assert_eq!(folder.read("record.jsonl"), "1000\n");
+    assert_eq!(folder.read("record.1.jsonl").len(), 995);
+}

@@ -64,7 +64,7 @@ For memory it also names the program that grew the most in the last minute, and 
 **A program can choose its own name, and an orchestrator reads a prompt as your words.** So a name with anything unusual in it, or with more than
 a few words, is shown as `odd-name`. Arguments are never read.
 
-If ono or Rex is broken, or it is urgent, or the news cannot be delivered, macOS shows a notification as well. A silent rule shows none, so with the
+If ono or Rex is broken, or it is urgent, or three tries in a row to deliver the news have failed, macOS shows a notification as well. A silent rule shows none, so with the
 default `tell` nobody hears of a broken Rex or ono. `--no-delivery` makes all rules silent.
 
 ## Delivery
@@ -74,6 +74,8 @@ default `tell` nobody hears of a broken Rex or ono. `--no-delivery` makes all ru
 - At most 6 prompts an hour. A try without an answer counts, because it may have arrived.
 - While the role is vacant, ono is out of reach or the hour is full, the news waits, also across restarts. It is then told **as it is by then**: a
   problem that is over is told as one that was, and several of one rule become one notice.
+- After a restart nothing is told about a rule until it is known again how things are: for the disk that takes one reading, for Rex and ono two checks. If
+  `swap-fast` or `pressure` was open, it takes up to 5 minutes, unless it begins anew.
 - **One case can repeat a notice**: the disk is too full to save the state, and host-watch crashes right after it has sent.
 - As with pr-watch, the old orchestrator is told if the role changes hands between lookup and prompt.
 
@@ -153,7 +155,7 @@ The configuration and the record stay until you delete them.
 
 ## When it is in trouble itself
 
-- Reading programs, checking Rex, checking ono, writing and telling each have a thread. One that hangs does not stop the others.
+- Reading programs, checking Rex, checking ono, writing, telling and the heartbeat each have a thread. One that hangs does not stop the others.
 - If the main loop stands still for 60 seconds, or a thread panics, the program exits and `launchd` starts it again.
 - Its record in memory is locked in RAM, so that it can go on while the machine swaps.
 - A state file that cannot be read is set aside as `state.json.unreadable`, and it starts anew. A problem that is still there is then told again.

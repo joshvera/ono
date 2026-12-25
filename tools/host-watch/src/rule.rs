@@ -59,6 +59,8 @@ pub enum Sign {
     Ends,
     /// Neither, so what is open stays open, and what is not does not begin.
     Between,
+    /// Too few readings since the program started to tell whether something from before is over.
+    Unclear,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -104,6 +106,7 @@ pub struct Rules {
     jumped: Option<Duration>,
     critical_since: Option<Duration>,
     normal_since: Option<Duration>,
+    first_pressure: Option<Duration>,
     rex: Streak,
     ono: Streak,
 }
@@ -119,13 +122,16 @@ impl Rules {
             self.swap.pop_front();
         }
         let grown = used.saturating_sub(self.least_within(now, SWAP_JUMP_WITHIN));
+        let is_past = |at: Duration| now.saturating_sub(at) >= STILL_FOR;
         let fast = if grown >= SWAP_JUMP {
             self.jumped = Some(now);
             Sign::Begins
         } else if self.is_still(now, used) {
             Sign::Ends
-        } else {
+        } else if self.swap.front().is_some_and(|(at, _)| is_past(*at)) {
             Sign::Between
+        } else {
+            Sign::Unclear
         };
         let high = match used {
             used if used > SWAP_HIGH.0 => Sign::Begins,
@@ -162,14 +168,17 @@ impl Rules {
         let since = |is_so: bool, since: Option<Duration>| is_so.then(|| since.unwrap_or(now));
         self.critical_since = since(pressure == Pressure::Critical, self.critical_since);
         self.normal_since = since(pressure == Pressure::Normal, self.normal_since);
+        self.first_pressure.get_or_insert(now);
         let lasts =
             |since: Option<Duration>, span| since.is_some_and(|at| now.saturating_sub(at) >= span);
         let sign = if lasts(self.critical_since, CRITICAL_FOR) {
             Sign::Begins
         } else if lasts(self.normal_since, STILL_FOR) {
             Sign::Ends
-        } else {
+        } else if lasts(self.first_pressure, STILL_FOR) {
             Sign::Between
+        } else {
+            Sign::Unclear
         };
         (Rule::Pressure, sign)
     }
@@ -188,6 +197,8 @@ impl Rules {
 struct Streak {
     is_good: bool,
     length: u32,
+    /// Of all checks.
+    count: u32,
 }
 
 impl Streak {
@@ -198,9 +209,11 @@ impl Streak {
             1
         };
         self.is_good = is_good;
+        self.count = self.count.saturating_add(1);
         match is_good {
             true if self.length >= GOOD_CHECKS => Sign::Ends,
             false if self.length >= failures => Sign::Begins,
+            _ if self.count < GOOD_CHECKS => Sign::Unclear,
             _ => Sign::Between,
         }
     }

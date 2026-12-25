@@ -8,6 +8,8 @@ import process from "node:process";
 // [module, expression that occurs once, replacement]
 const rules = {
   sends_before_it_saves: ["teller", "let _ = store.save(&copy);", ""],
+  tells_before_it_looks: ["book", "if !self.is_known {", "if false {"],
+  takes_the_state_file_for_a_look: ["book", "#[serde(skip)]\n    is_known", "is_known"],
   a_crash_forgets_what_was_told: ["teller", "saved: Some(book.clone()),\n                },\n                book,", "saved: Some(book),\n                },\n                Book::default(),"],
   a_lost_answer_is_taken_for_a_yes: ["teller", "if is_taken {", "if is_taken || !is_taken {"],
   forgets_what_was_not_told: ["book", "self.past.push(past);", "if self.told == Some(since) {\n                    self.past.push(past);\n                }"],

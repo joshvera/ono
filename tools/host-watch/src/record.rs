@@ -81,7 +81,7 @@ impl Backlog {
         lines.bytes.extend(line);
     }
 
-    /// Whole lines, and where they end.
+    /// Whole lines, at least one if there is any, and where they end.
     fn first(&self, most: usize) -> (Vec<u8>, u64) {
         let lines = lock(&self.0);
         let some = lines.bytes.len().min(most);
@@ -89,6 +89,7 @@ impl Backlog {
             .bytes
             .range(..some)
             .rposition(|byte| *byte == b'\n')
+            .or_else(|| lines.bytes.iter().position(|byte| *byte == b'\n'))
             .map_or(0, |at| at + 1);
         (
             lines.bytes.range(..whole).copied().collect(),
@@ -150,7 +151,8 @@ impl Files {
     fn append(&self, bytes: &[u8]) -> io::Result<()> {
         let mut file = self.open()?;
         let mut size = file.metadata()?.len();
-        if size > 0 && size + bytes.len() as u64 > self.longest {
+        // One more, for the end of a line that was cut short.
+        if size > 0 && size + 1 + bytes.len() as u64 > self.longest {
             fs::rename(&self.current, &self.older)?;
             file = self.open()?;
             size = 0;

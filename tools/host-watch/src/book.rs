@@ -32,6 +32,9 @@ struct Signal {
     latest: Moment,
     /// Nothing about this rule is told, only written down.
     is_silent: bool,
+    /// Whether this run has seen how things are. What the file says can be long over, so until then nothing is told.
+    #[serde(skip)]
+    is_known: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -83,6 +86,7 @@ pub enum Next {
 
 impl Signal {
     fn look(&mut self, sign: Sign, now: Moment) -> Option<Change> {
+        self.is_known |= sign != Sign::Unclear;
         match (self.open, sign) {
             (None, Sign::Begins) => {
                 // The clock can be set back, and a name is given once.
@@ -107,6 +111,9 @@ impl Signal {
     }
 
     fn news(&self, rule: Rule) -> Option<News> {
+        if !self.is_known {
+            return None;
+        }
         let (change, before) = match (self.open, self.past.last()) {
             (Some(since), _) if self.told == Some(since) => return None,
             (Some(since), _) => (Change::Began(since), &self.past[..]),
@@ -169,10 +176,6 @@ impl Book {
         of_kind.filter_map(|(rule, signal)| signal.news(*rule))
     }
 
-    pub fn has_news(&self) -> bool {
-        self.news(false).next().is_some()
-    }
-
     /// The next news to send. It counts as a prompt from now on, whatever becomes of it.
     pub fn take(&mut self, now: Moment, per_hour: usize) -> Next {
         self.sent.retain(|sent| now.abs_diff(sent.at) < HOUR);
@@ -218,6 +221,7 @@ impl Book {
             let Some(since) = signal.open else { continue };
             let is_untold = is_cut_off && signal.told != Some(since);
             if signal.is_silent
+                || !signal.is_known
                 || signal.shown == Some(since)
                 || !(rule.needs_a_person() || is_untold)
             {
