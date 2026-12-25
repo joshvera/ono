@@ -867,6 +867,13 @@ fn a_tab_is_at_rest_only_without_a_draft_a_fresh_prompt_or_anything_that_runs() 
     assert_eq!(unrest(&mut h), Some(Unrest::JustPrompted));
     h.time.0 += 5000;
     assert_eq!(unrest(&mut h), None);
+    // As Pi tells of a prompt that starts it.
+    h.log
+        .hook("s", Moment::Start, Some("go"), &mut h.tab, &h.time)
+        .unwrap();
+    assert_eq!(unrest(&mut h), Some(Unrest::JustPrompted));
+    h.time.0 += 5000;
+    assert_eq!(unrest(&mut h), None);
     h.queue(RecordId::Named("shell".into()), Status::Working);
     h.flush();
     assert_eq!(unrest(&mut h), Some(Unrest::Busy(BusyState::Working)));

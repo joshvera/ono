@@ -67,8 +67,7 @@ pub(super) fn run(
         Ok(approval) => approval,
         Err(Refused::NotApproved) => return ipc::send(stream, &Response::NotApproved),
         Err(Refused::Busy) => {
-            let message = "another restart is under way".into();
-            return ipc::send(stream, &Response::Error { message });
+            return ipc::send(stream, &Response::RestartUnderWay);
         }
     };
     let _underway = Underway(shared);
@@ -350,8 +349,12 @@ fn await_successor(
             Ok(said) => outcome.role = said.role,
             Err(_) => outcome.role = Holder::Unknown,
         }
-        if state == Successor::Up || Instant::now() >= deadline {
+        let is_answered = state == Successor::Up && outcome.role != Holder::Unknown;
+        if is_answered || Instant::now() >= deadline {
             break;
+        }
+        if state == Successor::Up {
+            thread::sleep(AGAIN);
         }
         // It has ended, and the worker has yet to hear of it.
         if state == Successor::Gone {
@@ -359,7 +362,7 @@ fn await_successor(
         }
     }
     let failed = match state {
-        Successor::Up => None,
+        Successor::Up => without_the_role(outcome.role),
         Successor::Gone => Some("the new tab has ended: see onod's log".to_owned()),
         Successor::Opening => Some(format!(
             "Rex has not said that the new tab opened: see `ono ls`, or `ono settle --no-tab {successor}`"
@@ -369,6 +372,18 @@ fn await_successor(
     };
     outcome.error = outcome.error.take().or(failed);
     Ok(())
+}
+
+/// What is wrong with a new tab that is up. A restart is done only if it has the role.
+fn without_the_role(role: Holder) -> Option<String> {
+    let why = match role {
+        Holder::New => return None,
+        Holder::Other => "another session has the role",
+        Holder::Same => "the old session has the role",
+        Holder::Vacant => "nobody has the role",
+        Holder::Unknown => "the worker did not say who has the role",
+    };
+    Some(format!("the new tab is up, but {why}"))
 }
 
 /// Asks `ready` after each change until it answers or the time is over.
@@ -420,5 +435,18 @@ fn until_told(shared: &Shared, request: &str) -> io::Result<Option<Result<Told, 
             return Ok(None);
         }
         shared.wait_for_change(AGAIN)?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_tab_without_the_role_is_no_success() {
+        assert_eq!(without_the_role(Holder::New), None);
+        for role in [Holder::Same, Holder::Other, Holder::Vacant, Holder::Unknown] {
+            assert!(without_the_role(role).is_some(), "{role:?}");
+        }
     }
 }

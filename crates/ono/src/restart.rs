@@ -183,6 +183,9 @@ fn restart(
                 reported.push(outcome.session.clone());
             }
             Ok(Some(Response::Done)) => return Ok(Some(all_done)),
+            Ok(Some(Response::RestartUnderWay)) => {
+                return Err("another restart is under way, so nothing was restarted".into());
+            }
             Ok(Some(other)) => break format!("unexpected answer from onod: {other:?}"),
             Ok(None) => break "onod closed the connection".into(),
             Err(error) => break error,
@@ -258,7 +261,8 @@ fn describe(outcome: &Outcome) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::MetadataExt, process::Command};
+    use onod::ipc::{self, Receiver};
+    use std::{fs, os::unix::fs::MetadataExt, os::unix::net::UnixListener, process::Command};
 
     fn outcome(role: Holder, closed: bool, successor: Option<&str>) -> Outcome {
         Outcome {
@@ -287,6 +291,27 @@ mod tests {
         assert!(opened.contains(r#""session": "new""#), "{opened}");
         let other = describe(&outcome(Holder::Other, true, Some("new")));
         assert!(other.contains("a worker") && !other.contains("projects_orchestrate"));
+    }
+
+    #[test]
+    fn a_restart_that_onod_refuses_is_not_told_as_one_that_may_have_closed_a_tab() {
+        let root = std::env::temp_dir().join(format!("ono-busy-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let state = State(root.clone());
+        let listener = UnixListener::bind(ipc::socket(&state.0)).unwrap();
+        let onod = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut requests = Receiver::new(stream.try_clone().unwrap());
+            requests.receive::<Request>().unwrap().unwrap();
+            ipc::send(&stream, &Response::RestartUnderWay).unwrap();
+        });
+        let said = restart(&state, "a", &[], &[]).unwrap_err();
+        assert_eq!(
+            said,
+            "another restart is under way, so nothing was restarted"
+        );
+        onod.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

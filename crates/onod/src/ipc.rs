@@ -134,6 +134,8 @@ pub enum Response {
     Restarted {
         outcome: Box<Outcome>,
     },
+    /// Another restart is running, so this one has done nothing.
+    RestartUnderWay,
     /// What the hook prints for its harness, if anything.
     Hook {
         output: Option<String>,
