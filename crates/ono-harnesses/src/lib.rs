@@ -11,6 +11,7 @@ mod hook;
 pub mod install;
 mod launch;
 pub mod mcp;
+pub mod parked;
 mod pi;
 mod status;
 pub mod trust;

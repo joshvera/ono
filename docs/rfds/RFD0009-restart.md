@@ -32,6 +32,7 @@ Before the password, `ono` lists the orchestrators that match, and for each one 
 
 | Refused | Why |
 |---|---|
+| Claude Code has moved the conversation to a background session (section 2a) | resuming it would leave the newer conversation, and whatever it runs, behind |
 | Started by hand (also if adopted) | `ono` does not know how to resume it and does not close a person's tab |
 | No conversation yet | nothing to resume |
 | Working folder gone, harness without hooks or program | the reopen would fail |
@@ -44,6 +45,14 @@ Before the password, `ono` lists the orchestrators that match, and for each one 
 The worker answers the ones that are about its own state, and is asked again right before the close.
 
 Names and projects are printed as `ono settle` prints them: nothing that an agent chose can move the cursor before the password is asked for.
+
+## 2a. A conversation that Claude Code moved to the background
+
+Found in use. The left arrow on an empty composer moves the conversation to a background session, a fork with a new ID that Claude Code's own service runs. The tab's process shows that service's list, or the fork once it is entered, which looks like the conversation it was. `onod` goes on seeing an idle session with the old conversation: hooks of the fork are refused as another agent's. A restart closed the tab, resumed the old conversation and left the fork running (reproduced with 2.1.358).
+
+The one thing that tells is `parkedJobId` in `$CLAUDE_CONFIG_DIR/sessions/<pid>.json`, the record of the tab's process. It stays after re-entering the fork, after a turn in it and after `claude stop`. `onod` refuses a restart when a running process's record names the session's conversation and has it, and says how to finish by hand. It does not stop or resume the fork: `onod` does not know that conversation, and the job is not its to stop. The record is not documented, so a later Claude Code could drop it without notice. The ignored test with a real Claude Code would show that.
+
+`/bg` differs: the tab's program ends, so the session has ended and there is nothing to restart. Its role is vacant, as with any ended orchestrator.
 
 ## 3. At rest
 
@@ -107,7 +116,7 @@ The commands to finish by hand are `agents_wake` with the old session, then `pro
 
 ## 6. What was tried
 
-`crates/ono/tests/restart.rs` runs the real worker in `workerd`, the real `onod` and a Rex server of its own, with the approval written by the test in place of `sudo`. Its ignored test does the same with Claude Code 2.1.358 and a stand-in for its model: the new tab goes on with the same conversation, and a background shell keeps the tab open.
+`crates/ono/tests/restart.rs` runs the real worker in `workerd`, the real `onod` and a Rex server of its own, with the approval written by the test in place of `sudo`. Its ignored test does the same with Claude Code 2.1.358 and a stand-in for its model: the new tab goes on with the same conversation, and a background shell keeps the tab open. Another sends a conversation to the background with the left arrow and finds the restart refused.
 
 Not tried: the password itself (`sudo` and `/etc/ono-sendai`), a restart of Codex, `agy` or Pi, the footer of Codex in a restart (only its reading has a test), `agy`'s `fullyIdle`, `--all-orchestrators` with several, and a deployed worker.
 

@@ -1,12 +1,16 @@
 //! What the engine tells `ono restart` about its sessions (RFD 0009). The sequence itself
 //! is in `daemon/restart.rs`.
 use super::*;
+use crate::process::ProcessIdentity;
 use crate::{
     decision::RestartApproval,
     delivery::Unrest,
     ipc::{Candidate, Targets},
 };
-use ono_harnesses::event::Role;
+use ono_harnesses::{
+    event::Role,
+    parked::{self, Parked},
+};
 
 /// The ID of the last approval that has started a restart, in the state directory.
 const SPENT: &str = "restart-approval";
@@ -62,6 +66,9 @@ impl Engine {
         if !place.cwd.is_dir() {
             let cwd = place.cwd.display();
             return Some(format!("{cwd} is not a directory any more"));
+        }
+        if let Some(why) = moved_away(session) {
+            return Some(why);
         }
         // A guard against closing the tab that one types in. The password is the gate.
         let inside = match self.roots.get(id) {
@@ -181,6 +188,28 @@ pub(crate) enum Successor {
     Up,
     /// Its tab did not open, or it has ended.
     Gone,
+}
+
+/// Why resuming the conversation that onod knows would leave its work behind. Claude Code's
+/// background sessions are not onod's to stop or to resume.
+fn moved_away(session: &Session) -> Option<String> {
+    if session.harness() != Harness::Claude {
+        return None;
+    }
+    let config_dir = session.place()?.config_dir.as_ref()?;
+    let conversation = &session.conversation()?.id;
+    let is_running = |pid| ProcessIdentity::of(pid).is_some();
+    match parked::parked(config_dir, conversation, is_running) {
+        Ok(None) => None,
+        Ok(Some(Parked { job })) => Some(format!(
+            "Claude Code moved its conversation to the background session {job}, which a \
+             restart would leave running and not resume. To restart it by hand, run `claude \
+             stop {job}`, resume that session's conversation in a new tab with `claude \
+             --resume` (`claude agents --json --all` has its full ID), and give the new \
+             session the role"
+        )),
+        Err(e) => Some(format!("cannot tell whether its conversation moved: {e}")),
+    }
 }
 
 #[cfg(test)]

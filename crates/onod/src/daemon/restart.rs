@@ -152,7 +152,9 @@ fn one(
     };
     outcome.project_id = candidate.project_id;
     outcome.project_name = candidate.project_name;
-    if let Some(why) = shared.engine()?.restart_refusal(session, caller) {
+    // Its own statement, so that the engine is free again for `role_now`.
+    let refusal = shared.engine()?.restart_refusal(session, caller);
+    if let Some(why) = refusal {
         (outcome.role, outcome.error) = (role_now(shared, session)?, Some(why));
         return Ok(outcome);
     }

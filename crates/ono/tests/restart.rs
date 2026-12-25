@@ -14,6 +14,7 @@ use std::{
     fs,
     os::unix::net::UnixStream,
     path::Path,
+    process::Command,
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -351,4 +352,82 @@ fn a_real_claude_keeps_its_conversation_and_is_left_alone_while_a_shell_runs() {
     );
     assert_eq!((left.role, left.closed), (Holder::Same, false));
     assert!(!team.rig.session(&new, |s| s.ended()));
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_conversation_parked_in_a_background_session_is_not_restarted() {
+    let team = Team::new();
+    let boss = team.orchestrator();
+    let id = session(&boss).to_owned();
+    team.until_status(&boss, "idle");
+    team.until_acknowledged();
+    let conversation = team
+        .rig
+        .session(&id, |s| s.conversation().unwrap().id.clone());
+    // As Claude Code writes of a process that moved its conversation away. Any running
+    // process will do for the number.
+    let records = team.rig.config().join("sessions");
+    fs::create_dir_all(&records).unwrap();
+    let pid = std::process::id();
+    let record = json!({"pid": pid, "sessionId": conversation, "parkedJobId": "3342c65f"});
+    fs::write(records.join(format!("{pid}.json")), record.to_string()).unwrap();
+
+    let candidates = plan(&team);
+    let why = candidates[0].refusal.clone().unwrap();
+    assert!(why.contains("claude stop 3342c65f"), "{why}");
+    approve_for(&team, "parked", &[&id], 3);
+    let left = outcome(restart(&team, "parked"));
+    assert_eq!(left.error, Some(why));
+    assert_eq!((left.role, left.closed), (Holder::Same, false));
+    assert!(!team.rig.session(&id, |s| s.ended()));
+}
+
+/// Stops the background service that a test's own Claude Code has started.
+struct BackgroundService<'a>(&'a Rig);
+
+impl Drop for BackgroundService<'_> {
+    fn drop(&mut self) {
+        let config = self.0.config();
+        let _ = Command::new("claude")
+            .args(["daemon", "stop", "--any"])
+            .env("CLAUDE_CONFIG_DIR", &config)
+            .env("HOME", config.with_file_name("rex"))
+            .output();
+    }
+}
+
+#[test]
+#[ignore = "needs rex, node and claude"]
+fn a_real_claude_that_was_sent_to_the_background_is_not_restarted() {
+    let team = Team::of(Rig::start(Harness::Claude));
+    let _service = BackgroundService(&team.rig);
+    let boss = team.orchestrator();
+    let id = session(&boss).to_owned();
+    team.prompt(&boss, "first", "build it");
+    team.until_state(&boss, "first", "completed");
+    team.until_acknowledged();
+
+    // The left arrow on an empty composer.
+    let (rex, block) = team.rig.pane(&id);
+    let sent = team.rig.rex(&["send", "-s", &rex, "-b", &block, "\x1b[D"]);
+    assert!(sent.status.success(), "{sent:?}");
+    until("the conversation to move", PATIENCE, || {
+        let screen = team.rig.screen(&id);
+        screen.contains("moved to the background").then_some(())
+    });
+    // Back in the conversation, the tab looks as it did before.
+    let back = team.rig.rex(&["send", "-s", &rex, "-b", &block, "\x1b[C"]);
+    assert!(back.status.success(), "{back:?}");
+    until("the composer to be back", PATIENCE, || {
+        let screen = team.rig.screen(&id);
+        (!screen.contains("moved to the background")).then_some(())
+    });
+
+    approve_for(&team, "moved", &[&id], 10);
+    let left = outcome(restart(&team, "moved"));
+    let why = left.error.clone().unwrap_or_default();
+    assert!(why.contains("claude stop"), "{left:?}");
+    assert_eq!((left.role, left.closed), (Holder::Same, false));
+    assert!(!team.rig.session(&id, |s| s.ended()));
 }
