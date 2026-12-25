@@ -15,6 +15,11 @@ const files = {
   background: "crates/onod/src/background.rs",
   tie: "crates/onod/src/delivery/background.rs",
   caller: "crates/onod/src/caller.rs",
+  admin: "crates/onod/src/admin.rs",
+  decision: "crates/onod/src/decision.rs",
+  deciding: "crates/onod/src/engine/deciding.rs",
+  daemon: "crates/onod/src/daemon.rs",
+  prompt: "crates/ono/src/settle/prompt.rs",
   // The status table that onod asks about turns and the gate.
   table: "crates/ono-harnesses/src/status.rs",
 };
@@ -145,6 +150,23 @@ const rules = {
   a_late_marker_of_another_session_counts: ["background", "if !log.is_anothers_prompt(tied, prompt) =>", "=>"],
   an_unsaved_copy_is_resumed: ["background", "is_saved.then(||", "(is_saved || true).then(||"],
   the_window_stays_open: ["tie", "self.entered_at.is_some_and(is_recent)", "(self.entered_at.is_some_and(is_recent) || self.entered_at.is_some())"],
+  // crates/ono/drive/settle.mjs
+  no_approval_is_needed: ["deciding", "approved.map(Question::Decide)", "Some(Question::Decide(approved.unwrap_or_else(|| Decision { message: settle.message.clone(), session: settle.session.clone(), attempt: settle.attempt.clone(), action: settle.action, seen: 0 })))"],
+  anybody_can_write_the_approval: ["admin", "!found.is_file() || found.uid() != self.owner || found.mode() & 0o022 != 0", "!found.is_file() || found.uid() != self.owner"],
+  any_message_is_approved: ["decision", "(found.settle() == *settle).then_some(found)", "{ let mine = Decision { message: settle.message.clone(), ..found }; (mine.settle() == *settle).then_some(mine) }"],
+  any_session_is_approved: ["decision", "(found.settle() == *settle).then_some(found)", "{ let mine = Decision { session: settle.session.clone(), ..found }; (mine.settle() == *settle).then_some(mine) }"],
+  any_attempt_is_approved: ["decision", "(found.settle() == *settle).then_some(found)", "{ let mine = Decision { attempt: settle.attempt.clone(), ..found }; (mine.settle() == *settle).then_some(mine) }"],
+  any_answer_is_approved: ["decision", "(found.settle() == *settle).then_some(found)", "{ let mine = Decision { action: settle.action, ..found }; (mine.settle() == *settle).then_some(mine) }"],
+  the_approval_forgets_what_was_shown: ["decision", "then_some(found)", "then_some(Decision { seen: u32::MAX, ..found })"],
+  ono_settles_without_a_password: ["prompt", "if !machine.asks_for_a_password()? {", "if false {"],
+  an_older_worker_is_asked: ["deciding", "if !self.questions.is_known {", "if false {"],
+  onod_does_not_wait_for_the_hello: ["daemon", "    wait_for_hello(shared)?;\n    let late", "    let late"],
+  the_last_worker_counts_for_the_next: ["deciding", "self.questions.is_known = false;", ""],
+  a_lost_connection_is_a_yes: ["deciding", "\"the connection to the worker broke, so it is not known whether the prompt was settled: run this again\"", "return Ok(Told::Settled)"],
+  a_lost_connection_is_a_no: ["deciding", "\"the connection to the worker broke, so it is not known whether the prompt was settled: run this again\"", "\"Nobody has to decide about this prompt any more.\""],
+  a_question_outlasts_its_connection: ["deciding", "for posed in self.questions.posed.values_mut() {", "for posed in self.questions.posed.values_mut() {\n            posed.is_sent = false;\n            continue;"],
+  any_answer_will_do: ["deciding", "self.questions.posed.get_mut(request)", "self.questions.posed.values_mut().next()"],
+  ono_uses_an_approval_before_it_refuses: ["prompt", "if !machine.asks_for_a_password()? {", "if pass_on(state, &Decision::new(prompt, action).settle())? {\n        return Ok(settled(action));\n    }\n    if !machine.asks_for_a_password()? {"],
 };
 
 process.chdir(resolve(import.meta.dirname, "../../.."));
@@ -164,7 +186,9 @@ function put(path, data) {
   mkdirSync(dirname(to), { recursive: true });
   if (!existsSync(to) || read(to) !== data) writeFileSync(to, data);
 }
-put("Cargo.toml", read("Cargo.toml").replace(/^members = .*$/m, 'members = ["crates/onod"]\nexclude = ["crates/ono-harnesses"]'));
+// This one is of "ono settle" with onod, so it needs a copy of both.
+const isOfOno = model === "settle";
+put("Cargo.toml", read("Cargo.toml").replace(/^members = .*$/m, 'members = ["crates/onod"' + (isOfOno ? ', "crates/ono"' : "") + ']\nexclude = ["crates/ono-harnesses"]'));
 put("Cargo.lock", read("Cargo.lock"));
 const target = files[moduleName];
 const tree = dir => readdirSync(dir, { recursive: true, withFileTypes: true })
@@ -190,10 +214,16 @@ if (moduleName === "table") {
 }
 put("crates/onod/Cargo.toml", manifest + '\n[lib]\nname = "onod"\n');
 tree("crates/onod/src").forEach(path => copy(path));
-copy("crates/onod/examples/" + (["open", "names", "background"].includes(model) ? model : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
+if (isOfOno) {
+  put("crates/ono/Cargo.toml", absolute(read("crates/ono/Cargo.toml"))
+    .replace('name = "ono"', 'name = "ono-' + fault + '"')
+    .replace(/^onod = .*$/m, 'onod = { package = "' + pkg + '", path = "../onod" }'));
+  tree("crates/ono/src").forEach(path => copy(path));
+  copy("crates/ono/examples/settle.rs", "crates/ono/examples/" + example + ".rs");
+} else copy("crates/onod/examples/" + (["open", "names", "background"].includes(model) ? model : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
 copy("crates/onod/tests/common/mod.rs");
 copy("crates/onod/tests/common/family.rs");
 const build = spawnSync("cargo", ["run", "-q", "--offline", "--manifest-path", root + "/Cargo.toml",
-  "--target-dir", resolve("target/onod-drive/build"), "-p", pkg, "--example", example, "--", model],
+  "--target-dir", resolve("target/onod-drive/build"), "-p", isOfOno ? "ono-" + fault : pkg, "--example", example, "--", isOfOno ? "daemon" : model],
   { stdio: "inherit", env: { ...process.env, RUSTFLAGS: "-Awarnings" } });
 process.exitCode = build.status ?? 1;

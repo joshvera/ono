@@ -49,6 +49,10 @@ half of its rule that is in `Log::converse`. `an_agent_below_the_tied_one_counts
 no design counterexample, because the design takes `caller::session_of` for granted. With it a
 nested `claude -p` speaks for the tied session, and with `any_shape_is_tied` one is tied itself.
 
+`specs/settle.spock` drives `ono settle` together with onod and ono-worker, and is run from
+`specs/`. Its driver is `crates/ono/drive/settle.mjs`, and its Rust mutants are in `mutant.mjs`
+as well. They get a copy of `crates/ono` too.
+
 `names` has an adapter of its own too, `examples/names.rs`, with Rex, the person and
 `ono-worker` simulated. Narrow models of it lose a write, have one refused and move a pane, which
 random walks through every action seldom do in the right order. The engine reads a
