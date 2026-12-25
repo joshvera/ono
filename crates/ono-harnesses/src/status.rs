@@ -39,6 +39,7 @@ pub(crate) fn transition(
         Observation::GateChanged => vec![],
         Observation::Checked => {
             state.doubt = None;
+            state.went_on = false;
             vec![]
         }
         Observation::Prompted { by_itself, is_read } => {

@@ -761,16 +761,19 @@ function resting(): Fixture {
   /** What the last step has made: events, and what went to the host. */
   let heard: string[] = [];
   let sent: string[] = [];
+  let answer = "Nothing";
 
   /** The attempt that onod has not answered. One that came too late stays in flight, and is repeated. */
   let out: Unresolved | null = null;
 
   const note = () => {
+    let isFirst = true;
     for (const effect of world.effects) {
       sent.push(effect.type);
       if (effect.type !== "deliver" || effect.delivery.session !== worker) continue;
-      const { message, session, attempt } = effect.delivery;
-      out = { message, session, attempt };
+      // After the next prompt, an earlier one that came too late is asked about again. onod is busy with the first.
+      if (isFirst) out = { message: effect.delivery.message, session: worker, attempt: effect.delivery.attempt };
+      isFirst = false;
     }
   };
   const hears = (event: Lifecycle) => {
@@ -786,8 +789,8 @@ function resting(): Fixture {
     return now;
   };
   const isReported = () => turn !== null && reportedTurn === turn;
-  const waiting = () => world.state.mailbox
-    .filter(({ source, message }) => source.type === "prompt" && message !== out?.message).length;
+  const waiting = () => world.state.mailbox.filter(({ source, message }) => source.type === "prompt" && message !== out?.message);
+  const urgent = () => world.state.inFlight.find(({ mail, key }) => key.attempt === out?.attempt && mail.delivery === "interrupt");
   hears({ type: "ready" });
   heard = [];
 
@@ -795,16 +798,26 @@ function resting(): Fixture {
     step(action, [interrupts]) {
       const works = turn !== null && !isResting;
       const pending = out;
-      const before = { heard, sent };
+      const before = { heard, sent, answer };
       heard = [];
       sent = [];
-      if (action === "asks" && waiting() < 2) {
+      answer = "Nothing";
+      if (action === "asks" && waiting().length < 2) {
         world.command({ name: "agents_prompt", args: {
           agentId: worker, requestId: `r${++count}`, text: "go", ...(interrupts === true && { delivery: "interrupt" }),
         } });
         note();
-      } else if (action === "turn_begins" && turn === null && !pending) turn = hears({ type: "working" });
-      else if (action === "comes_to_rest" && works && !pending) {
+      } else if (action === "turn_begins" && turn === null) {
+        turn = hears({ type: "working" });
+        isResting = false;
+      } else if (action === "cancels") {
+        world.command({ name: "agents_cancel", args: { agentId: worker } });
+        note();
+        const now = cancelled(world.state, worker);
+        if (now && !now.ok) throw new Error("the cancel was refused");
+        answer = now === null ? "Asked" : now.value.status === "not_linked" ? "NoTurn"
+          : now.value.status === "stop" && now.value.result === "unavailable" ? "Unavailable" : now.value.status;
+      } else if (action === "comes_to_rest" && works && !pending) {
         isResting = true;
         hears({ type: "ready" });
       } else if (action === "goes_on_by_itself" && turn !== null && isResting) {
@@ -831,7 +844,7 @@ function resting(): Fixture {
         world.must({ type: "reply", key: pending, result: { type: "busy", state: "working" } });
         note();
       } else {
-        ({ heard, sent } = before);
+        ({ heard, sent, answer } = before);
         return false;
       }
       return true;
@@ -839,20 +852,25 @@ function resting(): Fixture {
     snapshot() {
       const now = session();
       const status = sessionStatus(now);
+      const interrupt = urgent();
       // One that waits takes in what completes later.
       const signals = world.state.mailbox.flatMap(({ source }) =>
         source.type !== "signal" ? [] : "lines" in source ? source.lines.map(({ eventId }) => eventId) : [source.eventId]);
       return {
         agent: now.activeTurn === null ? "Quiet" : isResting ? "Rests" : "Works",
         ready: status === "idle" && now.ready,
-        waits: waiting(),
+        waits: waiting().length,
         out: out !== null,
+        urgent: waiting().filter(({ delivery }) => delivery === "interrupt").length,
+        out_is_urgent: interrupt !== undefined,
+        meant: interrupt?.atRestIn !== undefined && interrupt.atRestIn === now.activeTurn,
         counts: now.silence !== null,
         reported: isReported(),
         stopping: world.state.stops.some(({ stop, result }) => stop.turn === now.activeTurn && result === null),
         gives: sent.includes("deliver"),
         stops: sent.includes("stop"),
         tells: signals.some(id => heard.includes(id)),
+        answer,
       };
     },
   };

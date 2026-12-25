@@ -113,19 +113,102 @@ fn nothing_is_typed_once_a_job_has_given_the_agent_a_prompt() {
 }
 
 #[test]
-fn a_prompt_that_claude_code_queues_ends_no_turn_and_is_linked_to_none() {
-    let (mut h, turn) = beside_a_shell();
+fn a_turn_that_goes_on_unexplained_is_ended_by_a_prompt_for_five_seconds_only() {
+    for (ms, is_ended) in [(4_999, true), (5_000, false)] {
+        let (mut h, turn) = beside_a_shell();
+        // The hook of what set it going was lost, or is still to come.
+        h.report(Status::Working);
+        h.tick(ms);
+        let before = events(&h).len();
+        prompted(&mut h, "p2", "a person's");
+        assert_eq!(since(&h, before).contains(&completed(&turn)), is_ended);
+        assert_eq!(h.s().turn() != Some(turn.as_str()), is_ended);
+    }
+}
+
+#[test]
+fn the_turn_that_a_prompt_has_ended_at_rest_is_over_for_a_stop() {
+    let (mut h, first) = beside_a_shell();
+    // One turn ends and the next begins at once.
+    h.queue(RecordId::Main, Status::Working);
+    prompted(&mut h, "p2", "a person's");
+    assert_ne!(h.s().turn(), Some(first.as_str()));
+    assert_eq!(h.stop(&first), StopResult::AlreadyOver);
+    assert_eq!(h.tab.escapes, 0);
+}
+
+#[test]
+fn a_rest_that_a_gap_hid_proves_that_the_prompts_turn_has_begun() {
+    let mut h = Host::new(Harness::Claude);
+    h.report(Status::Idle);
     assert_eq!(h.send("a"), busy(BusyState::Typing));
     let text = h.tab.pastes[0].clone();
-    // The shell has ended between the look and the Enter.
-    notified(&mut h, "n1");
-    h.report(Status::Working);
-    let before = events(&h).len();
-    assert!(prompted(&mut h, "n1", &text));
-    assert_eq!(since(&h, before), []);
-    assert_eq!(h.s().turn(), Some(turn.as_str()));
-    assert_eq!(linked(&mut h), []);
+    assert!(prompted(&mut h, "p1", &text));
+    assert!(matches!(h.s().slot(), Slot::Submitted { .. }));
+    h.log.gap("s").unwrap();
+    h.queue(RecordId::Main, Status::Working);
+    h.queue(RecordId::Main, Status::Resting);
+    h.tab.pending.clear();
+    h.read();
+    // The hook is five seconds old by then.
+    h.tick(5_000);
     assert_eq!(h.s().slot(), &Slot::Free);
+    assert!(h.s().gate_open());
+}
+
+#[test]
+fn an_agent_that_goes_on_may_have_taken_a_prompt_that_was_given_up() {
+    let (mut h, _) = beside_a_shell();
+    h.tab.swallows = true;
+    assert_eq!(h.send("a"), busy(BusyState::Typing));
+    h.tab.blind = true;
+    h.seconds(20);
+    assert_eq!(h.s().slot(), &Slot::Unconfirmed(key()));
+    assert_eq!(h.s().last_turn(&key()), None);
+    h.report(Status::Working);
+    let last = h.s().events().back().unwrap();
+    assert!(matches!(last.event, Lifecycle::Continued { .. }));
+    assert_eq!(h.s().last_turn(&key()), Some(last.sequence));
+}
+
+#[test]
+fn the_prompts_of_other_agents_are_handled_as_before() {
+    let mut h = Host::new(Harness::Codex);
+    h.report(Status::Idle);
+    assert_eq!(h.send("a"), busy(BusyState::Typing));
+    let text = h.tab.pastes[0].clone();
+    // The hook does not wait for Rex.
+    h.queue(RecordId::Main, Status::Working);
+    prompted(&mut h, "t1", "a person's");
+    assert_eq!(h.s().turn(), None);
+    h.flush();
+    let turn = h.s().turn().unwrap().to_owned();
+    // Codex gives several prompts one turn, and that is theirs.
+    assert!(prompted(&mut h, "t1", &text));
+    assert_eq!(linked(&mut h), [("a".into(), turn)]);
+}
+
+#[test]
+fn a_prompt_that_claude_code_queues_ends_no_turn_and_is_linked_to_none() {
+    for status_first in [true, false] {
+        let (mut h, turn) = beside_a_shell();
+        assert_eq!(h.send("a"), busy(BusyState::Typing));
+        let text = h.tab.pastes[0].clone();
+        // The shell has ended between the look and the Enter.
+        notified(&mut h, "n1");
+        if status_first {
+            h.report(Status::Working);
+        }
+        let before = events(&h).len();
+        assert!(prompted(&mut h, "n1", &text));
+        assert_eq!(since(&h, before), []);
+        if !status_first {
+            h.report(Status::Working);
+        }
+        assert_eq!(h.s().turn(), Some(turn.as_str()));
+        assert_eq!(linked(&mut h), []);
+        assert_eq!(h.s().slot(), &Slot::Free);
+    }
 }
 
 #[test]
@@ -169,6 +252,19 @@ fn a_rest_survives_a_restart_and_is_reported_after_a_while() {
     h.tick(1);
     assert!(events(&h).contains(&resting));
     assert!(h.s().gate_open());
+}
+
+#[test]
+fn an_agent_that_has_gone_on_is_reported_after_its_own_rest() {
+    let (mut h, turn) = beside_a_shell();
+    let resting = Lifecycle::Resting { turn };
+    h.tick(599_999);
+    h.report(Status::Working);
+    h.report(Status::Resting);
+    h.tick(599_999);
+    assert!(!events(&h).contains(&resting));
+    h.tick(1);
+    assert!(events(&h).contains(&resting));
 }
 
 #[test]
@@ -267,6 +363,8 @@ fn a_rest_of_an_agent_started_by_hand_is_not_mistaken_for_its_exit() {
     let mut h = Host::with_agent(Harness::Claude, Some(agent));
     h.tab.reporter = Some(agent.pid);
     h.report(Status::Idle);
+    h.report(Status::Working);
+    h.report(Status::Resting);
     h.report(Status::Working);
     h.report(Status::Resting);
     // Rex takes the status away while another program has the foreground.

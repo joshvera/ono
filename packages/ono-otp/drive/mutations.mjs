@@ -176,6 +176,9 @@ Object.assign(mutations, {
   one_that_goes_on_stays_ready: ["events", 'case "continued":\n      draft.session(worker, { ready: false });', 'case "continued":'],
   going_on_starts_no_clock: ["events", 'case "continued":\n      draft.session(worker, { ready: false });\n      silence.begin(draft, worker);', 'case "continued":\n      draft.session(worker, { ready: false });'],
   going_on_is_a_signal: ["signals", '    case "continued":\n', '    case "continued": return { kind: "completed", detail: "stopped" };\n'],
+  a_cancel_at_rest_waits_for_an_answer: ["queries", 'rests(state, stop) ? "unavailable" : null', "null"],
+  a_late_interrupt_stops_nothing: ["host", "if (turn !== undefined && ", "if (false && "],
+  a_late_interrupt_stops_whatever_runs: ["host", 'state === "working" ? pending.atRestIn : undefined', 'state === "working" ? draft.next.sessions.get(key.session)?.activeTurn ?? undefined : undefined'],
   an_interrupt_stops_a_turn_at_rest: ["agents", "session.activeTurn !== null && !session.ready", "session.activeTurn !== null"],
 });
 

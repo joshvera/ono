@@ -412,6 +412,10 @@ impl Session {
         };
         let (next, events) = transition(self.harness, self.status(), observation, inputs, shut);
         let held = sets_hold(self.harness, &next, &events);
+        if next.went_on && !self.went_on {
+            // The hook that says why has five seconds as well.
+            self.doubt_due = Some(clock.awake_ms().saturating_add(input::HOOK_MS));
+        }
         (self.went_on, self.doubt) = (next.went_on, next.doubt);
         let current = match next.turn {
             harness::Turn::Closed => None,

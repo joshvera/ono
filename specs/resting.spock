@@ -9,7 +9,9 @@
 //
 // `onod` cannot see that a prompt has come whose hook and record are both still out. If it types then, Claude Code keeps
 // the text until the turn is over (`kept`), and its hook names the prompt that runs. That hook is taken to come after the
-// one of the prompt that runs. Two waits stand for times: the `working` of a prompt comes within five seconds of its hook
+// one of the prompt that runs. If onod has not heard that one, since it was lost or onod has started again, it cannot tell a
+// kept prompt from a new one, and counts it to the turn that runs. That is a limit, and so is a prompt within five seconds
+// of a lost hook. Two waits stand for times: the `working` of a prompt comes within five seconds of its hook
 // (`a_while_passes`), and before an `onod` that starts again has read the tab.
 //
 // What `ono-worker` hears comes at once here. Late events, and what becomes of a text in the composer, are
@@ -29,6 +31,7 @@ const NOTICE_ENDS_THE_REST: Bool;
 const FAILED_READ_IS_DOUBTED: Bool;
 const DOUBT_OUTLIVES_A_GAP: Bool;
 const DOUBT_IS_SETTLED: Bool;
+const GOING_ON_IS_FORGOTTEN: Bool;
 const KEPT_PROMPT_IS_KNOWN: Bool;
 const GOING_ON_IS_TOLD: Bool;
 const READY_IS_SAID_AGAIN: Bool;
@@ -66,6 +69,13 @@ type Doubt =
     // Any, since the tab could not be read at the hook.
     | Any
 
+// Whether onod knows the prompt that runs.
+type Hook =
+    | Heard
+    | JustLost
+    // More than five seconds ago, or before onod started.
+    | Missed
+
 type Id = 0..=RUNS * 3;
 
 struct Rest {
@@ -78,6 +88,7 @@ struct Rest {
     // One of onod's that waits in Claude Code. Its hook has yet to come.
     kept: Bool,
     reports: Seq<Says>,
+    last_hook: Hook,
     // onod.
     view: Says,
     turn: Id,
@@ -105,8 +116,8 @@ struct Rest {
 impl Rest {
     action init() -> Rest {
         Rest {
-            agent: Done, runs: 0, record: Idle, hook: None, unsaid: false, kept: false, reports: [], view: Idle, turn: 0,
-            last_id: 0, doubt: Nothing, went_on: false, slot: Free, open: true, unplaced: false, ready: true, active: 0,
+            agent: Done, runs: 0, record: Idle, hook: None, unsaid: false, kept: false, reports: [], last_hook: Heard,
+            view: Idle, turn: 0, last_id: 0, doubt: Nothing, went_on: false, slot: Free, open: true, unplaced: false, ready: true, active: 0,
             asked: 0, waits: 0, taken: {t -> 0 for t: Id}, typed_into_a_turn: false, cut: false, split: false,
             mislinked: false,
         }
@@ -115,8 +126,8 @@ impl Rest {
     // An onod from before this rule took the rest for work, and has it on file as that.
     action stuck() -> Rest {
         Rest {
-            agent: BesideShells, runs: 1, record: Rests, hook: None, unsaid: false, kept: false, reports: [], view: Works,
-            turn: 1, last_id: 1, doubt: Nothing, went_on: false, slot: Free, open: false, unplaced: false, ready: false,
+            agent: BesideShells, runs: 1, record: Rests, hook: None, unsaid: false, kept: false, reports: [], last_hook: Heard,
+            view: Works, turn: 1, last_id: 1, doubt: Nothing, went_on: false, slot: Free, open: false, unplaced: false, ready: false,
             active: 1, asked: 1, waits: 1, taken: {t -> 0 for t: Id}, typed_into_a_turn: false, cut: false, split: false,
             mislinked: false,
         }
@@ -226,6 +237,12 @@ impl Rest {
         }
     }
 
+    // Of something of its own that has ended. Its record still comes.
+    action hook_is_lost(self) -> Rest {
+        require self.hook == Some(Itself);
+        Self { ..self, hook: None, last_hook: JustLost }
+    }
+
     // It has the ID of the prompt that runs, which onod has heard before.
     fn knows_kept(self) -> Bool {
         KEPT_PROMPT_IS_KNOWN && NOTICE_ENDS_THE_REST
@@ -234,15 +251,24 @@ impl Rest {
     action hook_of_a_kept_prompt_comes(self) -> Rest {
         require self.kept && self.hook == None && self.reports.len() == 0;
         let now = Self { ..self, kept: false };
-        let with = if self.knows_kept() { now } else { Self { ..now.takes_a_prompt(true), mislinked: true } };
+        let as_new = now.takes_a_prompt(true);
+        let with = if self.last_hook != Heard {
+            Self { ..as_new, taken: self.taken, last_hook: Heard }
+        } else {
+            if self.knows_kept() { now } else { Self { ..as_new, mislinked: true } }
+        };
         Self { ..with, slot: if self.view == Works { Free } else { Taken } }.refresh()
     }
 
     // Five seconds after the hook. By now the turn would show, so what Rex says holds.
     action a_while_passes(self) -> Rest {
-        require DOUBT_IS_SETTLED && self.doubt != Nothing;
+        require DOUBT_IS_SETTLED && self.doubt != Nothing || self.last_hook == JustLost;
         require self.hook == None && !self.unsaid && self.reports.len() == 0;
-        Self { ..self, doubt: Nothing }.refresh()
+        Self {
+            ..self, doubt: if DOUBT_IS_SETTLED { Nothing } else { self.doubt },
+            went_on: self.went_on && !GOING_ON_IS_FORGOTTEN,
+            last_hook: if self.last_hook == JustLost { Missed } else { self.last_hook },
+        }.refresh()
     }
 
     // ─── What the agent does ─────────────────────────────────────────────────
@@ -253,7 +279,7 @@ impl Rest {
 
     // Its record comes at once, or only after the hook.
     fn starts(self, by: By, said: Bool) -> Rest {
-        let now = Self { ..self, agent: Runs, runs: self.runs + 1, hook: Some(by), unsaid: !said };
+        let now = Self { ..self, agent: Runs, runs: self.runs + 1, hook: Some(by), unsaid: !said, last_hook: Heard };
         if said { now.says(Works) } else { now }
     }
 
@@ -281,8 +307,10 @@ impl Rest {
     // Claude Code keeps it until the turn is over. Its hook comes at once.
     action person_prompts_during_a_turn(self) -> Rest {
         require self.agent == Runs && self.hook == None && !self.unsaid && self.reports.len() == 0 && self.runs < RUNS;
-        let after = if self.knows_kept() { self } else { self.takes_a_prompt(true).refresh() };
-        Self { ..after, runs: self.runs + 1, taken: self.taken, cut: self.cut || after.turn != self.turn }
+        require self.last_hook != JustLost;
+        let is_known = self.knows_kept() && self.last_hook == Heard;
+        let after = if is_known { self } else { self.takes_a_prompt(true).refresh() };
+        Self { ..after, runs: self.runs + 1, taken: self.taken, last_hook: Heard, cut: self.cut || after.turn != self.turn }
     }
 
     // One of its shells or its subagent has ended.
@@ -337,7 +365,7 @@ impl Rest {
             typed.starts(Queue, said)
         } else {
             // An agent without shells is `Idle` until Rex says `working`, whatever its hooks say. That is older than this.
-            let is_a_limit = self.unsaid && (self.hook != None || self.view == Idle);
+            let is_a_limit = self.unsaid && (self.hook != None || self.last_hook == JustLost || self.view == Idle);
             Self { ..typed, kept: true, typed_into_a_turn: self.typed_into_a_turn || !is_a_limit }
         }
     }
@@ -356,6 +384,7 @@ impl Rest {
         let now = Self {
             ..self, reports: [], view: if missed || SAME_REPORT_IS_READ_ANEW { self.record } else { self.view }, open: false,
             doubt, unplaced: false, went_on: self.went_on && !missed && !starts,
+            last_hook: if starts { Missed } else { self.last_hook },
         };
         if !missed {
             now.refresh()
@@ -366,7 +395,7 @@ impl Rest {
 
     action next(self) -> Rest {
         any {
-            self.hear_report(), self.hook_of_a_kept_prompt_comes(), self.a_while_passes(), self.says_so(),
+            self.hear_report(), self.hook_is_lost(), self.hook_of_a_kept_prompt_comes(), self.a_while_passes(), self.says_so(),
             self.comes_to_nothing(), self.person_prompts_during_a_turn(), self.stops(), self.goes_on_after_all(),
             self.clears(), self.orchestrator_asks(), self.deliver_is_refused(),
             any is_read: Bool { self.hook_comes(is_read) },
@@ -440,6 +469,7 @@ model resting {
     const FAILED_READ_IS_DOUBTED = true;
     const DOUBT_OUTLIVES_A_GAP = true;
     const DOUBT_IS_SETTLED = true;
+    const GOING_ON_IS_FORGOTTEN = true;
     const KEPT_PROMPT_IS_KNOWN = true;
     const GOING_ON_IS_TOLD = true;
     const READY_IS_SAID_AGAIN = true;
@@ -546,6 +576,13 @@ model a_doubt_is_never_settled {
     ..queued_prompts_are_delivered;
     const DOUBT_IS_SETTLED = false;
     expect = property(Rest::a_prompt_does_not_wait_for_shells);
+}
+
+model going_on_is_never_forgotten {
+    ..resting;
+    const GOING_ON_IS_FORGOTTEN = false;
+    invariants = [Rest::no_running_turn_is_ended];
+    expect = invariant(Rest::no_running_turn_is_ended);
 }
 
 model a_kept_prompt_counts_as_a_new_one {

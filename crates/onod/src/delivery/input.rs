@@ -472,7 +472,7 @@ impl Log {
         }
         let is_resting = main(&s.records).is_some_and(|r| r.status == Status::Resting);
         if s.doubt != Some(Doubt::Any) && (!is_resting || s.rests()) {
-            return self.remember(id, |s| s.doubt_due = None);
+            return self.remember(id, |s| (s.doubt_due, s.went_on) = (None, false));
         }
         let read = self.checked_read(id, tab, clock, now.saturating_add(READ_MS))?;
         if read.is_err() {

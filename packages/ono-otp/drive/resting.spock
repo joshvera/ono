@@ -9,12 +9,24 @@ type Agent =
     // Its turn is open, and only shells run.
     | Rests
 
+// What a cancel without a submission says.
+type Answer =
+    | Nothing
+    | NoTurn
+    | Unavailable
+    // onod is asked, and says.
+    | Asked
+
 struct Resting {
     agent: Agent,
     ready: Bool,
     // Prompts in the mailbox, and one that onod has and has not answered.
     waits: 0..=3,
     out: Bool,
+    // Of those, interrupts. The one that is out counts if it was sent at rest, within the turn that is still open.
+    urgent: 0..=3,
+    out_is_urgent: Bool,
+    meant: Bool,
     // The clock of `silent` runs.
     counts: Bool,
     // Of the open turn: that it rests has been reported, and somebody has asked to stop it.
@@ -24,24 +36,29 @@ struct Resting {
     gives: Bool,
     stops: Bool,
     tells: Bool,
+    answer: Answer,
 }
 
 impl Resting {
     action init() -> Resting {
         Resting {
-            agent: Quiet, ready: true, waits: 0, out: false, counts: false, reported: false, stopping: false,
-            gives: false, stops: false, tells: false,
+            agent: Quiet, ready: true, waits: 0, out: false, urgent: 0, out_is_urgent: false, meant: false, counts: false,
+            reported: false, stopping: false, gives: false, stops: false, tells: false, answer: Nothing,
         }
     }
 
     fn after(self) -> Resting {
-        Self { ..self, gives: false, stops: false, tells: false }
+        Self { ..self, gives: false, stops: false, tells: false, answer: Nothing }
     }
 
-    // The gate opens, and the first prompt goes.
+    // The gate opens, and the first prompt goes, or an interrupt before it.
     fn opens(self) -> Resting {
         if self.waits > 0 {
-            Self { ..self, waits: self.waits - 1, ready: false, out: true, gives: true }
+            let is_urgent = self.urgent > 0;
+            Self {
+                ..self, waits: self.waits - 1, urgent: if is_urgent { self.urgent - 1 } else { 0 }, ready: false,
+                out: true, out_is_urgent: is_urgent, meant: is_urgent && self.agent == Rests, gives: true,
+            }
         } else {
             Self { ..self, ready: true }
         }
@@ -54,12 +71,16 @@ impl Resting {
     action asks(self, interrupts: Bool) -> Resting {
         require self.waits < 2;
         let stops = interrupts && self.agent != Quiet && !self.ready && !self.stopping;
-        let now = Self { ..self.after(), waits: self.waits + 1, stops, stopping: self.stopping || stops };
+        let now = Self {
+            ..self.after(), waits: self.waits + 1, urgent: if interrupts { self.urgent + 1 } else { self.urgent }, stops,
+            stopping: self.stopping || stops,
+        };
         if self.ready { now.opens() } else { now }
     }
 
     action turn_begins(self) -> Resting {
-        require self.agent == Quiet && !self.out;
+        // A person's, also while a prompt is on its way.
+        require self.agent == Quiet;
         self.after().begins()
     }
 
@@ -87,19 +108,38 @@ impl Resting {
 
     action prompt_is_taken(self) -> Resting {
         require self.out && self.agent != Works;
-        Self { ..self.after(), out: false, tells: self.agent == Rests }.begins()
+        Self { ..self.after(), out: false, out_is_urgent: false, meant: false, tells: self.agent == Rests }.begins()
     }
 
     action prompt_comes_too_late(self) -> Resting {
         require self.out && self.agent == Works;
-        Self { ..self.after(), out: false, waits: self.waits + 1 }
+        let stops = self.meant && !self.stopping;
+        Self {
+            ..self.after(), out: false, waits: self.waits + 1,
+            urgent: if self.out_is_urgent { self.urgent + 1 } else { self.urgent }, out_is_urgent: false, meant: false,
+            stops, stopping: self.stopping || stops,
+        }
+    }
+
+    action cancels(self) -> Resting {
+        let now = self.after();
+        if self.agent == Quiet {
+            Self { ..now, answer: NoTurn }
+        } else {
+            // An earlier stop can still wait for its answer.
+            if self.ready && !self.stopping {
+                Self { ..now, answer: Unavailable }
+            } else {
+                Self { ..now, answer: Asked, stops: !self.stopping, stopping: true }
+            }
+        }
     }
 
     action next(self) -> Resting {
         any {
             any interrupts: Bool { self.asks(interrupts) },
             self.turn_begins(), self.comes_to_rest(), self.goes_on_by_itself(), self.turn_ends(),
-            self.rest_is_reported(), self.prompt_is_taken(), self.prompt_comes_too_late(),
+            self.rest_is_reported(), self.prompt_is_taken(), self.prompt_comes_too_late(), self.cancels(),
         }
     }
 
@@ -115,6 +155,10 @@ impl Resting {
         self.gives ==> self.agent != Works
     }
 
+    fn an_interrupt_stops_the_turn_that_it_meant(self) -> Bool {
+        self.meant ==> self.agent != Quiet
+    }
+
     fn only_work_is_stopped(self) -> Bool {
         self.stops ==> self.agent == Works || self.out
     }
@@ -125,7 +169,7 @@ model resting {
     next = Resting::next;
     invariants = [
         Resting::nothing_waits_at_rest, Resting::one_that_works_is_not_idle, Resting::nothing_is_given_during_work,
-        Resting::only_work_is_stopped,
+        Resting::only_work_is_stopped, Resting::an_interrupt_stops_the_turn_that_it_meant,
     ];
     deadlock = false;
 }
@@ -166,5 +210,23 @@ test going_on_is_a_signal {
 test an_interrupt_stops_a_turn_at_rest {
     ..resting_drive;
     args = ["resting", "an_interrupt_stops_a_turn_at_rest"];
+    expect = diverges;
+}
+
+test a_cancel_at_rest_waits_for_an_answer {
+    ..resting_drive;
+    args = ["resting", "a_cancel_at_rest_waits_for_an_answer"];
+    expect = diverges;
+}
+
+test a_late_interrupt_stops_nothing {
+    ..resting_drive;
+    args = ["resting", "a_late_interrupt_stops_nothing"];
+    expect = diverges;
+}
+
+test a_late_interrupt_stops_whatever_runs {
+    ..resting_drive;
+    args = ["resting", "a_late_interrupt_stops_whatever_runs"];
     expect = diverges;
 }

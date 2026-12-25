@@ -5,6 +5,7 @@ import { labelOf } from "#otp/label";
 import { submissionKey, invalid, notFound, recipient, type Draft, type Mail, type Refusal, type Sent, type Target } from "#otp/draft";
 import { erase, requestStop, understands } from "#otp/host";
 import { deliver, forget, isFull, place } from "#otp/mailbox";
+import { rests } from "#otp/queries";
 import { isOrchestrator, supervise, superviseByRole, unsupervise } from "#otp/roles";
 import * as silence from "#otp/silence";
 
@@ -229,11 +230,9 @@ function stop(draft: Draft, session: string, turn: string): Refusal {
   if (recipient(draft.next, { session }) === null) return undefined;
   const isOver = draft.next.stops.some(({ stop: other, result }) =>
     other.session === session && other.turn === turn && result === "already_over");
-  // Beside its background jobs a turn stays open although nothing runs that Esc could stop.
-  const known = draft.next.sessions.get(session);
-  const rests = known?.ready === true && known.activeTurn === turn;
-  if (isOver || rests) return undefined;
+  if (isOver) return undefined;
   if (!draft.online(session)) return { code: "host_offline", session };
+  if (rests(draft.next, { session, turn })) return undefined;
   requestStop(draft, { session, turn });
   return undefined;
 }

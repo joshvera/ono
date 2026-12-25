@@ -221,7 +221,7 @@ impl Tab {
     // What Rex says after that long holds, whatever a hook has said.
     action five_seconds(self) -> Tab {
         require self.slot != Sent;
-        let now = self.after();
+        let now = Self { ..self.after(), went_on: false };
         let is_open = self.doubt == Any || self.doubt == Known && self.view == Rests;
         let settled = if is_open { Self { ..now.reads(), doubt: Nothing }.refresh() } else { now };
         if settled.slot == Unread { settled.reads().confirms(true, false) } else { settled }
@@ -300,7 +300,7 @@ test resting_drive {
     args = ["run", "-q", "--locked", "-p", "onod", "--example", "resting"];
     coverage = partial;
     disabled_every = 4;
-    seeds = 64;
+    seeds = 128;
     steps = 40;
     expect = ok;
 }
@@ -348,6 +348,13 @@ test a_failed_read_counts_as_read {
 test a_doubt_is_never_settled {
     ..a_rest_counts_as_work;
     args = ["resting", "a_doubt_is_never_settled"];
+}
+
+test going_on_is_never_forgotten {
+    ..a_rest_counts_as_work;
+    args = ["resting", "going_on_is_never_forgotten"];
+    // It takes several steps in one order.
+    seeds = 512;
 }
 
 test a_kept_prompt_is_linked {

@@ -1,4 +1,6 @@
-import type { Adoptable, CancelResult, ProjectSnapshot, Queries, Result, Session, State, Submission, Supervision } from "./contract";
+import type {
+  Adoptable, CancelResult, ProjectSnapshot, Queries, Result, Session, State, Stop, Submission, Supervision,
+} from "./contract";
 import { submissionKey, invalid, nameKey, notFound, recipient } from "#otp/draft";
 import { timersOf } from "#otp/timers";
 
@@ -51,6 +53,12 @@ export function sessionStatus(session: Session): SessionStatus {
   // Nothing is running. The gate may still be shut, for example by a composer hold. An adopted agent
   // was there before, so it may have nothing to say until somebody clears that.
   return session.sequence === 0 && session.adoption === null ? "starting" : "idle";
+}
+
+/** Beside its background jobs a turn stays open although nothing runs that Esc could stop. */
+export function rests(state: State, { session: id, turn }: Stop): boolean {
+  const session = state.sessions.get(id);
+  return session?.ready === true && session.activeTurn === turn;
 }
 
 /** By host, for those that are online and can hand an agent over. */
@@ -122,6 +130,8 @@ export function cancelled(state: State, agentId: string, submissionId?: string):
 function stopped(state: State, session: string, turn: string): Lookup<CancelResult> | null {
   const stop = { session, turn };
   if (recipient(state, stop) === null) return { ok: true, value: { status: "stop", stop, result: "already_over" } };
-  const result = state.stops.find(entry => entry.stop.session === session && entry.stop.turn === turn)?.result ?? null;
+  const asked = state.stops.find(entry => entry.stop.session === session && entry.stop.turn === turn);
+  // No stop was asked for.
+  const result = asked ? asked.result : rests(state, stop) ? "unavailable" : null;
   return result === null ? null : { ok: true, value: { status: "stop", stop, result } };
 }

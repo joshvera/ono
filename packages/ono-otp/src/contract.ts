@@ -164,6 +164,8 @@ type Pending = {
   sequence?: number;
   // Since when onod has answered nothing but Busy(typing). It waits as long as the agent works or asks.
   typingSince?: number;
+  // The turn beside whose background jobs it was sent, if the agent was ready within one.
+  atRestIn?: string;
 };
 export type TurnOutcome = Outcome;
 export type SubmissionMeta = {

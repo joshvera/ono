@@ -203,6 +203,7 @@ const rules = {
   a_notice_leaves_the_rest_open: ["input", "(prompt.is_some() || moment == Moment::AgentPrompt)", "prompt.is_some()"],
   a_failed_read_counts_as_read: ["input", "let is_read = self.checked_read(id, tab, clock, deadline)?.is_ok();", "let _ = self.checked_read(id, tab, clock, deadline)?;\n        let is_read = true;"],
   a_doubt_is_never_settled: ["input", "s.observe(Observation::Checked, clock)", "Ok(())"],
+  going_on_is_never_forgotten: ["input", "(s.doubt_due, s.went_on) = (None, false)", "s.doubt_due = None"],
   a_kept_prompt_is_linked: ["input", "let link = link && !self.queued;", ""],
   ready_is_not_said_again: ["status", "self.gate &= !takes_back_ready(&events);", "();"],
   the_same_report_stays_as_it_was_read: ["status", "&& !harness::is_same(r, old)", ""],

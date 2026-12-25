@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { sessionStatus } from "#otp/queries";
+import { cancelled, sessionStatus } from "#otp/queries";
 import { Account, completed } from "./helpers.mjs";
 
 const status = account => sessionStatus(account.state.sessions.get(account.worker));
@@ -66,6 +66,66 @@ test("at rest there is nothing to stop", () => {
     assert.ok(ask(working));
     assert.deepEqual(working.sent("stop").map(({ stop }) => stop.turn), [working.turn]);
   }
+});
+
+test("a cancel at rest is answered at once, and says that nothing was pressed", () => {
+  const account = resting({ prompted: true });
+  const { key } = account.delivery();
+  account.tell(account.worker, completed(account.turn));
+  const turn = account.tell(account.worker, { type: "working" });
+  account.must({ type: "turn_linked", key, turn });
+  account.answer(key, { type: "delivered" });
+  account.ready(account.worker);
+  const value = { status: "stop", stop: { session: account.worker, turn }, result: "unavailable" };
+  for (const submissionId of [undefined, "next"]) {
+    assert.ok(account.run("agents_cancel", { agentId: account.worker, ...(submissionId && { submissionId }) }));
+    assert.deepEqual(account.sent("stop"), []);
+    assert.deepEqual(cancelled(account.state, account.worker, submissionId), { ok: true, value });
+  }
+  account.tell(account.worker, { type: "continued", turn });
+  assert.ok(account.run("agents_cancel", { agentId: account.worker }));
+  assert.equal(cancelled(account.state, account.worker), null);
+});
+
+test("what was last heard of a worker at rest is no answer while its host is offline", () => {
+  const account = resting();
+  account.offline();
+  assert.equal(account.run("agents_cancel", { agentId: account.worker }), false);
+  assert.equal(account.refused, "host_offline");
+});
+
+test("an interrupt that finds the agent at work again stops that turn, whichever is heard first", () => {
+  for (const isToldFirst of [true, false]) {
+    const account = resting();
+    const goesOn = () => account.tell(account.worker, { type: "continued", turn: account.turn });
+    assert.ok(account.prompt(account.worker, "now", "interrupt"));
+    const { key } = account.delivery();
+    if (isToldFirst) goesOn();
+    account.busy(key, "working");
+    assert.deepEqual(account.sent("stop").map(({ stop }) => stop.turn), [account.turn]);
+    if (!isToldFirst) goesOn();
+    assert.equal(account.state.stops.length, 1);
+  }
+});
+
+test("an interrupt that a person's own turn has forestalled does not stop that", () => {
+  const account = Account.team();
+  account.ready(account.worker);
+  assert.ok(account.prompt(account.worker, "now", "interrupt"));
+  const { key } = account.delivery();
+  account.tell(account.worker, { type: "working" });
+  account.busy(key, "working");
+  assert.deepEqual(account.state.stops, []);
+});
+
+test("one at rest that a person's text keeps from being prompted is not silent", () => {
+  const account = resting({ prompted: true });
+  const { key } = account.delivery();
+  account.must({ type: "composer_refusal", session: account.worker, refused: true });
+  account.busy(key, "composer");
+  account.tell(account.worker, { type: "resting", turn: account.turn });
+  account.pass(4 * 60);
+  assert.doesNotMatch(account.given.join(), /Supervision: silent/);
 });
 
 test("the turn that a prompt ends at rest completes for the orchestrator", () => {

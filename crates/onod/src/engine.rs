@@ -2471,6 +2471,64 @@ mod tests {
         );
     }
 
+    /// A shell has ended just before the Enter. The prompt has the ID of what Claude Code runs.
+    #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+    fn a_prompt_that_claude_code_keeps_is_not_linked_to_the_turn_that_it_waits_for() {
+        for (native, links) in [("n1", 0), ("p1", 1)] {
+            let (mut engine, _server, state) = connected();
+            let script = format!(
+                "#!/bin/sh\n{COMPOSER}printf '\\033]7501;state=idle\\007'\n\
+                 while [ ! -e {}/work ]; do sleep 0.05; done\n\
+                 printf '\\033]7501;state=working\\007'\nwhile :; do sleep 1; done\n",
+                state.display()
+            );
+            std::fs::write(state.join("agent"), script).unwrap();
+            let mut finished = work(&mut engine, &command("s", "r", sleeper(&state))).run();
+            // The test process stands in for the agent.
+            if let Answer::Open(Ok((_, root))) = &mut finished.answer {
+                *root = ProcessIdentity::of(std::process::id());
+            }
+            engine.complete(finished).unwrap();
+            until(&mut engine, "idle", |e| {
+                e.log.session("s").unwrap().gate_open()
+            });
+            let delivery = Delivery {
+                message: "m".into(),
+                session: "s".into(),
+                attempt: "a".into(),
+                text: "first".into(),
+                seen: None,
+            };
+            let typing = DeliveryResult::Busy {
+                state: BusyState::Typing,
+            };
+            assert_eq!(engine.deliver(&delivery).unwrap(), typing);
+            let caller = ProcessIdentity::of(std::process::id());
+            let hook = |engine: &mut Engine, prompt: &str, native: &str| {
+                let payload = serde_json::json!({
+                    "hook_event_name": "UserPromptSubmit", "session_id": "conversation",
+                    "prompt": prompt, "prompt_id": native,
+                });
+                let payload = serde_json::to_vec(&payload).unwrap();
+                engine
+                    .hook(caller, Harness::Claude, "UserPromptSubmit", &payload)
+                    .unwrap();
+            };
+            let notice = "<task-notification>done</task-notification>";
+            hook(&mut engine, notice, "n1");
+            std::fs::write(state.join("work"), "").unwrap();
+            until(&mut engine, "the turn", |e| {
+                e.log.session("s").unwrap().turn().is_some()
+            });
+            let text = "[ono 5db0040dce52]\nfirst\n[/ono 5db0040dce52]";
+            hook(&mut engine, text, native);
+            let delivered = engine.deliver(&delivery).unwrap();
+            assert_eq!(delivered, DeliveryResult::Delivered);
+            assert_eq!(engine.log.session("s").unwrap().links().count(), links);
+        }
+    }
+
     /// Claude Code's hook names the turn that its transcript speaks of, and agy's says it.
     #[test]
     #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
