@@ -247,6 +247,71 @@ fn a_rename_on_either_side_reaches_the_other_once() {
     assert_eq!(rig.untaken(), []);
 }
 
+/// The worker keeps the emoji, so onod puts it back. Whatever the person types meanwhile
+/// is a rename too, whether Rex takes it before that write or after it.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_rename_beside_the_write_that_puts_the_emoji_back_is_never_lost() {
+    let mut rig = Rig::with(Some("🔥 Old"));
+    let tab = rig.tab("s");
+    let mut taken = 0;
+    for n in 0..60 {
+        let [first, second] = ["first", "second"].map(|name| format!("{name} {n}"));
+        rig.rename("s", Some(&first));
+        rig.settle();
+        taken += 1;
+        assert_eq!(rig.untaken(), [renamed("s", taken, Some(&first))]);
+        rig.tell("s", Some(&format!("🔥 {first}")), taken);
+        let person = Person::at(&rig.server);
+        thread::scope(|scope| {
+            let typing = scope.spawn(|| {
+                thread::sleep(Duration::from_millis(n));
+                person.rename(&tab, Some(&second));
+            });
+            while !typing.is_finished() {
+                rig.engine().step().unwrap();
+            }
+        });
+        rig.settle();
+        taken += 1;
+        assert_eq!(rig.untaken(), [renamed("s", taken, Some(&second))], "{n}");
+        rig.tell("s", Some(&format!("🔥 {second}")), taken);
+        rig.settle();
+        assert_eq!(rig.label("s"), Some(format!("🔥 {second}")));
+        assert_eq!(rig.untaken(), [], "its own write is no rename");
+    }
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn the_emoji_is_put_back_after_a_restart_too() {
+    for is_told_before in [true, false] {
+        let mut rig = Rig::with(Some("🔥 Old"));
+        rig.rename("s", Some("ono"));
+        rig.settle();
+        if is_told_before {
+            rig.tell("s", Some("🔥 ono"), 1);
+        }
+        // Rex has not been asked, or the worker has not answered.
+        rig.restart();
+        if !is_told_before {
+            assert_eq!(rig.untaken(), [renamed("s", 1, Some("ono"))]);
+            rig.tell("s", Some("🔥 ono"), 1);
+            rig.settle();
+        }
+        assert_eq!(rig.label("s").as_deref(), Some("🔥 ono"));
+        let tab = rig.tab("s");
+        let before = rig.person.window(&tab).revision;
+        rig.restart();
+        assert_eq!(
+            rig.person.window(&tab).revision,
+            before,
+            "one write is enough"
+        );
+        assert_eq!(rig.untaken(), []);
+    }
+}
+
 #[test]
 #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
 fn a_label_that_rex_refuses_stops_no_agent_and_is_asked_for_once() {

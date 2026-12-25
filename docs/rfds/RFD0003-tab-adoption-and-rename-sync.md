@@ -187,7 +187,7 @@ Rex has three names for what a person sees as one tab:
 | `agents_adopt` with a name or emoji | becomes that |
 | `agents_adopt` without | stays, and the agent is called what it says, see "At an adoption" |
 | `agents_update` | becomes the new one |
-| A person renames the tab | is theirs, and the agent gets it |
+| A person renames the tab | is theirs, and the agent gets it. If it has no emoji, the agent's comes back in front of it, see "A rename without an emoji" |
 | `onod` is updated while agents run | A tab without a name gets its agent's, see section 3 |
 
 ### What a label says
@@ -196,11 +196,30 @@ Rex has three names for what a person sees as one tab:
 
 - **Label:** emoji, a space, name. Control characters become spaces, and the ends are trimmed. Inner spaces stay. Over 128 code points it is cut between two graphemes, so that it has at most 128 with the `…` at its end.
 - **Reading:** if the label begins with one emoji (`RGI_Emoji`, at most 16 code points, like the tools' input), a space, and then something else, that is the emoji and the rest is the name. Otherwise all of it is the name, and the emoji is empty.
-- **The label of what was read is the same label.** So `ono` never corrects what a person has typed. Removing the emoji from the tab removes it from the agent.
+- **The label of what was read is the same label.** So `ono` leaves what a person has typed as it is, with the one exception below.
 - **No name is `null`** in every message that has a label. In Rex it is the default, `Window 1a2b3c4d`. `onod` knows that from the window's id and translates both ways. Clearing the label clears name and emoji. An agent
   without either leaves the default there.
 
 A name from a tab can be 128 code points long. The limit of 80 is for the tools' input. **Only a person clears a name, in Rex.** `agents_update` takes no empty name or emoji today, and this RFD does not change that.
+
+### A rename without an emoji
+
+**An agent keeps its emoji when a person renames its tab to a name without one.** The tab then gets that emoji, a space and the new name. So `ono` corrects a label that a person has typed, which is a deliberate exception: the emoji
+marks the agent among the tabs, and a new name does not say that it should go.
+
+| The agent | A person types | Agent and tab |
+|---|---|---|
+| `🔥 Fix login` | `ono` | `🔥 ono` |
+| `🔥 Fix login` | `🧪 ono` | `🧪 ono`, as typed |
+| `🔥 Fix login` | `🧪ono` | `🧪 ono`. An emoji in front counts here without the space too, or the agent would get two |
+| `🔥 Fix login` | `🧪` | the emoji `🧪` and no name, as typed |
+| `🔥 Fix login` | nothing: the label is cleared | neither name nor emoji |
+| `Fix login`, without an emoji | `ono` | `ono`, as typed |
+
+**So a rename in Rex can no longer take away only the emoji.** `agents_update` takes no empty emoji either. What is left is to clear the whole label, which clears both, and then to type the name.
+
+`ono-otp` decides this when it takes a rename, from the emoji that the agent has at that moment. Its answer is the `name` that it sends anyway, now with the emoji in it, and `onod` writes it since it differs from `agreed`. There is
+no new message. The label that comes of it reads as itself, so there is nothing more to correct and no loop.
 
 ### Whose name counts
 
@@ -211,6 +230,7 @@ A name from a tab can be 128 code points long. The limit of 80 is for the tools'
 | `agreed` | the last label that it wrote, read or reported |
 | `wanted` | the label that `ono-worker` wants |
 | `renames`, `untaken` | how many renames it has reported, and whether the last one is still without an answer |
+| `is_theirs` | whether `wanted` is a person's last rename, perhaps with the emoji that `ono-worker` has kept, and not a name from `ono` |
 | `lost_labels` | labels that it asked for without getting an answer |
 | `window`, `holds` | the window and its Rex session, and whether it shows this agent's name |
 
@@ -224,8 +244,16 @@ will decide, so `onod` ignores the message. Otherwise it stores `wanted`, and wr
 with the session and not applied. It becomes `wanted` in the write that draws the line, and goes if the adoption fails.
 
 **One write at a time.** `onod` stores the write, sends it, and leaves label events alone until the answer. The answer's `revision` then sorts them: up to that revision they are older or its own, and later ones are
-somebody else's. So a person's rename that Rex took just before `onod`'s is overwritten, as with any two people at once. Each `window_label_changed` gets its revision from the
+somebody else's. So a person's rename that Rex took just before an `agents_update` is overwritten, as with any two people at once. Each `window_label_changed` gets its revision from the
 next `session_view_changed` **of the same Rex session**, whatever events of blocks or other sessions come in between. If another `window_label_changed` or the end of the session comes first, `ono-rex` reads the label and its revision with `session.view`.
+
+**A correction gives way.** Nobody asked for the write that puts an emoji back, and Rex cannot write a label only if it is still the one that was read. So it can go over a newer rename: a person types `one`, and then `two` just before
+`🔥 one` arrives. Rex tells of `two` all the same, with a revision between the last one that `onod` knew before the write and that of the answer. If `is_theirs` was set for that write, `onod` reports such a label as a rename. `agreed`
+stays what the tab shows, so the answer, `🔥 two`, is written. Several writes can follow each other before Rex has told of all that they went over, so `onod` keeps the revisions of each, in memory, until those events have come, the
+window moves, there is a gap or somebody uses `agents_update`.
+
+A rename that a correction went over is still lost if the connection to Rex breaks before `onod` has heard of it, or if `ono-rex` gets two labels in a row without the revision between them and reads the view instead. The tab then has the emoji and the name before.
+The person sees that and can type it again.
 
 **Revisions belong to one Rex session.** An event of another session than the one stored with the window is not compared at all. When the window has moved to another, `onod` reads the label again and goes on from the revision of that read.
 
@@ -242,7 +270,7 @@ next `session_view_changed` **of the same Rex session**, whatever events of bloc
 If both sides were renamed meanwhile, the tab's name wins: its rename reaches `ono-worker` last, and it is the one the person has in front of them.
 
 Rex may still carry out a request after its connection was lost. So a label in `lost_labels` counts as `onod`'s for four minutes, as RFD 0001 assumes for opens, or until Rex has restarted. It is stored
-with Rex's `instance_id`, the boot id and the end of its four minutes on the clock that stops during sleep. If either id is another one after a restart of `onod`, the label is dropped at once. Otherwise the time goes on where it was. A person who types exactly that text in that time may see it replaced.
+with Rex's `instance_id`, the boot id and the end of its four minutes on the clock that stops during sleep. If either id is another one after a restart of `onod`, the label is dropped at once. Otherwise the time goes on where it was. A person who types exactly that text in that time may see it replaced. The same goes for one who clears the label and types a name during a gap: `onod` sees only the name, so the emoji stays.
 
 ### What is not a rename
 
@@ -263,7 +291,9 @@ The command has the label from the list. `onod` takes that as `agreed`, so a ren
 | `agents_adopt` | The tab was not renamed since the list | It was |
 |---|---|---|
 | with neither | The agent gets the tab's name and emoji | It gets the new ones |
-| with a name, an emoji or both | The tab gets the new label | The person's rename wins, with the emoji it has |
+| with a name, an emoji or both | The tab gets the new label | The person's rename wins. If it has no emoji, the agent keeps the one from the call or the list |
+
+The list and the adoption itself read a label as it is: one without an emoji is an agent without one. A rename since the list comes after the adoption as an ordinary rename, so "A rename without an emoji" holds for it.
 
 `renames` starts at 0 with the line, as `taken` does with the new `Session`.
 
@@ -290,6 +320,8 @@ An older `onod` ignores `label`, and its tabs keep the default. A session that h
 - `hello` is a message and not a header of the `101` answer, since nobody has measured whether Cloudflare's edge lets such a header through. An older `onod` ignores a message that it does not know, and `hello` goes only to one that names `adopt` or `names`.
 - **An `onod` without `adopt` connects while an adoption has no answer:** the adoption fails. That `onod` would never answer, and would send the whole log, old turns too.
 - **It connects after an adoption:** it sends the events of that session as of any other. It drops the fields of this RFD when it writes the session file. The next `onod` learns from `adopted` which agents it has.
+- **A rename without an emoji** needs no new feature name. An older `ono-worker` drops the emoji from the agent, as before, and the tab stays as typed. With an older `onod` the emoji stays and comes back on the tab, since writing a `name` that differs is what it does
+  already. It only loses a rename that such a write goes over. A session file without `is_theirs` reads as `false`, so the first correction after an update can still go over a newer rename.
 - **A session file without `renames`** has no `agreed` either. `onod` needs two things for it: the first read of the tab, whose label becomes `agreed` and is no rename, and the first `name`, whose `taken` becomes `renames`. Counting from 0 would make the next rename look like a
   repeat. **They can come in either order, and before both are there `onod` writes and reports nothing.** Then:
   - If the `name` came second, `onod` reads the tab again and compares as after a gap. So a rename since the first read is reported.
@@ -303,20 +335,25 @@ An older `onod` ignores `label`, and its tabs keep the default. A session that h
 **Adoption:** two agents one after the other in one tab, three turns, people who adopt from an old list, a tab that is hidden for a while, two lost connections, and an older `onod` that runs in between.
 **One name:** three renames by either side, two lost connections to Rex or to `ono-worker`, one move, and requests that Rex carries out after their connection is gone. A restart of `onod` is the loss of both.
 
-Eight models are searched in full and hold:
+Ten models are searched in full and hold:
 
 | Model | States | Shows |
 |---|--:|---|
 | `adoption` | 1,111,301 | An agent that is managed is not adopted again, and only the one that was meant is; no turn from before the line signals, and none after it is lost; an agent in a hidden tab is not given up; an open turn is known; nobody gone is shown alive or holds the role; the role comes with the adoption |
 | `adoptions_are_answered` | 66,904 | Each adoption is confirmed or fails, if a hidden tab comes back or is closed. With one turn |
-| `rename_sync` | 81,674 | `onod` never takes its own label for a person's; the last rename to reach `ono-worker` decides; at rest the tab and the agent have one name; if only one side renames, its last one stands; after a gap a person's rename wins |
-| `named_at_opening` | 279,211 | The same from `agents_create` or `agents_wake` on, with and without a name, in a tab of its own or a split, if either side renames before `onod` has read the tab, and if the open had to be repeated |
-| `named_at_adoption` | 271,372 | The same from an adoption on, with and without a name that comes before or after the line, and with a rename since the list |
-| `named_after_an_upgrade` | 83,099 | The same for an agent that an older `onod` has opened or followed, with and without a name on either side, whether Rex or `ono-worker` is there first |
-| `the_tab_moves_once` | 1,190,076 | The same if the pane moves to a new window or to one with a name, or the window to another Rex session |
-| `both_sides_settle` | 39,037 | When the renames, moves and losses are over, the messages end too: there is no loop. With two renames and one loss |
+| `rename_sync` | 273,380 | `onod` never takes its own label for a person's; the last rename to reach `ono-worker` decides; at rest the tab and the agent have one name; if only one side renames, its last one stands; after a gap a person's rename wins; a rename without an emoji leaves the agent the one it has |
+| `named_at_opening` | 852,714 | The same from `agents_create` or `agents_wake` on, with and without a name, in a tab of its own or a split, if either side renames before `onod` has read the tab, and if the open had to be repeated |
+| `named_at_adoption` | 951,447 | The same from an adoption on, with and without a name that comes before or after the line, and with a rename since the list |
+| `named_after_an_upgrade` | 163,925 | The same for an agent that an older `onod` has opened or followed, with and without a name on either side, whether Rex or `ono-worker` is there first |
+| `the_tab_moves_once` | 3,953,081 | The same if the pane moves to a new window or to one with a name, or the window to another Rex session |
+| `both_sides_settle` | 78,002 | When the renames, moves and losses are over, the messages end too: there is no loop, of corrections neither. With two renames and one loss |
+| `beside_an_older_worker` | 160,173 | An `ono-worker` that drops the emoji: that is all that differs |
+| `beside_an_older_onod` | 203,520 | An `onod` that does not look for what a correction went over: tab and agent still end up with one name, and the emoji stays |
 
-Twenty-eight more each drop one rule and must fail:
+Seven more, `driven_…`, are what the shipped code is driven through: `crates/onod/drive/rename.mjs` runs `onod::names` and `ono-otp` together, with a simulated Rex and a simulated person, for each step of the model. They leave out steps, never rules. Eleven
+broken copies of that code must differ from them.
+
+Thirty-one more each drop one rule and must fail:
 
 | Rule dropped | What breaks |
 |---|---|
@@ -345,15 +382,20 @@ Twenty-eight more each drop one rule and must fail:
 | A name from before a rename is ignored | the rename is lost |
 | An early name is kept | the name given with an adoption never reaches the tab |
 | A title is not a name | the agent is called what a program printed |
+| An agent keeps its emoji | a rename to a name without one takes it away |
+| `ono-worker` answers with the emoji | the agent has it and its tab does not |
+| A correction gives way | a person's second rename is lost |
 | A move is not a rename | the agent gets another window's name |
 | A repeated rename says what the first one said | the same, if the pane moved in between |
 
-Eight show that the interesting cases happen, such as a first `name` before and after the first read of the tab, a turn that is open across the line, an orchestrator that is gone before the line, and renames on both sides of a gap.
+Eleven show that the interesting cases happen, such as an emoji that comes back, one that a person takes away with the whole label, a rename that a correction went over, a first `name` before and after the first read of the tab, a turn that is open across the line, an orchestrator that is gone before the line, and renames on both sides of a gap.
 
 The model found that a rename has to be repeated as it was first sent, and not with the label of now. A review of the first draft found the early names, the revisions of another Rex session, the lost count and the hidden tab, which
 that draft had left out of the model. A second review, by another model, found that Rex and `ono-worker` can be there in either order after an update.
 
-**Not modeled:** holds, blocks, resting turns and subagents at the line, which are left to tests; how labels are made and read, which the model takes to be exact; labels that would make Rex refuse an open; two agents in one window; a pane without a window, and more than one move; who supervises whom; `hello` as a message of its own; `promote`; `ono adopt`; linking to another account, so no control
+The model also found that a correction can go over two renames in a row, so that one pair of revisions is not enough, and that every write that repeats a person's own name has to give way, not only one that adds an emoji.
+
+**Not modeled:** holds, blocks, resting turns and subagents at the line, which are left to tests; how labels are made and read, which the model takes to be exact (one name stands for "the same without its emoji"); labels that would make Rex refuse an open; two agents in one window; a pane without a window, and more than one move; who supervises whom; `hello` as a message of its own; `promote`; `ono adopt`; linking to another account, so no control
 shows that a mark has to be removed; labels that Rex calls bad; restarts of Rex; the four minutes, which are an assumption about Rex. That titles are not read is true by construction, and its model only shows what would happen.
 
 ## 5. Questions
@@ -364,6 +406,7 @@ The review by another model agreed with these answers:
 |---|---|
 | Which rename wins across a gap? | The tab's, even if `agents_update` came hours later. It is the name that the person sees, and without clocks that both sides trust the order cannot be known. One exception: a rename in Rex while an older `onod` ran is overwritten, since that `onod` kept no `agreed` to tell it by |
 | Does clearing a label clear the agent's name? | Yes. Otherwise a person cannot take a name away in Rex |
+| Does a rename without an emoji take it away? | No, as decided on 2026-12-25. Until then it did. The price is that `ono` corrects a typed label, and that only clearing it takes an emoji away |
 | Does the list go to `ono-worker` without being asked for? | Yes. Otherwise only `ono adopt` can adopt, and an orchestrator cannot find the tab that a person means |
 | Is the rule for a moved pane worth its price? | Yes. Otherwise dragging a pane renames an agent |
 | Can an adopted agent be let go without ending it? | Not in this RFD. It needs an answer to what happens to its mail, its supervision and its role |

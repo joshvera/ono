@@ -541,6 +541,9 @@ model adoption {
     const A_REPEATED_OPEN_KEEPS_ITS_LABEL = true;
     const A_NAMED_TAB_KEEPS_ITS_NAME = true;
     const THE_FIRST_READ_IS_NO_RENAME = true;
+    const THE_EMOJI_STAYS = true;
+    const THE_TAB_GETS_THE_EMOJI_BACK = true;
+    const A_CORRECTION_GIVES_WAY = true;
     init = World::init;
     next = World::next;
     invariants = [
@@ -653,12 +656,14 @@ model a_leader_goes_before_the_line {
 // ─── One name ────────────────────────────────────────────────────────────────
 
 // What a tab can be called. `Default` is Rex's own label for a tab that nobody named, and an agent without a name. `Title` is what a program calls
-// its terminal, and `Other` is the label of another window that the agent's pane may move to.
+// its terminal, and `Other` is the label of another window that the agent's pane may move to. X, Y and Z are an emoji and a name, and `BareZ` is the
+// name of Z without the emoji.
 type Name =
     Default
     | X
     | Y
     | Z
+    | BareZ
     | Title
     | Other;
 
@@ -688,6 +693,9 @@ const THE_LABEL_OF_AN_OPEN_IS_KNOWN: Bool;
 const A_REPEATED_OPEN_KEEPS_ITS_LABEL: Bool;
 const A_NAMED_TAB_KEEPS_ITS_NAME: Bool;
 const THE_FIRST_READ_IS_NO_RENAME: Bool;
+const THE_EMOJI_STAYS: Bool;
+const THE_TAB_GETS_THE_EMOJI_BACK: Bool;
+const A_CORRECTION_GIVES_WAY: Bool;
 
 type Side =
     InRex
@@ -731,6 +739,12 @@ struct Rename {
     name: Name,
 }
 
+// The revisions between what `onod` knew before a write and the write itself.
+struct Span {
+    after: Revision,
+    until: Revision,
+}
+
 struct Told {
     name: Name,
     taken: Count,
@@ -762,6 +776,10 @@ struct Tab {
     lost: Set<Name>,
     renames: Count,
     untaken: Bool,
+    // `wanted` is a person's last rename, perhaps with the emoji that `ono-worker` kept. So nobody has asked for a write of it.
+    is_theirs: Bool,
+    // What such writes may have buried, until the events of that time have come. Not on disk.
+    buried: Set<Span>,
     // False if the file is from an `onod` that kept neither `renames` nor `agreed`. The first name from `ono-worker` brings the one, and the first
     // read of the tab the other, in either order. Before both are there nothing is written or reported.
     counted: Bool,
@@ -783,6 +801,8 @@ struct Tab {
     alone: Option<Name>,
     side: Option<Side>,
     brought: Option<Name>,
+    // A person gave the tab its label, and `onod` has not heard of it.
+    unheard: Bool,
     echoed: Bool,
 }
 
@@ -809,6 +829,8 @@ impl Tab {
             lost: {},
             renames: 0,
             untaken: false,
+            is_theirs: false,
+            buried: {},
             counted: true,
             read: true,
             worker: true,
@@ -823,6 +845,7 @@ impl Tab {
             alone: Some(name),
             side: None,
             brought: None,
+            unheard: false,
             echoed: false,
         }
     }
@@ -973,8 +996,11 @@ impl Tab {
     }
 
     action a_person_renames_the_tab(self, name: Name) -> Tab {
-        require name in {Default, Y, Z} && name != self.label && self.acts < ACTS;
-        self.acted(name, InRex).relabel(name, true)
+        require name in {Default, Y, Z, BareZ} && name != self.label && self.acts < ACTS;
+        Tab {
+            ..self.acted(name, InRex).relabel(name, true),
+            unheard: true,
+        }
     }
 
     // `agents_update`.
@@ -1035,8 +1061,46 @@ impl Tab {
         w.window == self.window && w.group == self.group
     }
 
+    // For what a person did last and no rule could tell. Either `onod` has not heard of a rename, a write goes over it, and the connection that would
+    // have told of it is gone, so that only the label of now can be read. Or a person types exactly what `onod` has written or would write.
+    fn nobody_can_tell(self) -> Tab {
+        Tab {
+            ..self,
+            alone: None,
+            side: None,
+            brought: None,
+            unheard: false,
+        }
+    }
+
+    // A label that is read, and not heard of in an event. If it is the one before or after a write without an answer, it looks like no rename.
+    fn look_at_the_tab(self) -> Tab {
+        let is_lookalike = self.unheard
+        && self.wanted != self.label
+        && (self.label == self.agreed || self.label in self.lost);
+        let now = if is_lookalike { self.nobody_can_tell() } else { self };
+        Tab {
+            ..now.look(self.label, true),
+            unheard: false,
+        }
+    }
+
     fn carry_out(self, w: Write) -> Tab {
-        if self.finds(w) { self.relabel(w.name, false) } else { self }
+        // Somebody has typed this very label after another one, and all before `onod` heard of either. The last event looks like its own then.
+        let is_the_same = exists i in 0..self.events.len() {
+            self.events[i].by_a_person
+            && self.events[i].revision > self.seen
+            && self.events[i].revision < self.revision
+        };
+        if self.finds(w) {
+            if if self.label == w.name { is_the_same } else { self.unheard && !self.rex } {
+                self.nobody_can_tell().relabel(w.name, false)
+            } else {
+                self.relabel(w.name, false)
+            }
+        } else {
+            self
+        }
     }
 
     // A window that moved away is `not_found`. One that the pane has left may still be there, and gets the label.
@@ -1084,6 +1148,8 @@ impl Tab {
             wanted: name,
             renames: count,
             untaken: true,
+            is_theirs: true,
+            buried: {},
             up: if self.worker { self.up.push(Rename { count, name }) } else { self.up },
         }
     }
@@ -1094,8 +1160,13 @@ impl Tab {
             self
         } else {
             if name in self.lost {
+                let now = if self.unheard && by_a_person && self.wanted != name {
+                    self.nobody_can_tell()
+                } else {
+                    self
+                };
                 Tab {
-                    ..self,
+                    ..now,
                     agreed: name,
                 }
             } else {
@@ -1116,6 +1187,33 @@ impl Tab {
         }
     }
 
+    // A person renamed the tab again just before `onod` wrote their last name to it. Nobody asked for that write, so the rename still counts.
+    fn dig_up(self, e: LabelEvent) -> Tab {
+        let is_buried = exists s in self.buried {
+            e.revision > s.after && e.revision < s.until
+        };
+        let left = {s for s in self.buried if s.until > e.revision};
+        if is_buried && e.name in self.lost {
+            let now = if e.by_a_person { self.nobody_can_tell() } else { self };
+            Tab {
+                ..now,
+                buried: left,
+            }
+        } else if is_buried && self.renames < ACTS {
+            Tab {
+                ..self.report(e.name),
+                agreed: self.agreed,
+                buried: left,
+                echoed: self.echoed || !e.by_a_person,
+            }
+        } else {
+            Tab {
+                ..self,
+                buried: left,
+            }
+        }
+    }
+
     // A window that nobody named takes the agent's name. One with a name keeps it until somebody gives a new one on either side.
     fn arrive(self) -> Tab {
         let now = Tab {
@@ -1124,11 +1222,12 @@ impl Tab {
             known_window: self.window,
             seen: self.revision,
             waits: false,
+            buried: {},
         };
         if self.window == self.known_window {
             // The same window in another session.
             if REVISIONS_BELONG_TO_A_SESSION {
-                now.look(self.label, true)
+                now.look_at_the_tab()
             } else {
                 Tab {
                     ..now,
@@ -1161,9 +1260,17 @@ impl Tab {
             now.arrive()
         } else {
             if e.revision <= self.seen && EVENTS_ARE_TOLD_APART {
-                now
+                now.dig_up(e)
             } else {
-                now.look(e.name, e.by_a_person)
+                let heard = now.look(e.name, e.by_a_person);
+                Tab {
+                    ..heard,
+                    unheard:
+                        heard.unheard
+                        && exists i in 0..now.events.len() {
+                            now.events[i].by_a_person
+                        },
+                }
             }
         }
     }
@@ -1204,6 +1311,12 @@ impl Tab {
                 ..now,
                 agreed: w.name,
                 seen: reply.revision,
+                buried:
+                    if self.is_theirs && A_CORRECTION_GIVES_WAY {
+                        self.buried | {Span { after: self.seen, until: reply.revision }}
+                    } else {
+                        {}
+                    },
             }
         }
     }
@@ -1236,6 +1349,8 @@ impl Tab {
                     ..now,
                     wanted: t.name,
                     untaken: false,
+                    // Another name than the one that was reported is what `ono-worker` has made of it. Otherwise somebody has renamed the agent.
+                    is_theirs: self.is_theirs && (self.untaken || t.name == self.wanted),
                     holds: self.holds || t.name != self.wanted,
                 }
             }
@@ -1245,13 +1360,21 @@ impl Tab {
     // A restart of `onod` is the loss of both connections.
     action rex_is_lost(self) -> Tab {
         require self.rex && self.losses < LOSSES;
+        let is_buried_unheard = exists i in 0..self.events.len() {
+            self.events[i].by_a_person
+            && exists j in 0..self.events.len() {
+                j > i && !self.events[j].by_a_person && !self.events[j].moved
+            }
+        };
+        let now = if is_buried_unheard { self.nobody_can_tell() } else { self };
         Tab {
-            ..self,
+            ..now,
             rex: false,
             losses: self.losses + 1,
             events: [],
             answer: None,
             seen: 0,
+            buried: {},
             request: None,
             stray:
                 match self.request {
@@ -1287,7 +1410,7 @@ impl Tab {
             now.arrive()
         } else {
             match AFTER_A_GAP {
-                CompareWithTheLast => now.look(self.label, true),
+                CompareWithTheLast => now.look_at_the_tab(),
                 LabelWins => if self.renames < ACTS { now.report(self.label) } else { now },
                 NameWins => Tab {
                     ..now,
@@ -1341,20 +1464,29 @@ impl Tab {
 
     // ─── `ono-worker` ─────────────────────────────────────────────────────────
 
+    // A name without an emoji leaves the agent the one it has. Only a label that is cleared takes that away.
+    fn reads(self, name: Name) -> Name {
+        if THE_EMOJI_STAYS && name == BareZ && self.name in {X, Y, Z} { Z } else { name }
+    }
+
     action the_rename_arrives(self) -> Tab {
         require self.worker && self.up.len() > 0;
         let r = self.up.head();
         let is_new = r.count > self.taken;
         let counts = is_new || !A_REPEAT_COUNTS_ONCE;
-        let name = if counts { r.name } else { self.name };
+        let name = if counts { self.reads(r.name) } else { self.name };
         let taken = if is_new { r.count } else { self.taken };
         Tab {
             ..self,
             up: self.up.tail(),
             name,
             taken,
-            last: if is_new { r.name } else { self.last },
-            down: self.down.push(Told { name, taken }),
+            last: if is_new { name } else { self.last },
+            down:
+                self.down.push(Told {
+                    name: if THE_TAB_GETS_THE_EMOJI_BACK { name } else { r.name },
+                    taken,
+                }),
         }
     }
 
@@ -1427,6 +1559,44 @@ impl Tab {
         }
     }
 
+    // Without titles, for which there is no message.
+    action driven(self) -> Tab {
+        any {
+            self.the_window_moves(),
+            any n: Name {
+                self.a_person_renames_the_tab(n)
+            },
+            any n: Name {
+                self.ono_renames_the_agent(n)
+            },
+            any n: Name {
+                self.the_pane_moves(n)
+            },
+            self.rex_is_lost(),
+            self.the_worker_is_lost(),
+            self.goes_on(),
+        }
+    }
+
+    // A person renames the tab again and again, and nothing else happens.
+    action driven_to_a_correction(self) -> Tab {
+        any {
+            any n: Name {
+                self.a_person_renames_the_tab(n)
+            },
+            self.goes_on(),
+        }
+    }
+
+    action driven_to_a_loss(self) -> Tab {
+        any {
+            self.a_person_renames_the_tab(BareZ),
+            self.a_person_renames_the_tab(Y),
+            self.rex_is_lost(),
+            self.goes_on(),
+        }
+    }
+
     // ─── Properties ──────────────────────────────────────────────────────────
 
     // `onod` never takes a label of its own for a person's, which is what an endless loop needs.
@@ -1470,10 +1640,19 @@ impl Tab {
         self.at_rest() && self.holds ==> self.label == self.name
     }
 
+    // An agent that has an emoji keeps it when its tab is called `BareZ`. One without stays without.
+    fn is_called(self, name: Name) -> Bool {
+        self.name == name || name == BareZ && self.name == Z
+    }
+
+    fn an_emoji_stays(self, next: Tab) -> Bool {
+        self.name in {X, Y, Z} ==> next.name != BareZ
+    }
+
     // After a gap a person's rename wins over `agents_update`, until somebody renames again.
     fn the_tab_wins_after_a_gap(self) -> Bool {
         match self.brought {
-            Some(n) => self.at_rest() ==> self.name == n,
+            Some(n) => self.at_rest() ==> self.is_called(n),
             None => true,
         }
     }
@@ -1481,7 +1660,8 @@ impl Tab {
     // Renames that the other side did not cross: the last one stands, whichever connection was down.
     fn an_act_alone_stands(self) -> Bool {
         match self.alone {
-            Some(n) => self.at_rest() ==> self.name == n && (self.holds ==> self.label == n),
+            Some(n) => self.at_rest()
+            ==> self.is_called(n) && (self.holds ==> self.label == self.name),
             None => true,
         }
     }
@@ -1520,6 +1700,18 @@ impl Tab {
         !(self.at_rest() && self.name == Default && self.acts > 0)
     }
 
+    fn no_emoji_comes_back(self) -> Bool {
+        !(self.at_rest() && self.acts == 1 && self.alone == Some(BareZ) && self.label == Z)
+    }
+
+    fn no_emoji_is_cleared_away(self) -> Bool {
+        !(self.at_rest() && self.name == BareZ)
+    }
+
+    fn no_rename_is_dug_up(self, next: Tab) -> Bool {
+        !(self.buried != {} && next.renames > self.renames && next.agreed == self.agreed)
+    }
+
     fn no_name_kept_apart(self) -> Bool {
         !(self.at_rest() && !self.holds && self.label == Other && self.name == X)
     }
@@ -1539,6 +1731,7 @@ model rename_sync {
         Tab::the_tab_wins_after_a_gap,
         Tab::counts_suffice,
     ];
+    step_properties = [Tab::an_emoji_stays];
 }
 
 model named_at_opening {
@@ -1562,6 +1755,44 @@ model the_tab_moves_once {
     const MOVES = 1;
 }
 
+// What the shipped code is driven through (crates/onod/drive/rename.mjs). Random walks through all steps seldom bury a rename or lose a correction.
+
+model driven_renames {
+    ..rename_sync;
+    next = Tab::driven;
+}
+
+model driven_corrections {
+    ..rename_sync;
+    const LOSSES = 0;
+    next = Tab::driven_to_a_correction;
+}
+
+model driven_losses {
+    ..rename_sync;
+    next = Tab::driven_to_a_loss;
+}
+
+model driven_moves {
+    ..the_tab_moves_once;
+    next = Tab::driven;
+}
+
+model driven_from_an_adoption {
+    ..named_at_adoption;
+    next = Tab::driven;
+}
+
+model driven_beside_an_older_onod {
+    ..beside_an_older_onod;
+    next = Tab::driven;
+}
+
+model driven_beside_an_older_worker {
+    ..beside_an_older_worker;
+    next = Tab::driven;
+}
+
 // With acts and losses at an end, every step that is left leads to rest: there is no loop.
 model both_sides_settle {
     ..the_tab_moves_once;
@@ -1570,6 +1801,26 @@ model both_sides_settle {
     invariants = [];
     properties = [Tab::they_come_to_rest];
     fairness = [weakly_fair(fn(t: Tab) { t.goes_on() })];
+}
+
+// An `ono-worker` from before the emoji stayed. The emoji goes, as it did, and nothing else breaks.
+model beside_an_older_worker {
+    ..rename_sync;
+    const THE_EMOJI_STAYS = false;
+    step_properties = [];
+}
+
+// An `onod` from before then. The emoji stays, and tab and agent agree. Only a rename that a correction has buried is lost.
+model beside_an_older_onod {
+    ..rename_sync;
+    const A_CORRECTION_GIVES_WAY = false;
+    invariants = [
+        Tab::no_echo,
+        Tab::the_last_act_decides,
+        Tab::a_move_is_never_a_rename,
+        Tab::at_rest_they_agree,
+        Tab::counts_suffice,
+    ];
 }
 
 // ─── Negative controls ───────────────────────────────────────────────────────
@@ -1671,6 +1922,27 @@ model a_lost_count_starts_over {
     expect = invariant(Tab::an_act_alone_stands);
 }
 
+model the_emoji_goes_with_a_rename {
+    ..rename_sync;
+    const THE_EMOJI_STAYS = false;
+    invariants = [];
+    expect = step_property(Tab::an_emoji_stays);
+}
+
+model only_the_agent_keeps_the_emoji {
+    ..rename_sync;
+    const THE_TAB_GETS_THE_EMOJI_BACK = false;
+    invariants = [Tab::at_rest_they_agree];
+    expect = invariant(Tab::at_rest_they_agree);
+}
+
+model a_correction_buries_a_rename {
+    ..rename_sync;
+    const A_CORRECTION_GIVES_WAY = false;
+    invariants = [Tab::an_act_alone_stands];
+    expect = invariant(Tab::an_act_alone_stands);
+}
+
 // Before this RFD: the agent has a name, and its tab is called `Window 1a2b3c4d`.
 model a_new_tab_has_no_name {
     ..named_at_opening;
@@ -1748,4 +2020,145 @@ model a_named_window_keeps_its_name {
     ..the_tab_moves_once;
     invariants = [Tab::no_name_kept_apart];
     expect = invariant(Tab::no_name_kept_apart);
+}
+
+model a_tab_gets_its_emoji_back {
+    ..rename_sync;
+    invariants = [Tab::no_emoji_comes_back];
+    expect = invariant(Tab::no_emoji_comes_back);
+}
+
+// First the whole label goes, and then a name comes without an emoji.
+model a_person_takes_the_emoji_away {
+    ..rename_sync;
+    invariants = [Tab::no_emoji_is_cleared_away];
+    expect = invariant(Tab::no_emoji_is_cleared_away);
+}
+
+model a_buried_rename_counts {
+    ..rename_sync;
+    invariants = [];
+    step_properties = [Tab::no_rename_is_dug_up];
+    expect = step_property(Tab::no_rename_is_dug_up);
+}
+
+// ─── Against the shipped code ────────────────────────────────────────────────
+
+test renames_drive {
+    model = driven_renames;
+    mode = drive;
+    runtime = node;
+    entry = "crates/onod/drive/rename.mjs";
+    args = ["driven_renames"];
+    seeds = 1024;
+    steps = 60;
+    coverage = partial;
+    disabled_every = 4;
+    expect = ok;
+}
+
+test corrections_drive {
+    ..renames_drive;
+    model = driven_corrections;
+    args = ["driven_corrections"];
+}
+
+test losses_drive {
+    ..renames_drive;
+    model = driven_losses;
+    args = ["driven_losses"];
+}
+
+test moves_drive {
+    ..renames_drive;
+    model = driven_moves;
+    args = ["driven_moves"];
+}
+
+test adoption_drive {
+    ..renames_drive;
+    model = driven_from_an_adoption;
+    args = ["driven_from_an_adoption"];
+}
+
+// The shipped code without the new rule on one side stands for the older version.
+
+test older_onod_drive {
+    ..renames_drive;
+    model = driven_beside_an_older_onod;
+    args = ["driven_beside_an_older_onod", "correction_buries_a_rename"];
+}
+
+test older_worker_drive {
+    ..renames_drive;
+    model = driven_beside_an_older_worker;
+    args = ["driven_beside_an_older_worker", "an_older_worker"];
+}
+
+// Each control breaks one rule of the shipped code: in rename.mjs those of ono-otp, in mutant.mjs those of `onod`.
+
+test the_emoji_goes_with_a_rename {
+    ..corrections_drive;
+    args = ["driven_corrections", "the_emoji_goes_with_a_rename"];
+    expect = diverges;
+}
+
+test a_cleared_label_keeps_the_emoji {
+    ..corrections_drive;
+    args = ["driven_corrections", "a_cleared_label_keeps_the_emoji"];
+    expect = diverges;
+}
+
+test only_the_agent_keeps_the_emoji {
+    ..corrections_drive;
+    args = ["driven_corrections", "only_the_agent_keeps_the_emoji"];
+    expect = diverges;
+}
+
+test the_emoji_is_added_again {
+    ..corrections_drive;
+    args = ["driven_corrections", "the_emoji_is_added_again"];
+    expect = diverges;
+}
+
+test correction_buries_a_rename {
+    ..corrections_drive;
+    args = ["driven_corrections", "correction_buries_a_rename"];
+    expect = diverges;
+}
+
+test only_the_last_write_is_kept_in_mind {
+    ..corrections_drive;
+    args = ["driven_corrections", "only_the_last_write_is_kept_in_mind"];
+    expect = diverges;
+}
+
+test own_events_are_dug_up {
+    ..corrections_drive;
+    args = ["driven_corrections", "own_events_are_dug_up"];
+    expect = diverges;
+}
+
+test a_dug_up_name_counts_as_shown {
+    ..corrections_drive;
+    args = ["driven_corrections", "a_dug_up_name_counts_as_shown"];
+    expect = diverges;
+}
+
+test agents_update_gives_way {
+    ..renames_drive;
+    args = ["driven_renames", "agents_update_gives_way"];
+    expect = diverges;
+}
+
+test whose_name_it_is_is_not_on_file {
+    ..losses_drive;
+    args = ["driven_losses", "whose_name_it_is_is_not_on_file"];
+    expect = diverges;
+}
+
+test lost_write_is_a_rename {
+    ..losses_drive;
+    args = ["driven_losses", "lost_write_is_a_rename"];
+    expect = diverges;
 }

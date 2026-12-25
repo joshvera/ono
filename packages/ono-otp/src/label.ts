@@ -1,5 +1,5 @@
 // The label of a tab, made from its agent's name and emoji, and read back after a person has changed it.
-// The label of what was read is the same label, so ono never corrects what somebody has typed in Rex.
+// The label of what was read is the same label, so ono corrects what somebody has typed in Rex in one case only: the emoji is missing.
 import type { Session } from "./contract";
 
 type Named = Pick<Session, "name" | "emoji">;
@@ -36,12 +36,27 @@ function cut(label: string): string {
   return `${kept.trimEnd()}…`;
 }
 
+/** The emoji that a label starts with, or none. */
+function emojiOf(label: string): string {
+  const [first] = graphemes.segment(label);
+  const emoji = first?.segment ?? "";
+  return lengthOf(emoji) <= EMOJI_MAX && isEmoji.test(emoji) ? emoji : "";
+}
+
 /** An emoji counts only in front of a space and something else. Otherwise all of it is the name. */
 export function readLabel(label: string | null): Named {
   if (label === null) return { name: "", emoji: "" };
-  const [first] = graphemes.segment(label);
-  const emoji = first?.segment ?? "";
+  const emoji = emojiOf(label);
   const rest = label.slice(emoji.length);
-  return lengthOf(emoji) <= EMOJI_MAX && isEmoji.test(emoji) && /^ \S/.test(rest)
-    ? { name: rest.slice(1), emoji } : { name: label, emoji: "" };
+  return emoji !== "" && /^ \S/.test(rest) ? { name: rest.slice(1), emoji } : { name: label, emoji: "" };
+}
+
+/**
+ * What an agent is called after a person has renamed its tab. A name without an emoji leaves the agent the one it has, and labelOf puts that
+ * back on the tab. Only a cleared label takes it away.
+ */
+export function readRename(label: string | null, { emoji: kept }: Named): Named {
+  if (label === null || kept === "") return readLabel(label);
+  const emoji = emojiOf(label);
+  return emoji === "" ? { name: label, emoji: kept } : { name: label.slice(emoji.length).trim(), emoji };
 }
