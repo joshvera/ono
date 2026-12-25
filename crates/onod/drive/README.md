@@ -35,7 +35,7 @@ shrunk trace. Build errors and missing coverage do not satisfy `diverges`.
 | closing | Live hide, reconnect, Undo, moves between two Rex sessions, late arrivals and exits, the ten seconds after `block_closed` read by read, and the two-minute wait from closing.spock |
 | restart | What rest is before `ono restart` closes a tab, the hold meanwhile, and a conversation that Claude Code moved away, from drive/restart.spock (`examples/restart.rs`) |
 | open | An open without an answer from `specs/open.spock`: late requests, a key asked for again, placeholders, Undo, moves, the two-minute wait, a person settling, and restarts of onod and Rex |
-| names | One name for an agent and its tab, from `Tab` in `specs/adoption-and-rename.spock`: renames on both sides, writes without an answer, moved panes and windows, two agents in one window, restarts, and files of an older onod |
+| names | One name for an agent and its tab, from `Tab` in `specs/adoption-and-rename.spock`: renames on both sides, writes without an answer, moved panes and windows, renames that a correction went over, two agents in one window, restarts, and files of an older onod |
 | background | A Claude Code session that goes on in a daemon's process, from `specs/background.spock`: late and missing hooks, agents that are given the text, some with a daemon of their own, a second tab, another session with the old conversation, a restarted daemon or onod, and what a resume opens |
 | resting | Claude Code whose turn is over while its shells run, from `specs/resting.spock`: hooks and reports in any order, reads that fail, prompts that Claude Code keeps, stops, doubt, gaps, restarts, and what `ono restart` sees (`examples/resting.rs`) |
 
@@ -57,6 +57,13 @@ attempt, and what follows then, are in the design only.
 `specs/settle.spock` drives `ono settle` together with onod and ono-worker, and is run from
 `specs/`. Its driver is `crates/ono/drive/settle.mjs`, and its Rust mutants are in `mutant.mjs`
 as well. They get a copy of `crates/ono` too.
+
+`specs/adoption-and-rename.spock` drives `onod::names` together with ono-otp, and is run from
+`specs/` too. Its driver is `drive/rename.mjs`, which has Rex, the person and both connections, and
+sends each side the messages of the other. `examples/rename.rs` is the part in Rust. Faults of
+ono-otp are in the driver, those of onod in `mutant.mjs`. The shipped code with one of them stands
+for an older version there. What the design keeps for its properties, and what onod keeps in memory
+only, is not observed. Openings and updates from an older file are in `names` only.
 
 `names` has an adapter of its own too, `examples/names.rs`, with Rex, the person and
 `ono-worker` simulated. Narrow models of it lose a write, have one refused and move a pane, which

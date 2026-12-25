@@ -3,7 +3,7 @@ import type {
 } from "./contract";
 import { notFound, sameKey, without, type Draft, type Refusal } from "#otp/draft";
 import { replaceHostHolds } from "#otp/holds";
-import { readLabel } from "#otp/label";
+import { readRename } from "#otp/label";
 import { abandoned, busy, forget, isCurrent, receive, resolve, taken } from "#otp/mailbox";
 import { linkedOutcome } from "#otp/outcomes";
 import { end } from "#otp/roles";
@@ -268,11 +268,11 @@ function found(draft: Draft, { host, agents }: Extract<HostReport, { type: "foun
   draft.next.found = new Map(draft.next.found).set(host, agents.filter(isNew));
 }
 
-/** A person has renamed the tab. A repeat changes nothing, but its answer may have been lost. */
+/** A person has renamed the tab. The answer is what the tab is to be called now. A repeat changes nothing, but its answer may have been lost. */
 function renamed(draft: Draft, { session: id, count, label }: Extract<HostReport, { type: "renamed" }>): void {
   const session = draft.next.sessions.get(id);
   if (!session) return;
-  if (count > session.renamesTaken) draft.session(id, { ...readLabel(label), renamesTaken: count });
+  if (count > session.renamesTaken) draft.session(id, { ...readRename(label, session), renamesTaken: count });
   draft.name(id);
 }
 
