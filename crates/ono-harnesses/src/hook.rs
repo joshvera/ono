@@ -4,6 +4,14 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::{fmt, path::PathBuf};
 
+/// Where the conversation of a new agent comes from, if the hook at its start says so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    New,
+    /// It goes on from another one, under an ID of its own.
+    Copy,
+}
+
 /// One accepted or foreign hook. Its fields are private so that only an
 /// adapter's `parse_hook` can make one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +23,7 @@ pub struct Hook {
     pub(crate) prompt: Option<String>,
     pub(crate) approval: Option<Approval>,
     pub(crate) resumed: bool,
+    pub(crate) origin: Option<Origin>,
     pub(crate) native: Option<String>,
     pub(crate) failure: Option<Report>,
 }
@@ -133,6 +142,7 @@ impl Hook {
             prompt: None,
             approval: None,
             resumed: false,
+            origin: None,
             native: None,
             failure: None,
         })
@@ -142,6 +152,11 @@ impl Hook {
     /// Only Codex's hooks are asked, since its tabs can share a daemon.
     pub fn resumed(&self) -> bool {
         self.resumed
+    }
+
+    /// Only Claude Code's hooks are asked, since it can move a session to another process.
+    pub fn origin(&self) -> Option<Origin> {
+        self.origin
     }
 
     /// The harness's own ID of the submitted prompt or its turn, which the transcript has

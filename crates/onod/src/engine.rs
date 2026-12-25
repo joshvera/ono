@@ -1,5 +1,6 @@
 //! Everything onod does, one step at a time. The daemon holds a lock around it.
 use crate::{
+    background::{self, Background, Heard, Sender},
     caller::{self, Refusal, Roots},
     clock::SystemClock,
     config::Config,
@@ -307,6 +308,8 @@ pub struct Engine {
     /// Which session has a conversation of Codex's shared daemon. onod forgets it
     /// when it stops, since the conversation may go on in another tab meanwhile.
     ties: BTreeMap<String, String>,
+    /// Hooks of sessions that Claude Code has moved to a daemon of its own.
+    background: Background,
     /// Since when an agent that a person started has been gone, by session.
     gone: BTreeMap<String, u64>,
     /// Those whose tab goes on without them, once these events have been handled.
@@ -347,6 +350,7 @@ impl Engine {
         let own = settings.placeholder.first().map(Path::new);
         let own = own.and_then(|p| p.file_name()).unwrap_or_default();
         let opens = Opens::open(&settings.state, &own.to_string_lossy(), &log)?;
+        let background = Background::open(&settings.state)?;
         let journal = OpenOptions::new()
             .create(true)
             .append(true)
@@ -390,6 +394,7 @@ impl Engine {
             strangers: BTreeSet::new(),
             reading: BTreeSet::new(),
             ties: BTreeMap::new(),
+            background,
             gone: BTreeMap::new(),
             left: BTreeMap::new(),
             retry_at: BTreeMap::new(),
@@ -1578,13 +1583,19 @@ impl Engine {
         if session.harness() != open.harness {
             return Err(format!("session {old} belongs to another harness"));
         }
-        let conversation = session
-            .conversation()
+        // A tab that only showed a session that still ran never said which one.
+        let mut said = session;
+        let mut passed = BTreeSet::new();
+        while said.conversation().is_none() && passed.insert(said.id()) {
+            let before = said.place().and_then(|p| p.resumed_from.as_deref());
+            let Some(before) = before.and_then(|id| self.log.session(id).ok()) else {
+                break;
+            };
+            said = before;
+        }
+        let conversation = background::latest(said)
             .ok_or_else(|| format!("session {old} never had a conversation"))?;
-        Ok(Some(ono_harnesses::Conversation {
-            id: conversation.id.clone(),
-            transcript: conversation.transcript.clone(),
-        }))
+        Ok(Some(conversation))
     }
 
     // ─── ono ─────────────────────────────────────────────────────────────────
@@ -1624,6 +1635,7 @@ impl Engine {
         payload: &[u8],
     ) -> io::Result<HookAnswer> {
         let nothing = Ok(HookAnswer::default());
+        let mut sender = Sender::Tab;
         let (id, shared) = match caller::session_of(caller, &self.roots) {
             Ok(id) => (id.to_owned(), false),
             Err(Refusal::OtherCodex) if harness == Harness::Codex => {
@@ -1636,18 +1648,26 @@ impl Engine {
                 }
             }
             Err(refusal) => {
-                let reason = match refusal {
-                    Refusal::Unidentified => "its process is unknown",
-                    Refusal::NoTab => "it runs in no tab of a session",
-                    Refusal::OtherCodex => "a Codex that is no tab's own sent it",
-                    Refusal::Nested => "another agent in the tab sent it",
+                let found = match harness {
+                    Harness::Claude => self.in_background(caller, event, payload)?,
+                    _ => None,
                 };
-                let pid = caller.map_or(0, |c| c.pid);
-                self.refuse(harness, event, &format!("{reason} (pid {pid})"));
-                return Ok(HookAnswer {
-                    is_early: self.is_early(refusal),
-                    ..HookAnswer::default()
-                });
+                let Some((id, found)) = found else {
+                    let reason = match refusal {
+                        Refusal::Unidentified => "its process is unknown",
+                        Refusal::NoTab => "it runs in no tab of a session",
+                        Refusal::OtherCodex => "a Codex that is no tab's own sent it",
+                        Refusal::Nested => "another agent in the tab sent it",
+                    };
+                    let pid = caller.map_or(0, |c| c.pid);
+                    self.refuse(harness, event, &format!("{reason} (pid {pid})"));
+                    return Ok(HookAnswer {
+                        is_early: self.is_early(refusal),
+                        ..HookAnswer::default()
+                    });
+                };
+                sender = found;
+                (id, false)
             }
         };
         if self.log.session(&id)?.harness() != harness {
@@ -1665,10 +1685,6 @@ impl Engine {
             self.refuse(harness, event, reason);
             return nothing;
         }
-        if parsed.asks_approval {
-            // Without the worker nobody else may answer, so the agent asks in its tab.
-            self.note(&format!("session {id} asks for an approval in its tab"));
-        }
         // A subagent's hook has the conversation's ID, but nothing else of it for sure.
         let is_own = !matches!(
             parsed.moment,
@@ -1683,7 +1699,16 @@ impl Engine {
             .flatten();
         // The prompt first: it may confirm a delivery that is about to run out.
         let mut typed = false;
-        if self.catch_up(&id, CATCH_UP_MS)? {
+        let is_caught_up = self.catch_up(&id, CATCH_UP_MS)?;
+        if let Some(reason) = sender.refusal(self.log.session(&id)?, &parsed.moment) {
+            self.refuse(harness, event, reason);
+            return nothing;
+        }
+        if parsed.asks_approval {
+            // Without the worker nobody else may answer, so the agent asks in its tab.
+            self.note(&format!("session {id} asks for an approval in its tab"));
+        }
+        if is_caught_up {
             typed = self.pass_on(&id, &parsed, sighting.as_ref())?;
         } else {
             self.without_rex(|engine| {
@@ -1696,6 +1721,12 @@ impl Engine {
         }
         if shared && typed {
             self.tie(&parsed.conversation.id, &id)?;
+        }
+        if let Some(agent) = sender.settle(&mut self.log, &id, &parsed.moment, typed)? {
+            let pid = agent.pid;
+            self.note(&format!(
+                "session {id} goes on in the background (pid {pid})"
+            ));
         }
         if is_own {
             self.log
@@ -1722,6 +1753,30 @@ impl Engine {
                 nothing
             }
         }
+    }
+
+    /// The session of a hook that no tab's own Claude Code sent, if there is one.
+    fn in_background(
+        &mut self,
+        caller: Option<ProcessIdentity>,
+        event: &str,
+        payload: &[u8],
+    ) -> io::Result<Option<(String, Sender)>> {
+        let Ok(parsed) = self.adapters.claude.parse(event, payload) else {
+            return Ok(None);
+        };
+        let heard = Heard {
+            caller,
+            origin: parsed.hook.origin(),
+            conversation: &parsed.conversation.id,
+            prompt: parsed.prompt.as_deref(),
+            at: self.clock.awake_ms(),
+        };
+        let found = self.background.find(&mut self.log, &heard)?;
+        if let Some(id) = found.moved {
+            self.note(&format!("session {id} was moved to the background"));
+        }
+        Ok(found.sender)
     }
 
     /// The session that a hook of Codex's shared daemon is about. Only a marker says
@@ -1989,6 +2044,8 @@ impl Private for std::fs::DirBuilder {
 
 #[cfg(test)]
 mod adopting;
+#[cfg(test)]
+mod backgrounding;
 #[cfg(test)]
 mod labels;
 
@@ -2872,7 +2929,7 @@ mod tests {
     }
 
     /// An empty one, as Claude Code draws it.
-    const COMPOSER: &str = "\
+    pub(super) const COMPOSER: &str = "\
         rule=────────────────────────────────────────\n\
         printf '\\033[2J\\033[H%s\\n❯\\n%s\\033[2;3H' $rule $rule\n";
 

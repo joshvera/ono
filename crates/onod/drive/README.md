@@ -35,6 +35,22 @@ shrunk trace. Build errors and missing coverage do not satisfy `diverges`.
 | closing | Live hide, reconnect, Undo, moves between two Rex sessions, late arrivals and exits, the ten seconds after `block_closed` read by read, and the two-minute wait from closing.spock |
 | open | An open without an answer from `specs/open.spock`: late requests, a key asked for again, placeholders, Undo, moves, the two-minute wait, a person settling, and restarts of onod and Rex |
 | names | One name for an agent and its tab, from `Tab` in `specs/adoption-and-rename.spock`: renames on both sides, writes without an answer, moved panes and windows, two agents in one window, restarts, and files of an older onod |
+| background | A Claude Code session that goes on in a daemon's process, from `specs/background.spock`: late and missing hooks, agents that are given the text, some with a daemon of their own, a second tab, another session with the old conversation, a restarted daemon or onod, and what a resume opens |
+
+`background` has an adapter of its own, `examples/background.rs`. Its processes are real ones
+from `tests/common/family.rs`, so `onod` judges real ancestry and terminals. Rex, the clock and
+Claude Code's files are simulated, and the adapter calls `background` in the order in which
+`Engine::hook` does. That order, a tab that is hidden
+while a hook is on its way, and notes in ended or resumed sessions are tested with a real Rex in
+`src/engine/backgrounding.rs`, on macOS only. Three counterexamples of the design have no fault
+here. `a_job_can_be_followed_if_two_hooks_miss` is a limit of it, and `a_later_process_is_followed`
+and `a_tie_moves` only show that these states are reached. `the_note_outlives_a_start` breaks the
+half of its rule that is in `Log::converse`. Three faults have
+no design counterexample, because the design takes the look of a process for granted. With
+`an_agent_below_the_tied_one_counts` a nested `claude -p` speaks for the tied session. With
+`a_daemon_with_a_terminal_counts` and `a_daemon_below_a_session_counts` an agent that another one
+hosts is tied, as with `any_shape_is_tied`. Prompts that come after onod has given up on an
+attempt, and what follows then, are in the design only.
 
 `specs/settle.spock` drives `ono settle` together with onod and ono-worker, and is run from
 `specs/`. Its driver is `crates/ono/drive/settle.mjs`, and its Rust mutants are in `mutant.mjs`
