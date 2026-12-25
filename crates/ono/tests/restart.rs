@@ -539,6 +539,7 @@ fn a_new_claude_whose_hooks_do_not_run_is_no_success() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
 fn a_wait_of_no_time_still_looks_at_the_tab() {
     let team = Team::new();
     let boss = team.orchestrator();
