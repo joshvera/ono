@@ -13,6 +13,9 @@ test("the defaults", () => {
   assert.deepEqual([workerUrl.href, intervalSeconds, maxWakesPerHour], ["https://worker.test/mcp", 60, 30]);
   assert.equal(repos.get("o/r").trustedActors.size, 0);
   assert.equal(repos.get("o/r").defaultBranch, false, "opt-in");
+  assert.deepEqual([repos.get("o/r").mute.size, repos.get("o/r").passWhenRequired], [0, false]);
+  const filtered = parseConfig(config({ repos: { "o/r": { projectId: "p1", mute: ["merged", "closed"], passWhen: "required" } } })).repos.get("o/r");
+  assert.deepEqual([[...filtered.mute], filtered.passWhenRequired], [["merged", "closed"], true]);
   assert.match(token.file, /^\/.*\/\.config\/ono\/tokens\.json$/);
   assert.equal(parseConfig(config({ workerUrl: "http://127.0.0.1:47800" })).workerUrl.href, "http://127.0.0.1:47800/mcp");
 });
@@ -23,6 +26,11 @@ test("a wrong configuration is refused, and the error names the place", () => {
     [{ intervalSeconds: 1 }, /intervalSeconds/], [{ maxWakesPerHour: 0 }, /maxWakesPerHour/], [{ interval: 5 }, /interval is not known/],
     [{ repos: { "--web": { projectId: "p" } } }, /repos\.--web/], [{ repos: { ["o/" + "r".repeat(77)]: { projectId: "p" } } }, /at most 78/],
     [{ repos: { "o/r": {} } }, /repos\.o\/r\.projectId/], [{ repos: { "o/r": { projectId: "p", defaultBranch: "main" } } }, /defaultBranch/], [{ repos: { "o/r": { projectId: "p", trusted: [] } } }, /trusted is not known/],
+    [{ repos: { "o/r": { projectId: "p", mute: ["merge"] } } }, /repos\.o\/r\.mute\[0\] must be one of checks-pass, /],
+    [{ repos: { "o/r": { projectId: "p", mute: "merged" } } }, /mute must be a list/],
+    [{ repos: { "o/r": { projectId: "p", mute: ["default-checks-fail"] } } }, /mute\[0\]/],
+    [{ repos: { "o/r": { projectId: "p", passWhen: "all" } } }, /passWhen must be one of required/],
+    [{ repos: { "o/r": { projectId: "p", passWhen: true } } }, /passWhen/],
   ]) assert.throws(() => parseConfig(config(fields)), message);
 });
 

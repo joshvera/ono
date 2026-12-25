@@ -171,17 +171,19 @@ export function watcher(config: Pick<Config, "repos" | "maxWakesPerHour" | "host
     const wasOpen = [...known?.prs ?? []].filter(([, { state }]) => state === "OPEN").map(([number]) => number);
     let prs: Pr[];
     try {
-      prs = await readPrs(deps.gh, { repo: name, trustedActors: repo.trustedActors, now }, wasOpen);
+      const { trustedActors, passWhenRequired } = repo;
+      prs = await readPrs(deps.gh, { repo: name, trustedActors, now, passWhenRequired }, wasOpen);
     } catch (error) {
       trouble(name, error);
       return false;
     }
+    const isBlind = lookAtRequired(name, prs);
     if (known === undefined) {
       const open = prs.filter(pr => pr.state === "OPEN");
       state.repos.set(name, { baselinedAt: now, prs: new Map(open.map(pr => [pr.number, baseline(name, pr)])) });
       await deps.save(state);
       deps.say(`${name}: baseline of ${open.length} open pull requests, nobody is woken`);
-      return true;
+      return !isBlind;
     }
     const news: { pr: Pr; wake: Wake }[] = [];
     for (const pr of prs) {
@@ -191,7 +193,7 @@ export function watcher(config: Pick<Config, "repos" | "maxWakesPerHour" | "host
         if (pr.state === "OPEN") known.prs.set(pr.number, baseline(name, pr));
         continue;
       }
-      const { snapshot, wakes } = diff(name, last, pr);
+      const { snapshot, wakes } = diff(name, last, pr, repo.mute);
       known.prs.set(pr.number, snapshot);
       news.push(...wakes.map(wake => ({ pr, wake })));
     }
@@ -204,7 +206,22 @@ export function watcher(config: Pick<Config, "repos" | "maxWakesPerHour" | "host
       if (!await deliver(name, repo, { pr: pr.number, headSha: pr.headSha }, wake, settled)) return false;
     }
     troubles.delete(name);
-    return true;
+    return !isBlind;
+  }
+
+  /** Says once if what a base branch requires cannot be read. True while it cannot. */
+  function lookAtRequired(name: string, prs: readonly Pr[]): boolean {
+    const key = `${name} required checks`;
+    const asked = prs.flatMap(pr => pr.state === "OPEN" && pr.required !== null ? [pr.required] : []);
+    const failed = asked.find(one => "unreadable" in one);
+    if (failed !== undefined) {
+      const why = `cannot read what a base branch requires, so a pass waits 30 minutes and then says so: ${failed.unreadable}`;
+      trouble(key, new Error(why));
+      return true;
+    }
+    // With nothing to ask about, nothing is known to be better.
+    if (asked.length > 0) troubles.delete(key);
+    return false;
   }
 
   return {

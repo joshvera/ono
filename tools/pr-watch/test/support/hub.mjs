@@ -10,11 +10,40 @@ export class Hub {
   /** Set to make every call fail. */
   error = null;
   calls = [];
-  #prs = new Map();
+  prs = new Map();
   #ids = 0;
   /** The default branch, by SHA, the head last. `parents` has the first parent first. */
   #commits = new Map();
   #head = null;
+  /** By branch: `protection` and `rules` as their two answers have them, or an `error`. A branch without requires nothing. */
+  branches = new Map();
+  /** Set to make only the calls about branches fail. */
+  branchError = null;
+
+  /** What a branch requires: of its branch protection, of its rulesets, or of both. */
+  require(branch, { protection = [], rules = [] }) { this.branches.set(branch, { protection, rules }); }
+
+  /** The two REST calls. `path` is "repos/o/r/branches/b" or "repos/o/r/rules/branches/b?per_page=100&page=1". */
+  #rest(path) {
+    if (this.branchError !== null) throw new Error(this.branchError);
+    const [route, query] = path.split("?");
+    const parts = route.split("/").slice(3);
+    const isRules = parts[0] === "rules";
+    const branch = decodeURIComponent(parts.at(-1));
+    const { protection = [], rules = [] } = this.branches.get(branch) ?? {};
+    if (!isRules) {
+      return JSON.stringify({ protected: protection.length > 0, protection: {
+        enabled: protection.length > 0,
+        required_status_checks: { enforcement_level: protection.length > 0 ? "non_admins" : "off", contexts: protection, checks: [] },
+      } });
+    }
+    const { per_page: perPage, page } = Object.fromEntries(query.split("&").map(one => one.split("=")));
+    // Every ruleset has other rules too.
+    const all = [{ type: "deletion" }, ...rules.map(context => ({
+      type: "required_status_checks", parameters: { required_status_checks: [{ context, integration_id: 1 }] },
+    }))];
+    return JSON.stringify(all.slice((page - 1) * perPage, page * perPage));
+  }
   /** As GitHub does, a page of checks has no more than this. */
   static PAGE = 100;
 
@@ -67,12 +96,12 @@ export class Hub {
 
   /** A pull request without checks, comments or conflicts. */
   open(number, fields = {}) {
-    this.#prs.set(number, {
-      number, state: "OPEN", headRefOid: sha(1), createdAt: iso(this.now), mergeable: "MERGEABLE", reviewDecision: "",
+    this.prs.set(number, {
+      number, state: "OPEN", baseRefName: "main", headRefOid: sha(1), createdAt: iso(this.now), mergeable: "MERGEABLE", reviewDecision: "",
       comments: [], reviews: [], statusCheckRollup: [], ...fields,
     });
   }
-  change(number, fields) { Object.assign(this.#prs.get(number), fields); }
+  change(number, fields) { Object.assign(this.prs.get(number), fields); }
   push(number, digit) { this.change(number, { headRefOid: sha(digit), statusCheckRollup: [] }); }
 
   /** Each is a name with a conclusion, or null while it runs. All ended `ago` ms before now. */
@@ -84,24 +113,24 @@ export class Hub {
     })) });
   }
   comment(number, login, body = "text") {
-    this.#prs.get(number).comments.push({ id: `IC_${++this.#ids}`, author: { login }, body, createdAt: iso(this.now) });
+    this.prs.get(number).comments.push({ id: `IC_${++this.#ids}`, author: { login }, body, createdAt: iso(this.now) });
   }
   review(number, login, state = "COMMENTED") {
-    this.#prs.get(number).reviews.push({ id: `PRR_${++this.#ids}`, author: { login }, body: "text", state });
+    this.prs.get(number).reviews.push({ id: `PRR_${++this.#ids}`, author: { login }, body: "text", state });
   }
-  uncomment(number) { this.#prs.get(number).comments.pop(); }
+  uncomment(number) { this.prs.get(number).comments.pop(); }
 
   gh = async args => {
     this.calls.push(args);
     if (this.error !== null) throw new Error(this.error);
-    if (args[0] === "api") return this.#graphql(args);
+    if (args[0] === "api") return args[1] === "graphql" ? this.#graphql(args) : this.#rest(args[1]);
     const option = name => args[args.indexOf(name) + 1];
     const show = pr => Object.fromEntries(option("--json").split(",").map(key => {
       if (!(key in pr)) throw new Error(`gh has no ${key}`);
       return [key, pr[key]];
     }));
-    if (args[1] === "view") return JSON.stringify(show(this.#prs.get(Number(args[2]))));
-    const found = [...this.#prs.values()].filter(({ state }) => (state === "OPEN") === (option("--state") === "open"));
+    if (args[1] === "view") return JSON.stringify(show(this.prs.get(Number(args[2]))));
+    const found = [...this.prs.values()].filter(({ state }) => (state === "OPEN") === (option("--state") === "open"));
     return JSON.stringify(found.sort((a, b) => b.number - a.number).slice(0, Number(option("--limit"))).map(pr => show({
       // Only `view` has more.
       ...pr, comments: pr.comments.slice(0, 100), reviews: pr.reviews.slice(0, 100), statusCheckRollup: pr.statusCheckRollup.slice(0, 100),

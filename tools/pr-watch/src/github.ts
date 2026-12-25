@@ -15,13 +15,22 @@ export type Checks = {
   passed: number; failed: number; running: number;
   /** Stands for the set of checks that failed. */
   failing: string;
+  /** Whether the last of them ended so long ago that no other is about to begin. */
+  isLongOver: boolean;
 };
+/**
+ * What the base branch requires of a head: how many checks, and how many of them have not reported. Or why that could
+ * not be read, in words for the person who runs this.
+ */
+export type Required = { total: number; missing: number } | { unreadable: string };
 /** Comments and reviews, by who wrote them. */
 export type Activity = { trusted: number; outsiders: number; /** Stands for all of them. */ digest: string };
 
 type Common = { number: number; headSha: string; createdAt: number };
 export type OpenPr = Common & {
   state: "OPEN"; checks: Checks; mergeable: Mergeable; reviewState: ReviewState; activity: Activity;
+  /** Null if that was not asked: the repository does not wait for it, or the checks do not pass. */
+  required: Required | null;
 };
 export type EndedPr = Common & { state: "MERGED" | "CLOSED" };
 export type Pr = OpenPr | EndedPr;
@@ -45,14 +54,21 @@ const VERDICTS: ReadonlyMap<unknown, Verdict> = new Map<unknown, Verdict>([
   ...["FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"].map(one => [one, "failed"] as const),
 ]);
 
-type Check = { name: string; verdict: Verdict; startedAt: number; completedAt: number };
+type Check = {
+  name: string;
+  /** What a branch protection or a ruleset calls it. */
+  context: string;
+  verdict: Verdict; startedAt: number; completedAt: number;
+};
 
 const check: Parse<Check> = (value, at) => {
   const one = fields(value, at);
   const isRun = oneOf("CheckRun", "StatusContext")(one.__typename, `${at}.__typename`) === "CheckRun";
   const when = (key: string) => typeof one[key] === "string" && one[key] !== "" ? time(one[key], `${at}.${key}`) : 0;
+  const context = isRun ? one.name : one.context;
   return {
     name: JSON.stringify(isRun ? [one.workflowName, one.name] : [one.context]),
+    context: typeof context === "string" ? context : "",
     // Whatever is not known here, such as a new word of GitHub's, does not count as finished.
     verdict: (isRun && one.status !== "COMPLETED" ? undefined : VERDICTS.get(isRun ? one.conclusion : one.state)) ?? "running",
     startedAt: when("startedAt"),
@@ -62,22 +78,28 @@ const check: Parse<Check> = (value, at) => {
 
 /** A job that waits for others has no check yet when the last of them ends. All green has to last this long. */
 const QUIET_MS = 30_000;
+/** A required check that has not reported this long after the last one ended is not expected any more. */
+const PATIENCE_MS = 30 * 60_000;
 
-export function summarize(rollup: unknown, at: string, now: number): Checks {
+/** One for each name. */
+function latestChecks(rollup: unknown, at: string): Check[] {
   // Of two runs with one name, the later one counts. `gh pr checks` also tells apart what started them, but its JSON for a list does not say.
   const latest = new Map<string, Check>();
   for (const one of list(check)(rollup, at)) {
     const other = latest.get(one.name);
     if (other === undefined || one.startedAt >= other.startedAt) latest.set(one.name, one);
   }
-  const checks = [...latest.values()];
+  return [...latest.values()];
+}
+
+function summarize(checks: readonly Check[], now: number): Checks {
   const count = (verdict: Verdict) => checks.filter(one => one.verdict === verdict).length;
   const [passed, failed, running] = [count("passed"), count("failed"), count("running")];
-  const isQuiet = checks.every(one => now - one.completedAt >= QUIET_MS);
+  const isOver = (since: number) => checks.every(one => now - one.completedAt >= since);
   return {
     // Without any check that passed there is nothing to call green: they may not have started.
-    state: failed > 0 ? "fail" : passed > 0 && running === 0 && isQuiet ? "pass" : "pending",
-    passed, failed, running,
+    state: failed > 0 ? "fail" : passed > 0 && running === 0 && isOver(QUIET_MS) ? "pass" : "pending",
+    passed, failed, running, isLongOver: isOver(PATIENCE_MS),
     failing: digest(checks.filter(one => one.verdict === "failed").map(one => one.name)),
   };
 }
@@ -119,30 +141,96 @@ const ended: Parse<EndedPr | null> = (value, at) => {
   return state === "OPEN" ? null : { ...common(one, at), state };
 };
 
-type Query = { repo: string; trustedActors: ReadonlySet<string>; now: number };
+type Query = { repo: string; trustedActors: ReadonlySet<string>; now: number; passWhenRequired: boolean };
 
-const open = ({ trustedActors, now }: Query): Parse<OpenPr> => (value, at) => {
+/** An open pull request, and what is needed to ask what its base requires. */
+type Found = { pr: OpenPr; base: string; reported: ReadonlySet<string> };
+
+const open = ({ trustedActors, now, passWhenRequired }: Query): Parse<Found> => (value, at) => {
   const one = fields(value, at);
+  const checks = latestChecks(one.statusCheckRollup ?? [], `${at}.statusCheckRollup`);
   return {
-    ...common(one, at), state: "OPEN",
-    checks: summarize(one.statusCheckRollup ?? [], `${at}.statusCheckRollup`, now),
-    mergeable: oneOf(...MERGEABLE)(one.mergeable, `${at}.mergeable`),
-    reviewState: oneOf(...REVIEW_STATES)(one.reviewDecision || "NONE", `${at}.reviewDecision`),
-    activity: summarizeActivity(one.comments, one.reviews, at, trustedActors),
+    base: passWhenRequired ? text(one.baseRefName, `${at}.baseRefName`) : "",
+    reported: new Set(checks.map(check => check.context)),
+    pr: {
+      ...common(one, at), state: "OPEN",
+      checks: summarize(checks, now),
+      mergeable: oneOf(...MERGEABLE)(one.mergeable, `${at}.mergeable`),
+      reviewState: oneOf(...REVIEW_STATES)(one.reviewDecision || "NONE", `${at}.reviewDecision`),
+      activity: summarizeActivity(one.comments, one.reviews, at, trustedActors),
+      required: null,
+    },
   };
 };
+
+/** How many rules GitHub gives at once. */
+const RULES_PAGE = 100;
+
+/**
+ * The names of the checks that a branch requires, by its branch protection and by the rulesets that apply to it. Both
+ * can be read by whoever can read the repository.
+ */
+async function readRequired(run: Gh, repo: string, branch: string): Promise<ReadonlySet<string>> {
+  const at = `${repo}: the answer of gh`;
+  const ask = async (path: string) => json(await run(["api", `repos/${repo}/${path}`]), at);
+  const name = encodeURIComponent(branch);
+  const required = new Set<string>();
+
+  // The rest of a branch protection takes an admin. This summary of it does not.
+  const { protected: isProtected, protection } = fields(await ask(`branches/${name}`), at);
+  if (isProtected !== false) {
+    const checks = fields(fields(protection, `${at}.protection`).required_status_checks, `${at}.required_status_checks`);
+    if (checks.enforcement_level !== "off") {
+      for (const context of list(text)(checks.contexts, `${at}.contexts`)) required.add(context);
+    }
+  }
+
+  for (let page = 1; ; page++) {
+    const rules = list(fields)(await ask(`rules/branches/${name}?per_page=${RULES_PAGE}&page=${page}`), `${at}.rules`);
+    for (const rule of rules) {
+      if (rule.type !== "required_status_checks") continue;
+      const { required_status_checks: checks } = fields(rule.parameters, `${at}.parameters`);
+      for (const one of list(fields)(checks, `${at}.required_status_checks`)) required.add(text(one.context, `${at}.context`));
+    }
+    if (rules.length < RULES_PAGE) return required;
+  }
+}
+
+/** Says of each that passes so far what its base branch still waits for. */
+async function askRequired(run: Gh, repo: string, found: readonly Found[]): Promise<void> {
+  const bases = new Map<string, ReadonlySet<string> | { unreadable: string }>();
+  for (const { pr, base, reported } of found) {
+    if (pr.checks.state !== "pass") continue;
+    let required = bases.get(base);
+    if (required === undefined) {
+      try {
+        required = await readRequired(run, repo, base);
+      } catch (error) {
+        required = { unreadable: error instanceof Error ? error.message : "something was thrown that is no error" };
+      }
+      bases.set(base, required);
+    }
+    pr.required = "unreadable" in required ? required
+      : { total: required.size, missing: [...required].filter(one => !reported.has(one)).length };
+  }
+}
 
 /** All open pull requests, those that ended lately, and each in `wasOpen`, however long ago it ended. */
 export async function readPrs(run: Gh, query: Query, wasOpen: readonly number[]): Promise<Pr[]> {
   const ask = async (args: string[], keys: string[]) =>
     json(await run([...args, "--repo", query.repo, "--json", keys.join(",")]), `${query.repo}: the answer of gh`);
-  const listed = list(fields)(await ask(["pr", "list", "--state", "open", "--limit", String(MOST_OPEN)], OPEN), "open");
-  const opened: OpenPr[] = [];
+  // The base is asked for only where it is used.
+  const keys = query.passWhenRequired ? [...OPEN, "baseRefName"] : OPEN;
+  const listed = list(fields)(await ask(["pr", "list", "--state", "open", "--limit", String(MOST_OPEN)], keys), "open");
+  const answers: Found[] = [];
   for (const [index, one] of listed.entries()) {
-    const pr = open(query)(one, `open[${index}]`);
+    const found = open(query)(one, `open[${index}]`);
+    const { number } = found.pr;
     const isCut = [one.statusCheckRollup, one.comments, one.reviews].some(part => Array.isArray(part) && part.length >= LONGEST_LIST);
-    opened.push(isCut ? open(query)(await ask(["pr", "view", String(pr.number)], OPEN), `pr ${pr.number}`) : pr);
+    answers.push(isCut ? open(query)(await ask(["pr", "view", String(number)], keys), `pr ${number}`) : found);
   }
+  if (query.passWhenRequired) await askRequired(run, query.repo, answers);
+  const opened = answers.map(({ pr }) => pr);
   // "closed" has the merged ones too, newest first. So whatever was opened and merged since the last poll is among them.
   const over = list(ended)(await ask(["pr", "list", "--state", "closed", "--limit", String(RECENTLY_ENDED)], COMMON), "closed");
   const found = new Map<number, Pr>(opened.map(pr => [pr.number, pr]));
@@ -245,7 +333,7 @@ export async function readDefaultBranch(run: Gh, repo: string, told: ReadonlySet
       const { hasNextPage, endCursor } = fields(page.pageInfo, `${at}.pageInfo`);
       after = hasNextPage === true ? text(endCursor, `${at}.endCursor`) : null;
     } while (after !== null);
-    const checks = summarize(found, `${at}.contexts`, now);
+    const checks = summarize(latestChecks(found, `${at}.contexts`), now);
     if (checks.state === "fail") broken.push({ sha: commit.sha, checks });
   }
   return { head, broken };

@@ -16,6 +16,7 @@ export const drives = [
   "specs/adoption-and-rename.spock",
   "specs/failure-causes.spock",
   "specs/host-watch.spock",
+  "specs/pr-watch.spock",
   "specs/role-timer.spock",
   "specs/settle.spock",
   "specs/stuck-prompt.spock",
