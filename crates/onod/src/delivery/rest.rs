@@ -115,7 +115,8 @@ impl Session {
         }
     }
 
-    /// Claude Code's background sessions are not onod's to stop or to resume.
+    /// Claude Code's background sessions are not onod's to stop, and closing a tab leaves
+    /// them running.
     /// onod follows a session into the background, but closing its tab does not end it
     /// there, and a resume would run the conversation twice.
     fn followed_away(&self) -> Option<String> {
@@ -140,8 +141,8 @@ impl Session {
             Ok(Some(Parked { job })) => {
                 let job = job.as_deref().unwrap_or("<id>");
                 Some(format!(
-                    "Claude Code moved its conversation to the background session {job}, which ono \
-                     cannot resume (`claude stop {job}` ends it). Do not resume it with `claude \
+                    "Claude Code moved its conversation to the background session {job}, which a \
+                     restart does not stop (`claude stop {job}` ends it). Do not resume it with `claude \
                      --resume`: ono could not wake, close or resume that session, and the role \
                      would be vacant. To get an orchestrator that ono can restart, start a new one \
                      with agents_create and give it the role with projects_orchestrate"

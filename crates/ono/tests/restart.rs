@@ -439,6 +439,25 @@ fn a_real_claude_that_was_sent_to_the_background_is_not_restarted() {
     assert!(why.contains("claude stop"), "{left:?}");
     assert_eq!((left.role, left.closed), (Holder::Same, false));
     assert!(!team.rig.session(&id, |s| s.ended()));
+
+    // A prompt from onod shows it where the conversation went, and it follows.
+    team.prompt(&boss, "moved", "go on");
+    team.until_state(&boss, "moved", "completed");
+    until("onod to follow the conversation", PATIENCE, || {
+        let followed = team.rig.session(&id, |s| s.goes_on_elsewhere());
+        followed.then_some(())
+    });
+    team.until_acknowledged();
+    approve_for(&team, "followed", &[&id], 10);
+    let left = outcome(restart(&team, "followed"));
+    let why = left.error.clone().unwrap_or_default();
+    assert!(
+        why.contains("background"),
+        "{left:?}\n{}",
+        team.rig.journal()
+    );
+    assert_eq!((left.role, left.closed), (Holder::Same, false));
+    assert!(!team.rig.session(&id, |s| s.ended()));
 }
 
 #[test]

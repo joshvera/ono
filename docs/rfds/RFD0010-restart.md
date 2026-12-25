@@ -53,11 +53,11 @@ Names and projects are printed as `ono settle` prints them: nothing that an agen
 
 Found in use. The left arrow on an empty composer moves the conversation to a background session, a fork with a new ID that Claude Code's own service runs. The tab's process shows that service's list, or the fork once it is entered, which looks like the conversation it was. `onod` goes on seeing an idle session with the old conversation: hooks of the fork are refused as another agent's. A restart closed the tab, resumed the old conversation and left the fork running (reproduced with 2.1.358).
 
-The one thing that tells is `parkedJobId` in `$CLAUDE_CONFIG_DIR/sessions/<pid>.json`, the record of the tab's process. It stays after re-entering the fork, after a turn in it and after `claude stop`. `onod` refuses a restart when a running process's record names the session's conversation and has it, and says how to finish by hand. It does not stop or resume the fork: `onod` does not know that conversation, and the job is not its to stop. The record is not documented, so a later Claude Code could drop it without notice. The ignored test with a real Claude Code would show that.
+The one thing that tells is `parkedJobId` in `$CLAUDE_CONFIG_DIR/sessions/<pid>.json`, the record of the tab's process. It stays after re-entering the fork, after a turn in it and after `claude stop`. `onod` refuses a restart when a running process's record names the session's conversation and has it, and says how to finish by hand. It does not stop or resume the fork: `onod` does not know that conversation until it follows it, and the job is not its to stop. The record is not documented, so a later Claude Code could drop it without notice. The ignored test with a real Claude Code would show that.
 
 `/bg` differs: the tab's program ends, so the session has ended and there is nothing to restart. Its role is vacant, as with any ended orchestrator.
 
-`onod` can also follow such a session (RFD 0001), once a prompt of its own has shown where it went. A restart still refuses it: closing the tab does not end the background process, so a resume would run the conversation twice.
+`onod` can also follow such a session (RFD 0001), once a prompt of its own has shown where it went. A restart still refuses it, before and after it is followed: closing the tab does not end the background process, so a resume would run the conversation twice. `onod` cannot stop that process for the person. Once it has ended by itself, `agents_wake` resumes the newer conversation.
 
 ## 2b. Never by hand
 
