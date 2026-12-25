@@ -68,6 +68,13 @@ impl Session {
         let now = clock.unix_ms() / 1000;
         failure::in_transcript(self.harness, &mut file, native, now).ok()?
     }
+    /// Claude Code gives a prompt that it queues the ID of the one that runs. Codex can give
+    /// several prompts one turn, and that is theirs.
+    fn hears_prompt(&mut self, native: Option<&str>) {
+        self.queued =
+            self.harness == Harness::Claude && native.is_some() && self.heard.as_deref() == native;
+        self.heard = native.map(str::to_owned);
+    }
     fn explain(&mut self, cause: FailureCause) -> io::Result<()> {
         match self.unexplained.take() {
             // Nobody hears of its events or acknowledges them, and an onod from before this
@@ -88,15 +95,21 @@ impl Log {
     /// The harness's own ID of a prompt, from its hook: for the open turn, or else for the
     /// next one. If a turn takes several prompts, the last one counts.
     pub fn prompted(&mut self, id: &str, native: &str) -> io::Result<()> {
-        self.remember(id, |s| match &mut s.turn {
-            Some(turn) => turn.native = Some(native.to_owned()),
-            None => s.native = Some(native.to_owned()),
+        self.remember(id, |s| {
+            s.hears_prompt(Some(native));
+            match &mut s.turn {
+                Some(turn) => turn.native = Some(native.to_owned()),
+                None => s.native = Some(native.to_owned()),
+            }
         })
     }
     /// The next turn is not that of the last prompt with an ID, such as one that a
-    /// background job starts. It gets no cause.
-    pub fn unprompted(&mut self, id: &str) -> io::Result<()> {
-        self.remember(id, |s| s.native = None)
+    /// background job starts. It gets no cause. `native` is the ID of what it was given.
+    pub fn unprompted(&mut self, id: &str, native: Option<&str>) -> io::Result<()> {
+        self.remember(id, |s| {
+            s.hears_prompt(native);
+            s.native = None;
+        })
     }
     /// A hook says that a run begins. The hooks of agy and Pi name no turn, so what was
     /// known or asked before is about another one.

@@ -195,7 +195,7 @@ export function prompt(draft: Draft, args: Args<"agents_prompt">): Refusal {
     return undefined;
   }
   if (isFull(draft, target)) return { code: "mailbox_full", target };
-  if (delivery === "interrupt" && session.activeTurn !== null) {
+  if (delivery === "interrupt" && session.activeTurn !== null && !session.ready) {
     requestStop(draft, { session: agentId, turn: session.activeTurn });
   }
   place(draft, mail);
@@ -229,7 +229,10 @@ function stop(draft: Draft, session: string, turn: string): Refusal {
   if (recipient(draft.next, { session }) === null) return undefined;
   const isOver = draft.next.stops.some(({ stop: other, result }) =>
     other.session === session && other.turn === turn && result === "already_over");
-  if (isOver) return undefined;
+  // Beside its background jobs a turn stays open although nothing runs that Esc could stop.
+  const known = draft.next.sessions.get(session);
+  const rests = known?.ready === true && known.activeTurn === turn;
+  if (isOver || rests) return undefined;
   if (!draft.online(session)) return { code: "host_offline", session };
   requestStop(draft, { session, turn });
   return undefined;

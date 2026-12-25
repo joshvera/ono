@@ -338,13 +338,7 @@ fn an_agent_cannot_restart_the_session_that_it_runs_in() {
 #[ignore = "needs rex, node and claude"]
 fn a_real_claude_keeps_its_conversation_and_is_left_alone_while_a_shell_runs() {
     let team = Team::of(Rig::start(Harness::Claude));
-    // The stand-in model may start a shell without a question.
-    let file = team.rig.config().join("settings.json");
-    let mut settings: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-    settings["permissions"] = json!({
-        "defaultMode": "default", "disableAutoMode": "disable", "allow": ["Bash(sleep:*)"],
-    });
-    fs::write(&file, settings.to_string()).unwrap();
+    team.rig.allow_jobs();
 
     let boss = team.orchestrator();
     let old = session(&boss).to_owned();
@@ -371,7 +365,6 @@ fn a_real_claude_keeps_its_conversation_and_is_left_alone_while_a_shell_runs() {
         json!({"name": "Bash", "arguments": {"command": "sleep 120", "run_in_background": true}});
     team.rig.call_tool(&call);
     team.prompt(&agent, "shell", "start the server");
-    // The turn does not end for the worker while the shell runs.
     until("the model to be done beside the shell", PATIENCE, || {
         team.rig
             .screen(&new)

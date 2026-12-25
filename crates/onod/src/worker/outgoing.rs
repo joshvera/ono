@@ -49,6 +49,8 @@ pub(super) struct Outgoing {
     tells_found: bool,
     /// The same for a cause that comes after its failure.
     tells_causes: bool,
+    /// The same for a turn that goes on by itself.
+    tells_continued: bool,
     /// The same for writes to a transcript.
     tells_activity: bool,
     /// The last list of agents that nobody has adopted.
@@ -99,6 +101,9 @@ impl Outgoing {
                 let stand_in = match &event.event {
                     Lifecycle::Gap if self.recovery != Recovery::Known => Some("onod/gap"),
                     Lifecycle::FailureExplained { .. } if !self.tells_causes => Some("onod/cause"),
+                    // To that worker the agent looks idle until its next turn. A prompt gets
+                    // `busy` meanwhile.
+                    Lifecycle::Continued { .. } if !self.tells_continued => Some("onod/continued"),
                     _ => None,
                 };
                 let event = match stand_in {
@@ -195,6 +200,7 @@ impl Outgoing {
         self.add_news(engine);
         let knows = |name: &str| features.iter().any(|feature| feature == name);
         self.tells_causes = knows("causes");
+        self.tells_continued = knows("continued");
         self.tells_activity = knows("activity");
         if knows("recovery") {
             self.recovery = Recovery::Known;

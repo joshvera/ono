@@ -1,5 +1,5 @@
 import type { ActiveHold, AttemptKey, Lifecycle, Placement, SettleAction, StopResult, Unresolved } from "../src/contract";
-import { cancelled } from "#otp/queries";
+import { cancelled, sessionStatus } from "#otp/queries";
 import { restartable, restored } from "#otp/restart";
 import { completed, HOST, World } from "#drive/world";
 
@@ -745,6 +745,119 @@ function restart(): Fixture {
   };
 }
 
+// ─── resting.spock ───────────────────────────────────────────────────────────
+
+function resting(): Fixture {
+  const world = new World();
+  world.online();
+  const project = world.project("p");
+  const orchestrator = world.open(project);
+  const worker = world.open(project);
+  world.promote(project, orchestrator);
+  let turn: string | null = null;
+  let isResting = false;
+  let reportedTurn: string | null = null;
+  let count = 0;
+  /** What the last step has made: events, and what went to the host. */
+  let heard: string[] = [];
+  let sent: string[] = [];
+
+  /** The attempt that onod has not answered. One that came too late stays in flight, and is repeated. */
+  let out: Unresolved | null = null;
+
+  const note = () => {
+    for (const effect of world.effects) {
+      sent.push(effect.type);
+      if (effect.type !== "deliver" || effect.delivery.session !== worker) continue;
+      const { message, session, attempt } = effect.delivery;
+      out = { message, session, attempt };
+    }
+  };
+  const hears = (event: Lifecycle) => {
+    const id = `e${++count}`;
+    world.hears(worker, id, event);
+    heard.push(id);
+    note();
+    return id;
+  };
+  const session = () => {
+    const now = world.state.sessions.get(worker);
+    if (!now) throw new Error("the worker is gone");
+    return now;
+  };
+  const isReported = () => turn !== null && reportedTurn === turn;
+  const waiting = () => world.state.mailbox
+    .filter(({ source, message }) => source.type === "prompt" && message !== out?.message).length;
+  hears({ type: "ready" });
+  heard = [];
+
+  return {
+    step(action, [interrupts]) {
+      const works = turn !== null && !isResting;
+      const pending = out;
+      const before = { heard, sent };
+      heard = [];
+      sent = [];
+      if (action === "asks" && waiting() < 2) {
+        world.command({ name: "agents_prompt", args: {
+          agentId: worker, requestId: `r${++count}`, text: "go", ...(interrupts === true && { delivery: "interrupt" }),
+        } });
+        note();
+      } else if (action === "turn_begins" && turn === null && !pending) turn = hears({ type: "working" });
+      else if (action === "comes_to_rest" && works && !pending) {
+        isResting = true;
+        hears({ type: "ready" });
+      } else if (action === "goes_on_by_itself" && turn !== null && isResting) {
+        isResting = false;
+        hears({ type: "continued", turn });
+      } else if (action === "turn_ends" && turn !== null && works && !pending) {
+        hears(completed(turn));
+        turn = null;
+        hears({ type: "ready" });
+      } else if (action === "rest_is_reported" && turn !== null && isResting && !isReported()) {
+        reportedTurn = turn;
+        hears({ type: "resting", turn });
+      } else if (action === "prompt_is_taken" && pending && !works) {
+        if (turn !== null) hears(completed(turn));
+        turn = hears({ type: "working" });
+        isResting = false;
+        world.must({ type: "turn_linked", key: pending, turn });
+        note();
+        out = null;
+        world.must({ type: "reply", key: pending, result: { type: "delivered" } });
+        note();
+      } else if (action === "prompt_comes_too_late" && pending && works) {
+        out = null;
+        world.must({ type: "reply", key: pending, result: { type: "busy", state: "working" } });
+        note();
+      } else {
+        ({ heard, sent } = before);
+        return false;
+      }
+      return true;
+    },
+    snapshot() {
+      const now = session();
+      const status = sessionStatus(now);
+      // One that waits takes in what completes later.
+      const signals = world.state.mailbox.flatMap(({ source }) =>
+        source.type !== "signal" ? [] : "lines" in source ? source.lines.map(({ eventId }) => eventId) : [source.eventId]);
+      return {
+        agent: now.activeTurn === null ? "Quiet" : isResting ? "Rests" : "Works",
+        ready: status === "idle" && now.ready,
+        waits: waiting(),
+        out: out !== null,
+        counts: now.silence !== null,
+        reported: isReported(),
+        stopping: world.state.stops.some(({ stop, result }) => stop.turn === now.activeTurn && result === null),
+        gives: sent.includes("deliver"),
+        stops: sent.includes("stop"),
+        tells: signals.some(id => heard.includes(id)),
+      };
+    },
+  };
+}
+
 // ─── placement.spock ─────────────────────────────────────────────────────────
 
 function placement(): Fixture {
@@ -799,4 +912,4 @@ function placement(): Fixture {
   };
 }
 
-export const fixtures: Record<string, () => Fixture> = { mailbox, delivery, cancel, holds, blocks, placement, restart };
+export const fixtures: Record<string, () => Fixture> = { mailbox, delivery, cancel, holds, blocks, placement, restart, resting };

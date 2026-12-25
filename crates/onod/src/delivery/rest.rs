@@ -205,6 +205,10 @@ impl Log {
         if let Some(busy) = s.busy() {
             return Ok(Some(Unrest::Busy(busy)));
         }
+        // Its turn is over, but a close would end the shells.
+        if s.rests() {
+            return Ok(Some(Unrest::Background));
+        }
         // Not only the main record: each of them is something that runs or asks.
         let works = s.records.values().any(|r| r.status == Status::Working);
         if works || s.turn.is_some() {

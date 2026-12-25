@@ -1842,7 +1842,8 @@ impl Engine {
         self.log.see(id, sighting)?;
         match (&moment, parsed.hook.native()) {
             (Moment::Prompt | Moment::Start, Some(native)) => self.log.prompted(id, native)?,
-            (Moment::Prompt, None) | (Moment::AgentPrompt, _) => self.log.unprompted(id)?,
+            (Moment::Prompt, None) => self.log.unprompted(id, None)?,
+            (Moment::AgentPrompt, native) => self.log.unprompted(id, native)?,
             _ => {}
         }
         let begins = matches!(moment, Moment::Prompt | Moment::Start | Moment::AgentPrompt);

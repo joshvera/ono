@@ -1,0 +1,170 @@
+// What ono-otp makes of a Claude Code worker that rests beside its shells: onod says `ready` within a turn, and
+// `continued` if the agent goes on by itself (RFD 0001, section 2). When onod says so is in specs/resting.spock.
+//
+// One worker, and an orchestrator that is busy, so that signals wait where the driver can count them.
+
+type Agent =
+    | Quiet
+    | Works
+    // Its turn is open, and only shells run.
+    | Rests
+
+struct Resting {
+    agent: Agent,
+    ready: Bool,
+    // Prompts in the mailbox, and one that onod has and has not answered.
+    waits: 0..=3,
+    out: Bool,
+    // The clock of `silent` runs.
+    counts: Bool,
+    // Of the open turn: that it rests has been reported, and somebody has asked to stop it.
+    reported: Bool,
+    stopping: Bool,
+    // What the last step did: a prompt went to onod, or a stop, or a signal to the orchestrator.
+    gives: Bool,
+    stops: Bool,
+    tells: Bool,
+}
+
+impl Resting {
+    action init() -> Resting {
+        Resting {
+            agent: Quiet, ready: true, waits: 0, out: false, counts: false, reported: false, stopping: false,
+            gives: false, stops: false, tells: false,
+        }
+    }
+
+    fn after(self) -> Resting {
+        Self { ..self, gives: false, stops: false, tells: false }
+    }
+
+    // The gate opens, and the first prompt goes.
+    fn opens(self) -> Resting {
+        if self.waits > 0 {
+            Self { ..self, waits: self.waits - 1, ready: false, out: true, gives: true }
+        } else {
+            Self { ..self, ready: true }
+        }
+    }
+
+    fn begins(self) -> Resting {
+        Self { ..self, agent: Works, ready: false, counts: true, reported: false, stopping: false }
+    }
+
+    action asks(self, interrupts: Bool) -> Resting {
+        require self.waits < 2;
+        let stops = interrupts && self.agent != Quiet && !self.ready && !self.stopping;
+        let now = Self { ..self.after(), waits: self.waits + 1, stops, stopping: self.stopping || stops };
+        if self.ready { now.opens() } else { now }
+    }
+
+    action turn_begins(self) -> Resting {
+        require self.agent == Quiet && !self.out;
+        self.after().begins()
+    }
+
+    action comes_to_rest(self) -> Resting {
+        require self.agent == Works && !self.out;
+        Self { ..self.after(), agent: Rests, counts: false }.opens()
+    }
+
+    // A shell has ended. A prompt can be on its way.
+    action goes_on_by_itself(self) -> Resting {
+        require self.agent == Rests;
+        Self { ..self.after(), agent: Works, ready: false, counts: true }
+    }
+
+    action turn_ends(self) -> Resting {
+        require self.agent == Works && !self.out;
+        Self { ..self.after(), agent: Quiet, counts: false, reported: false, stopping: false, tells: true }.opens()
+    }
+
+    // After ten minutes at rest.
+    action rest_is_reported(self) -> Resting {
+        require self.agent == Rests && !self.reported;
+        Self { ..self.after(), reported: true, counts: !self.ready, tells: true }
+    }
+
+    action prompt_is_taken(self) -> Resting {
+        require self.out && self.agent != Works;
+        Self { ..self.after(), out: false, tells: self.agent == Rests }.begins()
+    }
+
+    action prompt_comes_too_late(self) -> Resting {
+        require self.out && self.agent == Works;
+        Self { ..self.after(), out: false, waits: self.waits + 1 }
+    }
+
+    action next(self) -> Resting {
+        any {
+            any interrupts: Bool { self.asks(interrupts) },
+            self.turn_begins(), self.comes_to_rest(), self.goes_on_by_itself(), self.turn_ends(),
+            self.rest_is_reported(), self.prompt_is_taken(), self.prompt_comes_too_late(),
+        }
+    }
+
+    fn nothing_waits_at_rest(self) -> Bool {
+        self.agent != Works && !self.out ==> self.ready && self.waits == 0
+    }
+
+    fn one_that_works_is_not_idle(self) -> Bool {
+        self.agent == Works ==> !self.ready && self.counts
+    }
+
+    fn nothing_is_given_during_work(self) -> Bool {
+        self.gives ==> self.agent != Works
+    }
+
+    fn only_work_is_stopped(self) -> Bool {
+        self.stops ==> self.agent == Works || self.out
+    }
+}
+
+model resting {
+    init = Resting::init;
+    next = Resting::next;
+    invariants = [
+        Resting::nothing_waits_at_rest, Resting::one_that_works_is_not_idle, Resting::nothing_is_given_during_work,
+        Resting::only_work_is_stopped,
+    ];
+    deadlock = false;
+}
+
+test resting_drive {
+    model = resting;
+    mode = drive;
+    runtime = node;
+    entry = "drive/driver.mjs";
+    args = ["resting"];
+    seeds = 128;
+    steps = 30;
+    coverage = strict;
+    disabled_every = 4;
+    expect = ok;
+}
+
+// Each control breaks one rule in the shipped code as it loads (mutations.mjs).
+
+test one_that_goes_on_stays_ready {
+    ..resting_drive;
+    args = ["resting", "one_that_goes_on_stays_ready"];
+    expect = diverges;
+}
+
+test going_on_starts_no_clock {
+    ..resting_drive;
+    args = ["resting", "going_on_starts_no_clock"];
+    expect = diverges;
+}
+
+test going_on_is_a_signal {
+    ..resting_drive;
+    args = ["resting", "going_on_is_a_signal"];
+    expect = diverges;
+}
+
+test an_interrupt_stops_a_turn_at_rest {
+    ..resting_drive;
+    args = ["resting", "an_interrupt_stops_a_turn_at_rest"];
+    expect = diverges;
+}

@@ -577,6 +577,52 @@ fn an_older_worker_gets_a_late_cause_as_an_event_that_changes_nothing_there() {
     }
 }
 
+/// It would close the connection of the whole host over a kind that it does not know.
+#[test]
+fn an_older_worker_gets_a_turn_that_goes_on_as_an_event_that_changes_nothing_there() {
+    let mut host = Host::new(Harness::Claude);
+    for status in [
+        Status::Idle,
+        Status::Working,
+        Status::Resting,
+        Status::Working,
+        Status::Done,
+    ] {
+        host.report(status);
+    }
+    let logged: Vec<_> = host.s().events().iter().cloned().collect();
+    let goes_on = |e: &Event| matches!(e.event, Lifecycle::Continued { .. });
+    let at = logged.iter().position(goes_on).expect("it goes on");
+    let machine = Machine::linked(Some(host));
+
+    let mut worker = machine.accept(TOKEN);
+    worker.holds();
+    worker.sequences(at);
+    // Nothing behind it is said before onod knows which worker this is.
+    worker.hello(&["names", "recovery"]);
+    let stand_in = worker.event();
+    assert_eq!(
+        (&stand_in.id, stand_in.sequence),
+        (&logged[at].id, logged[at].sequence)
+    );
+    assert!(
+        matches!(&stand_in.event, Lifecycle::Unblocked { record: Some(_) }),
+        "{stand_in:?}"
+    );
+    for event in &logged[at + 1..] {
+        assert_eq!(&worker.event(), event);
+    }
+    drop(worker);
+
+    let mut worker = machine.accept(TOKEN);
+    worker.holds();
+    worker.sequences(at);
+    worker.hello(&["names", "recovery", "continued"]);
+    for event in &logged[at..] {
+        assert_eq!(&worker.event(), event);
+    }
+}
+
 #[test]
 fn an_older_worker_hears_that_a_tab_is_still_dirty_after_a_clear_that_failed() {
     let mut host = given_up();

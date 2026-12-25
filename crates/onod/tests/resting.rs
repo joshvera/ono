@@ -1,0 +1,285 @@
+//! Claude Code whose turn is over while shells that it started still run (RFD 0001,
+//! section 2). Its order of events is in `specs/resting.spock`.
+mod common;
+use common::*;
+use ono_harnesses::{Moment, event::*};
+use ono_rex::{Change, RecordId, Status};
+use onod::delivery::{Slot, Unrest};
+
+/// At rest beside a shell, with the turn that started it.
+fn beside_a_shell() -> (Host, String) {
+    let mut h = Host::new(Harness::Claude);
+    h.report(Status::Idle);
+    h.report(Status::Working);
+    h.queue(shell(), Status::Working);
+    h.flush();
+    let turn = h.s().turn().unwrap().to_owned();
+    h.report(Status::Resting);
+    (h, turn)
+}
+
+fn shell() -> RecordId {
+    RecordId::Named("shell".into())
+}
+
+fn hook(h: &mut Host, moment: Moment) {
+    h.log.hook("s", moment, None, &mut h.tab, &h.time).unwrap();
+}
+
+/// A person's prompt, or one of onod's, with the ID that Claude Code gives it.
+fn prompted(h: &mut Host, native: &str, text: &str) -> bool {
+    h.log.prompted("s", native).unwrap();
+    h.hook(text)
+}
+
+/// What a job gives Claude Code when it ends.
+fn notified(h: &mut Host, native: &str) {
+    h.log.unprompted("s", Some(native)).unwrap();
+    hook(h, Moment::AgentPrompt);
+}
+
+fn events(h: &Host) -> Vec<Lifecycle> {
+    h.s().events().iter().map(|e| e.event.clone()).collect()
+}
+
+fn since(h: &Host, before: usize) -> Vec<Lifecycle> {
+    events(h).split_off(before)
+}
+
+fn completed(turn: &str) -> Lifecycle {
+    Lifecycle::TurnEnded {
+        turn: turn.into(),
+        outcome: Outcome::Completed,
+        subagents: Subagents::Count(0),
+        asked: false,
+        cause: None,
+    }
+}
+
+fn linked(h: &mut Host) -> Vec<(String, String)> {
+    let links = h.s().links();
+    links
+        .map(|link| match link {
+            HostReport::TurnLinked { key, turn } => (key.attempt, turn),
+            other => panic!("not a link: {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn a_prompt_is_typed_beside_a_shell_and_has_a_turn_of_its_own() {
+    for status_first in [true, false] {
+        let (mut h, first) = beside_a_shell();
+        assert!(h.s().gate_open());
+        let before = events(&h).len();
+        assert_eq!(h.send("a"), busy(BusyState::Typing));
+        assert_eq!(h.tab.pastes.len(), 1);
+        let text = h.tab.pastes[0].clone();
+        if status_first {
+            h.queue(RecordId::Main, Status::Working);
+            assert!(prompted(&mut h, "p2", &text));
+        } else {
+            assert!(prompted(&mut h, "p2", &text));
+            h.report(Status::Working);
+        }
+        let own = h.s().turn().unwrap().to_owned();
+        assert_ne!(own, first);
+        assert_eq!(linked(&mut h), [("a".into(), own.clone())]);
+        assert_eq!(h.s().slot(), &Slot::Free);
+        assert!(!h.s().gate_open());
+        let news = since(&h, before);
+        assert!(news.contains(&completed(&first)), "{news:?}");
+        h.report(Status::Done);
+        assert_eq!(events(&h)[events(&h).len() - 2], completed(&own));
+        assert!(h.s().gate_open());
+    }
+}
+
+#[test]
+fn nothing_is_typed_once_a_job_has_given_the_agent_a_prompt() {
+    let (mut h, turn) = beside_a_shell();
+    notified(&mut h, "n1");
+    // `working` is not out yet, and the worker still thinks that the gate is open.
+    assert!(!h.s().gate_open());
+    assert_eq!(h.send("a"), busy(BusyState::Working));
+    assert!(h.tab.pastes.is_empty());
+    let before = events(&h).len();
+    h.report(Status::Working);
+    let goes_on = Lifecycle::Continued { turn: turn.clone() };
+    assert_eq!(since(&h, before), [goes_on]);
+    h.report(Status::Resting);
+    assert_eq!(h.s().turn(), Some(turn.as_str()));
+    assert_eq!(h.send("a"), busy(BusyState::Typing));
+}
+
+#[test]
+fn a_prompt_that_claude_code_queues_ends_no_turn_and_is_linked_to_none() {
+    let (mut h, turn) = beside_a_shell();
+    assert_eq!(h.send("a"), busy(BusyState::Typing));
+    let text = h.tab.pastes[0].clone();
+    // The shell has ended between the look and the Enter.
+    notified(&mut h, "n1");
+    h.report(Status::Working);
+    let before = events(&h).len();
+    assert!(prompted(&mut h, "n1", &text));
+    assert_eq!(since(&h, before), []);
+    assert_eq!(h.s().turn(), Some(turn.as_str()));
+    assert_eq!(linked(&mut h), []);
+    assert_eq!(h.s().slot(), &Slot::Free);
+}
+
+#[test]
+fn while_a_subagent_runs_nothing_is_typed() {
+    let mut h = Host::new(Harness::Claude);
+    h.report(Status::Idle);
+    h.report(Status::Working);
+    hook(&mut h, Moment::Stopped { background: true });
+    h.report(Status::Working);
+    assert!(!h.s().gate_open());
+    assert_eq!(h.send("a"), busy(BusyState::Working));
+}
+
+#[test]
+fn a_worker_that_was_stuck_beside_a_shell_is_free_after_a_restart() {
+    let mut h = Host::new(Harness::Claude);
+    h.report(Status::Idle);
+    h.report(Status::Working);
+    let turn = h.s().turn().unwrap().to_owned();
+    // The onod before this one took it for work. The report is still the same one.
+    let mut h = h.reopen();
+    let main = h.tab.records.get_mut(&RecordId::Main).unwrap();
+    main.status = Status::Resting;
+    h.read();
+    assert!(h.s().gate_open());
+    assert_eq!(h.s().turn(), Some(turn.as_str()));
+    assert_eq!(h.send("a"), busy(BusyState::Typing));
+}
+
+#[test]
+fn a_rest_survives_a_restart_and_is_reported_after_a_while() {
+    let (h, turn) = beside_a_shell();
+    let mut h = h.reopen();
+    assert!(!h.s().gate_open());
+    h.read();
+    assert!(h.s().gate_open());
+    assert_eq!(h.s().turn(), Some(turn.as_str()));
+    let resting = Lifecycle::Resting { turn };
+    h.tick(599_999);
+    assert!(!events(&h).contains(&resting));
+    h.tick(1);
+    assert!(events(&h).contains(&resting));
+    assert!(h.s().gate_open());
+}
+
+#[test]
+fn the_end_of_the_last_turn_does_not_open_the_gate_for_the_next_if_it_comes_late() {
+    let mut h = Host::new(Harness::Claude);
+    h.report(Status::Idle);
+    h.report(Status::Working);
+    h.queue(RecordId::Main, Status::Resting);
+    // Rex does not answer when the person's prompt comes.
+    h.tab.timeout = true;
+    let late = h.tab.pending.pop_front().unwrap();
+    prompted(&mut h, "p2", "a person's");
+    h.tab.timeout = false;
+    h.log.change("s", late, &h.time).unwrap();
+    assert!(!h.s().gate_open());
+    assert_eq!(h.send("a"), busy(BusyState::Working));
+    h.report(Status::Working);
+    h.report(Status::Resting);
+    h.tick(4_999);
+    assert!(!h.s().gate_open());
+    h.tick(1);
+    assert!(h.s().gate_open());
+}
+
+#[test]
+fn a_prompt_that_nothing_follows_leaves_the_gate_shut_for_five_seconds_only() {
+    let (mut h, _) = beside_a_shell();
+    prompted(&mut h, "p2", "a person's");
+    h.tick(4_999);
+    assert!(!h.s().gate_open());
+    h.tab.timeout = true;
+    h.tick(1);
+    assert!(!h.s().gate_open());
+    h.tab.timeout = false;
+    h.tick(5_000);
+    assert!(h.s().gate_open());
+}
+
+#[test]
+fn a_lost_stream_does_not_bring_back_a_rest_that_a_prompt_has_ended() {
+    let (mut h, _) = beside_a_shell();
+    prompted(&mut h, "p2", "a person's");
+    h.log.gap("s").unwrap();
+    h.read();
+    assert!(!h.s().closing());
+    assert!(!h.s().gate_open());
+}
+
+#[test]
+fn a_clear_beside_a_shell_leaves_the_tab_free() {
+    let (mut h, turn) = beside_a_shell();
+    let before = events(&h).len();
+    h.report(Status::Idle);
+    // The worker takes the end of a turn for a shut gate.
+    assert_eq!(since(&h, before), [completed(&turn), Lifecycle::Ready]);
+    assert_eq!(h.s().hold(), None);
+    assert!(h.s().gate_open());
+}
+
+#[test]
+fn a_stop_presses_nothing_at_rest() {
+    let (mut h, turn) = beside_a_shell();
+    assert_eq!(h.stop(&turn), StopResult::Unavailable);
+    assert_eq!(h.tab.escapes, 0);
+}
+
+#[test]
+fn a_shell_keeps_a_tab_from_being_closed_although_a_prompt_could_be_typed() {
+    let (mut h, _) = beside_a_shell();
+    assert!(h.s().gate_open());
+    let unrest = h.log.unrest("s", &mut h.tab, &h.time).unwrap();
+    assert_eq!(unrest, Some(Unrest::Background));
+}
+
+/// An onod from before this one stops over a status or an event that it does not know.
+#[test]
+fn an_older_onod_can_read_a_rest_on_file() {
+    let (h, _) = beside_a_shell();
+    let mut files = vec![h.dir.0.clone()];
+    let mut read = 0;
+    while let Some(path) = files.pop() {
+        if path.is_dir() {
+            files.extend(std::fs::read_dir(path).unwrap().map(|e| e.unwrap().path()));
+        } else {
+            let text = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+            assert!(!text.contains("\"Resting\""), "{}", path.display());
+            read += usize::from(text.contains("\"Working\""));
+        }
+    }
+    assert_ne!(read, 0);
+}
+
+#[test]
+fn a_rest_of_an_agent_started_by_hand_is_not_mistaken_for_its_exit() {
+    let agent = onod::process::ProcessIdentity::of(std::process::id()).unwrap();
+    let mut h = Host::with_agent(Harness::Claude, Some(agent));
+    h.tab.reporter = Some(agent.pid);
+    h.report(Status::Idle);
+    h.report(Status::Working);
+    h.report(Status::Resting);
+    // Rex takes the status away while another program has the foreground.
+    h.log.gap("s").unwrap();
+    h.tab.records.clear();
+    h.read();
+    assert!(!h.s().gate_open());
+    assert!(h.s().out_of_sight());
+    // Nobody has adopted it, so an event for the worker would stay on file.
+    h.tab.pending.push_back(Change::Hidden);
+    assert!(
+        !events(&h)
+            .iter()
+            .any(|e| matches!(e, Lifecycle::Continued { .. }))
+    );
+}

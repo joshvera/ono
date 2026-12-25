@@ -16,7 +16,7 @@ pub use parts::{FileId, Part, Sighting, Source};
 pub use rest::Unrest;
 
 use crate::{log::Log, names::Names, process::ProcessIdentity};
-use ono_harnesses::{Moment, event::*};
+use ono_harnesses::{Doubt, Moment, Observation, event::*, rests};
 use ono_harnesses::{Screen, Typed};
 use ono_rex::{
     Change, RecordId, Records, Removal, Report, Reporter, Reporters, Status, TabId, TabRead,
@@ -378,6 +378,22 @@ pub struct Session {
     expecting: Option<(Unresolved, Option<parts::Spot>)>,
     #[serde(skip)]
     sent: Option<String>,
+    /// What the status table keeps about an agent that rests beside its shells. After a
+    /// restart, Rex is read anew.
+    #[serde(skip)]
+    went_on: bool,
+    #[serde(skip)]
+    doubt: Option<Doubt>,
+    /// When a read may settle that doubt, on the awake clock.
+    #[serde(skip)]
+    doubt_due: Option<u64>,
+    /// Claude Code's ID of the last prompt that a hook told of, its own ones included.
+    #[serde(skip)]
+    heard: Option<String>,
+    /// That prompt has the ID of the one before, so it came during a turn. Claude Code
+    /// keeps it until that is over, and then tells nobody.
+    #[serde(skip)]
+    queued: bool,
     #[serde(skip)]
     wipe: Option<u64>,
     /// From when on that is allowed. `tick` sets it, on the awake clock.
@@ -452,6 +468,11 @@ impl Session {
             retry_at: 0,
             expecting: None,
             sent: None,
+            went_on: false,
+            doubt: None,
+            doubt_due: None,
+            heard: None,
+            queued: false,
             wipe: None,
             wipe_due: None,
             notes: vec![],
@@ -814,8 +835,13 @@ impl Session {
         match main(&self.records).map(|r| &r.status) {
             None => Some(BusyState::Starting),
             Some(Status::Working) => Some(BusyState::Working),
-            _ => None,
+            Some(Status::Resting) => (!self.rests()).then_some(BusyState::Working),
+            Some(Status::Idle | Status::Done | Status::Error | Status::Blocked { .. }) => None,
         }
+    }
+    /// Its turn is over, and shells of its own still run.
+    fn rests(&self) -> bool {
+        rests(&self.records, self.doubt)
     }
 }
 fn clear_of(key: &AttemptKey, state: AttemptState) -> Clear {

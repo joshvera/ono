@@ -173,12 +173,12 @@ impl HarnessAdapter for Claude {
             }
             "UserPromptSubmit" => {
                 let submitted: UserPromptSubmit = hook::payload(name, payload)?;
+                parsed.native = submitted.prompt_id;
                 if submitted.prompt.starts_with("<task-notification>") {
                     parsed.moment = Moment::AgentPrompt;
                 } else {
                     parsed.moment = Moment::Prompt;
                     parsed.prompt = Some(as_typed(submitted.prompt));
-                    parsed.native = submitted.prompt_id;
                 }
             }
             "PermissionRequest" => {

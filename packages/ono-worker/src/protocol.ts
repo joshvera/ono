@@ -146,7 +146,7 @@ const failureCause: Parse<FailureCause> = value => {
 
 const lifecycle: Parse<Lifecycle> = (value, at) => {
   const from = record(value, at);
-  const type = oneOf("ready", "working", "resting", "blocked", "unblocked", "turn_ended", "failure_explained", "subagents_ended",
+  const type = oneOf("ready", "working", "resting", "continued", "blocked", "unblocked", "turn_ended", "failure_explained", "subagents_ended",
     "gap", "ended")(from.type, `${at}.type`);
   switch (type) {
     case "ready":
@@ -154,6 +154,7 @@ const lifecycle: Parse<Lifecycle> = (value, at) => {
     case "working": return { type };
     case "blocked": return { type, ...object({ on: text, record: nullable(text) })(value, at) };
     case "unblocked": return { type, ...object({ record: nullable(text) })(value, at) };
+    case "continued":
     case "resting": return { type, ...object({ turn: text })(value, at) };
     case "turn_ended": return { type, ...object({
       turn: text,

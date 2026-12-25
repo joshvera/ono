@@ -1,8 +1,8 @@
 //! The status table of RFD 0001, section 2, driven through the adapters.
 use ono_harnesses::event::{EndReason, ExitEvidence, Harness, Lifecycle, Outcome, Subagents};
 use ono_harnesses::{
-    Agy, Claude, Codex, GateInputs, HarnessAdapter, Observation, Pi, StatusState, TabState, Turn,
-    TurnInputs, sets_hold,
+    Agy, Claude, Codex, Doubt, GateInputs, HarnessAdapter, Observation, Pi, StatusState, TabState,
+    Turn, TurnInputs, sets_hold,
 };
 use ono_rex::{Change, RecordId, Records, Removal, Report, Status};
 use serde::Deserialize;
@@ -40,6 +40,8 @@ impl Session {
                 turn: Turn::Closed,
                 tab: TabState::Open,
                 gate_open: false,
+                went_on: false,
+                doubt: None,
             },
             gate: free(),
             subagents: Subagents::Count(0),
@@ -918,4 +920,151 @@ fn pis_recorded_statuses_give_the_expected_events() {
         "ready working completed ready working interrupted ready working errored ready \
          working completed ready"
     );
+}
+
+/// Claude Code in its first turn, which is over but for a shell.
+fn beside_a_shell() -> (Session, String) {
+    let mut session = Session::resting(ALL[0]);
+    assert_eq!(session.main(Status::Working, 2), [Lifecycle::Working]);
+    let Turn::Open { id } = session.state.turn.clone() else {
+        panic!("no turn is open");
+    };
+    assert_eq!(session.main(Status::Resting, 3), [Lifecycle::Ready]);
+    (session, id)
+}
+
+fn prompt(by_itself: bool) -> Observation {
+    Observation::Prompted {
+        by_itself,
+        is_read: true,
+    }
+}
+
+fn completed(turn: &str) -> Lifecycle {
+    Lifecycle::TurnEnded {
+        turn: turn.into(),
+        outcome: Outcome::Completed,
+        subagents: Subagents::Count(0),
+        asked: false,
+        cause: None,
+    }
+}
+
+#[test]
+fn a_rest_beside_shells_opens_the_gate_and_keeps_the_turn() {
+    let (session, id) = beside_a_shell();
+    assert!(session.state.gate_open);
+    assert_eq!(session.state.turn, Turn::Open { id });
+}
+
+#[test]
+fn a_prompt_at_rest_has_a_turn_of_its_own_whichever_report_comes_first() {
+    let (mut session, first) = beside_a_shell();
+    assert_eq!(session.see(prompt(false)), [completed(&first)]);
+    assert!(!session.state.gate_open);
+    assert_eq!(session.main(Status::Working, 4), [Lifecycle::Working]);
+    assert!(matches!(&session.state.turn, Turn::Open { id } if *id != first));
+
+    let (mut session, first) = beside_a_shell();
+    let goes_on = Lifecycle::Continued {
+        turn: first.clone(),
+    };
+    assert_eq!(session.main(Status::Working, 4), [goes_on]);
+    assert_eq!(
+        session.see(prompt(false)),
+        [completed(&first), Lifecycle::Working]
+    );
+    assert!(matches!(&session.state.turn, Turn::Open { id } if *id != first));
+    assert_eq!(session.main(Status::Done, 5).len(), 2);
+}
+
+#[test]
+fn an_agent_that_goes_on_by_itself_stays_in_its_turn() {
+    for hook_first in [true, false] {
+        let (mut session, id) = beside_a_shell();
+        let goes_on = Lifecycle::Continued { turn: id.clone() };
+        if hook_first {
+            assert_eq!(session.see(prompt(true)), []);
+            assert!(!session.state.gate_open);
+            assert_eq!(session.main(Status::Working, 4), [goes_on]);
+        } else {
+            assert_eq!(session.main(Status::Working, 4), [goes_on]);
+            assert_eq!(session.see(prompt(true)), []);
+        }
+        // Whatever comes now is not the reason why it went on.
+        assert_eq!(session.see(prompt(false)), []);
+        assert_eq!(session.main(Status::Resting, 5), [Lifecycle::Ready]);
+        assert_eq!(session.state.turn, Turn::Open { id: id.clone() });
+        assert_eq!(session.main(Status::Working, 6).len(), 1);
+        assert_eq!(
+            session.main(Status::Done, 7),
+            [completed(&id), Lifecycle::Ready]
+        );
+    }
+}
+
+#[test]
+fn a_rest_from_before_a_prompt_does_not_open_the_gate_again() {
+    let (mut session, _) = beside_a_shell();
+    session.see(prompt(false));
+    assert_eq!(session.state.doubt, Some(Doubt::UpTo(3)));
+    // The stream is lost before `working` is out, and the read shows the old report.
+    session.see(Observation::ConnectionGap);
+    assert_eq!(session.read_main(Status::Resting, 3), []);
+    assert!(!session.state.gate_open);
+    assert_eq!(session.main(Status::Working, 4), [Lifecycle::Working]);
+    assert_eq!(session.main(Status::Resting, 5), [Lifecycle::Ready]);
+}
+
+#[test]
+fn a_prompt_without_a_read_leaves_every_rest_in_doubt_until_there_is_one() {
+    let mut session = Session::resting(ALL[0]);
+    session.main(Status::Working, 2);
+    let unread = Observation::Prompted {
+        by_itself: false,
+        is_read: false,
+    };
+    assert_eq!(session.see(unread), []);
+    // The end of the turn before, late.
+    assert_eq!(session.main(Status::Resting, 3), []);
+    assert_eq!(session.main(Status::Working, 4).len(), 1);
+    // It is not known what this one ends, so it ends nothing.
+    assert!(!session.state.went_on);
+    assert_eq!(session.main(Status::Resting, 5), []);
+    assert_eq!(session.see(Observation::Checked), [Lifecycle::Ready]);
+}
+
+#[test]
+fn a_clear_at_rest_ends_the_turn_without_a_hold() {
+    let (mut session, id) = beside_a_shell();
+    assert_eq!(
+        session.main(Status::Idle, 4),
+        [completed(&id), Lifecycle::Ready]
+    );
+    assert_eq!(session.gate.hold, None);
+    assert!(session.state.gate_open);
+
+    // Esc in a turn that has just begun is an interruption all the same.
+    let (mut session, _) = beside_a_shell();
+    session.see(prompt(false));
+    session.main(Status::Working, 4);
+    session.main(Status::Idle, 5);
+    assert!(session.gate.hold.is_some());
+}
+
+#[test]
+fn a_rest_on_file_as_working_is_the_same_turn_and_a_newer_one_is_another() {
+    let mut session = Session::resting(ALL[0]);
+    session.main(Status::Working, 3);
+    let turn = session.state.turn.clone();
+    session.see(Observation::ConnectionGap);
+    assert_eq!(session.read_main(Status::Resting, 3), [Lifecycle::Ready]);
+    assert_eq!(session.state.turn, turn);
+
+    session.see(Observation::ConnectionGap);
+    assert_eq!(
+        session.read_main(Status::Resting, 9),
+        [Lifecycle::Working, Lifecycle::Ready]
+    );
+    assert_ne!(session.state.turn, turn);
 }

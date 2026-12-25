@@ -194,6 +194,19 @@ const rules = {
   a_question_outlasts_its_connection: ["deciding", "for posed in self.questions.posed.values_mut() {", "for posed in self.questions.posed.values_mut() {\n            posed.is_sent = false;\n            continue;"],
   any_answer_will_do: ["deciding", "self.questions.posed.get_mut(request)", "self.questions.posed.values_mut().next()"],
   ono_uses_an_approval_before_it_refuses: ["prompt", "if !machine.asks_for_a_password()? {", "if pass_on(state, &Decision::new(prompt, action).settle())? {\n        return Ok(settled(action));\n    }\n    if !machine.asks_for_a_password()? {"],
+  // drive/resting.spock
+  a_rest_counts_as_work: ["table", "(is_over || rests(&state.records, state.doubt))", "is_over"],
+  a_prompt_joins_the_resting_turn: ["table", "let is_over = was_resting || state.went_on;", "let is_over = false;"],
+  the_turn_that_went_on_takes_the_prompt: ["table", "let is_over = was_resting || state.went_on;", "let is_over = was_resting;"],
+  a_job_ends_the_turn: ["table", "Some(Lifecycle::Continued { turn })", "{ drop(turn); Some(end_turn(state, Outcome::Completed, inputs)) }"],
+  going_on_is_not_told: ["table", "Some(Lifecycle::Continued { turn })", "{ drop(turn); None }"],
+  a_notice_leaves_the_rest_open: ["input", "(prompt.is_some() || moment == Moment::AgentPrompt)", "prompt.is_some()"],
+  a_failed_read_counts_as_read: ["input", "let is_read = self.checked_read(id, tab, clock, deadline)?.is_ok();", "let _ = self.checked_read(id, tab, clock, deadline)?;\n        let is_read = true;"],
+  a_doubt_is_never_settled: ["input", "s.observe(Observation::Checked, clock)", "Ok(())"],
+  a_kept_prompt_is_linked: ["input", "let link = link && !self.queued;", ""],
+  ready_is_not_said_again: ["status", "self.gate &= !takes_back_ready(&events);", "();"],
+  the_same_report_stays_as_it_was_read: ["status", "&& !harness::is_same(r, old)", ""],
+  a_tab_with_shells_is_closed: ["rest", "if s.rests() {", "if false {"],
 };
 
 process.chdir(resolve(import.meta.dirname, "../../.."));
@@ -247,7 +260,7 @@ if (isOfOno) {
     .replace(/^onod = .*$/m, 'onod = { package = "' + pkg + '", path = "../onod" }'));
   tree("crates/ono/src").forEach(path => copy(path));
   copy("crates/ono/examples/settle.rs", "crates/ono/examples/" + example + ".rs");
-} else copy("crates/onod/examples/" + (["open", "names", "restart", "background"].includes(model) ? model : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
+} else copy("crates/onod/examples/" + (["open", "names", "restart", "background", "resting"].includes(model) ? model : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
 copy("crates/onod/tests/common/mod.rs");
 copy("crates/onod/tests/common/family.rs");
 const build = spawnSync("cargo", ["run", "-q", "--offline", "--manifest-path", root + "/Cargo.toml",
