@@ -83,9 +83,11 @@ impl Session {
             return None;
         }
         let conversation = self.conversation.as_ref()?;
-        let transcript = conversation.transcript.as_deref()?;
-        (!names_a_model(&conversation.id, transcript, config_dir)).then(|| {
-            "it was opened with an effort and no model, and its transcript names no model to \
+        // A resume without a transcript fails as one that names no model does.
+        let transcript = conversation.transcript.as_deref();
+        let has_model = transcript.is_some_and(|t| names_a_model(&conversation.id, t, config_dir));
+        (!has_model).then(|| {
+            "it was opened with an effort and no model, and no transcript names a model to \
              resume it with"
                 .into()
         })

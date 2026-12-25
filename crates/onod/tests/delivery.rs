@@ -1008,6 +1008,18 @@ fn codex_with_an_effort_and_no_model_to_go_on_with_is_not_closed() {
         why.as_ref().is_some_and(|w| w.contains("no model")),
         "{why:?}"
     );
+
+    // Codex can start without naming a transcript, and then nothing names a model either.
+    let conversation = serde_json::from_value(serde_json::json!({"id": "d"})).unwrap();
+    log.converse("s", conversation, &Moment::Clear, false)
+        .unwrap();
+    let s = log.session("s").unwrap();
+    assert_eq!(s.conversation().unwrap().transcript, None);
+    let why = s.reopen_refusal(&config);
+    assert!(
+        why.as_ref().is_some_and(|w| w.contains("no model")),
+        "{why:?}"
+    );
 }
 
 #[test]
