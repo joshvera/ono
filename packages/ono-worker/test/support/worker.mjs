@@ -10,10 +10,11 @@ import { Miniflare, Response } from "miniflare";
 import { CF_ACCESS, Signer, TEAM } from "./cloudflare-access.mjs";
 import { Onod } from "./onod.ts";
 
-async function bundled(entry) {
+/** plugins: esbuild's, for a drive that breaks a rule. */
+export async function bundled(entry, plugins = []) {
   const { outputFiles: [{ text }] } = await build({
     entryPoints: [fileURLToPath(new URL(entry, import.meta.url))],
-    bundle: true, format: "esm", target: "es2023", write: false, external: ["cloudflare:workers"],
+    bundle: true, format: "esm", target: "es2023", write: false, external: ["cloudflare:workers"], plugins,
   });
   return text;
 }
@@ -33,7 +34,11 @@ const GRANTS = [
 ];
 export const tokenOf = (account, role, host = "") => `token-${account}-${role}-${host}`;
 const sha256 = text => createHash("sha256").update(text).digest("hex");
-const ACCESS = JSON.stringify(GRANTS.map(grant => ({ ...grant, sha256: sha256(tokenOf(grant.account, grant.role, grant.host)) })));
+const accessOf = grants => JSON.stringify(grants.map(grant => ({ ...grant, sha256: sha256(tokenOf(grant.account, grant.role, grant.host)) })));
+/** For accounts of the caller's own, each with one host. */
+export const accessFor = accounts => accessOf(accounts.flatMap(account =>
+  [{ account, role: "mcp" }, { account, role: "viewer" }, { account, role: "host", host: "mac" }]));
+const ACCESS = accessOf(GRANTS);
 
 /** Looks again until `look` returns something other than undefined, null or false. */
 export async function eventually(look, what = "the expected state", ms = 5_000) {
@@ -57,9 +62,11 @@ export class Worker {
   asked = [];
 
   /** speed: how many seconds pass for the worker in each real one. See fast.mjs. */
-  static async start(t, { cfAccess = CF_ACCESS, speed = null } = {}) {
+  static async start(t, { cfAccess = CF_ACCESS, speed = null, access = ACCESS, script = shipped } = {}) {
     const worker = new Worker();
     worker.#cfAccess = cfAccess;
+    worker.#access = access;
+    worker.#script = script;
     if (speed !== null) {
       worker.#script = await bundled("./fast.mjs");
       worker.#clock = JSON.stringify({ start: Date.now(), speed });
@@ -75,6 +82,7 @@ export class Worker {
 
   #flare;
   #cfAccess;
+  #access = ACCESS;
   #script = shipped;
   #clock = null;
   #calls = 0;
@@ -88,7 +96,7 @@ export class Worker {
         manifest: { mainModule: "index.js", modulesRoot: "/", modules: { "index.js": { type: "esm", contents: this.#script } } },
         env: {
           ACCOUNTS: { type: "durable-object", worker: "ono", exportName: "Account" },
-          ONO_ACCESS: { type: "text", value: ACCESS },
+          ONO_ACCESS: { type: "text", value: this.#access },
           WEB_ORIGIN: { type: "text", value: WEB },
           ...(this.#clock === null ? {} : { CLOCK: { type: "text", value: this.#clock } }),
           ...(this.#cfAccess === null ? {} : { CF_ACCESS: { type: "text", value: this.#cfAccess } }),

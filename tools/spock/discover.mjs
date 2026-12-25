@@ -8,12 +8,14 @@ import { fileURLToPath } from "node:url";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const find = pattern => globSync(pattern, { cwd: root }).sort();
 
-// Each mutant of a Rust drive compiles onod again, so these files are slow.
 const rustDrives = find("crates/*/drive/*.spock");
+// Each mutant of these compiles onod again, so these files are slow.
+const slowDrives = [...rustDrives, "specs/settle.spock"];
 export const drives = [
   ...find("tools/spock/drive/*.spock"),
   "specs/failure-causes.spock",
   "specs/role-timer.spock",
+  "specs/settle.spock",
   "specs/stuck-prompt.spock",
   "specs/supervision-v2.spock",
   "specs/wake-batching.spock",
@@ -37,6 +39,6 @@ function shards(files, alone) {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  console.log(`drives=${JSON.stringify(shards(drives, rustDrives))}`);
+  console.log(`drives=${JSON.stringify(shards(drives, slowDrives))}`);
   console.log(`specs=${JSON.stringify(shards(find("specs/**/*.spock"), largeSpecs))}`);
 }
