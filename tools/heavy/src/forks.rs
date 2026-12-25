@@ -111,6 +111,11 @@ fn listen(queue: &OwnedFd, sender: &Sender<Process>) {
         data: 0,
         udata: ptr::null_mut(),
     };
+    // On a busy machine, others would run first, and then the parent is gone. It works without that too.
+    // SAFETY: it is about this thread only.
+    let _ = unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0)
+    };
     let mut events = [none; MOST];
     let mut followed = HashSet::new();
     loop {

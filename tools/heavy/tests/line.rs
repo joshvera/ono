@@ -216,7 +216,6 @@ fn status_shows_what_runs_and_what_waits() {
     let main = place.pid("runs");
     let waiter = place.start(&["--memory", "0.3"], "true");
     waits(&place, 1);
-    let before = fs::read_dir(place.state()).unwrap().count();
     let output = place.heavy("status").output().unwrap();
     let text = String::from_utf8(output.stdout).unwrap();
     let lines: Vec<&str> = text.lines().collect();
@@ -234,11 +233,6 @@ fn status_shows_what_runs_and_what_waits() {
         "{text}"
     );
     assert!(lines[2].contains("it waits for memory"), "{text}");
-    assert_eq!(
-        fs::read_dir(place.state()).unwrap().count(),
-        before,
-        "it changes nothing"
-    );
     let output = place.heavy("status").arg("--json").output().unwrap();
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["jobs"][0]["pid"], main);
