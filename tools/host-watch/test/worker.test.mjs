@@ -18,29 +18,45 @@ const program = join(target, "debug/examples/made_up");
 
 /** A project with an orchestrator, and a way to run host-watch for it. */
 async function watched(t) {
+  // Before team's own, and after hooks run in that order: everything that calls the worker stops before it is disposed.
+  let stop = async () => {};
+  t.after(() => stop());
   const it = await team(t);
   const folder = await mkdtemp(join(tmpdir(), "host-watch-"));
   await mkdir(join(folder, "state"));
   let losesAnswers = false;
-  const server = createServer(async (request, response) => {
+  async function forward(request, response) {
     let body = "";
-    for await (const chunk of request) body += chunk;
+    try {
+      for await (const chunk of request) body += chunk;
+    } catch (error) {
+      // host-watch was killed while it sent, so there is nobody to answer.
+      if (request.complete) throw error;
+      return;
+    }
     const { authorization } = request.headers;
     const answer = await it.worker.fetch(request.url, { method: request.method, headers: { authorization }, body });
     const text = await answer.text();
     if (losesAnswers && body.includes("agents_prompt")) return response.destroy();
     response.writeHead(answer.status).end(text);
+  }
+  const forwarding = new Set();
+  const server = createServer((request, response) => {
+    const done = forward(request, response);
+    forwarding.add(done);
+    done.finally(() => forwarding.delete(done));
   });
   await new Promise(done => server.listen(0, "127.0.0.1", done));
   await writeFile(join(folder, "tokens.json"), JSON.stringify({ mcp: TOKEN }));
   await writeFile(join(folder, "config.json"), JSON.stringify({
     workerUrl: `http://127.0.0.1:${server.address().port}`, projectId: it.project.id, mcpTokenFile: join(folder, "tokens.json"),
   }));
-  const running = new Set();
+  /** Each host-watch that still runs, and when it is gone. */
+  const running = new Map();
   function start(...machine) {
     const child = spawn(program, [join(folder, "config.json"), join(folder, "state"), ...machine], { stdio: ["pipe", "ignore", "ignore"] });
-    running.add(child);
     const gone = new Promise(done => child.once("exit", done));
+    running.set(child, gone);
     return {
       set: line => child.stdin.write(`${line}\n`),
       async kill() {
@@ -50,12 +66,14 @@ async function watched(t) {
       },
     };
   }
-  t.after(async () => {
-    for (const child of running) child.kill("SIGKILL");
+  stop = async () => {
+    for (const child of running.keys()) child.kill("SIGKILL");
+    await Promise.all(running.values());
     server.close();
     server.closeAllConnections();
+    await Promise.all(forwarding);
     await rm(folder, { recursive: true, force: true, maxRetries: 5 });
-  });
+  };
   const record = () => readFile(join(folder, "state/record.jsonl"), "utf8").catch(() => "");
   return { ...it, start, record, loseAnswers: does => { losesAnswers = does; } };
 }
