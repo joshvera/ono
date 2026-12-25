@@ -23,8 +23,8 @@ export const drives = [
   ...find("packages/*/drive/*.spock"),
 ];
 
-// Each needs more memory than CI gives it, about 17 GiB, and swaps: the same models of role-timer.spock have taken 4
-// minutes and 16. All others together take about 5.
+export const specs = find("specs/**/*.spock");
+// These take minutes each. All others together take about three.
 const largeSpecs = ["specs/delivery.spock", "specs/ono-otp.spock", "specs/role-timer.spock"];
 
 /** One shard for each file in `alone`, and one named `rest` for the others. */
@@ -41,5 +41,5 @@ function shards(files, alone) {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   console.log(`drives=${JSON.stringify(shards(drives, slowDrives))}`);
-  console.log(`specs=${JSON.stringify(shards(find("specs/**/*.spock"), largeSpecs))}`);
+  console.log(`specs=${JSON.stringify(shards(specs, largeSpecs))}`);
 }
