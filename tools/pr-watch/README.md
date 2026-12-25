@@ -104,7 +104,7 @@ A pass is not held back without a word, unless you mute that word. Half an hour 
   the first failure is printed, and `--once` exits with 1.
 
 Neither is a pass, and neither uses it up: once the required checks are in and can be read, the pass is still told. After
-another failure on the same head, each is news again. If the first look of all cannot read what is required, what passed
+a failure of other checks on the same head, each is news again. If the first look of all cannot read what is required, what passed
 before it is told later, when it can be read: rather late than never.
 
 Without any check that passed there is no pass to hold back. If none has reported, or all were skipped, and the required

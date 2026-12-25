@@ -240,6 +240,10 @@ test("a pass that is held back after another failure is not held back without a 
   it.hub.checks(7, { b: "SUCCESS" });
   assert.deepEqual(await wait(), ["7 checks-unverified"]);
   assert.deepEqual(await wait(), []);
+  it.hub.checks(7, { c: "FAILURE" });
+  assert.deepEqual(kinds(await it.poll()), ["7 checks-fail"]);
+  it.hub.checks(7, { c: "SUCCESS" });
+  assert.deepEqual(await wait(), ["7 checks-unverified"], "nor the doubt");
   it.hub.branchError = null;
   it.hub.checks(7, { b: "SUCCESS", required: "SUCCESS" });
   assert.deepEqual(kinds(await it.poll()), ["7 checks-pass-after"]);
