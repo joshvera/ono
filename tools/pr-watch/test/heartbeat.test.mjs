@@ -77,6 +77,33 @@ test("a file that is not there is told after five minutes, and again if it disap
   assert.notEqual(first, second);
 });
 
+test("a crash right after the prompt about a missing file repeats it with the same ID", async () => {
+  const watch = setup({ hostWatch });
+  const polls = async count => { for (let one = 0; one < count; one += 1) await watch.poll(); return watch.ono.prompts.length; };
+  assert.equal(await polls(7), 0);
+  const before = watch.saved;
+  assert.equal(await polls(1), 1);
+  watch.restart(before);
+  assert.equal(await polls(10), 2);
+  const [first, second] = watch.ono.prompts.map(({ requestId }) => requestId);
+  assert.equal(first, second);
+});
+
+test("a trouble that comes back after a notice went out is said again", async () => {
+  const { watch, polls } = await watching();
+  const { prompt } = watch.ono;
+  const fails = async () => { throw new Error("no answer"); };
+  watch.ono.prompt = fails;
+  await polls(9);
+  watch.ono.prompt = prompt;
+  assert.equal(await polls(1), 1);
+  // It ran again for a moment, and nobody looked meanwhile.
+  watch.beat += 60;
+  watch.ono.prompt = fails;
+  await polls(9);
+  assert.equal(watch.said.filter(line => line === "host-watch: no answer").length, 2);
+});
+
 test("it is told while GitHub fails, and waits for an orchestrator", async () => {
   const { watch, polls } = await watching();
   watch.hub.gh = async () => { throw new Error("no network"); };

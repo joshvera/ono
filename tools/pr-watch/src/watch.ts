@@ -46,8 +46,8 @@ export function watcher(config: Pick<Config, "repos" | "maxWakesPerHour" | "host
   const logged = new Set<string>();
   /** By repository, so that an hour without a network is one line. */
   const troubles = new Map<string, string>();
-  /** The heartbeat of host-watch at the last look, when it was first seen, and whether it was too old then. */
-  let lastBeat: { beat: number | null; since: number; wasOld: boolean } | undefined;
+  /** The heartbeat of host-watch at the last look, and whether it was too old then. */
+  let lastBeat: { beat: number | null; wasOld: boolean } | undefined;
 
   function trouble(repo: string, error: unknown): void {
     const message = error instanceof Error ? error.message : "something was thrown that is no error";
@@ -107,22 +107,28 @@ export function watcher(config: Pick<Config, "repos" | "maxWakesPerHour" | "host
       return false;
     }
     const now = deps.now();
-    const last = lastBeat?.beat === beat ? lastBeat : { beat, since: now, wasOld: false };
-    const isOld = now - (beat === null ? last.since : beat * 1_000) > SILENT_AFTER;
-    lastBeat = { ...last, wasOld: isOld };
+    const wasOld = lastBeat?.beat === beat && lastBeat.wasOld;
+    const since = state.missingSince ?? now;
+    const isOld = now - (beat === null ? since : beat * 1_000) > SILENT_AFTER;
+    lastBeat = { beat, wasOld: isOld };
+    const missingSince = beat === null ? since : null;
+    const silence = beat !== null && !isOld ? null : state.silence;
+    if (missingSince !== state.missingSince || silence !== state.silence) {
+      state.missingSince = missingSince;
+      state.silence = silence;
+      await deps.save(state);
+    }
     if (!isOld) {
-      if (beat !== null && state.silence !== null) {
-        state.silence = null;
-        await deps.save(state);
-      }
       troubles.delete(HOST_WATCH);
       return true;
     }
     // A file that is removed after it was told to be old is no news.
     const isTold = state.silence !== null && (beat === null || beat === state.silence);
     // Right after the machine slept the file is old, though all is well. So it has to be old at two looks in a row.
-    if (!last.wasOld || isTold) return true;
-    return deliver(HOST_WATCH, { projectId }, { pr: null, headSha: null }, silent(beat, last.since, now), () => { state.silence = beat ?? 0; });
+    if (!wasOld || isTold) return true;
+    if (!await deliver(HOST_WATCH, { projectId }, { pr: null, headSha: null }, silent(beat, since, now), () => { state.silence = beat ?? 0; })) return false;
+    troubles.delete(HOST_WATCH);
+    return true;
   }
 
   async function lookAtDefaultBranch(name: string, repo: Repo): Promise<boolean> {
