@@ -28,10 +28,8 @@ fn a_job_over_its_budget_is_stopped_with_all_that_it_started() {
     assert!(said.contains("heavy: stopped the job: it used "), "{said}");
     assert!(said.contains("and had reserved 0.06 GB"), "{said}");
     for text in [&said, &place.log()] {
-        assert!(
-            text.contains(&format!("stopped sleep (process {orphan}, ")),
-            "{text}"
-        );
+        // It is still perl if it was stopped at once.
+        assert!(text.contains(&format!(" (process {orphan}, ")), "{text}");
         assert!(text.contains("stopped perl (process "), "{text}");
     }
     assert!(place.is_empty());

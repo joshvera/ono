@@ -46,7 +46,8 @@ fn a_later_job_passes_only_if_it_cannot_delay_the_first() {
 #[test]
 fn twenty_at_once_stay_within_the_limits() {
     let place = Place::new();
-    let script = "echo + >> marks; sleep 0.3; echo - >> marks";
+    // The first ones wait for each other, so that as many run at once as may.
+    let script = "echo + >> marks; until test $(grep -c + marks) -ge 3; do sleep 0.05; done; sleep 0.3; echo - >> marks";
     let all: Vec<_> = (0..20).map(|_| place.start(&[], script)).collect();
     for running in all {
         let output = running.end();
