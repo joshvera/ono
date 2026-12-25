@@ -5,11 +5,15 @@ mod common;
 use common::*;
 use ono_harnesses::{Moment, event::*};
 use ono_rex::{RecordId, Status};
-use onod::delivery::Unrest;
+use onod::{
+    config::{Config, HarnessConfig},
+    delivery::Unrest,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{self, BufRead},
+    os::unix::fs::PermissionsExt,
 };
 
 #[derive(Deserialize)]
@@ -35,6 +39,8 @@ struct View {
     held: bool,
     moved: bool,
     written: bool,
+    hooked: bool,
+    elsewhere: bool,
     look: u8,
     refused: bool,
     answer: u8,
@@ -42,6 +48,7 @@ struct View {
 }
 
 const CONVERSATION: &str = "c";
+const HOOKS: &str = "ono hook --harness claude --event Stop";
 
 struct Driver {
     host: Host,
@@ -58,7 +65,15 @@ impl Driver {
         host.log
             .converse("s", conversation, &Moment::Start, false)?;
         host.log.drain_reports();
-        let seen = View::default();
+        // What an open needs: the hooks, and the program on the PATH.
+        fs::write(host.dir.0.join("hooks.json"), HOOKS)?;
+        let program = host.dir.0.join("claude");
+        fs::write(&program, "#!/bin/sh\n")?;
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755))?;
+        let seen = View {
+            hooked: true,
+            ..View::default()
+        };
         Ok(Self { host, seen })
     }
 
@@ -154,7 +169,29 @@ impl Driver {
                 fs::remove_file(h.dir.0.join("transcript.jsonl"))?;
                 next.written = false;
             }
-            "may_restart" => next.refused = h.s().resume_refusal().is_some(),
+            "settings_are_rewritten" => {
+                next.hooked = !next.hooked;
+                let text = if next.hooked { HOOKS } else { "{}" };
+                fs::write(h.dir.0.join("hooks.json"), text)?;
+            }
+            "hooks_are_installed_elsewhere" => next.elsewhere = !next.elsewhere,
+            "may_restart" => {
+                let dir = h.dir.0.clone();
+                let entry = HarnessConfig {
+                    config_dir: if next.elsewhere {
+                        dir.join("other")
+                    } else {
+                        dir.clone()
+                    },
+                    hooks: dir.join("hooks.json"),
+                };
+                let config = Config {
+                    harnesses: [("claude".to_owned(), entry)].into(),
+                    path: Some(dir.display().to_string()),
+                    ..Config::default()
+                };
+                next.refused = h.s().reopen_refusal(&config).is_some();
+            }
             _ => return Ok("refused"),
         }
         self.seen = next;

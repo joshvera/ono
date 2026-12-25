@@ -130,7 +130,7 @@ The commands to finish by hand are `agents_wake` with the old session, then `pro
 
 Not tried: the password itself (`sudo` and `/etc/ono-sendai`), a restart of Codex, `agy` or Pi, the footer of Codex in a restart (only its reading has a test), `agy`'s `fullyIdle`, `--all-orchestrators` with several, and a deployed worker.
 
-Two drive tests replay models against the shipped code, and each has mutants of that code that have to diverge. [`crates/onod/drive/restart.spock`](../../crates/onod/drive/restart.spock) steps the delivery log: what rest is, what is kept back during a restart, and the moved conversation. [`packages/ono-otp/drive/restart.spock`](../../packages/ono-otp/drive/restart.spock) steps the worker's restore. Neither replays the sequence between them (close, wait, ask, open), which the tests above run.
+Two drive tests replay models against the shipped code, and each has mutants of that code that have to diverge. [`crates/onod/drive/restart.spock`](../../crates/onod/drive/restart.spock) steps the delivery log: what rest is, what is kept back during a restart, and what keeps the conversation from being reopened (moved, no transcript, hooks gone, another config directory). [`packages/ono-otp/drive/restart.spock`](../../packages/ono-otp/drive/restart.spock) steps the worker's restore. Neither replays the sequence between them (close, wait, ask, open), which the tests above run.
 
 ## 7. Not included
 

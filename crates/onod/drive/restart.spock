@@ -15,6 +15,10 @@ struct Rest {
     moved: Bool,
     // The transcript that `--resume` reads is there.
     written: Bool,
+    // ono's hooks are in the file that has them.
+    hooked: Bool,
+    // The harness is now opened with another config directory than this session was.
+    elsewhere: Bool,
     look: 0..=4,
     refused: Bool,
     answer: 0..=1,
@@ -26,7 +30,8 @@ impl Rest {
     action init() -> Rest {
         Rest {
             turn: false, job: false, draft: false, prompted: false, held: false,
-            moved: false, written: false, look: 0, refused: false, answer: 0, told: false,
+            moved: false, written: false, hooked: true,
+            elsewhere: false, look: 0, refused: false, answer: 0, told: false,
         }
     }
 
@@ -108,7 +113,16 @@ impl Rest {
     }
 
     action may_restart(self) -> Rest {
-        Self { ..self.after(), refused: self.moved || !self.written }
+        Self { ..self.after(), refused: self.moved || !self.written || !self.hooked || self.elsewhere }
+    }
+
+    // Another tool writes the settings file, or `ono hooks install` does.
+    action settings_are_rewritten(self) -> Rest {
+        Self { ..self.after(), hooked: !self.hooked }
+    }
+
+    action hooks_are_installed_elsewhere(self) -> Rest {
+        Self { ..self.after(), elsewhere: !self.elsewhere }
     }
 
     action next(self) -> Rest {
@@ -117,6 +131,15 @@ impl Rest {
             self.person_clears(), self.five_seconds(), self.hold(), self.release(), self.deliver(),
             self.look_at_the_tab(), self.conversation_moves(), self.may_restart(),
             self.transcript_is_written(), self.transcript_is_deleted(),
+            self.settings_are_rewritten(), self.hooks_are_installed_elsewhere(),
+        }
+    }
+
+    // What a reopen needs, without a conversation that moves: that one never comes back, and would hide the rest.
+    action reopening(self) -> Rest {
+        any {
+            self.transcript_is_written(), self.transcript_is_deleted(), self.settings_are_rewritten(),
+            self.hooks_are_installed_elsewhere(), self.may_restart(),
         }
     }
 
@@ -126,6 +149,8 @@ impl Rest {
 }
 
 model restart { init = Rest::init; next = Rest::next; invariants = [Rest::a_delivery_is_kept_back]; deadlock = false; }
+
+model reopening { init = Rest::init; next = Rest::reopening; deadlock = false; }
 
 test restart_drive {
     model = restart;
@@ -178,4 +203,29 @@ test a_moved_conversation_is_restarted {
 test a_missing_transcript_is_resumed {
     ..composer_is_not_looked_at;
     args = ["restart", "a_missing_transcript_is_resumed"];
+}
+
+test a_working_agent_is_closed {
+    ..composer_is_not_looked_at;
+    args = ["restart", "a_working_agent_is_closed"];
+}
+
+test reopening_drive {
+    ..restart_drive;
+    model = reopening;
+    coverage = partial;
+}
+
+test gone_hooks_are_not_noticed {
+    ..composer_is_not_looked_at;
+    model = reopening;
+    coverage = partial;
+    args = ["restart", "gone_hooks_are_not_noticed"];
+}
+
+test another_config_directory_is_not_noticed {
+    ..composer_is_not_looked_at;
+    model = reopening;
+    coverage = partial;
+    args = ["restart", "another_config_directory_is_not_noticed"];
 }

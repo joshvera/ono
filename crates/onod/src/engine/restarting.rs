@@ -1,14 +1,13 @@
 //! What the engine tells `ono restart` about its sessions (RFD 0010). The sequence itself
 //! is in `daemon/restart.rs`.
 use super::*;
-use crate::config::{self, Config};
+use crate::config::Config;
 use crate::{
     decision::RestartApproval,
     delivery::Unrest,
     ipc::{Candidate, Targets},
 };
-use ono_harnesses::{event::Role, install::has_hooks};
-use std::path::Path;
+use ono_harnesses::event::Role;
 
 /// The ID of the last approval that has started a restart, in the state directory.
 const SPENT: &str = "restart-approval";
@@ -65,7 +64,7 @@ impl Engine {
             let cwd = place.cwd.display();
             return Some(format!("{cwd} is not a directory any more"));
         }
-        if let Some(why) = self.reopen_refusal(session) {
+        if let Some(why) = self.reopen_refusal_of(session) {
             return Some(why);
         }
         // A guard against closing the tab that one types in. The password is the gate.
@@ -76,36 +75,11 @@ impl Engine {
         inside.then(|| "run this from outside the session".into())
     }
 
-    /// Why the open that follows the close could not work. Nobody is to lose a tab to that,
-    /// or to be left to resume by hand, which makes a session that ono cannot wake.
-    fn reopen_refusal(&self, session: &Session) -> Option<String> {
-        let config = match Config::load(&self.settings.state) {
-            Ok(config) => config,
-            Err(why) => return Some(why),
-        };
-        let name = config::name(session.harness());
-        let entry = match config.launcher(name) {
-            Ok((entry, ..)) => entry,
-            Err(why) => return Some(why),
-        };
-        // The file is often the person's own settings, which outlasts ono's part of it.
-        if !std::fs::read_to_string(&entry.hooks).is_ok_and(|text| has_hooks(&text, name)) {
-            let hooks = entry.hooks.display();
-            return Some(format!(
-                "ono's hooks for {name} are not in {hooks}: run `ono hooks install`"
-            ));
+    fn reopen_refusal_of(&self, session: &Session) -> Option<String> {
+        match Config::load(&self.settings.state) {
+            Ok(config) => session.reopen_refusal(&config),
+            Err(why) => Some(why),
         }
-        let real = |dir: &Path| dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
-        if let Some(opened) = session.place().and_then(|p| p.config_dir.as_deref())
-            && real(opened) != real(&entry.config_dir)
-        {
-            return Some(format!(
-                "{name} is now opened with {}, and its conversation is in {}",
-                entry.config_dir.display(),
-                opened.display()
-            ));
-        }
-        session.resume_refusal()
     }
 
     /// Why closing the tab now could lose something.

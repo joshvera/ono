@@ -144,3 +144,9 @@ test a_session_without_the_role_is_restartable {
     args = ["restart", "a_session_without_the_role_is_restartable"];
     expect = diverges;
 }
+
+test restore_forgets_the_role {
+    ..restart_drive;
+    args = ["restart", "restore_forgets_the_role"];
+    expect = diverges;
+}

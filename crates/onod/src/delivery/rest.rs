@@ -1,10 +1,15 @@
 //! Whether a tab is so much at rest that it may be closed (RFD 0010), and the hold on
 //! deliveries while a restart waits for that.
 use crate::{
+    config::{self, Config},
     delivery::{input::READ_MS, *},
     process::ProcessIdentity,
 };
-use ono_harnesses::parked::{self, Parked};
+use ono_harnesses::{
+    install::has_hooks,
+    parked::{self, Parked},
+};
+use std::path::Path;
 
 /// A person's prompt leaves the composer empty before the agent says that it works.
 const AFTER_A_PROMPT_MS: u64 = 5000;
@@ -43,6 +48,34 @@ impl std::fmt::Display for Unrest {
 }
 
 impl Session {
+    /// Why the open that follows a close could not work. Nobody is to lose a tab to that,
+    /// or to be left to resume by hand, which makes a session that ono cannot wake.
+    pub fn reopen_refusal(&self, config: &Config) -> Option<String> {
+        let name = config::name(self.harness);
+        let entry = match config.launcher(name) {
+            Ok((entry, ..)) => entry,
+            Err(why) => return Some(why),
+        };
+        // The file is often the person's own settings, which outlasts ono's part of it.
+        if !std::fs::read_to_string(&entry.hooks).is_ok_and(|text| has_hooks(&text, name)) {
+            let hooks = entry.hooks.display();
+            return Some(format!(
+                "ono's hooks for {name} are not in {hooks}: run `ono hooks install`"
+            ));
+        }
+        let real = |dir: &Path| dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
+        if let Some(opened) = self.place().and_then(|p| p.config_dir.as_deref())
+            && real(opened) != real(&entry.config_dir)
+        {
+            return Some(format!(
+                "{name} is now opened with {}, and its conversation is in {}",
+                entry.config_dir.display(),
+                opened.display()
+            ));
+        }
+        self.resume_refusal()
+    }
+
     /// Why the conversation that onod knows cannot be opened again, or why opening it would
     /// leave its work behind. None if nothing that onod can see speaks against it.
     pub fn resume_refusal(&self) -> Option<String> {
