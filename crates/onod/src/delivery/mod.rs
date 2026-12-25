@@ -257,6 +257,10 @@ pub struct Session {
     /// from onod has proved it.
     #[serde(default)]
     background: Option<ProcessIdentity>,
+    /// It went on in such a process, which is this session's no more. The tab's own agent
+    /// has not gone on since.
+    #[serde(default)]
+    elsewhere: bool,
     #[serde(default)]
     moved: Option<Moved>,
     /// Whether an agent that a person started has taken a prompt from onod.
@@ -379,6 +383,7 @@ impl Session {
             place: None,
             conversation: None,
             background: None,
+            elsewhere: false,
             moved: None,
             marked: false,
             adoption: Adoption::Unsaid,

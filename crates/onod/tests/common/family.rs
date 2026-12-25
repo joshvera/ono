@@ -21,13 +21,15 @@ pub enum Terminal {
     Own,
 }
 /// A process that stands in for a program of this name, and those it starts.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Kin {
     pub name: String,
     pub program: String,
     pub terminal: Terminal,
     /// It exits, so launchd has its children.
     pub leaves: bool,
+    /// So many more like it run one below the other, and the last one starts the children.
+    pub more: usize,
     pub children: Vec<Kin>,
 }
 pub fn kin(name: &str, program: &str, terminal: Terminal, children: Vec<Kin>) -> Kin {
@@ -36,6 +38,7 @@ pub fn kin(name: &str, program: &str, terminal: Terminal, children: Vec<Kin>) ->
         program: program.into(),
         terminal,
         leaves: false,
+        more: 0,
         children,
     }
 }
@@ -62,7 +65,7 @@ pub fn hosted(name: &str, mut tools: Vec<Kin>) -> Kin {
     )
 }
 /// `claude -p`, in each way that an agent can start it.
-pub const NESTED: [&str; 7] = [
+pub const NESTED: [&str; 9] = [
     "in a tool",
     "detached",
     "instead of its shell",
@@ -70,10 +73,22 @@ pub const NESTED: [&str; 7] = [
     "below script",
     "twice instead of a shell",
     "below another one in a shell",
+    "in a terminal of another one",
+    "in a daemon of its own",
 ];
 pub fn nested() -> Vec<Kin> {
     let agent = |name, terminal| kin(name, "claude", terminal, vec![hook_of(name)]);
-    let [tool, detached, replacing, terminal, scripted, twice, below] = NESTED;
+    let [
+        tool,
+        detached,
+        replacing,
+        terminal,
+        scripted,
+        twice,
+        below,
+        second,
+        daemon,
+    ] = NESTED;
     let shell = kin(
         "a shell",
         "zsh",
@@ -87,9 +102,14 @@ pub fn nested() -> Vec<Kin> {
     let script = kin("script", "script", Terminal::None, vec![script]);
     let first = agent(twice, Terminal::None);
     let first = kin("the first", "claude", Terminal::None, vec![first]);
-    let second = agent(below, Terminal::Own);
-    let second = kin("the second", "claude", Terminal::None, vec![second]);
-    let between = kin("a shell between", "zsh", Terminal::None, vec![second]);
+    let hosting = |name, agent| kin(name, "claude", Terminal::None, vec![agent]);
+    let between = hosting("the second", agent(below, Terminal::Own));
+    let between = kin("a shell between", "zsh", Terminal::None, vec![between]);
+    // The agent itself is where a session of the daemon would have the daemon.
+    let third = hosting("the third", agent(second, Terminal::Own));
+    let own = hosting("its own host", agent(daemon, Terminal::Own));
+    let own = hosting("its own daemon", own);
+    let own = kin("a shell with a daemon", "zsh", Terminal::None, vec![own]);
     vec![
         shell,
         leaving,
@@ -98,6 +118,8 @@ pub fn nested() -> Vec<Kin> {
         script,
         first,
         between,
+        third,
+        own,
     ]
 }
 impl Kin {
@@ -147,7 +169,16 @@ pub fn run_as_kin() -> bool {
         .parent()
         .unwrap()
         .to_owned();
-    let mut children: Vec<_> = kin.children.iter().map(|k| k.start(&dir, &args)).collect();
+    let next = kin.more.checked_sub(1).map(|more| Kin {
+        name: format!("{} {more}", kin.name),
+        terminal: Terminal::Inherited,
+        more,
+        ..kin.clone()
+    });
+    let children = next
+        .as_ref()
+        .map_or(&kin.children[..], std::slice::from_ref);
+    let mut children: Vec<_> = children.iter().map(|k| k.start(&dir, &args)).collect();
     std::fs::write(
         dir.join("new").join(&kin.name),
         std::process::id().to_string(),

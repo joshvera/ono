@@ -4,9 +4,9 @@
 //!
 //! The engine asks this about every hook, and so does `drive/background.spock`.
 use crate::{
-    caller,
+    caller::{self, Refusal, Roots},
     delivery::{Moved, Session},
-    log::Log,
+    log::{Log, replace},
     process::ProcessIdentity,
 };
 use ono_harnesses::{Moment, Origin, event::Harness};
@@ -15,7 +15,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{self, Read},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 /// Claude Code's own record of a session is a few kilobytes.
@@ -64,29 +64,59 @@ struct Job {
     moved_from: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Background {
-    /// The processes of the daemon that began a conversation of their own.
+    directory: File,
+    file: PathBuf,
+    /// The processes of the daemon that began a conversation of their own. They say so only
+    /// once, so this is on file.
     begun: Vec<ProcessIdentity>,
 }
 
 impl Background {
+    /// Open the log first: its lock makes this the only writer.
+    pub fn open(state: &Path) -> io::Result<Self> {
+        let file = state.join("background.json");
+        let begun = match std::fs::read(&file) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        Ok(Self {
+            directory: File::open(state)?,
+            file,
+            begun,
+        })
+    }
+
+    fn note_new(&mut self, agent: ProcessIdentity) -> io::Result<()> {
+        if self.begun.contains(&agent) {
+            return Ok(());
+        }
+        self.begun.retain(|begun| begun.is_running());
+        self.begun.push(agent);
+        let bytes = serde_json::to_vec(&self.begun)?;
+        replace(&self.directory, &self.file, &bytes)
+    }
+
     /// The session of a hook that is refused because of where it comes from. Only the
     /// marker of an attempt that was typed just now says so, and from then on the process
     /// that took it. A hook below that process is another agent's, as in a tab.
     pub fn find(&mut self, log: &mut Log, heard: &Heard) -> io::Result<Found> {
         let open = log.sessions().filter(|s| !s.ended());
         let known = open.filter_map(|s| Some((s.id().to_owned(), s.background()?)));
-        let known = known.collect();
-        let tied = caller::session_of(heard.caller, &known).ok();
+        let known: Roots = known.collect();
+        let tied = match caller::session_of(heard.caller, &known) {
+            Ok(id) => Some(id),
+            // Also if it looks like a session of a daemon, which one below it can host.
+            Err(Refusal::Nested) => return Ok(Found::default()),
+            Err(_) => None,
+        };
         let agent = caller::hosted_agent(heard.caller);
         let mut moved = None;
         if let (None, Some(agent)) = (tied, agent) {
             match heard.origin {
-                Some(Origin::New) => {
-                    self.begun.retain(|begun| begun.is_running());
-                    self.begun.push(agent);
-                }
+                Some(Origin::New) => self.note_new(agent)?,
                 Some(Origin::Copy) => moved = note_move(log, heard.conversation)?,
                 None => {}
             }
@@ -130,7 +160,7 @@ impl Sender {
     pub fn refusal(&self, session: &Session, moment: &Moment) -> Option<&'static str> {
         match self {
             // The end of an old job, for example. The session is the other process's.
-            Self::Tab if !goes_on(moment) && session.background().is_some() => {
+            Self::Tab if !goes_on(moment) && session.goes_on_elsewhere() => {
                 Some("its session goes on in the background")
             }
             Self::Proof { prompt, at, .. } if !session.awaits(prompt, *at) => {
@@ -183,15 +213,12 @@ fn note_move(log: &mut Log, copy: &str) -> io::Result<Option<String>> {
         });
         origin.is_some() && origin == s.conversation().map(|c| &c.id)
     });
-    let (open, ended): (Vec<_>, Vec<_>) = moved.partition(|s| !s.ended());
     let places = log.sessions().filter_map(Session::place);
     let resumed: BTreeSet<_> = places.filter_map(|p| p.resumed_from.as_deref()).collect();
-    let ended = ended.into_iter().filter(|s| !resumed.contains(s.id()));
-    let candidates = if open.is_empty() {
-        ended.collect()
-    } else {
-        open
-    };
+    // An ended one counts as much as an open one, since it can be the one that was moved.
+    let candidates: Vec<_> = moved
+        .filter(|s| !s.ended() || !resumed.contains(s.id()))
+        .collect();
     let [session] = candidates[..] else {
         return Ok(None);
     };

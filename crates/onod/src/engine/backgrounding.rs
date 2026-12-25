@@ -30,7 +30,6 @@ struct Host {
 impl Host {
     /// The daemon runs below the first tab's own process, or below none.
     fn start(daemon_is_below: bool, sessions: Vec<Kin>) -> Self {
-        let (engine, server, state) = connected();
         let daemon = kin("the daemon", "claude", Terminal::None, sessions);
         let own = |name: &str| kin(name, "claude", Terminal::Own, vec![hook_of(name)]);
         let mut first = vec![own("s"), own("t")];
@@ -39,6 +38,10 @@ impl Host {
         } else {
             first.push(daemon);
         }
+        Self::among(first)
+    }
+    fn among(first: Vec<Kin>) -> Self {
+        let (engine, server, state) = connected();
         let family = Family::start(&state, first, &["--exact", "engine::backgrounding::as_kin"]);
         let mut host = Self {
             engine: Some(engine),
@@ -612,4 +615,108 @@ fn the_marker_of_an_ended_session_is_no_other_tabs() {
     host.prompt("copy", COPY, &prompt);
     host.turn("t");
     assert!(!host.refuses(|h| h.prompt("copy", COPY, &marked("first"))));
+}
+
+/// The one that has the tie can miss a hook, and another tab can wait for a prompt.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn nothing_below_a_moved_session_takes_the_prompt_of_another_tab() {
+    let mut host = Host::moved_and_tied(vec![hosted("copy", nested())]);
+    host.open("t");
+    let text = host.types("t", "second");
+    for agent in NESTED {
+        assert!(host.refuses(|h| h.prompt(agent, OTHER, &text)), "{agent}");
+    }
+    assert_eq!(host.session("t").background(), None);
+}
+
+/// A session goes on when its daemon is gone. It no longer looks like one of a daemon then,
+/// but one that a daemon below it hosts does.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn what_runs_below_a_tied_process_is_nested_however_that_one_looks() {
+    let own = |name: &str| kin(name, "claude", Terminal::Own, vec![hook_of(name)]);
+    let daemon = kin(
+        "a daemon",
+        "claude",
+        Terminal::None,
+        vec![hosted("job", vec![])],
+    );
+    let left = hosted("left", vec![daemon]);
+    let mut host = Host::among(vec![own("s"), own("t"), left]);
+    let left = host.process("left");
+    host.hook("s", "SessionStart", OLD, "startup");
+    host.engine().log.goes_on_in("s", left).unwrap();
+    assert!(!host.refuses(|h| h.hook("left", "Stop", COPY, "")));
+    let text = host.types("s", "first");
+    assert!(host.refuses(|h| h.prompt("job", OTHER, &text)));
+    assert_eq!(host.session("s").background(), Some(left));
+}
+
+/// However many there are.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_shell_is_no_session_of_a_daemon() {
+    let hook = kin("the hook", "ono", Terminal::Inherited, vec![]);
+    let mut agent = kin("the agent", "sh", Terminal::Own, vec![hook]);
+    agent.more = 64;
+    let shell = kin("the host", "sh", Terminal::None, vec![agent]);
+    let first = kin("the first", "sh", Terminal::None, vec![shell]);
+    let (_engine, _server, state) = connected();
+    let family = Family::start(
+        &state,
+        vec![first],
+        &["--exact", "engine::backgrounding::as_kin"],
+    );
+    let hook = ProcessIdentity::of(family.pid("the hook"));
+    assert!(hook.is_some());
+    assert_eq!(caller::hosted_agent(hook), None);
+}
+
+/// It never says so again. The tab may show it, so that it gets what onod types there.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_new_conversation_stays_known_as_one_when_onod_restarts() {
+    let mut host = Host::start(true, vec![hosted("job", vec![])]);
+    host.hook("s", "SessionStart", OLD, "startup");
+    host.hook("job", "SessionStart", OTHER, "startup");
+    host.restart();
+    host.restart();
+    let text = host.types("s", "first");
+    assert!(host.refuses(|h| h.prompt("job", OTHER, &text)));
+    assert_eq!(host.conversation("s"), Some(OLD));
+}
+
+/// With `/background` the tab can be gone before the copy says anything.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_move_is_noted_for_nobody_if_two_sessions_can_have_made_it() {
+    let mut host = Host::start(true, vec![hosted("copy", vec![])]);
+    host.hook("s", "SessionStart", OLD, "startup");
+    // By hand, so onod does not know that it is the same conversation from before.
+    host.open("t");
+    host.hook("t", "SessionStart", OLD, "resume");
+    host.saves(COPY, OLD, Some("{}\n"));
+    host.end("s");
+    host.hook("copy", "SessionStart", COPY, "fork");
+    host.end("t");
+    for id in ["s", "t"] {
+        assert_eq!(host.resumes(id).as_deref(), Ok(OLD), "{id}");
+    }
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn what_the_tabs_own_agent_finishes_changes_nothing_after_another_tab_took_the_copy() {
+    let mut host = Host::moved_and_tied(vec![hosted("copy", vec![])]);
+    host.open("t");
+    let prompt = host.types("t", "second");
+    host.prompt("copy", COPY, &prompt);
+    host.turn("t");
+    assert!(host.refuses(|h| h.hook("s", "Stop", OLD, "")));
+    assert_eq!(host.conversation("s"), Some(COPY));
+    // Until it goes on itself.
+    host.prompt("s", OLD, "a person's");
+    assert!(!host.refuses(|h| h.hook("s", "Stop", OLD, "")));
+    assert_eq!(host.conversation("s"), Some(OLD));
 }

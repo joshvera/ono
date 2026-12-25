@@ -29,6 +29,8 @@ const STRANGE: &str = "0c0c0c0c-3333-4333-8333-333333333333";
 const RULES: &str = "Keep builds green.";
 /// The processes, by their number in the model. A tool's agents have none.
 const WHO: [&str; 5] = ["own", "copy", "later", "a tool", "job"];
+/// A session that a person has opened with the old conversation too.
+const TWIN: &str = "twin";
 /// Longer than onod waits for a hook.
 const TOO_LONG: u64 = 5001;
 
@@ -58,6 +60,9 @@ struct View {
     full: bool,
     file: u8,
     noted: bool,
+    elsewhere: bool,
+    has_twin: bool,
+    twin_is_noted: bool,
     saved: bool,
     resumes: u8,
     other_waits: bool,
@@ -105,12 +110,20 @@ fn assignment() -> Assignment {
     }
 }
 
+/// As onod finds it at its start.
+fn background(host: &Host) -> Background {
+    let state = host.dir.0.join("state");
+    fs::create_dir_all(&state).unwrap();
+    Background::open(&state).unwrap()
+}
+
 impl<'a> Driver<'a> {
     fn new(family: &'a Family) -> Self {
+        let host = Host::new(Harness::Claude);
         let mut driver = Self {
             family,
-            host: Host::new(Harness::Claude),
-            background: Background::default(),
+            background: background(&host),
+            host,
             other: None,
             count: 0,
             shown: 0,
@@ -166,6 +179,13 @@ impl<'a> Driver<'a> {
             full: text.is_some_and(|text| text.contains(RULES)),
             file: number(&s.conversation().unwrap().id),
             noted: s.copy().is_some(),
+            elsewhere: s.goes_on_elsewhere(),
+            has_twin: self.host.log.session(TWIN).is_ok(),
+            twin_is_noted: self
+                .host
+                .log
+                .session(TWIN)
+                .is_ok_and(|s| s.copy().is_some()),
             saved: self.saved,
             resumes: number(&latest(s).unwrap().id),
             other_waits: self.other_waits,
@@ -298,6 +318,26 @@ impl<'a> Driver<'a> {
         }
     }
 
+    fn twin_opens(&mut self) {
+        self.place(TWIN);
+        let conversation = Conversation {
+            id: OLD.into(),
+            transcript: Some(self.transcript(OLD)),
+        };
+        let log = &mut self.host.log;
+        log.converse(TWIN, conversation, &Moment::Start, false)
+            .unwrap();
+        self.answer = 0;
+    }
+    fn place(&mut self, id: &str) {
+        let place = Place {
+            tab: tab_in(0).0,
+            ..self.s().place().unwrap().clone()
+        };
+        let log = &mut self.host.log;
+        log.place(id, Harness::Claude, "boot", place, Names::default())
+            .unwrap();
+    }
     fn other_reports(&mut self, status: Status) {
         let Some(Other { id, tab }) = &mut self.other else {
             return;
@@ -318,13 +358,8 @@ impl<'a> Driver<'a> {
     }
     fn other_delivers(&mut self) {
         let id = format!("t{}", self.count);
-        let place = Place {
-            tab: tab_in(0).0,
-            ..self.s().place().unwrap().clone()
-        };
+        self.place(&id);
         let log = &mut self.host.log;
-        log.place(&id, Harness::Claude, "boot", place, Names::default())
-            .unwrap();
         log.assign(&id, assignment()).unwrap();
         let tab = Rex {
             harness: Some(Harness::Claude),
@@ -417,6 +452,12 @@ impl<'a> Driver<'a> {
                 self.hook("copy", COPY, "SessionStart", "fork");
             }
             "session_is_moved_unheard" if may_move => self.is_moved(),
+            "another_opens_the_old_one" if may_move && !v.has_twin => self.twin_opens(),
+            "person_opens_the_old_one_in_the_copy"
+                if is_free && !v.ended && v.shown == 1 && v.tied == 1 =>
+            {
+                self.hook("copy", OLD, "SessionStart", "resume");
+            }
             "daemon_starts_it_again" if is_free && v.shown == 1 && v.saved => {
                 self.shown = 2;
                 self.hook("later", COPY, "SessionStart", "resume");
@@ -462,8 +503,7 @@ impl<'a> Driver<'a> {
             let log = &mut self.host.log;
             log.reconcile(id, "boot", tab, &self.host.time).unwrap();
         }
-        self.background = Background::default();
-        self.job_is_new = false;
+        self.background = background(&self.host);
         self.answer = 0;
     }
 }

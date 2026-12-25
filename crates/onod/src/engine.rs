@@ -350,6 +350,7 @@ impl Engine {
         let own = settings.placeholder.first().map(Path::new);
         let own = own.and_then(|p| p.file_name()).unwrap_or_default();
         let opens = Opens::open(&settings.state, &own.to_string_lossy(), &log)?;
+        let background = Background::open(&settings.state)?;
         let journal = OpenOptions::new()
             .create(true)
             .append(true)
@@ -393,7 +394,7 @@ impl Engine {
             strangers: BTreeSet::new(),
             reading: BTreeSet::new(),
             ties: BTreeMap::new(),
-            background: Background::default(),
+            background,
             gone: BTreeMap::new(),
             left: BTreeMap::new(),
             retry_at: BTreeMap::new(),

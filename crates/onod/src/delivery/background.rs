@@ -15,6 +15,15 @@ impl Session {
     pub fn background(&self) -> Option<ProcessIdentity> {
         self.background
     }
+    /// Whether the conversation on file is no longer the one of the tab's own agent. It can
+    /// be in another session's process by now.
+    pub fn goes_on_elsewhere(&self) -> bool {
+        self.elsewhere || self.background.is_some()
+    }
+    /// It is no longer known where the conversation goes on, only that it is not in the tab.
+    pub(super) fn lose_background(&mut self) {
+        self.elsewhere |= self.background.take().is_some();
+    }
     /// The copy of the conversation on file that may have gone on since.
     pub fn copy(&self) -> Option<&str> {
         let moved = self.moved.as_ref()?;
@@ -53,7 +62,7 @@ impl Log {
         let others: Vec<_> = others.map(|s| s.id.clone()).collect();
         for other in others {
             self.update(&other, |s| {
-                s.background = None;
+                s.lose_background();
                 s.forget_injected();
                 Ok(())
             })?;
@@ -69,11 +78,12 @@ impl Log {
     /// The tab's own agent goes on with a conversation of its own.
     pub fn goes_on_in_its_tab(&mut self, id: &str) -> io::Result<()> {
         let s = self.session(id)?;
-        if s.background.is_none() && s.moved.is_none() {
+        if !s.goes_on_elsewhere() && s.moved.is_none() {
             return Ok(());
         }
         self.update(id, |s| {
             s.background = None;
+            s.elsewhere = false;
             s.moved = None;
             Ok(())
         })

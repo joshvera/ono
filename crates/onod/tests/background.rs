@@ -1,9 +1,13 @@
 //! For how long a prompt can prove in which process a session goes on.
 mod common;
 use common::*;
+use ono_harnesses::Moment;
 use ono_harnesses::event::*;
 use ono_rex::*;
-use onod::delivery::{Clock, Slot};
+use onod::{
+    delivery::{Clock, Conversation, Moved, Slot},
+    process::ProcessIdentity,
+};
 
 /// Whether a prompt with the text of this attempt would prove it now.
 fn proves(h: &Host, attempt: &str) -> bool {
@@ -66,4 +70,26 @@ fn an_attempt_that_was_taken_or_given_up_on_proves_nothing() {
     h.hook("a draft");
     assert_eq!(h.s().slot(), &Slot::Unconfirmed(key()));
     assert!(!proves(&h, "a"));
+}
+
+#[test]
+fn a_session_that_was_let_go_leaves_its_process_but_not_what_a_resume_opens() {
+    let mut h = Host::new(Harness::Claude);
+    let agent = ProcessIdentity::of(std::process::id()).unwrap();
+    let conversation = |id: &str| Conversation {
+        id: id.into(),
+        transcript: None,
+    };
+    let log = &mut h.log;
+    log.converse("s", conversation("old"), &Moment::Start, false)
+        .unwrap();
+    log.goes_on_in("s", agent).unwrap();
+    let moved = Moved {
+        from: "old".into(),
+        copy: "copy".into(),
+    };
+    log.note_move("s", moved).unwrap();
+    log.let_go("s").unwrap();
+    assert_eq!(h.s().background(), None);
+    assert_eq!(h.s().copy(), Some("copy"));
 }

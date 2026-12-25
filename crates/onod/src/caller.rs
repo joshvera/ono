@@ -118,25 +118,38 @@ pub fn session_of(caller: Option<ProcessIdentity>, roots: &Roots) -> Result<&str
     Err(refused(&programs, Refusal::NoTab))
 }
 
-/// The agent that ran the hook, if it looks like a session of Claude Code's daemon: its
-/// host and the daemon run the same program, and only the host gave it a terminal.
+/// The agent that ran the hook, if it looks like a session of Claude Code's daemon. The
+/// daemon can run below a tab's agent, but not below another session of a daemon: an agent
+/// there has started one of its own.
 ///
 /// This proves nothing about where it belongs. It leaves out most agents that another one
 /// started: `claude -p` in a tool, also one whose shell is gone or was replaced.
 pub fn hosted_agent(caller: Option<ProcessIdentity>) -> Option<ProcessIdentity> {
-    let mut agent = caller?.parent()?;
-    for _ in 0..MAX_ANCESTRY {
-        if !is_shell(&agent.program()) {
-            break;
-        }
-        agent = agent.parent()?;
-    }
+    let agent = ancestry(caller?.parent()?).find(|p| !is_shell(&p.program()))?;
+    let above = daemon_of(agent)?.parent()?;
+    let is_below_another = ancestry(above).any(|process| daemon_of(process).is_some());
+    (!is_below_another).then_some(agent)
+}
+
+/// The daemon of an agent that looks like its session: its host and the daemon run the same
+/// program, and only the host gave it a terminal.
+fn daemon_of(agent: ProcessIdentity) -> Option<ProcessIdentity> {
     let host = agent.parent()?;
-    let programs = [agent, host, host.parent()?].map(ProcessIdentity::program);
+    let daemon = host.parent()?;
+    let programs = [agent, host, daemon].map(ProcessIdentity::program);
     let [own, host_runs, daemon_runs] = programs.each_ref().map(name);
     let is_one_program = own.is_some() && own == host_runs && own == daemon_runs;
-    let is_hosted = agent.has_terminal()? && !host.has_terminal()?;
-    (is_one_program && is_hosted).then_some(agent)
+    let is_hosted = agent.has_terminal()? && !host.has_terminal()? && !daemon.has_terminal()?;
+    (is_one_program && is_hosted).then_some(daemon)
+}
+
+/// The process and those above it.
+fn ancestry(process: ProcessIdentity) -> impl Iterator<Item = ProcessIdentity> {
+    let above = |process: &ProcessIdentity| {
+        let parent = process.parent()?;
+        (parent.pid > 1 && parent != *process).then_some(parent)
+    };
+    std::iter::successors(Some(process), above).take(MAX_ANCESTRY)
 }
 
 fn refused(programs: &[Option<PathBuf>], refusal: Refusal) -> Refusal {

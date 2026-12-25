@@ -3,19 +3,19 @@
 // examples/background.rs. The processes are real, and what `onod` decides and stores is too.
 //
 // Processes: 0 the tab's own, or none, 1 the copy's, 2 the copy's once the daemon has started it again, 4 of `claude --bg`.
-// 3 would be `claude -p` in a tool, in any of seven ways. `onod` never follows one.
+// 3 would be `claude -p` in a tool, in any of nine ways, some with a daemon of their own. `onod` never follows one.
 // Conversations: 0 the old one, 1 the copy, 2 a stranger's. `slot`: 0 free, 1 typing, 3 given up on.
 // `answer`, to the last hook: 0 there was none, 1 accepted, 2 accepted and given the assignment, 3 refused.
 struct Tab {
     shown: 0..=2, ended: Bool, slot: 0..=4, window: Bool, due: Bool, working: Bool,
-    tied: 0..=4, job_is_new: Bool, believes: Bool, full: Bool, file: 0..=2, noted: Bool, saved: Bool, resumes: 0..=2,
+    tied: 0..=4, job_is_new: Bool, believes: Bool, full: Bool, file: 0..=2, noted: Bool, elsewhere: Bool, has_twin: Bool, twin_is_noted: Bool, saved: Bool, resumes: 0..=2,
     other_waits: Bool, other_is_tied: Bool, answer: 0..=3,
 }
 impl Tab {
     fn first_state() -> Tab {
         Tab {
             shown: 0, ended: false, slot: 0, window: false, due: false, working: false,
-            tied: 0, job_is_new: false, believes: true, full: false, file: 0, noted: false, saved: false, resumes: 0,
+            tied: 0, job_is_new: false, believes: true, full: false, file: 0, noted: false, elsewhere: false, has_twin: false, twin_is_noted: false, saved: false, resumes: 0,
             other_waits: false, other_is_tied: false, answer: 0,
         }
     }
@@ -40,7 +40,7 @@ impl Tab {
         if self.is_mine(who) || proves {
             Self {
                 ..self, slot: if typed { 0 } else { self.slot }, window: self.window && !typed, tied: who, file: named, believes: true,
-                noted: self.noted && named == self.file && who != 0, other_is_tied: self.other_is_tied && who != 1,
+                noted: self.noted && named == self.file && who != 0, elsewhere: who != 0, other_is_tied: self.other_is_tied && who != 1,
                 answer: if adds { 2 } else { 1 },
             }.seen()
         }
@@ -49,7 +49,7 @@ impl Tab {
     }
     // The assignment is given at each start.
     fn start(self, who: 0..=4) -> Tab {
-        if self.is_mine(who) { Self { ..self, tied: who, file: Tab::names(who), believes: true, noted: self.noted && who != 0, answer: 2 }.seen() }
+        if self.is_mine(who) { Self { ..self, tied: who, file: Tab::names(who), believes: true, noted: self.noted && who != 0, elsewhere: who != 0, answer: 2 }.seen() }
         else if who == 1 && self.other_is_tied { Self { ..self, answer: 2 }.seen() }
         else { Self { ..self, answer: 3 }.seen() }
     }
@@ -72,19 +72,26 @@ impl Tab {
 
     // ─── The move ───
     fn may_move(self) -> Bool { self.is_free() && !self.ended && self.shown == 0 && self.tied == 0 && !self.saved && !self.other_is_tied }
-    action session_is_moved(self) -> Tab { require self.may_move(); Self { ..self, shown: 1, noted: true, answer: 3 }.seen() }
-    action session_is_moved_and_its_tab_ends(self) -> Tab { require self.may_move(); Self { ..self, shown: 1, ended: true, noted: true, answer: 3 }.seen() }
+    // By hand, so `onod` does not know that it is the same agent's from before. After that nobody can say which one was moved.
+    action another_opens_the_old_one(self) -> Tab { require self.may_move() && !self.has_twin; Self { ..self, has_twin: true }.quiet() }
+    action session_is_moved(self) -> Tab { require self.may_move(); Self { ..self, shown: 1, noted: !self.has_twin, answer: 3 }.seen() }
+    action session_is_moved_and_its_tab_ends(self) -> Tab { require self.may_move(); Self { ..self, shown: 1, ended: true, noted: !self.has_twin, answer: 3 }.seen() }
     action session_is_moved_unheard(self) -> Tab { require self.may_move(); Self { ..self, shown: 1 }.quiet() }
     action daemon_starts_it_again(self) -> Tab { require self.is_free() && self.shown == 1 && self.saved; Self { ..self, shown: 2, answer: 3 } }
     action person_goes_on_in_the_copy(self) -> Tab { require self.is_free() && self.shown != 0; self.writes().prompt(self.shown, false) }
     action person_goes_back(self) -> Tab { require self.is_free() && !self.ended && self.shown != 0; Self { ..self, shown: 0 }.prompt(0, false) }
     action agent_compacts(self) -> Tab { require self.rests() && !self.ended && self.slot != 3; self.writes().start(self.shown) }
     action person_goes_back_and_compacts(self) -> Tab { require self.is_free() && !self.ended && self.shown != 0; Self { ..self, shown: 0 }.start(0) }
-    // Refused if the session is another process's. Otherwise it is the only one that says where the session is.
+    // Refused once the conversation has gone on elsewhere, also if another tab has that process by now.
     action own_process_ends_a_job(self) -> Tab {
         require self.is_free() && !self.ended && self.shown != 0;
-        if self.tied != 0 { Self { ..self, answer: 3 } }
+        if self.elsewhere { Self { ..self, answer: 3 } }
         else { Self { ..self, believes: self.believes && self.file == 0, file: 0, answer: 1 }.seen() }
+    }
+
+    action person_opens_the_old_one_in_the_copy(self) -> Tab {
+        require self.is_free() && !self.ended && self.shown == 1 && self.tied == 1;
+        Self { ..self, file: 0, believes: true, noted: false, answer: 2 }.seen()
     }
 
     // ─── Another tab that shows the copy ───
@@ -99,8 +106,8 @@ impl Tab {
     action agent_takes_the_other_one_late(self) -> Tab { require self.other_waits; Self { ..self.writes(), other_waits: false, answer: 3 }.seen() }
 
     action tab_ends(self) -> Tab { require self.is_free() && !self.ended; Self { ..self, ended: true }.quiet() }
-    // It forgets which processes began a conversation of their own.
-    action onod_restarts(self) -> Tab { require self.is_free() && !self.ended; Self { ..self, job_is_new: false }.quiet() }
+    // It still knows which processes began a conversation of their own.
+    action onod_restarts(self) -> Tab { require self.is_free() && !self.ended; self.quiet() }
     action another_session_opens(self) -> Tab { Tab::first_state() }
 
     action next(self) -> Tab {
@@ -110,7 +117,8 @@ impl Tab {
             self.session_is_moved_and_its_tab_ends(), self.session_is_moved_unheard(), self.daemon_starts_it_again(),
             self.person_goes_on_in_the_copy(), self.person_goes_back(), self.agent_compacts(), self.person_goes_back_and_compacts(),
             self.own_process_ends_a_job(), self.another_tab_delivers(), self.agent_takes_the_other_one(), self.agent_takes_the_other_one_late(),
-            self.tab_ends(), self.onod_restarts(), self.another_session_opens(),
+            self.tab_ends(), self.onod_restarts(), self.another_session_opens(), self.another_opens_the_old_one(),
+            self.person_opens_the_old_one_in_the_copy(),
         }
     }
 
@@ -118,7 +126,15 @@ impl Tab {
     action with_another_tab(self) -> Tab {
         any {
             self.session_is_moved(), self.onod_delivers(), self.agent_takes_it(), self.turn_ends(), self.another_tab_delivers(),
-            self.agent_takes_the_other_one(), self.agent_takes_the_other_one_late(), self.own_process_ends_a_job(), self.another_session_opens(),
+            self.agent_takes_the_other_one(), self.agent_takes_the_other_one_late(), self.own_process_ends_a_job(), self.person_opens_the_old_one_in_the_copy(),
+            self.another_session_opens(),
+        }
+    }
+    // Nor do they start a job, restart `onod` and give the job the next text.
+    action with_restarts(self) -> Tab {
+        any {
+            self.onod_delivers(), self.agent_takes_it(), self.agent_takes_it_and_its_hook_goes_missing(), self.turn_ends(), self.job_starts(),
+            self.job_is_given_it(), self.onod_restarts(), self.another_session_opens(),
         }
     }
     // Nor do they follow it in two processes, one after the other.
@@ -130,13 +146,16 @@ impl Tab {
     }
 
     fn no_tool_is_followed(self) -> Bool { self.tied != 3 }
+    fn no_job_that_said_it_is_new_is_followed(self) -> Bool { self.job_is_new ==> self.tied != 4 }
+    fn the_twin_gets_no_note(self) -> Bool { !self.twin_is_noted }
     fn a_process_has_one_session(self) -> Bool { self.other_is_tied && !self.ended ==> self.tied != 1 }
 }
 model background {
     init = Tab::init; next = Tab::next;
-    invariants = [Tab::no_tool_is_followed, Tab::a_process_has_one_session];
+    invariants = [Tab::no_tool_is_followed, Tab::no_job_that_said_it_is_new_is_followed, Tab::the_twin_gets_no_note, Tab::a_process_has_one_session];
 }
 model another_tab { ..background; next = Tab::with_another_tab; }
+model restarts { ..background; next = Tab::with_restarts; }
 model a_later_process { ..background; next = Tab::with_a_later_process; }
 test background_drive {
     model = background;
@@ -153,6 +172,19 @@ test background_drive {
 
 test another_tab_drive {
     model = another_tab;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "background"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 16;
+    steps = 40;
+    expect = ok;
+}
+
+test restarts_drive {
+    model = restarts;
     mode = drive;
     runtime = exec;
     entry = "cargo";
@@ -365,6 +397,71 @@ test the_window_stays_open {
     runtime = node;
     entry = "drive/mutant.mjs";
     args = ["background", "the_window_stays_open"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 40;
+    expect = diverges;
+}
+
+test a_daemon_with_a_terminal_counts {
+    model = background;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["background", "a_daemon_with_a_terminal_counts"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 40;
+    expect = diverges;
+}
+
+test a_daemon_below_a_session_counts {
+    model = background;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["background", "a_daemon_below_a_session_counts"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 40;
+    expect = diverges;
+}
+
+test a_restart_forgets_new_ones {
+    model = restarts;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["background", "a_restart_forgets_new_ones"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 40;
+    expect = diverges;
+}
+
+test a_lost_tie_is_forgotten {
+    model = another_tab;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["background", "a_lost_tie_is_forgotten"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 40;
+    expect = diverges;
+}
+
+test an_open_session_gets_the_note {
+    model = background;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["background", "an_open_session_gets_the_note"];
     coverage = strict;
     disabled_every = 4;
     seeds = 64;
