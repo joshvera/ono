@@ -68,7 +68,7 @@ the role's holder has taken a wake, and `catchingUp` the hosts that have just co
 From the repository root:
 
 ```sh
-"$(node tools/spock/ensure-spock.mjs)" test packages/ono-otp/drive/*.spock specs/supervision-v2.spock specs/wake-batching.spock specs/role-timer.spock specs/stuck-prompt.spock specs/waiting-prompts.spock specs/failure-causes.spock specs/one-copy.spock
+"$(node tools/spock/ensure-spock.mjs)" test packages/ono-otp/drive/*.spock specs/supervision-v2.spock specs/wake-batching.spock specs/role-timer.spock specs/stuck-prompt.spock specs/waiting-prompts.spock specs/failure-causes.spock specs/one-copy.spock specs/role-instructions.spock
 ```
 
 Spock picks steps, `drive/fixtures.ts` turns them into inputs, and every field is read back from the state or the effects.
@@ -88,6 +88,7 @@ fails if it no longer occurs exactly once.
 | `specs/waiting-prompts.spock` | itself, through `drive/waiting.mjs` | The exact words, stuck prompts, wakes that are given up on, a worker that asks a person or rests |
 | `specs/failure-causes.spock` | itself, through `drive/causes.mjs` | Everything onod does to find a cause, failed attempts, wakes that are given up on, a handover while a wake is open |
 | `specs/one-copy.spock` | itself, through `drive/copies.mjs` | Every reason to refuse but `working`, `settled` and `cleared` (as `confirmed`), a socket that is replaced without a break, attempts that are given up on, links, time, the end of the session |
+| `specs/role-instructions.spock` | itself, through `drive/role-instructions.mjs` | The exact words, the project's name, a second project, the limit on the length, adoptions, and how `onod` brings the text into the conversation (`specs/assignment.spock`) |
 | `placement` | `specs/placement.spock` | A person dragging a tab: ono-otp never hears of it |
 
 Each model is a bounded projection, and none covers what crosses two of them:

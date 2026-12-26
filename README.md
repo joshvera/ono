@@ -213,6 +213,8 @@ Agents get these from `ono-worker`. The schemas are in [`packages/ono-mcp/src`](
 | Ask you something | `elicitation_create` |
 
 - **Workers of a project are supervised by its orchestrator role** from the start. Nobody has to poll.
+- **A project's instructions can differ by role.** Everybody in it is given `instructions`. `orchestratorInstructions` are only for the session with the role, and `workerInstructions` only for the others. After a handover each side gets
+  the text of its new role with its next prompt. An edit of one role's text does not disturb the other role. Any agent can read all three with `projects_get`, so they are no place for secrets.
 - **`agents_prompt` waits by default** until the agent is ready, and `waitsBehind` in its answer says whether that is behind a turn. `delivery: "interrupt"` asks the current turn to stop first, and `quiet: true` skips the wake for a routine completion.
 - **`agents_create` takes `model` and `effort`.**
 - **Not there yet:** `projects_usage` and `agents_models` answer `unsupported`.
