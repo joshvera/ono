@@ -596,6 +596,10 @@ impl Session {
     pub fn wants_read(&self) -> bool {
         self.unavailable || matches!(self.slot, Slot::Submitted { after: None, .. })
     }
+    /// Whether it only waits until Rex answers.
+    pub fn is_out_of_reach(&self) -> bool {
+        self.unavailable && self.slot == Slot::Free
+    }
     /// Whether the next prompt that onod types has to bring the assignment.
     fn types_in_full(&self) -> bool {
         self.assignment

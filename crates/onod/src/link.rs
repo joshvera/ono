@@ -217,7 +217,7 @@ pub struct Link {
     keys: Lane,
     labels: Labels,
     queue: Arc<Queue>,
-    closed: Arc<AtomicBool>,
+    _following: Following,
     /// Changes taken off the queue and not handled yet.
     items: VecDeque<Item>,
     /// The same of windows.
@@ -234,7 +234,14 @@ pub struct Link {
     broken: Option<io::Error>,
 }
 
-impl Drop for Link {
+/// Without it, the threads that read events end at the next one. A link that was only half
+/// made drops it too.
+#[derive(Default)]
+struct Following {
+    closed: Arc<AtomicBool>,
+}
+
+impl Drop for Following {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Relaxed);
     }
@@ -243,11 +250,11 @@ impl Drop for Link {
 impl Link {
     pub fn connect(socket: &Path, tabs: &[TabId]) -> io::Result<Self> {
         let queue = Arc::new(Queue::default());
-        let closed = Arc::new(AtomicBool::new(false));
+        let following = Following::default();
         let subscribe = |keep: bool| -> io::Result<Arc<RexDriver>> {
             let driver = RexDriver::new(socket).with_known_tabs(tabs.iter().cloned());
             let events = driver.events()?;
-            let (queue, closed) = (Arc::clone(&queue), Arc::clone(&closed));
+            let (queue, closed) = (Arc::clone(&queue), Arc::clone(&following.closed));
             thread::spawn(move || {
                 for event in events {
                     if closed.load(Ordering::Relaxed) {
@@ -273,7 +280,7 @@ impl Link {
             closer,
             instance,
             queue,
-            closed,
+            _following: following,
             items: VecDeque::new(),
             windows: VecDeque::new(),
             taken: 0,
@@ -780,6 +787,64 @@ pub(crate) mod support;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write as _};
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    /// Passes on what comes, and says when there is nothing more.
+    fn pass(mut from: UnixStream, mut to: UnixStream) -> mpsc::Receiver<()> {
+        let (ended, end) = mpsc::channel();
+        thread::spawn(move || {
+            let mut part = [0; 4096];
+            while let Ok(size @ 1..) = from.read(&mut part) {
+                if to.write_all(&part[..size]).is_err() {
+                    break;
+                }
+            }
+            let _ = ended.send(());
+        });
+        end
+    }
+
+    #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+    fn a_link_that_was_only_half_made_leaves_no_connection_behind() {
+        let server = support::Server::start();
+        let between = server.socket.with_file_name("between");
+        let listener = UnixListener::bind(&between).unwrap();
+        let rex = server.socket.clone();
+        // Two get through, and the third is refused.
+        let connections = thread::spawn(move || {
+            let through = [(); 2].map(|()| {
+                let (ours, _) = listener.accept().unwrap();
+                let theirs = UnixStream::connect(&rex).unwrap();
+                pass(theirs.try_clone().unwrap(), ours.try_clone().unwrap());
+                pass(ours, theirs)
+            });
+            drop(listener.accept().unwrap());
+            through
+        });
+        assert!(Link::connect(&between, &[]).is_err());
+        let through = connections.join().unwrap();
+        // Its threads look only when Rex says something.
+        let other = Link::connect(&server.socket, &[]).unwrap();
+        let launch = Launch {
+            program: "/bin/sleep".into(),
+            args: vec!["60".into()],
+            cwd: "/tmp".into(),
+            env: BTreeMap::new(),
+            env_remove: Default::default(),
+            key: "test".into(),
+        };
+        let target = Target::Group {
+            group: "tests".into(),
+            label: None,
+        };
+        open(other.driver(), &target, &launch).unwrap();
+        for end in through {
+            let ended = end.recv_timeout(Duration::from_secs(5));
+            assert_eq!(ended, Ok(()), "a connection stays open");
+        }
+    }
 
     /// Read as an Undo, it would make the harness's first `idle` look like the
     /// end of a turn that onod missed, and hold the tab.

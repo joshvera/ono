@@ -495,6 +495,10 @@ impl Engine {
 
     fn tick(&mut self, id: &str) -> io::Result<()> {
         let session = self.log.session(id)?;
+        // Rex can still show the tab as open. It would say `ready`, and get no prompt.
+        if session.is_out_of_reach() && self.is_being_closed(id) {
+            return Ok(());
+        }
         let purpose = if session.closing() {
             Purpose::Recover
         } else if session.wants_read() {
@@ -3289,6 +3293,38 @@ mod tests {
             state: BusyState::Typing,
         };
         assert_eq!(engine.deliver(&delivery).unwrap(), typing);
+    }
+
+    /// Closes wait for each other, and until then Rex still shows the tab as open.
+    #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+    fn a_tab_that_waits_for_its_close_does_not_say_ready() {
+        let (mut engine, _server, state) = connected();
+        talker(&mut engine, &state);
+        let _waits = work(
+            &mut engine,
+            &command("s", "d", Action::Delete { erase: false }),
+        );
+        let delivery = Delivery {
+            message: "m".into(),
+            session: "s".into(),
+            attempt: "a".into(),
+            text: "first".into(),
+            seen: None,
+        };
+        let unavailable = DeliveryResult::Busy {
+            state: BusyState::RexUnavailable,
+        };
+        assert_eq!(engine.deliver(&delivery).unwrap(), unavailable);
+        let before = engine.log.session("s").unwrap().events().len();
+        let end = Instant::now() + Duration::from_millis(4 * RETRY_MS);
+        while Instant::now() < end {
+            engine.step().unwrap();
+            thread::sleep(Duration::from_millis(10));
+        }
+        let session = engine.log.session("s").unwrap();
+        assert_eq!(session.events().len(), before);
+        assert!(!session.gate_open());
     }
 
     /// What onod has heard of the move by then does not matter.
