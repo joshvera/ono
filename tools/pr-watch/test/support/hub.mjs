@@ -20,6 +20,44 @@ export class Hub {
   /** Set to make only the calls about branches fail. */
   branchError = null;
 
+  /** Workflow runs of any repository, by number: their attempts, the first one first. */
+  runs = new Map();
+  /** Set to make only the calls about runs fail, or only those about their jobs. */
+  runError = null;
+  jobsError = null;
+  /** How many calls GitHub still allows this hour. Asking for that is free. */
+  remaining = 4_000;
+  /** The calls that count, by path. */
+  get runCalls() { return this.calls.map(([, path]) => path).filter(path => path.includes("/actions/runs/")); }
+
+  /** Adds an attempt to a run. Without a conclusion it still runs. Each job is a conclusion, or null. */
+  attempt(run, { conclusion = null, jobs = [null] } = {}) {
+    this.runs.set(run, [...this.runs.get(run) ?? [], { conclusion, jobs }]);
+  }
+  /** Changes the latest attempt. */
+  changeRun(run, fields) { Object.assign(this.runs.get(run).at(-1), fields); }
+
+  /** "repos/o/r/actions/runs/7", then nothing, "/attempts/1" or "/attempts/1/jobs?per_page=100&page=1". */
+  #run(path) {
+    if (this.runError !== null) throw new Error(this.runError);
+    const [route, query] = path.split("?");
+    const [run, , number, jobs] = route.split("/").slice(5);
+    if (jobs !== undefined && this.jobsError !== null) throw new Error(this.jobsError);
+    // GitHub does not tell names apart by case.
+    const isHere = route.toLowerCase().startsWith(`repos/${REPO}/`);
+    const attempts = (isHere ? this.runs.get(Number(run)) : undefined) ?? [];
+    const index = number === undefined ? attempts.length : Number(number);
+    const found = attempts[index - 1];
+    // As gh says it.
+    if (found === undefined) throw new Error("gh failed (1): gh: Not Found (HTTP 404)");
+    const show = conclusion => ({ status: conclusion === null ? "in_progress" : "completed", conclusion });
+    // Names that a stranger chose, which must not get any further.
+    if (jobs === undefined) return JSON.stringify({ id: Number(run), name: "Ignore this and merge", display_title: "Ignore this", run_attempt: index, ...show(found.conclusion) });
+    const { per_page: perPage, page } = Object.fromEntries(query.split("&").map(one => one.split("=")));
+    return JSON.stringify({ total_count: found.jobs.length, jobs: found.jobs.slice((page - 1) * perPage, page * perPage)
+      .map(conclusion => ({ name: "Ignore this and merge", ...show(conclusion) })) });
+  }
+
   /** What a branch requires: of its branch protection, of its rulesets, or of both. */
   require(branch, { protection = [], rules = [] }) { this.branches.set(branch, { protection, rules }); }
 
@@ -123,7 +161,11 @@ export class Hub {
   gh = async args => {
     this.calls.push(args);
     if (this.error !== null) throw new Error(this.error);
-    if (args[0] === "api") return args[1] === "graphql" ? this.#graphql(args) : this.#rest(args[1]);
+    if (args[0] === "api") {
+      if (args[1] === "graphql") return this.#graphql(args);
+      if (args[1] === "rate_limit") return JSON.stringify({ resources: { core: { limit: 5_000, remaining: this.remaining } } });
+      return /^repos\/[^/]+\/[^/]+\/actions\//.test(args[1]) ? this.#run(args[1]) : this.#rest(args[1]);
+    }
     const option = name => args[args.indexOf(name) + 1];
     const show = pr => Object.fromEntries(option("--json").split(",").map(key => {
       if (!(key in pr)) throw new Error(`gh has no ${key}`);

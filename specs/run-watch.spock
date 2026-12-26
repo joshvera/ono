@@ -1,0 +1,549 @@
+// Agents that asked to be told how a workflow run goes, and what run-watch in tools/pr-watch does about it.
+//
+// One run with up to two attempts, one agent, and two requests of it: `A` waits for the end of the run, `B` for its end or
+// its first failed job. A request is a file. `look` is one round of pr-watch, which reads every run first, writes down
+// how often it could not, and then tells. The other actions are changes on GitHub, of ono-worker, or by the agent.
+//
+// Three things can come between: ono-worker takes a prompt and its answer is lost (as in a crash right after it), a
+// request is cancelled after its run was read, and pr-watch starts again.
+//
+// History, only to state properties: `blind`, `late` and `wrong`.
+//
+// The tests at the end replay the same models against the real code: tools/pr-watch/drive/runs.mjs.
+
+// Whether all of it can happen, or only what matters to a run that cannot be read: its end, looks and restarts.
+const ALL_HAPPENS: Bool;
+// After how many looks in a row that could not read the run it says so.
+const PATIENCE: Int;
+// What run-watch does.
+const STAYS_WITH_ITS_ATTEMPT: Bool;
+const ONE_ID_FOR_ALL_NEWS: Bool;
+const LOOKS_FOR_A_CANCEL: Bool;
+const KEEPS_UNTIL_TAKEN: Bool;
+const SAYS_IT_CANNOT_READ: Bool;
+const COUNTS_ONLY_IN_A_ROW: Bool;
+const COUNT_IS_SAVED: Bool;
+const DROPS_WHAT_NOBODY_CAN_TAKE: Bool;
+const TELLS_A_FAILED_JOB_ONLY_IF_ASKED: Bool;
+
+type Which =
+    | A
+    | B
+
+// One attempt of the run. Failing: a job has failed, and the others go on.
+type Phase =
+    | Going
+    | Failing
+    | Passed
+    | Failed
+
+type News =
+    | EndsWell
+    | EndsBadly
+    | JobFailed
+    | CannotRead
+
+// Closed: there is no file any more, and the agent did not cancel it.
+type Stage =
+    | Unasked
+    | Open
+    | Cancelled
+    | Closed
+
+struct Request {
+    stage: Stage,
+    attempt: 1..=2,
+    // How many looks in a row could not read the run, as it is written down, and as it was.
+    misses: 0..=PATIENCE,
+    blind: 0..=PATIENCE,
+    // What ono-worker has under the ID of this request, while it is open.
+    taken: Option<News>,
+    // How many prompts the agent has got for it, and the last one.
+    told: 0..=2,
+    heard: Option<News>,
+}
+
+fn unasked() -> Request {
+    Request { stage: Unasked, attempt: 1, misses: 0, blind: 0, taken: None, told: 0, heard: None }
+}
+
+fn news_of(which: Which, phase: Phase) -> Option<News> {
+    match phase {
+        Going => None,
+        Failing => if which == B || !TELLS_A_FAILED_JOB_ONLY_IF_ASKED { Some(JobFailed) } else { None },
+        Passed => Some(EndsWell),
+        Failed => Some(EndsBadly),
+    }
+}
+
+impl Request {
+    fn leaves(self, stage: Stage) -> Request {
+        Self { ..self, stage: stage, misses: 0, blind: 0, taken: None }
+    }
+
+    fn reads(self, readable: Bool) -> Request {
+        if self.stage != Open {
+            self
+        } else if readable {
+            Self { ..self, misses: if COUNTS_ONLY_IN_A_ROW { 0 } else { self.misses }, blind: 0 }
+        } else {
+            Self {
+                ..self,
+                misses: if self.misses < PATIENCE { self.misses + 1 } else { PATIENCE },
+                blind: if self.blind < PATIENCE { self.blind + 1 } else { PATIENCE },
+            }
+        }
+    }
+
+    fn hears(self, news: News) -> Request {
+        Self { ..self, told: if self.told < 2 { self.told + 1 } else { 2 }, heard: Some(news) }
+    }
+}
+
+struct World {
+    attempts: 1..=2,
+    first: Phase,
+    second: Phase,
+    // Whether gh can read the run, whether ono-worker answers, and whether the agent is still there.
+    readable: Bool,
+    reachable: Bool,
+    present: Bool,
+    a: Request,
+    b: Request,
+    // Whether nothing changed since a look at which ono-worker answered.
+    looked: Bool,
+    // A prompt after its request was cancelled, and one that was not true.
+    late: Bool,
+    wrong: Bool,
+}
+
+impl World {
+    action init() -> World {
+        World {
+            attempts: 1,
+            first: Going,
+            second: Going,
+            readable: true,
+            reachable: true,
+            present: true,
+            a: unasked(),
+            b: unasked(),
+            looked: false,
+            late: false,
+            wrong: false,
+        }
+    }
+
+    fn request(self, which: Which) -> Request {
+        if which == A { self.a } else { self.b }
+    }
+
+    fn with(self, which: Which, request: Request) -> World {
+        if which == A { Self { ..self, a: request } } else { Self { ..self, b: request } }
+    }
+
+    fn phase(self, attempt: Int) -> Phase {
+        if attempt == 1 { self.first } else { self.second }
+    }
+
+    fn becomes(self, phase: Phase) -> World {
+        if self.attempts == 1 {
+            Self { ..self, first: phase, looked: false }
+        } else {
+            Self { ..self, second: phase, looked: false }
+        }
+    }
+
+    // ─── GitHub, ono-worker and the agent ──────────────────────────────────
+
+    action job_fails(self) -> World {
+        require ALL_HAPPENS && self.phase(self.attempts) == Going;
+        self.becomes(Failing)
+    }
+
+    // A run can pass although a job has failed, if its workflow says so.
+    action ends(self, well: Bool) -> World {
+        let now = self.phase(self.attempts);
+        require now == Going || now == Failing;
+        self.becomes(if well { Passed } else { Failed })
+    }
+
+    action rerun(self) -> World {
+        require ALL_HAPPENS && self.attempts == 1 && (self.first == Passed || self.first == Failed);
+        Self { ..self, attempts: 2, looked: false }
+    }
+
+    action set_readable(self, readable: Bool) -> World {
+        require readable != self.readable;
+        Self { ..self, readable: readable, looked: false }
+    }
+
+    action set_reachable(self, reachable: Bool) -> World {
+        require ALL_HAPPENS && reachable != self.reachable;
+        Self { ..self, reachable: reachable, looked: false }
+    }
+
+    action leave(self) -> World {
+        require ALL_HAPPENS && self.present;
+        Self { ..self, present: false, looked: false }
+    }
+
+    // Only for what can be read and has not happened yet, and by an agent that ono-worker has. Whoever asks is told so
+    // at once otherwise, and nothing is written down.
+    action ask(self, which: Which) -> World {
+        require (ALL_HAPPENS || which == A) && self.request(which).stage == Unasked;
+        require self.readable && self.reachable && self.present;
+        require news_of(which, self.phase(self.attempts)) == None;
+        let asked = Request { ..unasked(), stage: Open, attempt: self.attempts };
+        Self { ..self.with(which, asked), looked: false }
+    }
+
+    action cancel(self, which: Which) -> World {
+        require ALL_HAPPENS && self.request(which).stage == Open;
+        Self { ..self.with(which, self.request(which).leaves(Cancelled)), looked: false }
+    }
+
+    // ─── run-watch ─────────────────────────────────────────────────────────
+
+    action restart(self) -> World {
+        if COUNT_IS_SAVED {
+            Self { ..self, looked: false }
+        } else {
+            Self { ..self, looked: false, a: Request { ..self.a, misses: 0 }, b: Request { ..self.b, misses: 0 } }
+        }
+    }
+
+    // What this look finds out for a request whose run it has just tried to read.
+    fn finds(self, which: Which) -> Option<News> {
+        let request = self.request(which);
+        if request.stage != Open {
+            None
+        } else if self.readable {
+            news_of(which, self.phase(if STAYS_WITH_ITS_ATTEMPT { request.attempt } else { self.attempts }))
+        } else if SAYS_IT_CANNOT_READ && request.misses == PATIENCE {
+            Some(CannotRead)
+        } else {
+            None
+        }
+    }
+
+    // What is really there to tell.
+    fn is_true(self, which: Which, news: News) -> Bool {
+        let request = self.request(which);
+        if news == CannotRead {
+            request.blind == PATIENCE
+        } else {
+            (which == B || news != JobFailed) && news_of(which, self.phase(request.attempt)) == Some(news)
+        }
+    }
+
+    // ono-worker has one prompt for each ID, and looks for it before it looks for the agent.
+    fn has_it(self, which: Which, news: News) -> Bool {
+        let taken = self.request(which).taken;
+        taken != None && (ONE_ID_FOR_ALL_NEWS || taken == Some(news))
+    }
+
+    fn tells(self, which: Which, news: News, lost: Bool, cancelled: Bool) -> World {
+        let request = self.request(which);
+        let done = if cancelled { request.leaves(Cancelled) } else { request.leaves(Closed) };
+        let kept = if cancelled { done } else { request };
+        if cancelled && LOOKS_FOR_A_CANCEL {
+            self.with(which, done)
+        } else if !self.reachable {
+            self.with(which, if KEEPS_UNTIL_TAKEN { kept } else { done })
+        } else if self.has_it(which, news) {
+            self.with(which, if lost { kept } else { done })
+        } else if !self.present {
+            self.with(which, if DROPS_WHAT_NOBODY_CAN_TAKE && !lost { done } else { kept })
+        } else {
+            let after = if lost && !cancelled { Request { ..kept, taken: Some(news) } } else { done };
+            Self {
+                ..self.with(which, after.hears(news)),
+                late: self.late || cancelled,
+                wrong: self.wrong || !self.is_true(which, news),
+            }
+        }
+    }
+
+    fn settles(self, which: Which, lost: Bool, cancelled: Bool) -> World {
+        match self.finds(which) {
+            None => if cancelled { self.with(which, self.request(which).leaves(Cancelled)) } else { self },
+            Some(news) => self.tells(which, news, lost, cancelled),
+        }
+    }
+
+    fn reads(self) -> World {
+        Self { ..self, a: self.a.reads(self.readable), b: self.b.reads(self.readable) }
+    }
+
+    action look(self) -> World {
+        let done = self.reads().settles(A, false, false).settles(B, false, false);
+        Self { ..done, looked: self.reachable }
+    }
+
+    // Hardly any calls to GitHub are left this hour. Nothing is read, and that is no miss: the next hour has more.
+    action look_without_calls(self) -> World {
+        require ALL_HAPPENS;
+        Self { ..self, looked: false }
+    }
+
+    // ono-worker takes the prompt about `which`, but run-watch never hears that.
+    action look_and_lose_the_answer(self, which: Which) -> World {
+        require ALL_HAPPENS && self.reachable && self.reads().finds(which) != None;
+        let done = self.reads().settles(A, which == A, false).settles(B, which == B, false);
+        Self { ..done, looked: false }
+    }
+
+    // `which` is cancelled after its run was read.
+    action look_and_cancel(self, which: Which) -> World {
+        require ALL_HAPPENS && self.request(which).stage == Open;
+        let done = self.reads().settles(A, false, which == A).settles(B, false, which == B);
+        Self { ..done, looked: false }
+    }
+
+    action next(self) -> World {
+        any {
+            self.job_fails(),
+            any well: Bool {
+                self.ends(well)
+            },
+            self.rerun(),
+            any readable: Bool {
+                self.set_readable(readable)
+            },
+            any reachable: Bool {
+                self.set_reachable(reachable)
+            },
+            self.leave(),
+            any which: Which {
+                self.ask(which)
+            },
+            any which: Which {
+                self.cancel(which)
+            },
+            self.restart(),
+            self.look(),
+            self.look_without_calls(),
+            any which: Which {
+                self.look_and_lose_the_answer(which)
+            },
+            any which: Which {
+                self.look_and_cancel(which)
+            },
+        }
+    }
+
+    // ─── What has to hold ──────────────────────────────────────────────────
+
+    fn one_prompt_for_each_request(self) -> Bool {
+        self.a.told <= 1 && self.b.told <= 1
+    }
+
+    fn nothing_after_a_cancel(self) -> Bool {
+        !self.late
+    }
+
+    // Of the attempt that was asked about, and only what was asked for.
+    fn only_what_is_true(self) -> Bool {
+        !self.wrong
+    }
+
+    fn is_due(self, which: Which) -> Bool {
+        let request = self.request(which);
+        request.stage == Open
+            && if self.readable { news_of(which, self.phase(request.attempt)) != None } else { request.blind == PATIENCE }
+    }
+
+    // Whatever the reason, a look at which ono-worker answers leaves nothing untold, and nothing for an agent that is gone.
+    fn never_silent_for_ever(self) -> Bool {
+        self.looked ==> (!self.is_due(A) && !self.is_due(B))
+    }
+
+    // Without a word a request ends only if nobody is there to hear it.
+    fn nothing_is_lost(self) -> Bool {
+        self.present ==> ((self.a.stage == Closed ==> self.a.told > 0) && (self.b.stage == Closed ==> self.b.told > 0))
+    }
+}
+
+model runs {
+    const ALL_HAPPENS = true;
+    const PATIENCE = 2;
+    const STAYS_WITH_ITS_ATTEMPT = true;
+    const ONE_ID_FOR_ALL_NEWS = true;
+    const LOOKS_FOR_A_CANCEL = true;
+    const KEEPS_UNTIL_TAKEN = true;
+    const SAYS_IT_CANNOT_READ = true;
+    const COUNTS_ONLY_IN_A_ROW = true;
+    const COUNT_IS_SAVED = true;
+    const DROPS_WHAT_NOBODY_CAN_TAKE = true;
+    const TELLS_A_FAILED_JOB_ONLY_IF_ASKED = true;
+    init = World::init;
+    next = World::next;
+    invariants = [
+        World::one_prompt_for_each_request,
+        World::nothing_after_a_cancel,
+        World::only_what_is_true,
+        World::never_silent_for_ever,
+        World::nothing_is_lost,
+    ];
+    deadlock = false;
+}
+
+// A part of it, so that its replay gets to long rows of looks.
+model reading {
+    ..runs;
+    const ALL_HAPPENS = false;
+}
+
+// Controls. Each one has to fail.
+model follows_a_rerun {
+    ..runs;
+    const STAYS_WITH_ITS_ATTEMPT = false;
+    invariants = [World::never_silent_for_ever];
+    expect = invariant(World::never_silent_for_ever);
+}
+
+model names_the_prompt_after_the_news {
+    ..runs;
+    const ONE_ID_FOR_ALL_NEWS = false;
+    invariants = [World::one_prompt_for_each_request];
+    expect = invariant(World::one_prompt_for_each_request);
+}
+
+model overlooks_a_cancel {
+    ..runs;
+    const LOOKS_FOR_A_CANCEL = false;
+    invariants = [World::nothing_after_a_cancel];
+    expect = invariant(World::nothing_after_a_cancel);
+}
+
+model forgets_before_it_is_taken {
+    ..runs;
+    const KEEPS_UNTIL_TAKEN = false;
+    invariants = [World::nothing_is_lost];
+    expect = invariant(World::nothing_is_lost);
+}
+
+model gives_up_without_a_word {
+    ..runs;
+    const SAYS_IT_CANNOT_READ = false;
+    invariants = [World::never_silent_for_ever];
+    expect = invariant(World::never_silent_for_ever);
+}
+
+model counts_every_miss {
+    ..reading;
+    const COUNTS_ONLY_IN_A_ROW = false;
+    invariants = [World::only_what_is_true];
+    expect = invariant(World::only_what_is_true);
+}
+
+model forgets_the_count {
+    ..reading;
+    const COUNT_IS_SAVED = false;
+    invariants = [World::never_silent_for_ever];
+    expect = invariant(World::never_silent_for_ever);
+}
+
+model keeps_what_nobody_can_take {
+    ..runs;
+    const DROPS_WHAT_NOBODY_CAN_TAKE = false;
+    invariants = [World::never_silent_for_ever];
+    expect = invariant(World::never_silent_for_ever);
+}
+
+model tells_a_failed_job_to_all {
+    ..runs;
+    const TELLS_A_FAILED_JOB_ONLY_IF_ASKED = false;
+    invariants = [World::only_what_is_true];
+    expect = invariant(World::only_what_is_true);
+}
+
+// ─── The real code ─────────────────────────────────────────────────────────
+
+test runs_drive {
+    model = runs;
+    mode = drive;
+    runtime = node;
+    entry = "tools/pr-watch/drive/runs.mjs";
+    args = ["runs"];
+    seeds = 512;
+    steps = 80;
+    coverage = strict;
+    disabled_every = 4;
+    expect = ok;
+}
+
+test reading_drive {
+    ..runs_drive;
+    model = reading;
+    args = ["reading"];
+    coverage = partial;
+}
+
+// Copies of the code with one rule broken: tools/pr-watch/drive/mutations.mjs.
+test follows_a_rerun {
+    ..runs_drive;
+    args = ["runs", "follows_a_rerun"];
+    coverage = partial;
+    seeds = 2048;
+    expect = diverges;
+}
+
+test names_the_prompt_after_the_news {
+    ..follows_a_rerun;
+    args = ["runs", "names_the_prompt_after_the_news"];
+}
+
+test overlooks_a_cancel {
+    ..follows_a_rerun;
+    args = ["runs", "overlooks_a_cancel"];
+}
+
+test forgets_before_it_is_taken {
+    ..follows_a_rerun;
+    args = ["runs", "forgets_before_it_is_taken"];
+}
+
+test gives_up_without_a_word {
+    ..follows_a_rerun;
+    args = ["runs", "gives_up_without_a_word"];
+}
+
+test counts_every_miss {
+    ..follows_a_rerun;
+    model = reading;
+    args = ["reading", "counts_every_miss"];
+}
+
+test forgets_the_count {
+    ..follows_a_rerun;
+    model = reading;
+    args = ["reading", "forgets_the_count"];
+}
+
+test keeps_what_nobody_can_take {
+    ..follows_a_rerun;
+    args = ["runs", "keeps_what_nobody_can_take"];
+}
+
+test tells_a_failed_job_to_all {
+    ..follows_a_rerun;
+    args = ["runs", "tells_a_failed_job_to_all"];
+}
+
+test uses_up_the_reserve {
+    ..follows_a_rerun;
+    args = ["runs", "uses_up_the_reserve"];
+}
+
+// These two are what `ask` requires.
+test asks_about_what_has_happened {
+    ..follows_a_rerun;
+    args = ["runs", "asks_about_what_has_happened"];
+}
+
+test asks_for_an_agent_that_is_gone {
+    ..follows_a_rerun;
+    args = ["runs", "asks_for_an_agent_that_is_gone"];
+}

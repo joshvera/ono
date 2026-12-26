@@ -9,15 +9,20 @@ import { readHeartbeat } from "#pr-watch/heartbeat";
 import { connect } from "#pr-watch/ono";
 import type { Ono } from "#pr-watch/ono";
 import { json } from "#pr-watch/parse";
+import { requestsIn } from "#pr-watch/requests";
+import type { Requests } from "#pr-watch/requests";
+import { runWatcher } from "#pr-watch/runs";
+import type { RunEntry } from "#pr-watch/runs";
 import { loadState, saveState } from "#pr-watch/state";
 import { watcher } from "#pr-watch/watch";
+import type { Entry } from "#pr-watch/watch";
 
 const USAGE = `usage: node tools/pr-watch/src/main.ts [--config FILE] [--once] [--dry-run]
 
 Wakes a project's orchestrator when a pull request of its repositories has news, or, where asked, when the default
-branch has a failed check.
+branch has a failed check. Also tells agents about the workflow runs that they asked about with run-watch.ts.
 
-  --config FILE  default: ~/.config/ono-pr-watch/config.json. state.json and wakes.jsonl are beside it
+  --config FILE  default: ~/.config/ono-pr-watch/config.json. state.json, wakes.jsonl and runs/ are beside it
   --once         look once, then exit. Exits with 1 if anything went wrong
   --dry-run      look once and print what would be sent. Sends and writes nothing`;
 
@@ -40,25 +45,37 @@ async function main(): Promise<void> {
   const config = parseConfig(json(await readFile(path, "utf8"), path));
   const statePath = join(dirname(path), "state.json");
   const logPath = join(dirname(path), "wakes.jsonl");
-  const { poll } = watcher(config, await loadState(statePath), {
-    gh, heartbeat: readHeartbeat, now: Date.now, say: line => console.error(line),
+  const deps = {
+    gh, now: Date.now, say: (line: string) => console.error(line),
     ono: isDry ? printer : connect(config.workerUrl, await readToken(config.token)),
-    save: async state => { if (!isDry) await saveState(statePath, state); },
-    log: async entry => { if (!isDry) await appendFile(logPath, `${JSON.stringify(entry)}\n`, { mode: 0o600 }); },
+    log: async (entry: Entry | RunEntry) => { if (!isDry) await appendFile(logPath, `${JSON.stringify(entry)}\n`, { mode: 0o600 }); },
+  };
+  const { poll } = watcher(config, await loadState(statePath), {
+    ...deps, heartbeat: readHeartbeat, save: async state => { if (!isDry) await saveState(statePath, state); },
   });
+  const files = requestsIn(join(dirname(path), "runs"));
+  const requests: Requests = isDry ? { ...files, remove: async () => true, saveLooks: async () => {} } : files;
+  // At 60 seconds, 2400 calls of gh an hour at most. At least 12, so that a run with a thousand jobs can be read.
+  const { look } = runWatcher(requests, deps, { reads: Math.max(12, Math.floor(config.intervalSeconds * 2 / 3)) });
   if (isDry || values.once) {
-    if (!await poll()) process.exitCode = 1;
+    const isFine = await poll();
+    if (!await look() || !isFine) process.exitCode = 1;
     return;
   }
-  while (true) {
-    await poll();
-    await new Promise<void>(resolve => { setTimeout(resolve, config.intervalSeconds * 1_000); });
-  }
+  const forever = async (once: () => Promise<boolean>) => {
+    while (true) {
+      await once();
+      await new Promise<void>(resolve => { setTimeout(resolve, config.intervalSeconds * 1_000); });
+    }
+  };
+  // They share no state. Each has its own pace, so that neither waits while the other one hangs.
+  await Promise.all([forever(poll), forever(look)]);
 }
 
 try {
   await main();
 } catch (error) {
   console.error(`pr-watch: ${error instanceof Error ? error.message : "unknown error"}`);
-  process.exitCode = 1;
+  // Also if the other of the two still works. launchd starts both again.
+  process.exit(1);
 }
