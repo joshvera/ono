@@ -49,7 +49,7 @@ Each task at work has a record of its own in Rex, with an ID that begins with a 
 
 The `Stop` hook names the kinds as well, as `shell`, `monitor`, `MCP task`, `subagent`, `workflow` or `teammate` in `background_tasks`. It comes 20 to 60 ms before the main record, and does not prove that the turn is over.
 
-**One gap was seen.** The main agent sent an idle teammate a message and came to rest beside a shell. For about 280 ms the record said "1 shell still running", until the teammate had begun to work and the words were gone. A prompt that is typed in that time starts a turn of its own while the teammate works.
+**One gap was seen.** The main agent sent an idle teammate a message and came to rest beside a shell. For about 280 ms the record said "1 shell still running", until the teammate had begun to work and the words were gone. In a second run it said so for about a second, until the teammate's result was back, and no record for the teammate appeared. A prompt that is typed in that time starts a turn of its own while the teammate works.
 
 ## Not measured
 

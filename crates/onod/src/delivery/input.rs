@@ -504,7 +504,7 @@ impl Log {
             return Ok(());
         }
         let is_resting = main(&s.records).is_some_and(|r| r.status.is_rest());
-        if s.doubt != Some(Doubt::Any) && (!is_resting || s.rests()) {
+        if s.doubt != Some(Doubt::Any) && (!is_resting || has_stopped(&s.records, s.doubt)) {
             return self.remember(id, |s| (s.doubt_due, s.went_on) = (None, false));
         }
         let read = self.checked_read(id, tab, clock, now.saturating_add(READ_MS))?;

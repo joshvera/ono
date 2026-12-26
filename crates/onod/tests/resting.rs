@@ -237,7 +237,7 @@ fn nothing_is_typed_beside_counted_tasks_while_a_subagent_is_among_them() {
     assert!(!h.s().gate_open());
     assert_eq!(h.send("a"), busy(BusyState::Working));
     // Longer than a rest takes to be told.
-    h.seconds(60);
+    h.seconds(601);
     let told = Lifecycle::Resting { turn: turn.clone() };
     assert!(!events(&h).contains(&told));
     assert_eq!(h.stop(&turn), StopResult::Unavailable);
@@ -254,6 +254,24 @@ fn nothing_is_typed_beside_counted_tasks_while_a_subagent_is_among_them() {
     let text = h.tab.pastes[0].clone();
     assert!(prompted(&mut h, "p2", &text));
     assert!(events(&h).contains(&completed(&turn)));
+}
+
+#[test]
+fn a_stop_beside_an_unknown_task_never_reaches_a_persons_prompt() {
+    let mut h = Host::new(Harness::Claude);
+    h.report(Status::Idle);
+    h.report(Status::Working);
+    let turn = h.s().turn().unwrap().to_owned();
+    // Neither of the two has a record.
+    h.report(Status::RestingBeside { tasks: 2 });
+    assert!(!h.s().gate_open());
+    // A person's prompt runs, and its hook is still to come.
+    h.report(Status::Working);
+    assert_eq!(h.stop(&turn), StopResult::Unavailable);
+    assert_eq!(h.tab.escapes, 0);
+    prompted(&mut h, "p2", "a person's");
+    assert!(events(&h).contains(&completed(&turn)));
+    assert_ne!(h.s().turn(), Some(turn.as_str()));
 }
 
 #[test]

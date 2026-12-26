@@ -103,8 +103,12 @@ impl Tab {
         self.view == Rests || self.view == Counts
     }
 
+    fn has_stopped(self) -> Bool {
+        self.says_rest() && self.doubt == Nothing
+    }
+
     fn rests(self) -> Bool {
-        (self.view == Rests || self.view == Counts && self.tasks == Jobs) && self.doubt == Nothing
+        self.has_stopped() && (self.view == Rests || self.tasks == Jobs)
     }
 
     fn refresh(self) -> Tab {
@@ -149,7 +153,7 @@ impl Tab {
                 now.begin().refresh()
             } else {
                 if self.says_rest() {
-                    Self { ..now, went_on: self.rests(), goes_on: true, gate: false, refused: false }.refresh()
+                    Self { ..now, went_on: self.has_stopped(), goes_on: true, gate: false, refused: false }.refresh()
                 } else {
                     now.refresh()
                 }
@@ -317,7 +321,7 @@ impl Tab {
     // of that has its time too.
     fn settles(self) -> Tab {
         let now = Self { ..self, left: 0 };
-        if self.doubt == Any || self.says_rest() && !self.rests() {
+        if self.doubt == Any || self.says_rest() && !self.has_stopped() {
             let read = now.reads();
             if read.left != 0 { read } else { Self { ..read, went_on: false, doubt: Nothing }.refresh() }
         } else {
@@ -489,6 +493,11 @@ test a_task_without_a_record_counts_as_a_job {
     args = ["resting", "a_task_without_a_record_counts_as_a_job"];
 }
 
+test an_unknown_task_keeps_the_turn_going {
+    ..a_rest_counts_as_work;
+    args = ["resting", "an_unknown_task_keeps_the_turn_going"];
+}
+
 test a_prompt_joins_the_resting_turn {
     ..a_rest_counts_as_work;
     args = ["resting", "a_prompt_joins_the_resting_turn"];
@@ -562,6 +571,7 @@ test a_hook_looks_twice {
 test a_person_gets_the_turn_of_a_prompt {
     ..a_rest_counts_as_work;
     args = ["resting", "a_person_gets_the_turn_of_a_prompt"];
+    seeds = 512;
 }
 
 // These take several steps in one order.

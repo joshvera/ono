@@ -205,9 +205,10 @@ const rules = {
   ono_uses_an_approval_before_it_refuses: ["prompt", "if !machine.asks_for_a_password()? {", "if pass_on(state, &Decision::new(prompt, action).settle())? {\n        return Ok(settled(action));\n    }\n    if !machine.asks_for_a_password()? {"],
   // drive/resting.spock
   a_rest_counts_as_work: ["table", "(is_over || rests(&state.records, state.doubt))", "is_over"],
-  counted_tasks_are_never_a_rest: ["kinds", "Status::RestingBeside { tasks } => are_jobs(records, tasks),", "Status::RestingBeside { .. } => false,"],
+  counted_tasks_are_never_a_rest: ["kinds", "Some(Status::RestingBeside { tasks }) => are_jobs(records, *tasks),", "Some(Status::RestingBeside { .. }) => false,"],
   a_subagent_counts_as_a_job: ["kinds", "if !is_job(id) {", "if false {"],
   a_task_without_a_record_counts_as_a_job: ["kinds", "jobs >= tasks", "true"],
+  an_unknown_task_keeps_the_turn_going: ["table", "has_stopped(&previous.records, previous.doubt)", "rests(&previous.records, previous.doubt)"],
   a_prompt_joins_the_resting_turn: ["table", "let is_over = was_resting || state.went_on;", "let is_over = false;"],
   the_turn_that_went_on_takes_the_prompt: ["table", "let is_over = was_resting || state.went_on;", "let is_over = was_resting;"],
   a_job_ends_the_turn: ["table", "Some(Lifecycle::Continued { turn })", "{ drop(turn); Some(end_turn(state, Outcome::Completed, inputs)) }"],

@@ -1133,3 +1133,51 @@ fn a_rest_beside_counted_tasks_that_is_on_file_as_working_is_the_same_turn() {
     assert_eq!(session.read(&found), [Lifecycle::Ready]);
     assert_eq!(session.state.turn, turn);
 }
+
+#[test]
+fn a_task_that_has_ended_counts_as_none() {
+    let beside = |other: &str, of_other: Status| {
+        let mut session = Session::resting(ALL[0]);
+        session.main(Status::Working, 2);
+        session.report(named(SHELL), Status::Working, 3);
+        session.report(named(MCP_TASK), Status::Working, 4);
+        session.report(named(other), of_other, 5);
+        session.main(Status::RestingBeside { tasks: 2 }, 6);
+        session.state.gate_open
+    };
+    for ended in [Status::Idle, Status::Done, Status::Error] {
+        assert!(!beside(MCP_TASK, ended.clone()), "{ended:?}");
+        assert!(beside(NOT_JOBS[0], ended.clone()), "{ended:?}");
+    }
+}
+
+#[test]
+fn a_turn_is_over_beside_a_task_of_an_unknown_kind_too() {
+    let beside_an_unknown_one = || {
+        let mut session = Session::resting(ALL[0]);
+        session.main(Status::Working, 2);
+        let Turn::Open { id } = session.state.turn.clone() else {
+            panic!("no turn is open");
+        };
+        assert_eq!(session.main(Status::RestingBeside { tasks: 2 }, 3), []);
+        (session, id)
+    };
+    let (mut session, first) = beside_an_unknown_one();
+    let goes_on = Lifecycle::Continued {
+        turn: first.clone(),
+    };
+    assert_eq!(session.main(Status::Working, 4), [goes_on]);
+    // The hook that says why is still to come, so a stop waits.
+    assert!(session.state.went_on);
+    assert_eq!(
+        session.see(prompt(false)),
+        [completed(&first), Lifecycle::Working]
+    );
+
+    let (mut session, first) = beside_an_unknown_one();
+    assert_eq!(
+        session.main(Status::Idle, 4),
+        [completed(&first), Lifecycle::Ready]
+    );
+    assert_eq!(session.gate.hold, None);
+}

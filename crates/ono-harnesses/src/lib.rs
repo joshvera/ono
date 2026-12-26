@@ -139,23 +139,28 @@ pub enum Doubt {
     Any,
 }
 
-/// Whether the agent's turn is over although jobs that it started still run. A subagent
-/// or a workflow is none: Claude Code has not finished while one works.
-pub fn rests(records: &Records, doubt: Option<Doubt>) -> bool {
+/// Whether the agent's turn is over although something that it started still runs,
+/// whatever that is. What it does next is a prompt's or its own.
+pub fn has_stopped(records: &Records, doubt: Option<Doubt>) -> bool {
     let main = records.get(&RecordId::Main);
     main.is_some_and(|report| {
-        let is_beside_jobs = match report.status {
-            Status::Resting => true,
-            Status::RestingBeside { tasks } => are_jobs(records, tasks),
-            _ => false,
-        };
-        is_beside_jobs
+        report.status.is_rest()
             && match doubt {
                 None => true,
                 Some(Doubt::UpTo(at)) => report.updated_at > at,
                 Some(Doubt::Any) => false,
             }
     })
+}
+
+/// Whether it can be given a prompt then, because only jobs still run. A subagent or a
+/// workflow is none: Claude Code has not finished while one works.
+pub fn rests(records: &Records, doubt: Option<Doubt>) -> bool {
+    let is_beside_jobs = match records.get(&RecordId::Main).map(|report| &report.status) {
+        Some(Status::RestingBeside { tasks }) => are_jobs(records, *tasks),
+        _ => true,
+    };
+    is_beside_jobs && has_stopped(records, doubt)
 }
 
 /// Whether everything that runs is a job of a known kind, if Claude Code counts so many

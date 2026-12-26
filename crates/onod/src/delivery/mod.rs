@@ -20,7 +20,7 @@ use crate::{
     names::{Label, Names},
     process::ProcessIdentity,
 };
-use ono_harnesses::{Doubt, Moment, Observation, event::*, rests};
+use ono_harnesses::{Doubt, Moment, Observation, event::*, has_stopped, rests};
 use ono_harnesses::{Screen, Typed};
 use ono_rex::{
     Change, RecordId, Records, Removal, Report, Reporter, Reporters, Status, TabId, TabRead,

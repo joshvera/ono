@@ -220,7 +220,7 @@ says how many there are, and `onod` reads it as **resting**. While a subagent, a
 | "3 background tasks still running", for MCP tasks together with shells or monitors | only while Rex has a record for at least that many tasks, and each one at work is of a known kind. The ID tells the kind: `b` and eight more characters for a shell or a monitor, `k` and eight for an MCP task |
 | anything else, or nothing | no |
 
-The second row does not name the kinds, and other versions of Claude Code could count something there that it waits for. So `onod` looks at the records of the tasks. If one is unknown or missing, prompts wait, as they would during a turn. A record of an unknown kind that comes later shuts the gate, and it opens when that is gone. Nothing is sent when it shuts, so `ono-worker` shows the agent as `idle` meanwhile, and a prompt gets `Busy`.
+The second row does not name the kinds, and other versions of Claude Code could count something there that it waits for. So `onod` looks at the records of the tasks. If one is unknown or missing, `onod` types nothing, as during a turn. The turn is over all the same, so a person's prompt ends it, and a stop waits for the hook as below. A record of an unknown kind that comes later shuts the gate, and it opens when that is gone. Nothing is sent when it shuts, so `ono-worker` shows the agent as `idle` meanwhile, and a prompt gets `Busy`.
 The words and IDs were measured with Claude Code 2.1.358, [for shells](../research/2026-12-25-claude-beside-its-shells.md) and [for the rest](../research/2026-12-25-claude-beside-other-jobs.md). Below, "job" means one of these three kinds.
 
 The turn stays open, since a job that ends is no end of the work that waits for it ([RFD 0002](RFD0002-supervision-and-model-selection.md)). But the gate opens:
@@ -244,7 +244,8 @@ worked since the Enter, no hook has said why, and that is over when the prompt's
 The limits:
 
 - Claude Code counts monitors and MCP tasks of earlier turns too, but not shells. So beside a monitor that stays, each later turn rests as well, and ends only with the next prompt or with the monitor.
-- A job of an unknown kind that has no record, but is counted, keeps the gate shut. One that is neither counted nor has a record would not be noticed. None was seen.
+- A task of an unknown kind that is counted but has no record keeps the gate shut, unless a shell of an earlier turn still runs: that has a record, and is not counted. One that is neither counted nor has a record would not be noticed either. None was seen.
+- If the main agent sends an idle teammate a message and rests beside a job, the record can say so for a moment before the teammate's work shows (about 280 ms in one run, about a second in another). A prompt can be typed in that time. The teammate has no record yet, so a look at those would not help.
 - If a job ends between `onod`'s look and its Enter, Claude Code keeps the prompt and runs it after the turn that it has started by itself. The prompt counts as delivered and has no link. If its hook also comes before that of the job's end, it is linked to that turn.
 - It is also linked to that turn if `onod` does not know the `prompt_id` of what runs: its hook was lost, `onod` has started again since, or Claude Code gives none. Then a cancel of that prompt stops the turn.
 - If the agent goes on and no hook has said why, a prompt within the next five seconds counts as the one that set it going, and ends the turn. After that it does not.
@@ -1145,9 +1146,9 @@ with `launchctl bootstrap`. The agents are Rex's children and not `onod`'s, so a
 
 ## 7. What the models check
 
-`node tools/spock/check.mjs` runs 624 models with Spock v0.18.0. Twenty-nine of them belong to
+`node tools/spock/check.mjs` runs 625 models with Spock v0.18.0. Twenty-nine of them belong to
 [RFD 0002](RFD0002-supervision-and-model-selection.md), sixty to [RFD 0003](RFD0003-tab-adoption-and-rename-sync.md), forty-three to [RFD 0004](RFD0004-wake-batching.md), sixty-four to [RFD 0005](RFD0005-role-timer-and-silence.md), forty-six to [RFD 0007](RFD0007-stuck-prompts.md), thirty to [RFD 0008](RFD0008-failure-causes.md)
-and forty to [`agents_history`](../research/2026-12-23-agents-history.md), and are described there. Forty-four are about `ono settle`, see [below](#ono-settle), twenty-eight about [a turn that rests beside its jobs](#what-the-models-check-about-a-rest), twenty-two about [sessions in the background](../research/2026-12-24-claude-in-the-background.md) and seventeen about [`ono restart`](RFD0010-restart.md). Of the other 201, twenty-six are searched in full and hold:
+and forty to [`agents_history`](../research/2026-12-23-agents-history.md), and are described there. Forty-four are about `ono settle`, see [below](#ono-settle), twenty-nine about [a turn that rests beside its jobs](#what-the-models-check-about-a-rest), twenty-two about [sessions in the background](../research/2026-12-24-claude-in-the-background.md) and seventeen about [`ono restart`](RFD0010-restart.md). Of the other 201, twenty-six are searched in full and hold:
 
 | Model | States | Shows |
 |---|--:|---|
@@ -1379,15 +1380,16 @@ and an agent that replaces `onod` or takes its token, which section 6 does not s
 ### What the models check about a rest
 
 [`specs/resting.spock`](../../specs/resting.spock) has one tab with up to four turns and two queued prompts, a person who types, clears and is refused, shells and subagents that end, hooks before and after their records, reads that fail, lost streams and restarts of `onod`.
-`resting` is searched in full (311,859 states): nothing is typed into a turn that a hook or Rex has told of, a turn has one prompt, a job that ends is no end of a turn, a stop never reaches the next prompt before its hook, a turn that runs can be stopped once its hook has come or five seconds have passed, no prompt waits for a turn that is over, and once all is heard a worker is `idle` if and only if it can take a prompt.
-`queued_prompts_are_delivered` (80,885) shows that a prompt does not wait for shells, and `one_that_was_stuck_is_freed` (1,276) that a newer `onod` frees a worker that an older one took for busy. Twenty-two drop one rule each. "Shells" stands for all three kinds of job there:
+`resting` is searched in full (384,202 states): nothing is typed into a turn that a hook or Rex has told of, a turn has one prompt, a job that ends is no end of a turn, a stop never reaches the next prompt before its hook, a turn that runs can be stopped once its hook has come or five seconds have passed, no prompt waits for a turn that is over, and once all is heard a worker is `idle` if and only if it can take a prompt.
+`queued_prompts_are_delivered` (98,508) shows that a prompt does not wait for shells, and `one_that_was_stuck_is_freed` (1,402) that a newer `onod` frees a worker that an older one took for busy. Twenty-three drop one rule each. "Shells" stands for all three kinds of job there:
 
 | Rule removed | What breaks |
 |---|---|
 | Shells alone are a rest | a prompt waits until they end |
 | A subagent is none | a prompt is typed into a turn |
 | Nor is a number of tasks, if one of them is of an unknown kind | the same |
-| Nor is a `Stop` hook alone | the same |
+| Its turn is over all the same | Esc stops a person's prompt |
+| A `Stop` hook alone is no rest | a prompt is typed into a turn |
 | The end of a job puts the rest in doubt | the same |
 | Any rest is in doubt if the tab could not be read at the hook | the same |
 | That outlives a lost stream | the same |

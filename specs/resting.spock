@@ -33,6 +33,7 @@ const QUEUE: Int;
 const SHELLS_ARE_REST: Bool;
 const SUBAGENTS_ARE_REST: Bool;
 const KINDS_ARE_CHECKED: Bool;
+const ANY_COUNT_ENDS_THE_WORK: Bool;
 const STOP_HOOK_IS_REST: Bool;
 const PROMPT_BEGINS_A_TURN: Bool;
 const NOTICE_KEEPS_THE_TURN: Bool;
@@ -163,11 +164,21 @@ impl Rest {
         self.agent == Done || self.agent == BesideShells
     }
 
+    // Claude Code runs a prompt at once. onod types none beside a task that it does not know, but a person may.
+    fn takes_a_persons_prompt(self) -> Bool {
+        self.is_over() || self.agent == BesideUnknown
+    }
+
     // ─── What onod does with it ──────────────────────────────────────────────
 
     // Its turn is over, whatever runs on.
     fn says_rest(self) -> Bool {
         self.view == Rests || self.view == Counts
+    }
+
+    // What works after that does so for a prompt, or by itself.
+    fn has_stopped(self) -> Bool {
+        (self.view == Rests || self.view == Counts && ANY_COUNT_ENDS_THE_WORK) && self.doubt == Nothing
     }
 
     fn rests(self) -> Bool {
@@ -217,7 +228,7 @@ impl Rest {
                 if self.says_rest() {
                     if NOTICE_KEEPS_THE_TURN {
                         Self {
-                            ..now, went_on: self.rests(), ready: self.ready && !GOING_ON_IS_TOLD,
+                            ..now, went_on: self.has_stopped(), ready: self.ready && !GOING_ON_IS_TOLD,
                             slot: if self.slot == Taken { Free } else { self.slot },
                         }.refresh()
                     } else {
@@ -370,7 +381,12 @@ impl Rest {
     // Another hook has refused a person's prompt before Rex heard of it. That ended the turn before.
     action comes_to_nothing(self) -> Rest {
         require self.unsaid && self.hook == None && !self.kept && self.slot == Free && self.turn == 0;
-        let agent = if self.record == Rests { BesideShells } else { Done };
+        let agent = match self.record {
+            Idle => Done,
+            Rests => BesideShells,
+            Counts => BesideUnknown,
+            Works => Done,
+        };
         Self { ..self, unsaid: false, unplaced: false, agent }
     }
 
@@ -387,7 +403,7 @@ impl Rest {
     }
 
     action person_prompts(self, said: Bool) -> Rest {
-        require self.may_start() && self.is_over();
+        require self.may_start() && self.takes_a_persons_prompt();
         self.starts(Person, said)
     }
 
@@ -434,7 +450,7 @@ impl Rest {
 
     // Its shells run on, but Rex hears no more of them.
     action clears(self) -> Rest {
-        require self.agent == BesideShells && self.hook == None && !self.unsaid && self.reports.len() < QUEUE;
+        require (self.agent == BesideShells || self.agent == BesideUnknown) && self.hook == None && !self.unsaid && self.reports.len() < QUEUE;
         Self { ..self, agent: Done }.says(Idle)
     }
 
@@ -574,6 +590,7 @@ model resting {
     const SHELLS_ARE_REST = true;
     const SUBAGENTS_ARE_REST = false;
     const KINDS_ARE_CHECKED = true;
+    const ANY_COUNT_ENDS_THE_WORK = true;
     const STOP_HOOK_IS_REST = false;
     const PROMPT_BEGINS_A_TURN = true;
     const NOTICE_KEEPS_THE_TURN = true;
@@ -648,6 +665,13 @@ model a_task_of_an_unknown_kind_counts_as_rest {
     const KINDS_ARE_CHECKED = false;
     invariants = [Rest::nothing_is_typed_into_a_turn];
     expect = invariant(Rest::nothing_is_typed_into_a_turn);
+}
+
+model an_unknown_task_keeps_the_turn_going {
+    ..resting;
+    const ANY_COUNT_ENDS_THE_WORK = false;
+    invariants = [Rest::esc_stops_only_the_turn_that_was_meant];
+    expect = invariant(Rest::esc_stops_only_the_turn_that_was_meant);
 }
 
 model a_stop_hook_counts_as_rest {

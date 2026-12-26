@@ -2,7 +2,7 @@
 use crate::{
     Doubt, GateInputs, Observation, StatusState, TabState, Turn, TurnInputs,
     event::{EndReason, ExitEvidence, Harness, Lifecycle, Outcome},
-    rests,
+    has_stopped, rests,
 };
 use ono_rex::{Change, RecordId, Records, Removal, Report, Status};
 
@@ -15,7 +15,7 @@ pub(crate) fn transition(
 ) -> (StatusState, Vec<Lifecycle>) {
     let gate_was_open = previous.gate_open;
     let before = previous.records.clone();
-    let rested = rests(&previous.records, previous.doubt);
+    let had_stopped = has_stopped(&previous.records, previous.doubt);
     let mut state = previous;
 
     let turn_events = match observation {
@@ -80,7 +80,7 @@ pub(crate) fn transition(
                     (false, _) => None,
                     (true, true) => {
                         let rest = match before.get(&RecordId::Main) {
-                            Some(known) if known.status.is_rest() => Some(rested),
+                            Some(known) if known.status.is_rest() => Some(had_stopped),
                             _ => None,
                         };
                         reported(&mut state, &status, rest, inputs)
