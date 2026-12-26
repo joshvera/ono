@@ -155,6 +155,17 @@ test("every field of a busy account is read back as it was, after every input", 
   account.ready(boss);
   account.answer(account.delivery().key, { type: "delivered" });
 
+  // A prompt behind a turn, of which the orchestrator has read.
+  const queueing = account.project("Queueing");
+  const [lead, busy] = [account.open(queueing), account.open(queueing)];
+  account.promote(queueing, lead);
+  account.tell(busy, { type: "working" });
+  account.prompt(busy, "behind");
+  account.pass(20);
+  account.ready(lead);
+  account.answer(account.state.inFlight.find(pending => pending.key.session === lead).key, { type: "delivered" });
+  assert.equal(account.state.toldWaits.size, 1);
+
   account.run("projects_timer_set", { projectId, name: "ci", minutes: 1, note: "look" });
 
   // Agents that a person started, one of them adopted.

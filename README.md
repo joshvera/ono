@@ -213,7 +213,7 @@ Agents get these from `ono-worker`. The schemas are in [`packages/ono-mcp/src`](
 | Ask you something | `elicitation_create` |
 
 - **Workers of a project are supervised by its orchestrator role** from the start. Nobody has to poll.
-- **`agents_prompt` waits by default** until the agent is ready. `delivery: "interrupt"` asks the current turn to stop first, and `quiet: true` skips the wake for a routine completion.
+- **`agents_prompt` waits by default** until the agent is ready, and `waitsBehind` in its answer says whether that is behind a turn. `delivery: "interrupt"` asks the current turn to stop first, and `quiet: true` skips the wake for a routine completion.
 - **`agents_create` takes `model` and `effort`.**
 - **Not there yet:** `projects_usage` and `agents_models` answer `unsupported`.
 
@@ -291,8 +291,9 @@ A small gap between look and paste remains. Rex cannot yet check and write in on
 - **A crash loop does not become a wake loop.** Repeated unprompted failures of one worker are held for 15 minutes and folded into one line. The first is always told at once, and so is one with a new kind of cause.
 - **A failure comes with its cause, if it is known** ([RFD 0008](docs/rfds/RFD0008-failure-causes.md)): a usage limit and when it resets, a rejected login, an overloaded provider or no connection. The failure never waits for it, so the cause can follow in a second wake. No text of a provider is passed on, and nothing resumes by itself at the reset: the orchestrator decides.
 - **Silence is reported** ([RFD 0005](docs/rfds/RFD0005-role-timer-and-silence.md)). A worker that gives no event and writes nothing to its transcript for 30 minutes in a turn is reported once. That is a fact and not a verdict: a long build looks like a hang. One that goes on writing is left alone for 3 hours, or for the limit if that is longer, and then reported in case it is a loop ([RFD 0009](docs/rfds/RFD0009-transcript-activity.md)). `silentAfterMinutes` changes the limit for a project, and `null` turns both reports off.
-- **A stuck prompt is reported** ([RFD 0007](docs/rfds/RFD0007-stuck-prompts.md)). If a prompt has waited for 5 minutes for a person's draft, an offline host or a decision about an unconfirmed delivery, the orchestrator hears of it once for each of these. Waiting for a worker's turn is normal and is not reported.
-- **Timers, silence and stuck prompts use the Durable Object's alarm**, so they do not depend on any agent's session being alive.
+- **A stuck prompt is reported** ([RFD 0007](docs/rfds/RFD0007-stuck-prompts.md)). If a prompt has waited for 5 minutes for a person's draft, an offline host or a decision about an unconfirmed delivery, the orchestrator hears of it once for each of these. Waiting for a worker's turn is normal and is not one of them.
+- **So are prompts behind a long turn** ([RFD 0012](docs/rfds/RFD0012-waiting-prompts.md)). Once one has waited for 20 minutes, the orchestrator hears of all that wait for this worker, by ID and once each. A notice of a silence names them too.
+- **Timers, silence, stuck and waiting prompts use the Durable Object's alarm**, so they do not depend on any agent's session being alive.
 
 ## How the harness integration works
 
@@ -384,6 +385,7 @@ The status is that of the code on `main`. The headers of RFDs 0001 to 0003 still
 | [0009](docs/rfds/RFD0009-transcript-activity.md) | A busy worker is not silent | **Built.** Not yet tried with a real long turn |
 | [0010](docs/rfds/RFD0010-restart.md) | Restarting orchestrators | **Built.** Tried with Claude Code and a stand-in model, not with the other harnesses or a deployed worker |
 | [0011](docs/rfds/RFD0011-heavy.md) | One queue for the large jobs of a machine | **Built.** Not yet installed anywhere |
+| [0012](docs/rfds/RFD0012-waiting-prompts.md) | The orchestrator hears of prompts that wait behind a long turn | **Built.** Not yet tried with a real long turn |
 
 Research worth reading first. The rest is in [`docs/research/`](docs/research):
 

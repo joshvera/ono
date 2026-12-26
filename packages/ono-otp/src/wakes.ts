@@ -3,7 +3,9 @@ import type { Run, State, Unresolved } from "./contract";
 import { compose, type Item } from "#otp/compose";
 import { recipient, sameTarget, type Draft, type Pending, type Queued, type Sent } from "#otp/draft";
 import { isHeld, joined, openWindow } from "#otp/runs";
+import { address } from "#otp/signals";
 import { isOutcome, strike, unitsOf, waiting, withLines, type Unit } from "#otp/units";
+import { read as readOfPrompts, withPrompts } from "#otp/waiting";
 
 export type WakePending = Pending & { mail: Sent & { source: { type: "wake" } } };
 
@@ -37,25 +39,34 @@ function isMoot(state: State, { worker, plainTurn }: Unit): boolean {
   return plainTurn !== null && (!session || session.archived);
 }
 
-/** A new wake with these signals, or null if none of them is worth one. */
-export function assemble(draft: Draft, session: string, mails: readonly Queued[]): Sent | null {
+/** Stored before a signal had the name apart from its text, it is in the first line. */
+function nameIn({ source, text }: Queued, worker: string): string {
+  if (source.type === "signal" && source.about) return address(source.about, worker);
+  const [first = ""] = text.split("\n", 1);
+  return first.replace(/^\[Supervision: \w+\] /, "");
+}
+
+/** A new wake with these signals and the prompts that were due at this time, or null if none of them is worth one. */
+export function assemble(draft: Draft, session: string, mails: readonly Queued[], at: number): Sent | null {
   const { next } = draft;
   const undecided = new Set(next.unresolved.filter(isWake).filter(({ key }) => key.session === session)
     .flatMap(({ mail }) => mail.source.events));
   // The same event can wait for the role and for its holder by name. It is told once.
   const seen = new Set<string>();
-  const items: Item[] = [];
+  const signals: Item[] = [];
   for (const unit of mails.flatMap(unitsOf)) {
     if (isMoot(next, unit) || unit.events.some(id => undecided.has(id)) || unit.events.every(id => seen.has(id))) continue;
     for (const id of unit.events) seen.add(id);
-    items.push({ ...unit, isHeld: isHeld(next, session, unit.mail) });
+    signals.push({ ...unit, isHeld: isHeld(next, session, unit.mail), name: nameIn(unit.mail, unit.worker) });
   }
+  const items = withPrompts(draft, session, signals, undecided, at);
   const tried = triedOn(next, session);
   const isAgain = ({ events }: Item) => events.some(id => tried.has(id));
   const wake = compose(items.filter(isAgain), items.filter(item => !isAgain(item)));
+  const aboutPrompts = new Set(items.filter(item => item.isAboutPrompts).flatMap(({ events }) => events));
   return wake && {
     delivery: "followUp", message: draft.id("wake"), target: { session }, text: wake.text, createdAt: draft.now,
-    source: { type: "wake", events: wake.events, workers: wake.workers },
+    source: { type: "wake", events: wake.events, workers: wake.workers, ...(wake.events.some(id => aboutPrompts.has(id)) && { waits: true }) },
   };
 }
 
@@ -117,6 +128,7 @@ function settle(draft: Draft, session: string, events: readonly string[]): void 
     if (isOver) openWindow(draft, session, unit.mail);
     return isOver;
   });
+  readOfPrompts(draft, session, named);
 }
 
 const hasLeft = (state: State, events: readonly string[]) => waiting(state, events).length > 0;
@@ -160,7 +172,7 @@ function remember(draft: Draft, { message, session, events, again, taken }: Stat
 export function giveUp(draft: Draft, pending: WakePending): void {
   const { key, mail } = pending;
   const mine = waiting(draft.next, mail.source.events)
-    .filter(({ reader }) => reader === key.session).flatMap(({ unit }) => unit.events);
+    .filter(({ reader }) => reader === key.session).flatMap(({ events }) => events);
   const tried = triedOn(draft.next, key.session);
   const before = draft.next.past.find(isFor(key));
   remember(draft, {
@@ -169,6 +181,16 @@ export function giveUp(draft: Draft, pending: WakePending): void {
   });
   if (mine.some(id => tried.has(id))) draft.next.unresolved = [...draft.next.unresolved, withEvents(pending, mine)];
   else draft.settle(key, "release");
+}
+
+/**
+ * onod typed nothing, and by the time it would, prompts that this speaks of can have gone in. Asked again before that, it
+ * can have typed it after all, so a late answer still counts.
+ */
+export function writeAnew(draft: Draft, { key, mail }: WakePending): void {
+  const before = draft.next.past.find(isFor(key));
+  draft.next.inFlight = draft.next.inFlight.filter(other => !isWake(other) || !isFor(key)(other.key));
+  remember(draft, { ...key, events: mail.source.events, again: before?.again ?? [], taken: before?.taken ?? false });
 }
 
 const withEvents = (pending: WakePending, events: readonly string[]): Pending =>
@@ -208,10 +230,10 @@ export function moveOn(draft: Draft, pending: WakePending): boolean {
   const { key, mail } = pending;
   if (recipient(draft.next, { session: key.session }) === null) return true;
   const left = waiting(draft.next, mail.source.events);
-  const moved = left.filter(({ reader }) => reader !== key.session).flatMap(({ unit }) => unit.events);
+  const moved = left.filter(({ reader }) => reader !== key.session).flatMap(({ events }) => events);
   if (!moved.length) return false;
   untell(draft, key.session, moved);
-  const mine = left.filter(({ reader }) => reader === key.session).flatMap(({ unit }) => unit.events);
+  const mine = left.filter(({ reader }) => reader === key.session).flatMap(({ events }) => events);
   draft.next.unresolved = draft.next.unresolved.map(other => other === pending ? withEvents(pending, mine) : other);
   return mine.length === 0;
 }

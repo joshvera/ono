@@ -144,6 +144,27 @@ export const mutations = {
   a_dropped_alert_counts_as_told: ["roles", "  stuck.untell(draft, project, session);\n", ""],
   a_worker_asks_for_its_own_alert: ["stuck", "\n  && recipient(state, { orchestratorOf: entry.project }) !== entry.worker;", ";"],
   an_archived_project_has_stuck_prompts: ["stuck", "?.archived === false", "?.archived !== undefined"],
+  // waiting-prompts.spock
+  a_prompt_waits_behind_its_own_turn: ["waiting", " || refused === true);", " || true);"],
+  a_refusal_outlasts_the_next_try: ["mailbox", "const { atRestIn: old, refused: _refused, ...rest } = pending;", "const { atRestIn: old, ...rest } = pending;"],
+  a_refused_prompt_does_not_wait: ["waiting", " || refused === true);", ");"],
+  a_reconnect_does_not_hold_up_a_notice: ["host", "  waiting.reconnect(draft, host.id);\n", ""],
+  an_offline_host_counts_as_busy: ["waiting", "\n  && state.hosts.get(worker.host)?.online === true", ""],
+  a_notice_comes_again_and_again: ["waiting", "if (reader === session && events.has(event))", "if (false)"],
+  each_prompt_has_a_notice_of_its_own: ["waiting", "if (isSayable(worker) && isBehind", "if (mail.createdAt + LIMIT <= now && isSayable(worker) && isBehind"],
+  a_silence_does_not_name_them: ["waiting", 'item.kind === "silent" ? next.sessions.get(item.worker) : undefined', "undefined"],
+  a_silence_is_followed_by_a_second_notice: ["waiting", "events: [...item.events, ...eventsOf(item.worker)]", "events: item.events"],
+  a_young_prompt_is_told_alone: ["waiting", " || !entries.some(({ mail }) => mail.createdAt + LIMIT <= at)", ""],
+  a_notice_is_sent_between_two_turns: ["waiting", "if (isSayable(worker) && isBehind(next, worker, mail.message))", "if (isSayable(worker))"],
+  a_refused_notice_is_sent_as_it_was: ["mailbox", "  else if (isWake(now) && now.mail.source.waits) wakes.writeAnew(draft, now);\n", ""],
+  a_late_answer_does_not_count: ["wakes", "  remember(draft, { ...key, events: mail.source.events, again: before?.again ?? [], taken: before?.taken ?? false });\n", ""],
+  a_notice_waits_for_a_signal: ["mailbox", "    ...unread(draft.next).map(({ reader }) => reader),\n", ""],
+  nobody_asks_for_an_alarm: ["alarm", "    ...waiting.deadlines(state, now),\n", ""],
+  what_is_due_asks_for_an_alarm: ["waiting", "\n  .filter(at => at > now);", ";"],
+  a_former_holder_reads_for_the_role: ["waiting", "if (reader === session && events.has(event))", "if (events.has(event))"],
+  a_decision_forgets_what_was_told: ["waiting", "const messages = new Set(open(next).map(({ message }) => message));", "const messages = new Set(next.mailbox.map(({ message }) => message));"],
+  an_undecided_prompt_is_not_read_of: ["waiting", "promptsIn([...mailbox, ...unresolved.map(({ mail }) => mail)]);", "promptsIn(mailbox);"],
+  an_undecided_prompt_waits: ["waiting", "\n  && !isUndecided(state, message)", ""],
   // failure-causes.spock
   a_cause_joins_a_typed_text: ["causes", "  if (namedIn(draft.next).has(eventId)) return [];\n", ""],
   a_told_failure_stays_unexplained: ["causes", "  store(draft, worker, {", "  if (false) store(draft, worker, {"],
@@ -194,6 +215,9 @@ export function breakRule(name) {
 
 /** The spec's wakes have room for one worker or two, and a mailbox of eight would take too many steps to fill. */
 export const limitWorkers = room => patch("room", ["compose", "const WORKERS = 8;", `const WORKERS = ${room};`]);
+
+/** For waiting.mjs: no prompt is stuck, so nothing else speaks of prompts or asks for an alarm. */
+export const quietStuck = () => patch("no alerts", ["stuck", "if (since === null) return null;", "return null;"]);
 
 /** Patch the shipped source as it loads. Nothing on disk changes, and a stale mutation is an error. */
 export function patch(name, [file, before, after]) {

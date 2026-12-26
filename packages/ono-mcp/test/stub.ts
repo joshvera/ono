@@ -205,16 +205,20 @@ export class Stub implements Otp {
       if (!found) return missing("session", agentId);
       const key = JSON.stringify([agentId, requestId]);
       const replay = this.submissions.get(key);
-      if (replay) return ok({ submission: replay, duplicate: true });
+      const waitsBehind = (submission: Submission) => {
+        const ahead = [...this.submissions.values()].filter(({ status }) => status === "queued").indexOf(submission);
+        return found.activeTurn === null || ahead < 0 ? null : { turn: found.activeTurn, ahead };
+      };
+      if (replay) return ok({ submission: replay, duplicate: true, waitsBehind: waitsBehind(replay) });
       const meta = { id: requestId, agentId, requestId, delivery: delivery ?? "followUp", createdAt: 1, updatedAt: 1 };
       if (delivery === "turn" && !found.ready) {
-        return ok({ duplicate: false, submission: { ...meta, status: "busy", state: "working" } });
+        return ok({ duplicate: false, submission: { ...meta, status: "busy", state: "working" }, waitsBehind: null });
       }
       const queued = [...this.submissions.values()].filter(({ status }) => status === "queued").length;
       if (queued >= this.mailboxLimit) return no({ code: "mailbox_full", target: { session: agentId } });
       const submission: Submission = { ...meta, status: "queued" };
       this.submissions.set(key, submission);
-      return ok({ submission, duplicate: false });
+      return ok({ submission, duplicate: false, waitsBehind: waitsBehind(submission) });
     },
     agents_cancel: ({ agentId, submissionId }) => {
       const turn = this.sessions.get(agentId)?.activeTurn;

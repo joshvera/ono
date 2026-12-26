@@ -10,6 +10,7 @@ test("every broken rule has a control that expects a divergence", () => {
     new URL("../../../specs/failure-causes.spock", import.meta.url),
     new URL("../../../specs/role-timer.spock", import.meta.url),
     new URL("../../../specs/stuck-prompt.spock", import.meta.url),
+    new URL("../../../specs/waiting-prompts.spock", import.meta.url),
     new URL("../../../specs/wake-batching.spock", import.meta.url),
   ].map(path => readFileSync(path, "utf8")).join("\n");
   const controls = [...specs.matchAll(/^test (\w+) \{([^}]*)\}/gm)]

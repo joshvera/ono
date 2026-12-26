@@ -513,7 +513,7 @@ test("a worker in no project whose prompt only waits is looked after from when i
   const loose = account.open(null);
   account.tell(loose, { type: "working" });
   account.prompt(loose, "waits");
-  account.pass(20);
+  account.pass(10);
   account.run("projects_move", { sessions: [loose], projectId: account.projectId });
   assert.equal(entry(account, "waits").since, account.clock);
   assert.equal(account.alarmAt, account.clock + 5 * 60_000);

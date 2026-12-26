@@ -10,6 +10,7 @@ import { end } from "#otp/roles";
 import { settleDoubt } from "#otp/runs";
 import * as silence from "#otp/silence";
 import * as stuck from "#otp/stuck";
+import * as waiting from "#otp/waiting";
 
 // ─── Answers to deliveries ───────────────────────────────────────────────────
 
@@ -377,6 +378,7 @@ export function connect(draft: Draft, host: Host): Refusal {
     draft.effects.push({ type: "hello", host: host.id, features: KNOWN, adopted });
   }
   stuck.reconnect(draft, host.id);
+  waiting.reconnect(draft, host.id);
   for (const session of draft.next.sessions.values()) {
     const { id, assignment, ended } = session;
     if (!here(id) || ended) continue;

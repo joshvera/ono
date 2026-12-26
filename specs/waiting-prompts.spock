@@ -1,0 +1,1459 @@
+// RFD 0012: the orchestrator hears of prompts that wait behind a long turn.
+//
+// Two prompts to one worker, and a role that two other sessions or the worker itself can hold, or nobody. A prompt waits behind a turn if
+// ono-worker knows of an open turn and that nothing of the prompt was typed. Its clock is its age, so there is none to store.
+//
+// No notice is stored. Whenever the holder's tab is free, a wake is written from what is known then. It names the prompts that wait if one of
+// them has for LIMIT, or if it says that the worker is silent. A prompt counts as told once the holder has read a wake that names it.
+//
+// Time is a counter. One tick is also how long nothing is said of prompts after a reconnect. An alarm can come at any time, since other
+// deadlines use the same one, and stored is what is asked for on behalf of these. When a worker counts as silent is in role-timer.spock. Here it
+// is only that an alarm can say so, once for each turn, and that this waits to be read, or is over before. other is a signal of another worker.
+//
+// turn, up and own are what really happens. known and online are what ono-worker has heard. known is late only while there is no connection, and
+// after that until the log of the host has been sent (late). online is late if a connection dies without a word.
+//
+// History, only to state properties: heard and the flags at the end of State.
+
+const HORIZON: Int;
+const LIMIT: Int;
+const HAS_TROUBLE: Bool;
+const HAS_ROLES: Bool;
+const HAS_DOUBT: Bool;
+const HAS_NEWS: Bool;
+const HAS_SILENCE: Bool;
+const HAS_SECOND_TRIES: Bool;
+const A_TYPED_PROMPT_IS_NOT_WAITING: Bool;
+const RECONNECT_WAITS: Bool;
+const OFFLINE_IS_NOT_BEHIND: Bool;
+const READ_IS_TOLD: Bool;
+const ONLY_THE_HOLDER_COUNTS: Bool;
+const A_RETURNING_HOLDER_KNOWS: Bool;
+const TOLD_OUTLASTS_A_DECISION: Bool;
+const ONE_WAKE_NAMES_ALL: Bool;
+const A_SILENCE_NAMES_THEM_TOO: Bool;
+const WHAT_A_SILENCE_NAMES_IS_TOLD: Bool;
+const A_YOUNG_PROMPT_NEEDS_A_SILENCE: Bool;
+const ONLY_WHAT_WAITS_NOW_IS_NAMED: Bool;
+const REFUSED_WAKE_IS_WRITTEN_ANEW: Bool;
+const A_LATE_ANSWER_COUNTS: Bool;
+const AN_ALARM_IS_ASKED_FOR: Bool;
+const WHAT_IS_DUE_ASKS_FOR_NONE: Bool;
+
+type Time = 0..=HORIZON;
+
+type Due = 0..=HORIZON + LIMIT + 1;
+
+type Who =
+    | First
+    | Second
+    | Worker
+
+type Name =
+    | A
+    | B
+
+// Sent: typed, or perhaps typed. Refused: onod has said that nothing was typed, and is asked again when the worker is free. Undecided: nobody
+// knows, and a person has to say.
+type Prompt =
+    | Unsent
+    | Queued
+    | Sent
+    | Refused
+    | Undecided
+    | Over
+
+// Its text is fixed when it is sent. says are the prompts in the text, and names those of them that count as told by it. twice: onod was asked
+// about it twice and has answered neither, so if it refuses one, it can still type the other.
+struct Wake {
+    names: Set<Name>,
+    says: Set<Name>,
+    silence: Bool,
+    other: Bool,
+    refused: Bool,
+    twice: Bool,
+}
+
+struct State {
+    now: Time,
+    turn: Bool,
+    // The prompt that has begun the open turn, if one has.
+    own: Option<Name>,
+    up: Bool,
+    online: Bool,
+    late: Bool,
+    known: Bool,
+    // The turn that is known has ended.
+    over: Bool,
+    prompts: Map<Name, Prompt>,
+    born: Map<Name, Time>,
+    // Attempts that are a day old. The next input gives up on them, whatever it is.
+    aged: Set<Name>,
+    // What ono-worker stores: until when it says nothing of prompts after a reconnect, and those of which the role has read.
+    catching_up: Option<Due>,
+    told: Set<Name>,
+    // What agents_prompt would answer.
+    behind: Set<Name>,
+    holder: Option<Who>,
+    // Signals that wait to be read. The silence of a turn is reported once.
+    silence: Bool,
+    told_silence: Bool,
+    other: Bool,
+    // Whose tabs are free.
+    free: Set<Who>,
+    wakes: Map<Who, Option<Wake>>,
+    // Refused, and perhaps typed all the same.
+    left: Map<Who, Option<Wake>>,
+    // What somebody has read who did not hold the role then.
+    knows: Set<(Who, Name)>,
+    knows_silence: Set<Who>,
+    // The alarm.
+    stored: Option<Due>,
+    // History.
+    heard: Set<Name>,
+    said_what_is_over: Bool,
+    said_too_early: Bool,
+    left_out: Bool,
+    told_again: Bool,
+    alarm_never_rests: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            now: 0,
+            turn: false,
+            own: None,
+            up: true,
+            online: true,
+            late: false,
+            known: false,
+            over: false,
+            prompts: {p -> Unsent for p: Name},
+            born: {p -> 0 for p: Name},
+            aged: {},
+            catching_up: None,
+            told: {},
+            behind: {},
+            holder: Some(First),
+            silence: false,
+            told_silence: false,
+            other: false,
+            free: {},
+            wakes: {w -> None for w: Who},
+            left: {w -> None for w: Who},
+            knows: {},
+            knows_silence: {},
+            stored: None,
+            heard: {},
+            said_what_is_over: false,
+            said_too_early: false,
+            left_out: false,
+            told_again: false,
+            alarm_never_rests: false,
+        }
+    }
+
+    // ─── What waits behind a turn ────────────────────────────────────────────
+
+    // Nobody has taken it, or a person has yet to say so.
+    fn is_open(self, p: Name) -> Bool {
+        self.prompts[p] != Unsent && self.prompts[p] != Over
+    }
+
+    // From what ono-worker knows, and nothing else. An attempt without an answer can be what has begun the turn.
+    fn is_behind(self, p: Name) -> Bool {
+        self.known
+        && (self.online || !OFFLINE_IS_NOT_BEHIND)
+        && (
+            self.prompts[p] == Queued || self.prompts[p] == Refused
+            || self.prompts[p] == Sent && !A_TYPED_PROMPT_IS_NOT_WAITING
+        )
+    }
+
+    fn is_unread(self, p: Name) -> Bool {
+        self.is_open(p) && !(p in self.told)
+    }
+
+    fn times_of(at: Option<Due>) -> Set<Int> {
+        {d for d in 0..=HORIZON + LIMIT + 1 if at == Some(d)}
+    }
+
+    fn first_of(times: Set<Int>) -> Set<Int> {
+        {t for t in times if t == times.min()}
+    }
+
+    fn has_caught_up(self) -> Bool {
+        all d in State::times_of(self.catching_up) {
+            d <= self.now
+        }
+    }
+
+    fn is_old(self, p: Name) -> Bool {
+        self.now - self.born[p] >= LIMIT
+    }
+
+    // ─── What a wake says ────────────────────────────────────────────────────
+
+    fn may_be_named(self) -> Set<Name> {
+        {
+            p for p: Name if self.is_unread(p)
+            && (self.is_behind(p) || !ONLY_WHAT_WAITS_NOW_IS_NAMED)
+            && self.has_caught_up()
+        }
+    }
+
+    // The signals that wait, with the prompts.
+    fn new_wake(self) -> Wake {
+        let found = self.may_be_named();
+        let is_one_old = exists p in found {
+            self.is_old(p)
+        };
+        let is_with_silence = self.silence && A_SILENCE_NAMES_THEM_TOO;
+        let chosen = if is_with_silence || is_one_old || !A_YOUNG_PROMPT_NEEDS_A_SILENCE {
+            if ONE_WAKE_NAMES_ALL { found } else { {p for p in found if self.is_old(p)} }
+        } else {
+            ({})
+        };
+        Wake {
+            names: if is_with_silence && !WHAT_A_SILENCE_NAMES_IS_TOLD { ({}) } else { chosen },
+            says:
+                if is_with_silence {
+                    {p for p: Name if self.is_behind(p) && self.has_caught_up()}
+                } else {
+                    chosen
+                },
+            silence: self.silence,
+            other: self.other,
+            refused: false,
+            twice: false,
+        }
+    }
+
+    // Whether anything of it still waits to be read.
+    fn is_left_of(self, w: Wake) -> Bool {
+        w.silence && self.silence
+        || w.other && self.other
+        || exists p in w.names {
+            self.is_unread(p)
+        }
+    }
+
+    fn is_really_behind(self, p: Name) -> Bool {
+        self.is_open(p) && self.prompts[p] != Undecided && self.turn && self.own != Some(p)
+    }
+
+    // ono-worker cannot know better while a connection is dead that it has not noticed.
+    fn says_what_is_over(self, w: Wake) -> Bool {
+        (self.up || !self.online)
+        && exists p in w.says {
+            !self.is_really_behind(p)
+        }
+    }
+
+    // From what happened, and not from the rules.
+    fn could_be_named(self) -> Set<Name> {
+        {
+            p for p: Name if self.is_really_behind(p)
+            && self.prompts[p] != Sent
+            && !(p in self.heard)
+            && self.up
+            && !self.late
+            && self.has_caught_up()
+        }
+    }
+
+    // ─── The end of every input ──────────────────────────────────────────────
+
+    // One wake at a time. If the first is still open, it is sent again as it was.
+    fn send_to(self, w: Who) -> State {
+        let open = match self.wakes[w] {
+            Some(o) => self.is_left_of(o),
+            None => false,
+        };
+        let wake = match self.wakes[w] {
+            Some(o) => if open { Wake { ..o, refused: false, twice: false } } else { self.new_wake() },
+            None => self.new_wake(),
+        };
+        let was_refused = match self.wakes[w] {
+            Some(o) => o.refused,
+            None => false,
+        };
+        let missing = if open { ({}) } else { self.could_be_named() - wake.names };
+        if wake.says == {} && !wake.silence && !wake.other {
+            self
+        } else {
+            State {
+                ..self,
+                free: self.free - {w},
+                wakes: self.wakes.update(w, Some(wake)),
+                said_what_is_over: self.said_what_is_over
+                || (!open || was_refused) && self.says_what_is_over(wake),
+                said_too_early: self.said_too_early
+                || !open
+                && wake.names != {}
+                && !wake.silence
+                && all p in wake.names {
+                    !self.is_old(p)
+                },
+                told_again: self.told_again
+                || !open
+                && exists p in wake.names {
+                    p in self.heard || (w, p) in self.knows
+                },
+                left_out: self.left_out
+                || missing != {}
+                && (
+                    wake.silence || wake.names != {}
+                    || exists p in missing {
+                        self.is_old(p)
+                    }
+                ),
+            }
+        }
+    }
+
+    // First what follows from who holds the role now. Then attempts that are too old are given up on, and after that a free tab gets its wake.
+    fn dispatched(self) -> State {
+        let known_already = {
+            p for p: Name if self.is_unread(p)
+            && exists w: Who {
+                self.holder == Some(w) && (w, p) in self.knows
+            }
+        };
+        let is_silence_known = exists w in self.knows_silence {
+            self.holder == Some(w)
+        };
+        let settled = State {
+            ..self,
+            told: if A_RETURNING_HOLDER_KNOWS { self.told | known_already } else { self.told },
+            heard: self.heard | known_already,
+            silence: self.silence && !is_silence_known,
+        };
+        let tidied = State {
+            ..settled,
+            wakes: {
+                w -> match settled.wakes[w] {
+                    Some(o) => if settled.is_left_of(o) { Some(o) } else { None },
+                    None => None,
+                } for w: Who
+            },
+            prompts: {
+                p -> if p in settled.aged && (settled.prompts[p] == Sent || settled.prompts[p] == Refused) {
+                    Undecided
+                } else {
+                    settled.prompts[p]
+                } for p: Name
+            },
+            aged: {},
+        };
+        match tidied.holder {
+            Some(w) => if w in tidied.free { tidied.send_to(w) } else { tidied },
+            None => tidied,
+        }
+    }
+
+    // What is due already goes out as soon as the holder's tab is free, and that is an input.
+    fn deadlines(self) -> Set<Int> {
+        {
+            ({self.born[p] + LIMIT} | State::times_of(self.catching_up)).max() for p: Name
+            if AN_ALARM_IS_ASKED_FOR
+            && self.is_unread(p)
+            && self.is_behind(p)
+            && (
+                self.born[p] + LIMIT > self.now || !self.has_caught_up()
+                || !WHAT_IS_DUE_ASKS_FOR_NONE
+            )
+        }
+    }
+
+    // Nothing is kept of what is over. The alarm is asked for if the first deadline is another one now, and an earlier one stays.
+    fn stored_after(self, before: State, woken: Bool) -> State {
+        let next = State::first_of(self.deadlines());
+        let is_news = woken || next != State::first_of(before.deadlines());
+        let times = (if woken { ({}) } else { State::times_of(before.stored) })
+        | (if is_news { next } else { ({}) });
+        let is_kept = {
+            p for p: Name if self.is_open(p) && (self.prompts[p] != Undecided || TOLD_OUTLASTS_A_DECISION)
+        };
+        State {
+            ..self,
+            stored: if times == {} { None } else { Some(times.min()) },
+            told: self.told & is_kept,
+            heard: {p for p in self.heard if self.is_open(p)},            knows: {(w, p) for (w, p) in self.knows if self.is_unread(p)},
+            catching_up: if self.has_caught_up() { None } else { self.catching_up },
+            behind: {p for p: Name if self.is_behind(p)},
+        }
+    }
+
+    fn done(self, before: State) -> State {
+        self.dispatched().stored_after(before, false)
+    }
+
+    // ─── The alarm ───────────────────────────────────────────────────────────
+
+    // Asked again about each attempt that has no final answer.
+    fn asked_again(self, sent: Set<Who>) -> State {
+        State {
+            ..self,
+            prompts: {
+                p -> if self.online && self.prompts[p] == Refused { Sent } else { self.prompts[p] } for p: Name
+            },
+            wakes: {
+                w -> match self.wakes[w] {
+                    Some(o) => if self.holder == Some(w) && !(w in sent) && self.is_left_of(o) {
+                        Some(Wake { ..o, refused: false, twice: HAS_SECOND_TRIES && !o.refused && o.says != {} })
+                    } else {
+                        Some(o)
+                    },
+                    None => None,
+                } for w: Who
+            },
+        }
+    }
+
+    // First ono-worker drops connections that have died, as Account.alarm does.
+    action alarm_comes(self, says_silent: Bool) -> State {
+        require says_silent ==> HAS_SILENCE;
+        require says_silent ==> self.known && self.online && self.up && !self.late && self.has_caught_up();
+        require says_silent ==> !self.told_silence && self.holder != Some(Worker);
+        let looked = if self.online && !self.up {
+            State { ..self, online: false }.done(self)
+        } else {
+            self
+        };
+        let reported = State {
+            ..looked,
+            silence: looked.silence || says_silent,
+            told_silence: looked.told_silence || says_silent,
+        };
+        let now = reported.dispatched();
+        let next = now.asked_again(reported.free - now.free).stored_after(looked, true);
+        State {
+            ..next,
+            alarm_never_rests: next.alarm_never_rests
+            || exists d in State::times_of(next.stored) {
+                d <= next.now
+            },
+        }
+    }
+
+    // The one that was asked for, and not one of another deadline.
+    action own_alarm_comes(self) -> State {
+        require exists d in State::times_of(self.stored) {
+            d <= self.now
+        };
+        self.alarm_comes(false)
+    }
+
+    // An open connection sends its log at once.
+    action time_passes(self) -> State {
+        require self.now < HORIZON && !(self.up && self.late);
+        Self {
+            ..self,
+            now: self.now + 1,
+        }
+    }
+
+    // ─── The worker ──────────────────────────────────────────────────────────
+
+    // Its next turn has a silence of its own.
+    fn hears(self, before: State) -> State {
+        if !self.up || self.late {
+            State {
+                ..self,
+                late: true,
+            }
+        } else {
+            let is_new = self.over || !self.known;
+            State {
+                ..self,
+                known: self.turn,
+                over: false,
+                silence: self.silence && !is_new,
+                told_silence: self.told_silence && !is_new,
+                knows_silence: if is_new { ({}) } else { self.knows_silence },
+                wakes: {
+                    w -> match self.wakes[w] {
+                        Some(o) => Some(Wake { ..o, silence: o.silence && !is_new }),
+                        None => None,
+                    } for w: Who
+                },
+                left: {
+                    w -> match self.left[w] {
+                        Some(o) => Some(Wake { ..o, silence: o.silence && !is_new }),
+                        None => None,
+                    } for w: Who
+                },
+            }.done(before)
+        }
+    }
+
+    fn sent(self) -> Set<Name> {
+        {p for p: Name if self.prompts[p] == Sent}
+    }
+
+    // By the prompt that was typed, or by a person who was quicker.
+    action turn_starts(self, by: Option<Name>) -> State {
+        require !self.turn;
+        require by == None || exists p in self.sent() {
+            by == Some(p)
+        };
+        State {
+            ..self,
+            turn: true,
+            own: by,
+        }.hears(self)
+    }
+
+    // onod answers for every attempt before that.
+    action turn_ends(self) -> State {
+        require self.turn && self.sent() == {};
+        State {
+            ..self,
+            turn: false,
+            own: None,
+            over: self.over || self.known,
+        }.hears(self)
+    }
+
+    // Without a word. Whatever is sent now is lost.
+    action connection_dies(self) -> State {
+        require HAS_TROUBLE && self.up;
+        Self {
+            ..self,
+            up: false,
+        }
+    }
+
+    action disconnects(self) -> State {
+        require HAS_TROUBLE && self.online;
+        State {
+            ..self,
+            up: false,
+            online: false,
+        }.done(self)
+    }
+
+    // What ono-worker knew before can be over, also if it never noticed that the connection was gone. It asks again about every attempt.
+    action reconnects(self) -> State {
+        require !self.up;
+        State {
+            ..self,
+            up: true,
+            online: true,
+            late: true,
+            prompts: {p -> if self.prompts[p] == Refused { Sent } else { self.prompts[p] } for p: Name},
+            catching_up: if RECONNECT_WAITS { Some(self.now + 1) } else { self.catching_up },
+        }.done(self)
+    }
+
+    action log_arrives(self) -> State {
+        require self.up && self.late;
+        State {
+            ..self,
+            late: false,
+        }.hears(self)
+    }
+
+    // ─── The prompts ─────────────────────────────────────────────────────────
+
+    // In their order. One to the holder of the role is for the role, and is not meant here.
+    action prompt_comes(self, p: Name) -> State {
+        require self.prompts[p] == Unsent && self.holder != Some(Worker);
+        require p == A || self.prompts[A] != Unsent;
+        State {
+            ..self,
+            prompts: self.prompts.update(p, Queued),
+            born: self.born.update(p, self.now),
+        }.done(self)
+    }
+
+    // The oldest, once the worker is free. While a person has to decide about one, its tab is not.
+    action prompt_is_sent(self, p: Name) -> State {
+        require self.prompts[p] == Queued || self.prompts[p] == Refused;
+        require p == A || !self.is_open(A);
+        require self.up && !self.late && !self.turn && self.sent() == {} && self.aged == {};
+        require all q: Name {
+            self.prompts[q] != Undecided
+        };
+        State {
+            ..self,
+            prompts: self.prompts.update(p, Sent),
+        }.done(self)
+    }
+
+    // The answer can come after the turn that the prompt has begun.
+    action prompt_is_confirmed(self, p: Name) -> State {
+        require self.prompts[p] == Sent && self.own == Some(p) && self.up && !self.late;
+        State {
+            ..self,
+            prompts: self.prompts.update(p, Over),
+        }.done(self)
+    }
+
+    // Another turn was quicker. Nothing was typed, and the attempt is as good as new.
+    action prompt_is_refused(self, p: Name) -> State {
+        require self.prompts[p] == Sent && self.turn && self.own != Some(p) && self.up && !self.late;
+        State {
+            ..self,
+            prompts: self.prompts.update(p, Refused),
+            aged: self.aged - {p},
+        }.done(self)
+    }
+
+    // The answer to a second try can say so after the first was refused. It asks for an alarm in some seconds.
+    action prompt_is_being_typed(self, p: Name) -> State {
+        require HAS_DOUBT && !self.turn && self.up && !self.late;
+        require self.prompts[p] == Sent || self.prompts[p] == Refused;
+        let next = State {
+            ..self,
+            prompts: self.prompts.update(p, Sent),
+        }.done(self);
+        State { ..next, stored: Some((State::times_of(next.stored) | {self.now}).min()) }
+    }
+
+    // onod could not see whether it went in.
+    action prompt_is_given_up(self, p: Name) -> State {
+        require HAS_DOUBT && self.prompts[p] == Sent && self.up && !self.late;
+        State {
+            ..self,
+            prompts: self.prompts.update(p, Undecided),
+        }.done(self)
+    }
+
+    // A day goes by without an answer. That is no input, so the next one finds it.
+    action attempt_ages(self, p: Name) -> State {
+        require HAS_DOUBT && !(p in self.aged);
+        require self.prompts[p] == Sent || self.prompts[p] == Refused;
+        Self {
+            ..self,
+            aged: self.aged | {p},
+        }
+    }
+
+    // It goes in once more, also if it has begun the open turn: the person did not see that.
+    action prompt_is_settled(self, p: Name, is_read: Bool) -> State {
+        require self.prompts[p] == Undecided;
+        State {
+            ..self,
+            prompts: self.prompts.update(p, if is_read { Over } else { Queued }),
+            own: if self.own == Some(p) { None } else { self.own },
+        }.done(self)
+    }
+
+    // One with an attempt cannot be taken back.
+    action prompt_is_cancelled(self, p: Name) -> State {
+        require self.prompts[p] == Queued;
+        State {
+            ..self,
+            prompts: self.prompts.update(p, Over),
+        }.done(self)
+    }
+
+    // ─── The role ────────────────────────────────────────────────────────────
+
+    // No command takes the role from the worker without giving it to another. A silence that waits is dropped if its worker gets the role, which
+    // role-timer.spock has.
+    action role_changes(self, to: Option<Who>) -> State {
+        require HAS_ROLES && to != self.holder;
+        require to != None || self.holder != Some(Worker);
+        require to != Some(Worker) || !self.silence;
+        State {
+            ..self,
+            holder: to,
+        }.done(self)
+    }
+
+    action other_news_comes(self) -> State {
+        require HAS_NEWS && !self.other;
+        State {
+            ..self,
+            other: true,
+        }.done(self)
+    }
+
+    // ─── The wake ────────────────────────────────────────────────────────────
+
+    // A busy tab is this not happening, for hours if need be. By then onod has answered for all that it was given. If that answer is lost, it is
+    // asked again.
+    action tab_is_free(self, w: Who) -> State {
+        require w != Worker && !(w in self.free);
+        require w == First || HAS_ROLES;
+        State {
+            ..self,
+            free: self.free | {w},
+            left: self.left.update(w, None),
+        }.done(self)
+    }
+
+    // The holder has begun a turn in between. Nothing was typed, and until its tab is free again the prompts can go in.
+    action wake_is_refused(self, w: Who) -> State {
+        require let Some(o) = self.wakes[w];
+        require !o.refused;
+        let is_gone = o.says != {} && REFUSED_WAKE_IS_WRITTEN_ANEW;
+        State {
+            ..self,
+            free: self.free - {w},
+            wakes: self.wakes.update(w, if is_gone { None } else { Some(Wake { ..o, refused: true, twice: false }) }),
+            left: self.left.update(w, if is_gone && o.twice { Some(o) } else { None }),
+        }.done(self)
+    }
+
+    // The agent took it. If somebody else holds the role by now, that one has not read it.
+    fn read_by(self, w: Who, o: Wake) -> State {
+        let counts = self.holder == Some(w) || !ONLY_THE_HOLDER_COUNTS;
+        let is_holder = self.holder == Some(w);
+        State {
+            ..self,
+            wakes: self.wakes.update(w, None),
+            left: self.left.update(w, None),
+            told: if READ_IS_TOLD && counts { self.told | {p for p in o.names if self.is_open(p)} } else { self.told },
+            heard: if is_holder { self.heard | o.says } else { self.heard },
+            silence: self.silence && !(o.silence && is_holder),
+            other: self.other && !o.other,
+            knows: if is_holder { self.knows } else { self.knows | {(w, p) for p in o.names} },
+            knows_silence: if is_holder || !o.silence { self.knows_silence } else { self.knows_silence | {w} },
+        }.done(self)
+    }
+
+    action wake_is_read(self, w: Who) -> State {
+        require let Some(o) = self.wakes[w];
+        require !o.refused;
+        self.read_by(w, o)
+    }
+
+    // onod has refused it, and then typed it when it was asked for the second time.
+    action refused_wake_is_read(self, w: Who) -> State {
+        require let Some(o) = self.left[w];
+        if A_LATE_ANSWER_COUNTS {
+            self.read_by(w, o)
+        } else {
+            State {
+                ..self,
+                left: self.left.update(w, None),
+                heard: self.heard | o.says,            }.done(self)
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.time_passes(),
+            any says_silent: Bool {
+                self.alarm_comes(says_silent)
+            },
+            self.turn_starts(None),
+            self.turn_ends(),
+            self.connection_dies(),
+            self.disconnects(),
+            self.reconnects(),
+            self.log_arrives(),
+            any p: Name {
+                self.turn_starts(Some(p)),
+                self.prompt_comes(p),
+                self.prompt_is_sent(p),
+                self.prompt_is_confirmed(p),
+                self.prompt_is_refused(p),
+                self.prompt_is_being_typed(p),
+                self.prompt_is_given_up(p),
+                self.attempt_ages(p),
+                self.prompt_is_settled(p, true),
+                self.prompt_is_settled(p, false),
+                self.prompt_is_cancelled(p),
+            },
+            self.role_changes(None),
+            any w: Who {
+                self.role_changes(Some(w)),
+                self.tab_is_free(w),
+                self.wake_is_refused(w),
+                self.wake_is_read(w),
+                self.refused_wake_is_read(w),
+            },
+            self.other_news_comes(),
+        }
+    }
+
+    // Straight to a wake that says something of prompts, and from there on anything. A random run seldom gets that far by itself.
+    fn is_said(self) -> Bool {
+        self.heard != {}
+        || exists w: Who {
+            match self.wakes[w] {
+                Some(o) => o.says != {},
+                None => self.left[w] != None,
+            }
+        }
+    }
+
+    action next_to_a_notice(self) -> State {
+        any {
+            any b in {b for b: Bool if b && self.is_said()} {
+                self.next()
+            },
+            any b in {b for b: Bool if b && !self.is_said()} {
+                any {
+                    self.turn_starts(None),
+                    any p: Name {
+                        self.prompt_comes(p)
+                    },
+                    self.time_passes(),
+                    any says_silent: Bool {
+                        self.alarm_comes(says_silent)
+                    },
+                    self.tab_is_free(First),
+                }
+            },
+        }
+    }
+
+    // ─── What has to hold ────────────────────────────────────────────────────
+
+    // However long the holder's tab was busy: only of prompts that really wait behind a turn that is not their own.
+    fn a_wake_is_true_when_it_is_sent(self) -> Bool {
+        !self.said_what_is_over
+    }
+
+    // Unless the worker is silent, one of them has waited for long.
+    fn no_young_prompt_is_told_alone(self) -> Bool {
+        !self.said_too_early
+    }
+
+    // Not even by a silence and then by itself.
+    fn a_prompt_is_told_once(self) -> Bool {
+        !self.told_again
+    }
+
+    // Or there would be a wake for each of them. One that has waited for long goes with whatever wake is next.
+    fn a_wake_leaves_none_out(self) -> Bool {
+        !self.left_out
+    }
+
+    // Whoever holds the role has read of it, or the one before.
+    fn no_notice_is_lost(self) -> Bool {
+        self.told <= self.heard
+    }
+
+    // For each deadline that is still to come.
+    fn an_alarm_is_set(self) -> Bool {
+        all p: Name {
+            self.is_unread(p) && self.is_behind(p) && !self.is_old(p) ==> exists d in State::times_of(self.stored) {
+                d <= self.born[p] + LIMIT || !self.has_caught_up()
+            }
+        }
+    }
+
+    // Otherwise it would come again at once, for ever.
+    fn the_alarm_rests(self) -> Bool {
+        !self.alarm_never_rests
+    }
+
+    // From what happened, not from the rules: somebody could be told, and is not.
+    fn is_owed(self, p: Name) -> Bool {
+        p in self.could_be_named() && self.is_old(p)
+        && exists w: Who {
+            w != Worker && self.holder == Some(w)
+            && match self.wakes[w] {
+                Some(o) => o.refused,
+                None => true,
+            }
+        }
+    }
+
+    fn a_long_wait_is_told() -> Temporal {
+        all p: Name {
+            leads_to(fn(s: State) { s.is_owed(p) }, fn(s: State) { !s.is_owed(p) })
+        }
+    }
+
+    // ─── Witnesses ───────────────────────────────────────────────────────────
+
+    fn sends(self, next: State) -> Set<Wake> {
+        {
+            o for o in {
+                match next.wakes[w] {
+                    Some(o) => o,
+                    None => Wake { names: {}, says: {}, silence: false, other: false, refused: false, twice: false },
+                } for w: Who if w in self.free | {First, Second} && next.wakes[w] != None && self.wakes[w] == None
+            }
+        }
+    }
+
+    fn no_two_are_told_together(self) -> Bool {
+        self.told != {A, B}
+    }
+
+    fn no_second_notice_comes(self, next: State) -> Bool {
+        all o in self.sends(next) {
+            !(o.names == {B} && self.told == {A})
+        }
+    }
+
+    fn no_silence_names_a_young_prompt(self, next: State) -> Bool {
+        all o in self.sends(next) {
+            !(o.silence && exists p in o.names {
+                !next.is_old(p)
+            })
+        }
+    }
+
+    // Finding it would once have been told of a prompt that had hardly waited.
+    fn no_silence_ends_before_it_is_read(self, next: State) -> Bool {
+        !(self.silence && !next.silence && self.wakes == next.wakes && next.behind != {})
+    }
+
+    fn no_wake_comes_as_a_prompt_expires(self, next: State) -> Bool {
+        self.sends(next) == {} || all p: Name {
+            !(self.prompts[p] == Refused && next.prompts[p] == Undecided)
+        }
+    }
+
+    fn no_refused_prompt_is_told(self) -> Bool {
+        all p in self.told {
+            self.prompts[p] != Refused
+        }
+    }
+
+    fn no_refused_wake_counts(self, next: State) -> Bool {
+        all w: Who {
+            !(self.left[w] != None && next.told - self.told != {})
+        }
+    }
+
+    fn no_successor_is_told(self, next: State) -> Bool {
+        !(next.told - self.told != {} && next.holder == Some(Second))
+    }
+
+    fn no_former_holder_knows(self, next: State) -> Bool {
+        !(self.knows != {} && next.told - self.told != {} && self.holder != next.holder)
+    }
+
+    fn no_other_news_brings_a_notice(self, next: State) -> Bool {
+        all o in self.sends(next) {
+            !(o.other && o.names != {})
+        }
+    }
+}
+
+// ─── What holds ──────────────────────────────────────────────────────────────
+
+// Connections that die without a word, and a silence that begins and ends.
+model waiting_prompts {
+    const HORIZON = 4;
+    const LIMIT = 2;
+    const HAS_TROUBLE = true;
+    const HAS_ROLES = false;
+    const HAS_DOUBT = false;
+    const HAS_NEWS = false;
+    const HAS_SILENCE = true;
+    const HAS_SECOND_TRIES = true;
+    const A_TYPED_PROMPT_IS_NOT_WAITING = true;
+    const RECONNECT_WAITS = true;
+    const OFFLINE_IS_NOT_BEHIND = true;
+    const READ_IS_TOLD = true;
+    const ONLY_THE_HOLDER_COUNTS = true;
+    const A_RETURNING_HOLDER_KNOWS = true;
+    const TOLD_OUTLASTS_A_DECISION = true;
+    const ONE_WAKE_NAMES_ALL = true;
+    const A_SILENCE_NAMES_THEM_TOO = true;
+    const WHAT_A_SILENCE_NAMES_IS_TOLD = true;
+    const A_YOUNG_PROMPT_NEEDS_A_SILENCE = true;
+    const ONLY_WHAT_WAITS_NOW_IS_NAMED = true;
+    const REFUSED_WAKE_IS_WRITTEN_ANEW = true;
+    const A_LATE_ANSWER_COUNTS = true;
+    const AN_ALARM_IS_ASKED_FOR = true;
+    const WHAT_IS_DUE_ASKS_FOR_NONE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::a_wake_is_true_when_it_is_sent,
+        State::no_young_prompt_is_told_alone,
+        State::a_prompt_is_told_once,
+        State::a_wake_leaves_none_out,
+        State::no_notice_is_lost,
+        State::an_alarm_is_set,
+        State::the_alarm_rests,
+    ];
+    deadlock = false;
+}
+
+// The role changes hands, also while a wake is open, is vacant, or is the worker's.
+model waiting_prompts_and_roles {
+    ..waiting_prompts;
+    const HORIZON = 2;
+    const LIMIT = 1;
+    const HAS_TROUBLE = false;
+    const HAS_ROLES = true;
+    const HAS_SECOND_TRIES = false;
+}
+
+model late_answers_and_roles {
+    ..waiting_prompts_and_roles;
+    const HAS_SILENCE = false;
+    const HAS_SECOND_TRIES = true;
+}
+
+// Attempts that are given up on, by onod or after a day, and signals of another worker.
+model waiting_prompts_in_doubt {
+    ..waiting_prompts;
+    const HORIZON = 3;
+    const HAS_TROUBLE = false;
+    const HAS_DOUBT = true;
+    const HAS_NEWS = true;
+}
+
+model waiting_prompts_in_doubt_and_trouble {
+    ..waiting_prompts;
+    const HORIZON = 2;
+    const LIMIT = 1;
+    const HAS_DOUBT = true;
+}
+
+// Both at once, for as long as one prompt needs. With a silence as well this would be 8 million states.
+model waiting_prompts_with_trouble_and_roles {
+    ..waiting_prompts_and_roles;
+    const HORIZON = 1;
+    const HAS_TROUBLE = true;
+    const HAS_SILENCE = false;
+}
+
+// If the alarms come that were asked for, and the holder's tab is free at some point, the role is told.
+model a_long_wait_is_reported {
+    ..waiting_prompts;
+    const HORIZON = 2;
+    const LIMIT = 1;
+    invariants = [];
+    step_properties = [];
+    properties = [State::a_long_wait_is_told];
+    fairness = [
+        weakly_fair(fn(s: State) { s.own_alarm_comes() }),
+        weakly_fair(fn(s: State) { s.tab_is_free(First) }),
+    ];
+}
+
+model a_long_wait_is_reported_to_whoever_holds_the_role {
+    ..a_long_wait_is_reported;
+    const HAS_TROUBLE = false;
+    const HAS_ROLES = true;
+    const HAS_SILENCE = false;
+    const HAS_SECOND_TRIES = false;
+    fairness = [
+        weakly_fair(fn(s: State) { s.own_alarm_comes() }),
+        weakly_fair(fn(s: State) { s.tab_is_free(First) }),
+        weakly_fair(fn(s: State) { s.tab_is_free(Second) }),
+    ];
+}
+
+// A random run seldom gets to a notice by itself.
+model told_waiting {
+    ..waiting_prompts;
+    next = State::next_to_a_notice;
+}
+
+model told_without_a_silence {
+    ..told_waiting;
+    const HAS_SILENCE = false;
+}
+
+model told_to_roles {
+    ..late_answers_and_roles;
+    next = State::next_to_a_notice;
+}
+
+model told_in_doubt {
+    ..waiting_prompts_in_doubt;
+    const HAS_NEWS = false;
+    const HAS_SILENCE = false;
+    next = State::next_to_a_notice;
+}
+
+// ─── Negative controls: drop one rule, break the property it protects ────────
+
+model a_prompt_waits_behind_its_own_turn {
+    ..waiting_prompts;
+    const A_TYPED_PROMPT_IS_NOT_WAITING = false;
+    invariants = [State::a_wake_is_true_when_it_is_sent];
+    step_properties = [];
+    expect = invariant(State::a_wake_is_true_when_it_is_sent);
+}
+
+model a_reconnect_does_not_wait_for_the_log {
+    ..waiting_prompts;
+    const RECONNECT_WAITS = false;
+    invariants = [State::a_wake_is_true_when_it_is_sent];
+    step_properties = [];
+    expect = invariant(State::a_wake_is_true_when_it_is_sent);
+}
+
+model an_offline_host_counts_as_busy {
+    ..waiting_prompts;
+    const OFFLINE_IS_NOT_BEHIND = false;
+    invariants = [State::a_wake_is_true_when_it_is_sent];
+    step_properties = [];
+    expect = invariant(State::a_wake_is_true_when_it_is_sent);
+}
+
+model a_notice_comes_again_and_again {
+    ..waiting_prompts;
+    const READ_IS_TOLD = false;
+    invariants = [State::a_prompt_is_told_once];
+    step_properties = [];
+    expect = invariant(State::a_prompt_is_told_once);
+}
+
+model each_prompt_has_a_notice_of_its_own {
+    ..waiting_prompts;
+    const ONE_WAKE_NAMES_ALL = false;
+    invariants = [State::a_wake_leaves_none_out];
+    step_properties = [];
+    expect = invariant(State::a_wake_leaves_none_out);
+}
+
+model a_silence_does_not_name_them {
+    ..waiting_prompts;
+    const A_SILENCE_NAMES_THEM_TOO = false;
+    invariants = [State::a_wake_leaves_none_out];
+    step_properties = [];
+    expect = invariant(State::a_wake_leaves_none_out);
+}
+
+model a_silence_is_followed_by_a_second_notice {
+    ..waiting_prompts;
+    const WHAT_A_SILENCE_NAMES_IS_TOLD = false;
+    invariants = [State::a_prompt_is_told_once];
+    step_properties = [];
+    expect = invariant(State::a_prompt_is_told_once);
+}
+
+model a_young_prompt_is_told_alone {
+    ..waiting_prompts;
+    const A_YOUNG_PROMPT_NEEDS_A_SILENCE = false;
+    invariants = [State::no_young_prompt_is_told_alone];
+    step_properties = [];
+    expect = invariant(State::no_young_prompt_is_told_alone);
+}
+
+model a_notice_is_sent_between_two_turns {
+    ..waiting_prompts;
+    const ONLY_WHAT_WAITS_NOW_IS_NAMED = false;
+    invariants = [State::a_wake_is_true_when_it_is_sent];
+    step_properties = [];
+    expect = invariant(State::a_wake_is_true_when_it_is_sent);
+}
+
+model a_refused_notice_is_sent_as_it_was {
+    ..waiting_prompts;
+    const REFUSED_WAKE_IS_WRITTEN_ANEW = false;
+    invariants = [State::a_wake_is_true_when_it_is_sent];
+    step_properties = [];
+    expect = invariant(State::a_wake_is_true_when_it_is_sent);
+}
+
+model a_late_answer_does_not_count {
+    ..waiting_prompts;
+    const A_LATE_ANSWER_COUNTS = false;
+    invariants = [State::a_prompt_is_told_once];
+    step_properties = [];
+    expect = invariant(State::a_prompt_is_told_once);
+}
+
+model nobody_asks_for_an_alarm {
+    ..waiting_prompts;
+    const AN_ALARM_IS_ASKED_FOR = false;
+    invariants = [State::an_alarm_is_set];
+    step_properties = [];
+    expect = invariant(State::an_alarm_is_set);
+}
+
+model what_is_due_asks_for_an_alarm {
+    ..waiting_prompts;
+    const WHAT_IS_DUE_ASKS_FOR_NONE = false;
+    invariants = [State::the_alarm_rests];
+    step_properties = [];
+    expect = invariant(State::the_alarm_rests);
+}
+
+model a_former_holder_reads_for_the_role {
+    ..waiting_prompts_and_roles;
+    const ONLY_THE_HOLDER_COUNTS = false;
+    invariants = [State::no_notice_is_lost];
+    step_properties = [];
+    expect = invariant(State::no_notice_is_lost);
+}
+
+model a_returning_holder_is_told_again {
+    ..waiting_prompts_and_roles;
+    const A_RETURNING_HOLDER_KNOWS = false;
+    invariants = [State::a_prompt_is_told_once];
+    step_properties = [];
+    expect = invariant(State::a_prompt_is_told_once);
+}
+
+model a_decision_forgets_what_was_told {
+    ..waiting_prompts_in_doubt;
+    const TOLD_OUTLASTS_A_DECISION = false;
+    invariants = [State::a_prompt_is_told_once];
+    step_properties = [];
+    expect = invariant(State::a_prompt_is_told_once);
+}
+
+// ─── Witnesses: the interesting states are reachable ─────────────────────────
+
+model two_are_told_together {
+    ..waiting_prompts;
+    invariants = [State::no_two_are_told_together];
+    step_properties = [];
+    expect = invariant(State::no_two_are_told_together);
+}
+
+model a_later_prompt_has_a_second_notice {
+    ..waiting_prompts;
+    invariants = [];
+    step_properties = [State::no_second_notice_comes];
+    expect = step_property(State::no_second_notice_comes);
+}
+
+model a_silence_names_a_young_prompt {
+    ..waiting_prompts;
+    invariants = [];
+    step_properties = [State::no_silence_names_a_young_prompt];
+    expect = step_property(State::no_silence_names_a_young_prompt);
+}
+
+model a_silence_ends_before_it_is_read {
+    ..waiting_prompts;
+    invariants = [];
+    step_properties = [State::no_silence_ends_before_it_is_read];
+    expect = step_property(State::no_silence_ends_before_it_is_read);
+}
+
+model a_refused_prompt_is_told {
+    ..waiting_prompts;
+    invariants = [State::no_refused_prompt_is_told];
+    step_properties = [];
+    expect = invariant(State::no_refused_prompt_is_told);
+}
+
+model a_refused_wake_counts {
+    ..waiting_prompts;
+    invariants = [];
+    step_properties = [State::no_refused_wake_counts];
+    expect = step_property(State::no_refused_wake_counts);
+}
+
+model a_wake_comes_as_a_prompt_expires {
+    ..waiting_prompts_in_doubt;
+    invariants = [];
+    step_properties = [State::no_wake_comes_as_a_prompt_expires];
+    expect = step_property(State::no_wake_comes_as_a_prompt_expires);
+}
+
+model other_news_brings_a_notice {
+    ..waiting_prompts_in_doubt;
+    invariants = [];
+    step_properties = [State::no_other_news_brings_a_notice];
+    expect = step_property(State::no_other_news_brings_a_notice);
+}
+
+model a_successor_is_told {
+    ..waiting_prompts_and_roles;
+    invariants = [];
+    step_properties = [State::no_successor_is_told];
+    expect = step_property(State::no_successor_is_told);
+}
+
+model a_former_holder_knows {
+    ..waiting_prompts_and_roles;
+    invariants = [];
+    step_properties = [State::no_former_holder_knows];
+    expect = step_property(State::no_former_holder_knows);
+}
+
+// ─── The shipped code ────────────────────────────────────────────────────────
+
+test waiting_drive {
+    model = waiting_prompts;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-otp/drive/driver.mjs";
+    args = ["waiting_prompts"];
+    seeds = 512;
+    steps = 40;
+    coverage = partial;
+    disabled_every = 4;
+    expect = ok;
+}
+
+test waiting_told_drive {
+    ..waiting_drive;
+    model = told_waiting;
+    args = ["told_waiting"];
+}
+
+test waiting_roles_drive {
+    ..waiting_drive;
+    model = waiting_prompts_and_roles;
+    args = ["waiting_prompts_and_roles"];
+}
+
+test waiting_late_answers_drive {
+    ..waiting_drive;
+    model = late_answers_and_roles;
+    args = ["late_answers_and_roles"];
+}
+
+test waiting_trouble_and_roles_drive {
+    ..waiting_drive;
+    model = waiting_prompts_with_trouble_and_roles;
+    args = ["waiting_prompts_with_trouble_and_roles"];
+}
+
+test waiting_doubt_drive {
+    ..waiting_drive;
+    model = waiting_prompts_in_doubt;
+    args = ["waiting_prompts_in_doubt"];
+}
+
+test waiting_doubt_and_trouble_drive {
+    ..waiting_drive;
+    model = waiting_prompts_in_doubt_and_trouble;
+    args = ["waiting_prompts_in_doubt_and_trouble"];
+}
+
+test waiting_told_alone_drive {
+    ..waiting_drive;
+    model = told_without_a_silence;
+    args = ["told_without_a_silence"];
+}
+
+test waiting_told_to_roles_drive {
+    ..waiting_drive;
+    model = told_to_roles;
+    args = ["told_to_roles"];
+}
+
+test waiting_told_in_doubt_drive {
+    ..waiting_drive;
+    model = told_in_doubt;
+    args = ["told_in_doubt"];
+}
+
+// Each of these breaks one rule in the shipped code as it loads (packages/ono-otp/drive/mutations.mjs).
+
+test a_prompt_waits_behind_its_own_turn {
+    ..waiting_drive;
+    args = ["waiting_prompts", "a_prompt_waits_behind_its_own_turn"];
+    expect = diverges;
+}
+
+test a_refusal_outlasts_the_next_try {
+    ..waiting_drive;
+    args = ["waiting_prompts", "a_refusal_outlasts_the_next_try"];
+    expect = diverges;
+}
+
+test a_refused_prompt_does_not_wait {
+    ..waiting_drive;
+    args = ["waiting_prompts", "a_refused_prompt_does_not_wait"];
+    expect = diverges;
+}
+
+test a_reconnect_does_not_hold_up_a_notice {
+    ..waiting_drive;
+    args = ["waiting_prompts", "a_reconnect_does_not_hold_up_a_notice"];
+    expect = diverges;
+}
+
+test an_offline_host_counts_as_busy {
+    ..waiting_drive;
+    args = ["waiting_prompts", "an_offline_host_counts_as_busy"];
+    expect = diverges;
+}
+
+test a_notice_comes_again_and_again {
+    ..waiting_told_alone_drive;
+    args = ["told_without_a_silence", "a_notice_comes_again_and_again"];
+    expect = diverges;
+}
+
+test each_prompt_has_a_notice_of_its_own {
+    ..waiting_told_alone_drive;
+    args = ["told_without_a_silence", "each_prompt_has_a_notice_of_its_own"];
+    expect = diverges;
+}
+
+test a_silence_does_not_name_them {
+    ..waiting_told_drive;
+    args = ["told_waiting", "a_silence_does_not_name_them"];
+    expect = diverges;
+}
+
+test a_silence_is_followed_by_a_second_notice {
+    ..waiting_told_drive;
+    args = ["told_waiting", "a_silence_is_followed_by_a_second_notice"];
+    expect = diverges;
+}
+
+test a_young_prompt_is_told_alone {
+    ..waiting_told_drive;
+    args = ["told_waiting", "a_young_prompt_is_told_alone"];
+    expect = diverges;
+}
+
+test a_notice_is_sent_between_two_turns {
+    ..waiting_told_alone_drive;
+    args = ["told_without_a_silence", "a_notice_is_sent_between_two_turns"];
+    expect = diverges;
+}
+
+test a_refused_notice_is_sent_as_it_was {
+    ..waiting_told_alone_drive;
+    args = ["told_without_a_silence", "a_refused_notice_is_sent_as_it_was"];
+    expect = diverges;
+}
+
+test a_late_answer_does_not_count {
+    ..waiting_told_alone_drive;
+    args = ["told_without_a_silence", "a_late_answer_does_not_count"];
+    expect = diverges;
+}
+
+test a_notice_waits_for_a_signal {
+    ..waiting_told_alone_drive;
+    args = ["told_without_a_silence", "a_notice_waits_for_a_signal"];
+    expect = diverges;
+}
+
+test nobody_asks_for_an_alarm {
+    ..waiting_drive;
+    args = ["waiting_prompts", "nobody_asks_for_an_alarm"];
+    expect = diverges;
+}
+
+test what_is_due_asks_for_an_alarm {
+    ..waiting_told_alone_drive;
+    args = ["told_without_a_silence", "what_is_due_asks_for_an_alarm"];
+    expect = diverges;
+}
+
+test a_former_holder_reads_for_the_role {
+    ..waiting_told_to_roles_drive;
+    args = ["told_to_roles", "a_former_holder_reads_for_the_role"];
+    expect = diverges;
+}
+
+test a_decision_forgets_what_was_told {
+    ..waiting_told_in_doubt_drive;
+    args = ["told_in_doubt", "a_decision_forgets_what_was_told"];
+    expect = diverges;
+}
+
+test an_undecided_prompt_is_not_read_of {
+    ..waiting_told_in_doubt_drive;
+    args = ["told_in_doubt", "an_undecided_prompt_is_not_read_of"];
+    expect = diverges;
+}
+
+test an_undecided_prompt_waits {
+    ..waiting_told_in_doubt_drive;
+    args = ["told_in_doubt", "an_undecided_prompt_waits"];
+    expect = diverges;
+}

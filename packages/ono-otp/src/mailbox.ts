@@ -6,6 +6,7 @@ import {
 } from "#otp/draft";
 import { closeWindows, doubt, settleDoubt } from "#otp/runs";
 import { unitsOf, withLines } from "#otp/units";
+import { unread } from "#otp/waiting";
 import * as wakes from "#otp/wakes";
 import { isWake } from "#otp/wakes";
 
@@ -212,12 +213,14 @@ export function busy(draft: Draft, key: Unresolved, stillTyping: boolean): Pendi
   const pending = draft.next.inFlight.find(other => sameKey(other.key, key));
   if (!pending) return undefined;
   if (!stillTyping) settleDoubt(draft, key.attempt);
-  const { typingSince = draft.now, ...rest } = pending;
+  // An answer to an earlier copy of the attempt can say that nothing was typed, and this one that it is being typed now.
+  const { typingSince = draft.now, refused: _refused, ...rest } = pending;
   // If nothing was typed, the attempt is as good as new.
   const now: Pending = stillTyping ? { ...rest, typingSince }
-    : { ...rest, startedAt: draft.now, sequence: draft.next.sessions.get(key.session)?.sequence ?? 0 };
+    : { ...rest, startedAt: draft.now, sequence: draft.next.sessions.get(key.session)?.sequence ?? 0, refused: true };
   draft.next.inFlight = draft.next.inFlight.map(other => other === pending ? now : other);
   if (stillTyping) draft.wakeAt = draft.now + TYPING;
+  else if (isWake(now) && now.mail.source.waits) wakes.writeAnew(draft, now);
   return now;
 }
 
@@ -250,7 +253,7 @@ export function deliver(draft: Draft, mail: Sent, session: string): void {
   }
   const known = draft.next.sessions.get(session);
   const turn = known?.activeTurn ?? null;
-  const { atRestIn: old, ...rest } = pending;
+  const { atRestIn: old, refused: _refused, ...rest } = pending;
   // Asked again, as after a reconnect, it was still sent at rest in the turn that is open.
   const now: Pending = turn !== null && (known?.ready || old === turn) ? { ...rest, atRestIn: turn } : rest;
   draft.next.inFlight = draft.next.inFlight.map(other => other === pending ? now : other);
@@ -264,8 +267,8 @@ const interruptsFirst = (a: Pick<Mail, "delivery">, b: Pick<Mail, "delivery">) =
   Number(b.delivery === "interrupt") - Number(a.delivery === "interrupt");
 
 /**
- * The oldest prompt or timer, or before that a wake for the signals that are older. Those that are not worth one stay, and do
- * not hold up the prompt.
+ * The oldest prompt or timer, or before that a wake for the signals that are older, and for the prompts to workers that were
+ * due before. Those that are not worth one stay, and do not hold up the prompt.
  */
 function nextFor(draft: Draft, session: string): Sent | null {
   const mine = draft.next.mailbox.filter(mail => recipient(draft.next, mail.target) === session);
@@ -276,8 +279,10 @@ function nextFor(draft: Draft, session: string): Sent | null {
   // One wake at a time. Asked again, it has the same text, whatever has come since.
   const open = draft.next.inFlight.filter(isWake)
     .find(pending => pending.key.session === session && wakes.tellsItsReader(draft.next, pending));
-  if (!open) return wakes.assemble(draft, session, older) ?? prompt;
-  const isOlder = older.flatMap(unitsOf).some(({ events }) => events.some(id => open.mail.source.events.includes(id)));
+  if (!open) return wakes.assemble(draft, session, older, first?.createdAt ?? draft.now) ?? prompt;
+  const { events: named } = open.mail.source;
+  const isOlder = older.flatMap(unitsOf).some(({ events }) => events.some(id => named.includes(id)))
+    || unread(draft.next).some(({ event }) => named.includes(event));
   return isOlder ? open.mail : prompt;
 }
 
@@ -288,9 +293,12 @@ export function dispatch(draft: Draft): void {
   for (const pending of draft.next.inFlight) {
     if (expired(draft, pending) && isCurrent(draft.next, pending)) abandoned(draft, pending.key);
   }
-  const waiting = [...draft.next.mailbox].sort(interruptsFirst);
+  const readers = [
+    ...[...draft.next.mailbox].sort(interruptsFirst).map(mail => recipient(draft.next, mail.target)),
+    ...unread(draft.next).map(({ reader }) => reader),
+  ];
   const sent = new Set<string>();
-  for (const session of new Set(waiting.map(mail => recipient(draft.next, mail.target)))) {
+  for (const session of new Set(readers)) {
     if (session === null || !draft.next.sessions.get(session)?.ready || !draft.online(session)) continue;
     const mail = nextFor(draft, session);
     if (!mail) continue;

@@ -3,7 +3,7 @@
 import type { Session, State, StuckCause } from "./contract";
 import { recipient, sameTarget, type Draft, type Queued, type Sent } from "#otp/draft";
 import { forget, place } from "#otp/mailbox";
-import { sessionStatus } from "#otp/queries";
+import { isInTurn } from "#otp/queries";
 import { aboutOf, format, stuck as words } from "#otp/signals";
 
 type Stuck = State["stuck"] extends ReadonlyMap<string, infer T> ? T : never;
@@ -28,15 +28,6 @@ function open(state: State): ReadonlyMap<string, Prompt> {
   for (const { mail } of state.inFlight) add(mail, false);
   for (const { mail } of state.unresolved) add(mail, true);
   return prompts;
-}
-
-/**
- * Also while it waits for a person, which is reported as blocked. A turn that is long over shows as open again once the
- * next delivery has shut the gate. That it was open is remembered by the silence.
- */
-function isInTurn(worker: Session): boolean {
-  const status = sessionStatus(worker);
-  return status === "input_required" || (status === "working" && worker.silence !== null);
 }
 
 /** The first that holds, or null if the prompt only waits for its turn. */

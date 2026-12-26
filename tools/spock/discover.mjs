@@ -24,6 +24,7 @@ export const drives = [
   "specs/settle.spock",
   "specs/stuck-prompt.spock",
   "specs/supervision-v2.spock",
+  "specs/waiting-prompts.spock",
   "specs/wake-batching.spock",
   ...rustDrives,
   ...find("packages/*/drive/*.spock"),
@@ -31,7 +32,7 @@ export const drives = [
 
 export const specs = find("specs/**/*.spock");
 // These take minutes each. All others together take about three.
-const largeSpecs = ["specs/delivery.spock", "specs/ono-otp.spock", "specs/role-timer.spock"];
+const largeSpecs = ["specs/delivery.spock", "specs/ono-otp.spock", "specs/role-timer.spock", "specs/waiting-prompts.spock"];
 
 /** One shard for each file in `alone`, and one named `rest` for the others. */
 function shards(files, alone) {

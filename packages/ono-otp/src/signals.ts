@@ -126,6 +126,18 @@ const STUCK: Record<StuckCause, string> = {
 export const stuck = (cause: StuckCause, requestId: string, minutes: number) =>
   `prompt ${clip(inline(requestId), 60)} has been stuck for ${minutes} minutes: ${STUCK[cause]}`;
 
+const IDS = 10;
+
+/** Prompts by their IDs, and never by their text: what they say is for the worker alone. */
+export function waiting(requests: readonly string[], minutes: number, behind: string): string {
+  const time = `${minutes} minute${minutes === 1 ? "" : "s"}`;
+  const ids = requests.slice(0, IDS).map(id => clip(inline(id), 60)).join(", ")
+    + (requests.length > IDS ? ` and ${requests.length - IDS} more` : "");
+  // It can have waited behind other turns before, or for its host.
+  return requests.length === 1 ? `1 prompt has waited for ${time}, now behind ${behind}: ${ids}`
+    : `${requests.length} prompts wait, the oldest for ${time}, now behind ${behind}: ${ids}`;
+}
+
 export const aboutOf = ({ host, emoji, name }: Session): About => ({ host, label: inline(`${emoji} ${name}`) });
 
 /** With the agentId that the agents_* tools take. */

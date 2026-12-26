@@ -3,6 +3,7 @@ import type {
 } from "./contract";
 import { submissionKey, invalid, nameKey, notFound, recipient } from "#otp/draft";
 import { timersOf } from "#otp/timers";
+import { waiting } from "#otp/units";
 
 type Lookup<T> = Result<T>;
 
@@ -31,9 +32,18 @@ export function project(state: Directory & Schedule, by: { projectId: string } |
   return { ok: true, value: { revision: state.revision, project: found, members, timers: timersOf(state, found.id) } };
 }
 
-/** Whether mail waits for this session, itself or as an orchestrator. */
-export const waitsFor = (state: State, session: string) =>
-  state.mailbox.some(({ target }) => recipient(state, target) === session);
+/**
+ * Whether anything waits for this session's tab, itself or as an orchestrator: mail, or a wake that it was sent and has not
+ * taken. That can speak only of prompts to a worker, for which there is no mail.
+ */
+export function waitsFor(state: State, session: string): boolean {
+  const sent = [
+    ...state.inFlight.filter(({ key }) => key.session === session).flatMap(({ mail }) => mail.source.type === "wake" ? mail.source.events : []),
+    ...state.past.filter(wake => wake.session === session && !wake.taken).flatMap(({ events }) => events),
+  ];
+  return state.mailbox.some(({ target }) => recipient(state, target) === session)
+    || waiting(state, sent).some(({ reader }) => reader === session);
+}
 
 export type SessionStatus = "starting" | "idle" | "working" | "input_required" | "unavailable" | "archived";
 
@@ -53,6 +63,15 @@ export function sessionStatus(session: Session): SessionStatus {
   // Nothing is running. The gate may still be shut, for example by a composer hold. An adopted agent
   // was there before, so it may have nothing to say until somebody clears that.
   return session.sequence === 0 && session.adoption === null ? "starting" : "idle";
+}
+
+/**
+ * Also while it waits for a person, which is reported as blocked. A turn that is long over shows as open again once the
+ * next delivery has shut the gate. That it was open is remembered by the silence.
+ */
+export function isInTurn(worker: Session): boolean {
+  const status = sessionStatus(worker);
+  return status === "input_required" || (status === "working" && worker.silence !== null);
 }
 
 /** Beside its background jobs a turn stays open although nothing runs that Esc could stop. */
