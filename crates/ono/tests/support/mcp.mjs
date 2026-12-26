@@ -1,6 +1,6 @@
 // An MCP server on stdio with one tool, `wait`, whose call lasts until there is the file
-// that it is given.
-import { existsSync } from "node:fs";
+// that it is given. Beside that one, it makes a file `.offered` once it has named its tool.
+import { existsSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 
@@ -17,7 +17,8 @@ input.on("line", async (line) => {
   }
   if (method === "tools/list") {
     const wait = { name: "wait", description: "Waits.", inputSchema: { type: "object", properties: {} } };
-    return answer(id, { tools: [wait] });
+    answer(id, { tools: [wait] });
+    return writeFileSync(`${file}.offered`, "");
   }
   if (method === "tools/call") {
     while (!existsSync(file)) await sleep(20);

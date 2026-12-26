@@ -153,6 +153,7 @@ fn a_prompt_is_taken_beside_tasks_that_are_only_counted() {
     team.rig.allow_jobs();
     team.rig.add_mcp_server();
     let agent = team.open("worker");
+    team.rig.until_mcp_server(session(&agent));
     team.rig.call_tool(&json!([[shell(321), mcp_call()]]));
     team.prompt(&agent, "first", "Start both.");
     until_beside(&team, &agent, "2 background tasks");
@@ -178,6 +179,7 @@ fn a_worker_whose_subagent_works_beside_other_tasks_is_given_nothing() {
     team.rig.allow_jobs();
     team.rig.add_mcp_server();
     let agent = team.open("worker");
+    team.rig.until_mcp_server(session(&agent));
     team.rig.hold_model_for("Work of the subagent");
     let subagent = json!({"name": "Agent", "arguments": {
         "description": "side job", "prompt": "Work of the subagent.",

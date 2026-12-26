@@ -603,6 +603,12 @@ impl Rig {
             all["env"]["CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS"] = json!("1000");
         });
     }
+    /// Before that the model is not offered the tool, and calls nothing.
+    pub fn until_mcp_server(&self, id: &str) {
+        self.wait(id, "the MCP server", || {
+            self.file("answer.offered").exists().then_some(())
+        });
+    }
     pub fn end_mcp_task(&self) {
         fs::write(self.file("answer"), "").unwrap();
     }
