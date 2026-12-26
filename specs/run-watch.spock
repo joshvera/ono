@@ -9,8 +9,10 @@
 //
 // History, only to state properties: `blind`, `late` and `wrong`.
 //
-// The tests at the end replay the same model against the real code: tools/pr-watch/drive/runs.mjs.
+// The tests at the end replay the same models against the real code: tools/pr-watch/drive/runs.mjs.
 
+// Whether all of it can happen, or only what matters to a run that cannot be read: its end, looks and restarts.
+const ALL_HAPPENS: Bool;
 // After how many looks in a row that could not read the run it says so.
 const PATIENCE: Int;
 // What run-watch does.
@@ -155,7 +157,7 @@ impl World {
     // ─── GitHub, ono-worker and the agent ──────────────────────────────────
 
     action job_fails(self) -> World {
-        require self.phase(self.attempts) == Going;
+        require ALL_HAPPENS && self.phase(self.attempts) == Going;
         self.becomes(Failing)
     }
 
@@ -167,7 +169,7 @@ impl World {
     }
 
     action rerun(self) -> World {
-        require self.attempts == 1 && (self.first == Passed || self.first == Failed);
+        require ALL_HAPPENS && self.attempts == 1 && (self.first == Passed || self.first == Failed);
         Self { ..self, attempts: 2, looked: false }
     }
 
@@ -177,19 +179,19 @@ impl World {
     }
 
     action set_reachable(self, reachable: Bool) -> World {
-        require reachable != self.reachable;
+        require ALL_HAPPENS && reachable != self.reachable;
         Self { ..self, reachable: reachable, looked: false }
     }
 
     action leave(self) -> World {
-        require self.present;
+        require ALL_HAPPENS && self.present;
         Self { ..self, present: false, looked: false }
     }
 
     // Only for what can be read and has not happened yet, and by an agent that ono-worker has. Whoever asks is told so
     // at once otherwise, and nothing is written down.
     action ask(self, which: Which) -> World {
-        require self.request(which).stage == Unasked;
+        require (ALL_HAPPENS || which == A) && self.request(which).stage == Unasked;
         require self.readable && self.reachable && self.present;
         require news_of(which, self.phase(self.attempts)) == None;
         let asked = Request { ..unasked(), stage: Open, attempt: self.attempts };
@@ -197,7 +199,7 @@ impl World {
     }
 
     action cancel(self, which: Which) -> World {
-        require self.request(which).stage == Open;
+        require ALL_HAPPENS && self.request(which).stage == Open;
         Self { ..self.with(which, self.request(which).leaves(Cancelled)), looked: false }
     }
 
@@ -279,16 +281,22 @@ impl World {
         Self { ..done, looked: self.reachable }
     }
 
+    // Hardly any calls to GitHub are left this hour. Nothing is read, and that is no miss: the next hour has more.
+    action look_without_calls(self) -> World {
+        require ALL_HAPPENS;
+        Self { ..self, looked: false }
+    }
+
     // ono-worker takes the prompt about `which`, but run-watch never hears that.
     action look_and_lose_the_answer(self, which: Which) -> World {
-        require self.reachable && self.reads().finds(which) != None;
+        require ALL_HAPPENS && self.reachable && self.reads().finds(which) != None;
         let done = self.reads().settles(A, which == A, false).settles(B, which == B, false);
         Self { ..done, looked: false }
     }
 
     // `which` is cancelled after its run was read.
     action look_and_cancel(self, which: Which) -> World {
-        require self.request(which).stage == Open;
+        require ALL_HAPPENS && self.request(which).stage == Open;
         let done = self.reads().settles(A, false, which == A).settles(B, false, which == B);
         Self { ..done, looked: false }
     }
@@ -315,6 +323,7 @@ impl World {
             },
             self.restart(),
             self.look(),
+            self.look_without_calls(),
             any which: Which {
                 self.look_and_lose_the_answer(which)
             },
@@ -357,6 +366,7 @@ impl World {
 }
 
 model runs {
+    const ALL_HAPPENS = true;
     const PATIENCE = 2;
     const STAYS_WITH_ITS_ATTEMPT = true;
     const ONE_ID_FOR_ALL_NEWS = true;
@@ -377,6 +387,12 @@ model runs {
         World::nothing_is_lost,
     ];
     deadlock = false;
+}
+
+// A part of it, so that its replay gets to long rows of looks.
+model reading {
+    ..runs;
+    const ALL_HAPPENS = false;
 }
 
 // Controls. Each one has to fail.
@@ -416,14 +432,14 @@ model gives_up_without_a_word {
 }
 
 model counts_every_miss {
-    ..runs;
+    ..reading;
     const COUNTS_ONLY_IN_A_ROW = false;
     invariants = [World::only_what_is_true];
     expect = invariant(World::only_what_is_true);
 }
 
 model forgets_the_count {
-    ..runs;
+    ..reading;
     const COUNT_IS_SAVED = false;
     invariants = [World::never_silent_for_ever];
     expect = invariant(World::never_silent_for_ever);
@@ -450,6 +466,7 @@ test runs_drive {
     mode = drive;
     runtime = node;
     entry = "tools/pr-watch/drive/runs.mjs";
+    args = ["runs"];
     seeds = 512;
     steps = 80;
     coverage = strict;
@@ -457,10 +474,17 @@ test runs_drive {
     expect = ok;
 }
 
+test reading_drive {
+    ..runs_drive;
+    model = reading;
+    args = ["reading"];
+    coverage = partial;
+}
+
 // Copies of the code with one rule broken: tools/pr-watch/drive/mutations.mjs.
 test follows_a_rerun {
     ..runs_drive;
-    args = ["follows_a_rerun"];
+    args = ["runs", "follows_a_rerun"];
     coverage = partial;
     seeds = 2048;
     expect = diverges;
@@ -468,51 +492,58 @@ test follows_a_rerun {
 
 test names_the_prompt_after_the_news {
     ..follows_a_rerun;
-    args = ["names_the_prompt_after_the_news"];
+    args = ["runs", "names_the_prompt_after_the_news"];
 }
 
 test overlooks_a_cancel {
     ..follows_a_rerun;
-    args = ["overlooks_a_cancel"];
+    args = ["runs", "overlooks_a_cancel"];
 }
 
 test forgets_before_it_is_taken {
     ..follows_a_rerun;
-    args = ["forgets_before_it_is_taken"];
+    args = ["runs", "forgets_before_it_is_taken"];
 }
 
 test gives_up_without_a_word {
     ..follows_a_rerun;
-    args = ["gives_up_without_a_word"];
+    args = ["runs", "gives_up_without_a_word"];
 }
 
 test counts_every_miss {
     ..follows_a_rerun;
-    args = ["counts_every_miss"];
+    model = reading;
+    args = ["reading", "counts_every_miss"];
 }
 
 test forgets_the_count {
     ..follows_a_rerun;
-    args = ["forgets_the_count"];
+    model = reading;
+    args = ["reading", "forgets_the_count"];
 }
 
 test keeps_what_nobody_can_take {
     ..follows_a_rerun;
-    args = ["keeps_what_nobody_can_take"];
+    args = ["runs", "keeps_what_nobody_can_take"];
 }
 
 test tells_a_failed_job_to_all {
     ..follows_a_rerun;
-    args = ["tells_a_failed_job_to_all"];
+    args = ["runs", "tells_a_failed_job_to_all"];
+}
+
+test uses_up_the_reserve {
+    ..follows_a_rerun;
+    args = ["runs", "uses_up_the_reserve"];
 }
 
 // These two are what `ask` requires.
 test asks_about_what_has_happened {
     ..follows_a_rerun;
-    args = ["asks_about_what_has_happened"];
+    args = ["runs", "asks_about_what_has_happened"];
 }
 
 test asks_for_an_agent_that_is_gone {
     ..follows_a_rerun;
-    args = ["asks_for_an_agent_that_is_gone"];
+    args = ["runs", "asks_for_an_agent_that_is_gone"];
 }

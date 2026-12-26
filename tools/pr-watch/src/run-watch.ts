@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import process from "node:process";
 import { parseArgs } from "node:util";
 import { ask, ownAgent, ownSession } from "#pr-watch/ask";
+import type { Wish } from "#pr-watch/ask";
 import { expand, parseConfig, readToken } from "#pr-watch/config";
 import { gh } from "#pr-watch/github";
 import { connect } from "#pr-watch/ono";
@@ -20,17 +21,18 @@ const USAGE = `usage: run-watch.ts add RUN [--first-failure] [--agent ID]
 
 Asks pr-watch to prompt an agent, once, when a GitHub Actions run has ended. Then end your turn instead of watching it.
 
-  RUN              the run's URL, or its number with --repo OWNER/REPO
+  RUN              the run's URL, or its number with --repo OWNER/REPO. Its latest attempt, unless the URL names one
   --first-failure  as soon as a job has failed, or when the run ends if none does
   --agent ID       whom to prompt, as <host>:<session>. Default: the agent that runs this
   --config FILE    of pr-watch. Default: ~/.config/ono-pr-watch/config.json`;
 
-const RUN_URL = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/actions\/runs\/(\d+)(?:[/?#].*)?$/;
+const RUN_URL = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/actions\/runs\/(\d+)(?:\/attempts\/(\d+))?(?:[/?#].*)?$/;
 
-function runOf(given: string, repo: string | undefined): Pick<Request, "repo" | "run"> {
-  const [, inUrl, number = given] = RUN_URL.exec(given) ?? [];
-  if (!/^[1-9]\d{0,14}$/.test(number)) throw new Error("RUN must be the URL of a run, or its number");
-  return { repo: repoOf(inUrl ?? repo, inUrl === undefined ? "--repo" : "the repository in the URL"), run: Number(number) };
+function runOf(given: string, repo: string | undefined): Pick<Wish, "repo" | "run" | "attempt"> {
+  const [, inUrl, number = given, attempt] = RUN_URL.exec(given) ?? [];
+  if (![number, attempt ?? "1"].every(one => /^[1-9]\d{0,14}$/.test(one))) throw new Error("RUN must be the URL of a run, or its number");
+  const run = { repo: repoOf(inUrl ?? repo, inUrl === undefined ? "--repo" : "the repository in the URL"), run: Number(number) };
+  return attempt === undefined ? run : { ...run, attempt: Number(attempt) };
 }
 
 const onoLs = (): Promise<string> => new Promise((resolve, reject) => {

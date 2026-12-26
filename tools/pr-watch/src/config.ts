@@ -29,7 +29,7 @@ export type Config = {
 };
 
 const KEYS = ["workerUrl", "mcpTokenEnv", "mcpTokenFile", "intervalSeconds", "maxWakesPerHour", "repos", "hostWatch"];
-export const REPO = /^[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+$/;
+const REPO = /^[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+$/;
 /** A request ID has at most 128 characters, and up to 50 of them are not the repository. */
 const LONGEST_REPO = 78;
 

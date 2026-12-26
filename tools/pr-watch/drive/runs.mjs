@@ -1,6 +1,6 @@
 // `spock test` starts this to replay specs/run-watch.spock against the real run-watch: its files on disk, what `add` does,
-// and its client of ono-worker. Only gh and the network are made up. With the name of a mutation, it replays a copy of the
-// code with that rule broken.
+// and its client of ono-worker. Only gh and the network are made up. The arguments are the model and, if one rule is to be
+// broken in the code, the name of a mutation.
 //
 // What is written down and what was sent are read back from there. `blind`, `late` and `wrong` are the spec's history.
 import { createInterface } from "node:readline";
@@ -8,7 +8,12 @@ import { breakRule } from "./mutations.mjs";
 
 const PATIENCE = 2;
 const RUN = 7;
-const [broken] = process.argv.slice(2);
+const [model, broken] = process.argv.slice(2);
+if (model !== "runs" && model !== "reading") throw new Error(`unknown model ${model}`);
+/** What the smaller model leaves out is refused here too. */
+const LEFT_OUT = new Set(model === "runs" ? [] : [
+  "job_fails", "rerun", "set_reachable", "leave", "cancel", "look_without_calls", "look_and_lose_the_answer", "look_and_cancel",
+]);
 if (broken) breakRule(broken);
 // Loaded after the hook, so that the broken rule is in every module.
 const { AGENT, setup } = await import("../test/support/runs.mjs");
@@ -23,7 +28,7 @@ const UNTIL = { A: "end", B: "failure" };
 
 function newsIn(text) {
   const found = Object.entries({
-    EndsWell: "ended: success.", EndsBadly: "ended: failure.", JobFailed: "1 job has failed", CannotRead: "could not be read",
+    EndsWell: "ended: success.", EndsBadly: "ended: failure.", JobFailed: "a job has failed", CannotRead: "could not be read",
   }).filter(([, words]) => text.includes(words));
   if (found.length !== 1) throw new Error(`no news in: ${text}`);
   return found[0][0];
@@ -116,6 +121,11 @@ async function world() {
         return true;
       case "restart": it.restart(); return true;
       case "look": await look(); return true;
+      case "look_without_calls":
+        hub.remaining = 999;
+        await it.look();
+        hub.remaining = 4_000;
+        return true;
       case "look_and_lose_the_answer": {
         if (!desk.reachable || !await isOpen(argument)) return false;
         const { id, attempt, blind } = asked[argument];
@@ -129,9 +139,14 @@ async function world() {
         if (!await isOpen(argument)) return false;
         const { gh } = it;
         it.gh = async args => {
-          await requests.remove(asked[argument].id);
-          asked[argument].cancelled = true;
-          return gh(args);
+          try {
+            return await gh(args);
+          } finally {
+            if (args[1] !== "rate_limit") {
+              await requests.remove(asked[argument].id);
+              asked[argument].cancelled = true;
+            }
+          }
         };
         await look();
         it.gh = gh;
@@ -142,6 +157,7 @@ async function world() {
   }
 
   async function step(action, [argument]) {
+    if (LEFT_OUT.has(action) || (model === "reading" && action === "ask" && argument === "B")) return false;
     if (!await act(action, argument)) return false;
     looked = action === "look" && desk.reachable;
     return true;

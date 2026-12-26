@@ -186,7 +186,7 @@ update to the first version with run-watch, restart pr-watch once. Until then `a
 
 - **Whoever asks is told, or hears at once that nobody will.** `add` writes nothing down if pr-watch has not looked for 5 minutes, or if it cannot read the run or
   find the agent. If the run cannot be read later, at 30 looks in a row (half an hour), that is told, and the request ends.
-- **A request is about one attempt**, the latest one when it was made. If somebody runs it again, the end of the first attempt is still told, and the second needs a new request.
+- **A request is about one attempt**, the latest one when it was made, or the one that the URL names (`…/attempts/1`). If somebody runs it again, the end of the first attempt is still told, and the second needs a new request.
   Right after `gh run rerun`, see that `add` names the new attempt.
 - A run that waits for an approval has not ended. A cancelled one has.
 - A job with `continue-on-error` that fails is a failed job for `--first-failure`.
@@ -194,10 +194,13 @@ update to the first version with run-watch, restart pr-watch once. Until then `a
 - The request ID is `run-watch:<request>`, whatever the news. If an answer of `ono-worker` is lost, the second try is not a second prompt.
 - **If the agent has ended, was archived or erased, the request is dropped** and logged as `gone`. Nobody else is told instead. An agent that was woken with `agents_wake` has a new ID and has to ask again.
 - Each request is one prompt, so `maxWakesPerHour` does not count them. They are in `wakes.jsonl` too, with `run` and `agentId`.
-- It costs one request to GitHub for each run and look, and one more for each 100 jobs with `--first-failure`. No look begins another run after 40 of them (at 60 seconds between looks) or after a minute.
-  The runs that are left out come first at the next. If GitHub says that the limit is reached, the look ends.
+- It costs one request to GitHub for each run and look, and with `--first-failure` one more for each 100 jobs, until one has failed. A look makes no more than 40 of them (at 60 seconds between looks) and
+  starts none after a minute. The runs that are left out come first at the next.
+- **pr-watch, agents and you share GitHub's 5000 requests an hour.** While fewer than 1000 are left, no run is read, and the news waits. That is said once on stderr, and is not a look that failed.
+- Runs and pull requests are looked at side by side, so neither waits while the other hangs.
 - The prompt has only numbers and fixed words, and the repository as it was asked for. Any program of yours can write a request, as it can use the token.
-- `add` finds out who you are from `ono ls`, by the ID that Claude Code and Codex give to their tools, and by the tab for other harnesses. A sandbox that keeps an agent from the network
+- `add` finds out who you are from `ono ls`, by the ID that Claude Code and Codex give to their tools, and by the tab for other harnesses. If it finds the IDs of both, one runs inside the other,
+  and it asks for `--agent` rather than guess. A sandbox that keeps an agent from the network
   or from `~/.config/ono-pr-watch` keeps it from asking too.
 
 [What GitHub answers](../../docs/research/2026-12-25-workflow-runs.md) and [the rules](../../specs/run-watch.spock), which are replayed against this code.

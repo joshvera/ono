@@ -3,7 +3,6 @@
 // cancels never touches that one.
 import { mkdir, readdir, readFile, unlink } from "node:fs/promises";
 import { join } from "node:path";
-import { REPO } from "#pr-watch/config";
 import { fields, integer, json, map, Malformed, matching, oneOf } from "#pr-watch/parse";
 import { isMissing, writeWhole } from "#pr-watch/state";
 
@@ -41,7 +40,7 @@ export type Requests = {
 
 export const ID = /^[0-9a-f]{12}$/;
 export const agentIdOf = matching(/^[A-Za-z0-9_.-]{1,64}:[A-Za-z0-9_.:-]{1,128}$/);
-export const repoOf = matching(REPO);
+export const repoOf = matching(/^[A-Za-z0-9-]{1,39}\/(?!\.{1,2}$)[A-Za-z0-9_.-]{1,100}$/);
 
 export function parseRequest(source: string, id: string): Request {
   const one = fields(json(source, id), id);

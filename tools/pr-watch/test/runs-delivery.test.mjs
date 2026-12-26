@@ -1,7 +1,8 @@
 // run-watch against the shipped ono-worker, in workerd on this machine, with a simulated onod.
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -155,9 +156,55 @@ test("the programs: whoami, add, list, a dry run that leaves no trace, one promp
   assert.match(again.stdout, /attempt 1, to fail or end/);
   assert.equal((await run("run-watch", "cancel", again.stdout.slice(0, 12))).code, 0);
   assert.deepEqual(await files(), []);
+  await show("completed", "success");
+  assert.match((await run("run-watch", "add", `${url}/attempts/1`)).stdout, /attempt 1: ended: success/);
+  assert.match((await run("run-watch", "add", `${url}/attempts/2`)).stderr, /HTTP 404/, "not the latest instead");
   const twice = await run("run-watch", "cancel", again.stdout.slice(0, 12));
   assert.deepEqual([twice.code, twice.stdout], [1, ""]);
   for (const wrong of [[], ["add"], ["add", "7"], ["add", "https://example.test/7"], ["cancel", "../config"], ["list", "x"], ["add", url, "--agent", "me"]]) {
     assert.equal((await run("run-watch", ...wrong)).code, 1, wrong.join(" "));
   }
+});
+
+/** pr-watch until it is stopped, with one request about a run whose reading takes for ever, or pull requests whose list does. */
+async function running(t, { hangs, broken = false }) {
+  const directory = await mkdtemp(join(tmpdir(), "run-watch-"));
+  await mkdir(join(directory, "runs"));
+  // A directory where the state is to be written.
+  if (broken) await mkdir(join(directory, "state.json.new"));
+  await writeFile(join(directory, "gh"), `#!/bin/sh
+case "$1 $2" in ${hangs}) exec sleep 60;; "api rate_limit") echo '{"resources":{"core":{"remaining":5000}}}';; api*) touch "${directory}/read"; exit 1;; *) echo "[]";; esac\n`, { mode: 0o755 });
+  await writeFile(join(directory, "runs", "0123456789ab.json"), JSON.stringify({ repo: REPO, run: 7, attempt: 1, until: "end", agentId: "mac:me", askedAt: 0 }));
+  await writeFile(join(directory, "tokens.json"), JSON.stringify({ mcp: "none" }));
+  await writeFile(join(directory, "config.json"), JSON.stringify({
+    workerUrl: "http://127.0.0.1:9", mcpTokenFile: join(directory, "tokens.json"), repos: { [REPO]: { projectId: "p1" } },
+  }));
+  const main = fileURLToPath(new URL("../src/main.ts", import.meta.url));
+  // A group of its own, so that the gh that hangs ends with it.
+  const child = spawn(process.execPath, [main, "--config", join(directory, "config.json")], {
+    detached: true, stdio: "ignore", env: { ...process.env, PATH: directory + delimiter + process.env.PATH },
+  });
+  const ended = once(child, "exit");
+  t.after(async () => {
+    try { process.kill(-child.pid, "SIGKILL"); } catch { /* all have ended */ }
+    await ended;
+    await rm(directory, { recursive: true, force: true });
+  });
+  return { ended, has: async name => (await readdir(directory)).includes(name) };
+}
+
+test("a run that takes for ever to read does not keep pr-watch from its pull requests", async t => {
+  const { has } = await running(t, { hangs: '*/actions/runs/*' });
+  await eventually(() => has("state.json"), "the baseline of the pull requests", 10_000);
+});
+
+test("pull requests that take for ever to read do not keep an agent waiting", async t => {
+  const { has } = await running(t, { hangs: '"pr list"' });
+  await eventually(() => has("read"), "a look at the run", 10_000);
+});
+
+test("trouble that ends pr-watch ends all of it, also while a run is read, so that launchd starts it again", async t => {
+  const { ended } = await running(t, { hangs: '*/actions/runs/*', broken: true });
+  const [code] = await Promise.race([ended, new Promise(resolve => setTimeout(resolve, 10_000, ["it still runs"]))]);
+  assert.equal(code, 1);
 });

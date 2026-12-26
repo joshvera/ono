@@ -4,7 +4,7 @@ import type { Gh } from "#pr-watch/github";
 import type { Agents } from "#pr-watch/ono";
 import { fields, json } from "#pr-watch/parse";
 import type { Request, Requests } from "#pr-watch/requests";
-import { latestAttempt, newsOf, readAttempt } from "#pr-watch/runs";
+import { latestAttempt, readEnd, readFailedJob } from "#pr-watch/runs";
 
 const MINUTE = 60_000;
 
@@ -13,7 +13,8 @@ export type AskDeps = {
   /** Of pr-watch. */
   intervalSeconds: number;
 };
-export type Wish = Pick<Request, "repo" | "run" | "until" | "agentId">;
+/** Without an attempt it is about the latest one. */
+export type Wish = Pick<Request, "repo" | "run" | "until" | "agentId"> & { attempt?: number };
 /** Either there is a request now, or what it would wait for has happened already. */
 export type Asked = { request: Request } | { attempt: number; facts: string };
 
@@ -25,30 +26,36 @@ export async function ask({ requests, gh, ono, now, newId, intervalSeconds }: As
     throw new Error(`pr-watch does not run, or is older than run-watch. ${last}, so nobody would tell you`);
   }
   if (!await ono.isLive(wish.agentId)) throw new Error(`ono-worker has no open agent ${wish.agentId}`);
-  const attempt = await latestAttempt(gh, wish);
-  const news = newsOf(wish.until, await readAttempt(gh, { ...wish, attempt }, wish.until === "failure"));
+  const attempt = wish.attempt ?? await latestAttempt(gh, wish);
+  const about = { ...wish, attempt };
+  const news = await readEnd(gh, about) ?? (wish.until === "failure" ? await readFailedJob(gh, about) : null);
   if (news !== null) return { attempt, facts: news.facts };
   const same = (await requests.list()).requests.find(one => one.repo.toLowerCase() === wish.repo.toLowerCase()
     && one.run === wish.run && one.attempt === attempt && one.until === wish.until && one.agentId === wish.agentId);
   if (same !== undefined) return { request: same };
-  const request = { ...wish, id: newId(), attempt, askedAt: now() };
+  const request = { ...about, id: newId(), askedAt: now() };
   await requests.add(request);
   return { request };
 }
 
+/** They name the conversation to their tools, so without a name this is not one of them. */
+const NAMING: ReadonlySet<unknown> = new Set(["claude", "codex"]);
+
 /**
  * The session whose tool this process is, from what `ono ls --json` prints. The harness's own name for the conversation
- * decides. REX_BLOCK counts only without one, because a daemon that several tabs share has that of the first tab.
+ * decides. With two of them, one harness runs inside the other, and nothing says which one asks. REX_BLOCK counts only
+ * for a harness that gives no name, because a daemon that several tabs share has that of the first tab.
  */
 export function ownSession(lines: string, env: Record<string, string | undefined>): string {
   const sessions = lines.split("\n").filter(line => line !== "").map(line => fields(json(line, "ono ls"), "ono ls"));
   const conversations = [env.CLAUDE_CODE_SESSION_ID, env.CODEX_THREAD_ID].filter(one => one !== undefined && one !== "");
+  const [named] = conversations;
   const block = env.REX_BLOCK;
-  const found = sessions.filter(({ ended, conversation, tab }) => ended !== true && (conversations.length > 0
-    ? conversations.some(one => one === conversation)
-    : block !== undefined && block !== "" && typeof tab === "string" && tab.endsWith(`/${block}`)));
+  const found = sessions.filter(({ ended, harness, conversation, tab }) => ended !== true && (named !== undefined
+    ? conversation === named
+    : block !== undefined && block !== "" && !NAMING.has(harness) && typeof tab === "string" && tab.endsWith(`/${block}`)));
   const [session] = found;
-  if (found.length !== 1 || typeof session?.id !== "string") {
+  if (conversations.length > 1 || found.length !== 1 || typeof session?.id !== "string") {
     throw new Error("cannot tell which agent you are. Pass --agent with your ID, which agents_list has");
   }
   return session.id;

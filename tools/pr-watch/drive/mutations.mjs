@@ -27,7 +27,8 @@ const mutations = {
   counts_every_miss: ["runs", "misses.delete(request.id);", ""],
   forgets_the_count: ["runs", "(await requests.looks())?.misses", "(readsSoFar === 0 ? null : await requests.looks())?.misses"],
   keeps_what_nobody_can_take: ["runs", "error instanceof Refused && error.isFinal", "error instanceof Refused && error.code === null"],
-  tells_a_failed_job_to_all: ["runs", 'if (until !== "failure" || attempt.failedJobs === 0) return null;', "if (attempt.failedJobs === 0) return null;"],
+  tells_a_failed_job_to_all: ["runs", 'asking.filter(({ until }) => until === "failure")', "asking"],
+  uses_up_the_reserve: ["runs", "left < RESERVE", "left < 0"],
   asks_about_what_has_happened: ["ask", "if (news !== null) return { attempt, facts: news.facts };", ""],
   asks_for_an_agent_that_is_gone: ["ask", "if (!await ono.isLive(wish.agentId))", "if (false)"],
 };

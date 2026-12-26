@@ -22,8 +22,13 @@ export class Hub {
 
   /** Workflow runs of any repository, by number: their attempts, the first one first. */
   runs = new Map();
-  /** Set to make only the calls about runs fail. */
+  /** Set to make only the calls about runs fail, or only those about their jobs. */
   runError = null;
+  jobsError = null;
+  /** How many calls GitHub still allows this hour. Asking for that is free. */
+  remaining = 4_000;
+  /** The calls that count, by path. */
+  get runCalls() { return this.calls.map(([, path]) => path).filter(path => path.includes("/actions/runs/")); }
 
   /** Adds an attempt to a run. Without a conclusion it still runs. Each job is a conclusion, or null. */
   attempt(run, { conclusion = null, jobs = [null] } = {}) {
@@ -37,7 +42,10 @@ export class Hub {
     if (this.runError !== null) throw new Error(this.runError);
     const [route, query] = path.split("?");
     const [run, , number, jobs] = route.split("/").slice(5);
-    const attempts = this.runs.get(Number(run)) ?? [];
+    if (jobs !== undefined && this.jobsError !== null) throw new Error(this.jobsError);
+    // GitHub does not tell names apart by case.
+    const isHere = route.toLowerCase().startsWith(`repos/${REPO}/`);
+    const attempts = (isHere ? this.runs.get(Number(run)) : undefined) ?? [];
     const index = number === undefined ? attempts.length : Number(number);
     const found = attempts[index - 1];
     // As gh says it.
@@ -155,6 +163,7 @@ export class Hub {
     if (this.error !== null) throw new Error(this.error);
     if (args[0] === "api") {
       if (args[1] === "graphql") return this.#graphql(args);
+      if (args[1] === "rate_limit") return JSON.stringify({ resources: { core: { limit: 5_000, remaining: this.remaining } } });
       return /^repos\/[^/]+\/[^/]+\/actions\//.test(args[1]) ? this.#run(args[1]) : this.#rest(args[1]);
     }
     const option = name => args[args.indexOf(name) + 1];

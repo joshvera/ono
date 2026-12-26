@@ -29,7 +29,7 @@ declare module "node:path" {
   export function join(...parts: string[]): string;
 }
 declare module "node:process" {
-  const process: { env: Record<string, string | undefined>; exitCode: number | undefined };
+  const process: { env: Record<string, string | undefined>; exitCode: number | undefined; exit(code: number): never };
   export default process;
 }
 declare module "node:util" {

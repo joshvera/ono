@@ -55,26 +55,27 @@ async function main(): Promise<void> {
   });
   const files = requestsIn(join(dirname(path), "runs"));
   const requests: Requests = isDry ? { ...files, remove: async () => true, saveLooks: async () => {} } : files;
-  // At most 2400 calls of gh an hour. GitHub allows 5000, for everything that this user does.
-  const { look } = runWatcher(requests, deps, { reads: Math.max(4, Math.floor(config.intervalSeconds * 2 / 3)) });
-  // The runs first: each look at them is cut short after a while, and somebody waits for each.
-  const once = async () => {
-    const isFine = await look();
-    return await poll() && isFine;
-  };
+  // At 60 seconds, 2400 calls of gh an hour at most. At least 12, so that a run with a thousand jobs can be read.
+  const { look } = runWatcher(requests, deps, { reads: Math.max(12, Math.floor(config.intervalSeconds * 2 / 3)) });
   if (isDry || values.once) {
-    if (!await once()) process.exitCode = 1;
+    const isFine = await poll();
+    if (!await look() || !isFine) process.exitCode = 1;
     return;
   }
-  while (true) {
-    await once();
-    await new Promise<void>(resolve => { setTimeout(resolve, config.intervalSeconds * 1_000); });
-  }
+  const forever = async (once: () => Promise<boolean>) => {
+    while (true) {
+      await once();
+      await new Promise<void>(resolve => { setTimeout(resolve, config.intervalSeconds * 1_000); });
+    }
+  };
+  // They share no state. Each has its own pace, so that neither waits while the other one hangs.
+  await Promise.all([forever(poll), forever(look)]);
 }
 
 try {
   await main();
 } catch (error) {
   console.error(`pr-watch: ${error instanceof Error ? error.message : "unknown error"}`);
-  process.exitCode = 1;
+  // Also if the other of the two still works. launchd starts both again.
+  process.exit(1);
 }

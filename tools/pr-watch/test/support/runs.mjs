@@ -26,7 +26,10 @@ export class Desk {
     const refuse = (code, retry) => ({ isError: true, structuredContent: { error: { code, message: "no", retry } } });
     const take = structuredContent => ({ structuredContent });
     if (name === "hosts_list") return take({ hosts: [{ hostId: "linux" }, { hostId: "mac" }] });
-    if (name === "agents_get") return this.live.has(args.agentId) ? take({ agent: { status: "working" } }) : refuse("unknownAgent", "never");
+    if (name === "agents_get") {
+      if (this.live.has(args.agentId)) return take({ agent: { status: "working" } });
+      return args.agentId === AGENT ? take({ agent: { status: "unavailable" } }) : refuse("unknownAgent", "never");
+    }
     const key = `${args.agentId} ${args.requestId}`;
     if (this.taken.has(key)) return this.taken.get(key) === args.text ? take({ duplicate: true }) : refuse("idempotencyConflict", "never");
     if (!this.live.has(args.agentId)) return refuse("agentUnavailable", "never");
@@ -35,7 +38,10 @@ export class Desk {
     return take({ duplicate: false });
   }
 
+  /** Runs before each call. */
+  before = () => {};
   post = async (_url, { body }) => {
+    this.before();
     if (!this.reachable) throw new Error("no network");
     const { id, params: { name, arguments: args } } = JSON.parse(body);
     const result = this.#run(name, args);
@@ -66,9 +72,9 @@ export function setup({ patience = 30, reads = 40, ono } = {}) {
       it.fine = await it.watcher.look();
       return desk.prompts.slice(before).map(({ text }) => text);
     },
-    ask: (run, { until = "end", agentId = AGENT, repo = REPO } = {}) => ask({
+    ask: (run, { until = "end", agentId = AGENT, repo = REPO, attempt } = {}) => ask({
       requests, gh: hub.gh, ono: it.ono, now: () => hub.now, newId: () => String(++ids).padStart(12, "0"), intervalSeconds: 60,
-    }, { repo, run, until, agentId }),
+    }, { repo, run, until, agentId, ...(attempt === undefined ? {} : { attempt }) }),
     dispose: () => rmSync(directory, { recursive: true, force: true }),
   };
   let ids = 0;

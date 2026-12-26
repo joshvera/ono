@@ -9,6 +9,7 @@ Read with `gh` 2.103.2 on 2026-12-25, for `run-watch` in [`tools/pr-watch`](../.
 | Can the latest attempt be read there while it runs? | Yes. `status` and `conclusion` were those of `actions/runs/<id>` | Runs in progress in three large public repositories |
 | What has a run that goes on? | `conclusion: null`. Its jobs that have ended have their own `conclusion` already | The same |
 | What about a run, a repository or an attempt that is not there? | `HTTP 404` for each, with the same words. `gh` exits with 1 and says `gh: Not Found (HTTP 404)` | Made-up numbers |
+| How many calls are left, and does it cost one to ask? | `rate_limit` says `limit: 5000`, `remaining` and `used` for `core`. Four in a row left `remaining` as it was | This account |
 
 So `run-watch` asks for the attempt and never for the run, except once to find out which is the latest. A 404 cannot say whether a run was deleted or access to it was lost.
 
