@@ -4,7 +4,7 @@ import type {
 import { notFound, sameKey, without, type Draft, type Refusal } from "#otp/draft";
 import { replaceHostHolds } from "#otp/holds";
 import { readRename } from "#otp/label";
-import { abandoned, busy, forget, isCurrent, receive, resolve, taken } from "#otp/mailbox";
+import { abandoned, busy, forget, forgetAsked, isCurrent, receive, resolve, taken } from "#otp/mailbox";
 import { linkedOutcome } from "#otp/outcomes";
 import { end } from "#otp/roles";
 import { settleDoubt } from "#otp/runs";
@@ -379,6 +379,7 @@ export function connect(draft: Draft, host: Host): Refusal {
   }
   stuck.reconnect(draft, host.id);
   waiting.reconnect(draft, host.id);
+  forgetAsked(draft, host.id);
   for (const session of draft.next.sessions.values()) {
     const { id, assignment, ended } = session;
     if (!here(id) || ended) continue;

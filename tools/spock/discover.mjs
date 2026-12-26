@@ -19,6 +19,7 @@ export const drives = [
   "specs/heavy-queue.spock",
   "specs/heavy-switch.spock",
   "specs/host-watch.spock",
+  "specs/one-copy.spock",
   "specs/pr-watch.spock",
   "specs/role-timer.spock",
   "specs/settle.spock",

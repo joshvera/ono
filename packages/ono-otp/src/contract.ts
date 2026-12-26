@@ -170,6 +170,8 @@ type Pending = {
   atRestIn?: string;
   // onod has said that it typed nothing, and has not been asked again.
   refused?: true;
+  // Only a `turn`: it was sent over this connection and has no answer yet. A second copy could be typed after the first is refused.
+  asked?: true;
 };
 export type TurnOutcome = Outcome;
 export type SubmissionMeta = {

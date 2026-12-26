@@ -207,6 +207,15 @@ Object.assign(mutations, {
   an_interrupt_stops_a_turn_at_rest: ["agents", "session.activeTurn !== null && !session.ready", "session.activeTurn !== null"],
 });
 
+Object.assign(mutations, {
+  // one-copy.spock
+  a_turn_is_sent_twice: ["mailbox", "if (asked) draft.session", "if (false) draft.session"],
+  only_the_first_copy_is_alone: ["mailbox", 'mail.delivery === "turn" ? { ...rest, asked: true }', 'mail.delivery === "turn" && rest.typingSince === undefined ? { ...rest, asked: true }'],
+  busy_typing_is_no_answer: ["mailbox", "refused: _refused, asked: _asked, ...rest } = pending;", "refused: _refused, ...rest } = pending;"],
+  a_question_outlasts_the_connection: ["host", "  forgetAsked(draft, host.id);\n", ""],
+  a_ready_opens_the_tab_behind_a_turn: ["mailbox", "if (asked) draft.session(key.session, { ready: false });", "if (asked) continue;"],
+});
+
 export function breakRule(name) {
   const mutation = mutations[name];
   if (!mutation) throw new Error(`unknown mutation ${name}`);

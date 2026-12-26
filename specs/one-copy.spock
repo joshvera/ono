@@ -1,0 +1,369 @@
+// RFD 0001: a prompt that has to go now (`turn`) is refused if the tab is busy, and it must then never be typed.
+//
+// `ono-otp` sends an attempt again while it has no final answer. Whatever makes it ask can come at any time: `ready`, the report that some
+// prompt was taken, and every alarm, also one for something else. If a turn has two copies on their way, `onod` can refuse the first and type
+// the second, and the caller has heard `busy` by then. So a turn is asked about again only once `onod` has answered (`asked`).
+//
+// `Typing` is no final answer: it does not say whose attempt is being typed, so after it this one can still be refused or typed.
+//
+// `works`, `other`, `typed` and `taken` are the tab. `other` is another attempt that is being typed. `down` and `words` are on their way,
+// and are lost with the connection. In reality `onod` says `ready` again on the next one. Here an alarm stands for that.
+//
+// Not here: attempts that are given up on, the end of the session, and prompts that wait in the mailbox. A second copy of those does no harm,
+// because nobody is told that they were refused.
+
+// How many copies can be on their way, and how many words.
+const MOST: Int;
+const QUEUE: Int;
+// The rules.
+const ONE_COPY_AT_A_TIME: Bool;
+const ANY_ANSWER_COUNTS: Bool;
+const QUESTION_ENDS_WITH_THE_CONNECTION: Bool;
+const TAB_IS_NOT_READY_MEANWHILE: Bool;
+
+type Count = 0..=MOST;
+
+type Word =
+    | Ready
+    | Submitted
+    | Typing
+    | Refused
+    | Took
+
+type Turn =
+    | Unsent
+    | Asked
+    | Busy
+    | Delivered
+
+struct State {
+    // The tab.
+    works: Bool,
+    other: Bool,
+    typed: Bool,
+    taken: Bool,
+    // The connection.
+    up: Bool,
+    down: Count,
+    words: Seq<Word>,
+    // `ono-otp`: the turn, whether a copy of it has no answer yet, and whether the next prompt would be sent.
+    turn: Turn,
+    asked: Bool,
+    ready: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            works: false,
+            other: false,
+            typed: false,
+            taken: false,
+            up: true,
+            down: 0,
+            words: [],
+            turn: Unsent,
+            asked: false,
+            ready: false,
+        }
+    }
+
+    // ─── The tab and onod ────────────────────────────────────────────────────
+
+    fn says(self, word: Word) -> State {
+        State {
+            ..self,
+            words: if self.up { self.words.push(word) } else { self.words },
+        }
+    }
+
+    fn is_at_rest(self) -> Bool {
+        !self.works && !self.other && !self.typed
+    }
+
+    action agent_works(self) -> State {
+        require self.is_at_rest();
+        Self { ..self, works: true }
+    }
+
+    action agent_rests(self) -> State {
+        require self.works && self.words.len() < QUEUE;
+        State { ..self, works: false }.says(Ready)
+    }
+
+    action other_is_typed(self) -> State {
+        require self.is_at_rest();
+        Self { ..self, other: true }
+    }
+
+    action other_is_taken(self) -> State {
+        require self.other && self.words.len() < QUEUE;
+        State { ..self, other: false, works: true }.says(Submitted)
+    }
+
+    action turn_is_taken(self) -> State {
+        require self.typed && !self.taken && self.words.len() < QUEUE;
+        State { ..self, taken: true }.says(Submitted)
+    }
+
+    // The order of `Log::deliver`. A copy of what was typed is answered from its receipt.
+    action onod_answers(self) -> State {
+        require self.up && self.down > 0 && self.words.len() < QUEUE;
+        let now = State { ..self, down: self.down - 1 };
+        if self.taken {
+            now.says(Took)
+        } else {
+            if self.typed || self.other {
+                now.says(Typing)
+            } else {
+                if self.works { now.says(Refused) } else { State { ..now, typed: true }.says(Typing) }
+            }
+        }
+    }
+
+    action connection_breaks(self) -> State {
+        require self.up;
+        Self {
+            ..self,
+            up: false,
+            down: 0,
+            words: [],
+        }
+    }
+
+    // ─── ono-otp ─────────────────────────────────────────────────────────────
+
+    fn asks_onod(self) -> State {
+        if self.turn == Asked && self.up {
+            if self.asked && ONE_COPY_AT_A_TIME {
+                State {
+                    ..self,
+                    ready: self.ready && !TAB_IS_NOT_READY_MEANWHILE,
+                }
+            } else {
+                State {
+                    ..self,
+                    down: self.down + 1,
+                    asked: true,
+                    ready: false,
+                }
+            }
+        } else {
+            self
+        }
+    }
+
+    action prompt_comes(self) -> State {
+        require self.turn == Unsent && self.up;
+        State { ..self, turn: Asked }.asks_onod()
+    }
+
+    action reconnects(self) -> State {
+        require !self.up;
+        State {
+            ..self,
+            up: true,
+            asked: self.asked && !QUESTION_ENDS_WITH_THE_CONNECTION,
+        }.asks_onod()
+    }
+
+    action alarm_comes(self) -> State {
+        require self.turn == Asked && self.down < MOST;
+        self.asks_onod()
+    }
+
+    action ono_otp_hears(self) -> State {
+        require self.up && self.words.len() > 0 && self.down < MOST;
+        let now = State { ..self, words: self.words.tail() };
+        let is_open = self.turn == Asked;
+        match self.words.head() {
+            Ready => State { ..now, ready: true }.asks_onod(),
+            Submitted => now.asks_onod(),
+            Typing => State {
+                ..now,
+                asked: self.asked && !ANY_ANSWER_COUNTS,
+                ready: false,
+            },
+            Refused => State {
+                ..now,
+                turn: if is_open { Busy } else { self.turn },
+                asked: false,
+                ready: false,
+            },
+            Took => State {
+                ..now,
+                turn: if is_open { Delivered } else { self.turn },
+                asked: false,
+            },
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.agent_works(),
+            self.agent_rests(),
+            self.other_is_typed(),
+            self.other_is_taken(),
+            self.turn_is_taken(),
+            self.onod_answers(),
+            self.connection_breaks(),
+            self.reconnects(),
+            self.prompt_comes(),
+            self.alarm_comes(),
+            self.ono_otp_hears(),
+        }
+    }
+
+    // ─── Properties ──────────────────────────────────────────────────────────
+
+    // Whoever is told that it was refused may send something else, or the same again.
+    fn a_refused_turn_is_never_typed(self) -> Bool {
+        self.turn == Busy ==> !self.typed && self.down == 0
+    }
+
+    fn answers(q: Seq<Word>) -> Int {
+        if q.len() == 0 {
+            0
+        } else {
+            (if q.head() == Ready || q.head() == Submitted { 0 } else { 1 }) + State::answers(q.tail())
+        }
+    }
+
+    // Otherwise nobody would ask again on this connection.
+    fn an_answer_is_on_its_way(self) -> Bool {
+        self.asked && self.up ==> self.down + State::answers(self.words) == 1
+    }
+
+    fn no_other_prompt_is_sent_meanwhile(self) -> Bool {
+        self.asked ==> !self.ready
+    }
+
+    // Witnesses.
+    fn no_ready_overtakes_an_answer(self) -> Bool {
+        !(self.asked && self.down > 0 && self.words != [] && self.words.head() == Ready)
+    }
+
+    fn no_turn_is_refused(self) -> Bool {
+        self.turn != Busy
+    }
+
+    fn no_turn_is_delivered(self) -> Bool {
+        self.turn != Delivered
+    }
+}
+
+model one_copy {
+    const MOST = 2;
+    const QUEUE = 3;
+    const ONE_COPY_AT_A_TIME = true;
+    const ANY_ANSWER_COUNTS = true;
+    const QUESTION_ENDS_WITH_THE_CONNECTION = true;
+    const TAB_IS_NOT_READY_MEANWHILE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::a_refused_turn_is_never_typed,
+        State::an_answer_is_on_its_way,
+        State::no_other_prompt_is_sent_meanwhile,
+    ];
+    deadlock = false;
+}
+
+// ─── Negative controls: drop one rule, break the property it protects ────────
+
+// As it was.
+model a_second_copy_is_sent {
+    ..one_copy;
+    const ONE_COPY_AT_A_TIME = false;
+    invariants = [State::a_refused_turn_is_never_typed];
+    expect = invariant(State::a_refused_turn_is_never_typed);
+}
+
+model typing_is_no_answer {
+    ..one_copy;
+    const ANY_ANSWER_COUNTS = false;
+    invariants = [State::an_answer_is_on_its_way];
+    expect = invariant(State::an_answer_is_on_its_way);
+}
+
+model a_question_outlasts_its_connection {
+    ..one_copy;
+    const QUESTION_ENDS_WITH_THE_CONNECTION = false;
+    invariants = [State::an_answer_is_on_its_way];
+    expect = invariant(State::an_answer_is_on_its_way);
+}
+
+model a_ready_counts_during_a_question {
+    ..one_copy;
+    const TAB_IS_NOT_READY_MEANWHILE = false;
+    invariants = [State::no_other_prompt_is_sent_meanwhile];
+    expect = invariant(State::no_other_prompt_is_sent_meanwhile);
+}
+
+// ─── Witnesses: the interesting states are reachable ─────────────────────────
+
+model a_ready_overtakes_an_answer {
+    ..one_copy;
+    invariants = [State::no_ready_overtakes_an_answer];
+    expect = invariant(State::no_ready_overtakes_an_answer);
+}
+
+model a_turn_is_refused {
+    ..one_copy;
+    invariants = [State::no_turn_is_refused];
+    expect = invariant(State::no_turn_is_refused);
+}
+
+model a_turn_is_delivered {
+    ..one_copy;
+    invariants = [State::no_turn_is_delivered];
+    expect = invariant(State::no_turn_is_delivered);
+}
+
+// ─── The shipped code ────────────────────────────────────────────────────────
+
+// packages/ono-otp/drive/copies.mjs plays the tab, `onod` and the connection.
+test one_copy_drive {
+    model = one_copy;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-otp/drive/driver.mjs";
+    args = ["one_copy"];
+    seeds = 1024;
+    steps = 40;
+    coverage = strict;
+    disabled_every = 4;
+    expect = ok;
+}
+
+// Each of these breaks one rule in the shipped code as it loads (packages/ono-otp/drive/mutations.mjs).
+
+test a_turn_is_sent_twice {
+    ..one_copy_drive;
+    args = ["one_copy", "a_turn_is_sent_twice"];
+    expect = diverges;
+}
+
+test only_the_first_copy_is_alone {
+    ..one_copy_drive;
+    args = ["one_copy", "only_the_first_copy_is_alone"];
+    expect = diverges;
+}
+
+test busy_typing_is_no_answer {
+    ..one_copy_drive;
+    args = ["one_copy", "busy_typing_is_no_answer"];
+    expect = diverges;
+}
+
+test a_question_outlasts_the_connection {
+    ..one_copy_drive;
+    args = ["one_copy", "a_question_outlasts_the_connection"];
+    expect = diverges;
+}
+
+test a_ready_opens_the_tab_behind_a_turn {
+    ..one_copy_drive;
+    args = ["one_copy", "a_ready_opens_the_tab_behind_a_turn"];
+    expect = diverges;
+}

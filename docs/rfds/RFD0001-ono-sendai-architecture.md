@@ -354,7 +354,8 @@ Two minutes is a margin over Rex's "about a minute", not a measured limit. If it
 - An error if the session has ended. The `ended` event is already on its way.
 
 A delivery is `{ message, session, attempt, text, seen? }`. `seen` is there if a person has decided to send the message again ("A `resend` counts only for the turns that the person was shown"). `ono-worker` repeats the same `attempt` while it
-has no final answer for it, for example after a lost reply. `taken` is final. `unconfirmed` ends the attempt, which is never typed
+has no final answer for it, for example after a lost reply. A `turn` is repeated only once `onod` has answered the last copy, or on a new connection. Otherwise `onod` could refuse the first copy and type the second, after the caller was told `busy`
+([`specs/one-copy.spock`](../../specs/one-copy.spock)). `taken` is final. `unconfirmed` ends the attempt, which is never typed
 again, but a late prompt can still turn it into `taken`. Any
 later delivery of the message, after `resend` or `release`, gets a new attempt, even to the same
 session. Right before the paste, `onod` puts
