@@ -1,0 +1,627 @@
+// How pr-watch tells an orchestrator everything that is pending in one message, and tells none of it twice or never.
+//
+// One project with the default branch of a repository and two of its pull requests. Every head of a pull request has checks that failed or
+// passed, so there is one notice for each head, and a new head makes the one before it out of date. A commit of the default branch that broke
+// stays news. What a notice says, and what is news at all, is in pr-watch.spock.
+//
+// A message is the set of its notices. `look` is one poll of pr-watch, which sends one message at most. ono-worker takes one message under each request ID, and answers whether it
+// has just taken this one, had it already (duplicate), or had another one under this ID (conflict). A look can go wrong in four ways: the
+// answer is lost, the message never came, it comes later, or it is refused for certain. The process can also stop between the message and the
+// moment at which its answer would be written down.
+//
+// `told`, `wakes` and `tries` are the state file. A try is a message that was sent under the current request ID and may have been taken. The
+// file is written before a message is sent. `taken` and `late` are ono-worker and the network, for the current ID: once that is known to be
+// taken, the next message has another ID, and whatever still comes under the old one is no second prompt.
+//
+// The hour is one step that takes all wakes back. A new holder of the role has another agent ID, for which ono-worker has nothing yet.
+//
+// History, only to state properties: `heard` is what this holder of the role got, and `got` how many messages in this hour. `lost` says that
+// something was settled that nobody heard, `twice` that somebody heard it again, `stale` that a message had what was no longer true when it was
+// put together, and `disordered` that something waits although what is less urgent went out.
+//
+// The tests at the end replay the same model against the real code: tools/pr-watch/drive/bundles.mjs.
+
+const COMMITS: Int;
+const HEADS: Int;
+// How many notices one message has room for, and how many messages an hour may have.
+const ROOM: Int;
+const CAP: Int;
+// How many different messages are tried under one ID. After that, the last one is repeated as it is.
+const TRIES: Int;
+// What pr-watch does.
+const WRITES_BEFORE_IT_SENDS: Bool;
+const KEEPS_THE_ID: Bool;
+const SETTLES_WHAT_WAS_TAKEN: Bool;
+const SETTLES_ONLY_WHAT_FITS: Bool;
+const TELLS_IT_AS_IT_IS: Bool;
+const URGENT_FIRST: Bool;
+const COUNTS_ITS_WAKES: Bool;
+
+type Pull =
+    | One
+    | Two
+
+type Notice =
+    | Broken(Int)
+    | Fails(Pull, Int)
+    | Passes(Pull, Int)
+
+// 0 is before the first head with checks.
+struct Head {
+    n: 0..=HEADS,
+    fails: Bool,
+}
+
+type Fate =
+    | Answered
+    | AnswerLost
+    | NeverCame
+    | Delayed
+    | Refused
+
+struct World {
+    broken: 0..=COMMITS,
+    one: Head,
+    two: Head,
+    vacant: Bool,
+    // The state file. Of what was told, only what is still true.
+    told: Set<Notice>,
+    wakes: 0..=CAP,
+    tries: Seq<Set<Notice>>,
+    // ono-worker, and what is still on its way to it.
+    taken: Option<Set<Notice>>,
+    late: Set<Set<Notice>>,
+    // History.
+    heard: Set<Notice>,
+    got: 0..=CAP + 1,
+    lost: Bool,
+    twice: Bool,
+    stale: Bool,
+    disordered: Bool,
+}
+
+fn number(p: Pull) -> Int {
+    if p == One { 1 } else { 2 }
+}
+
+// Commits of the default branch, then what else failed, then what passed.
+fn rank(n: Notice) -> Int {
+    match n {
+        Broken(_) => 0,
+        Fails(_, _) => 1,
+        Passes(_, _) => 2,
+    }
+}
+
+// No two that are true at once have the same place.
+fn place(n: Notice) -> Int {
+    let within = match n {
+        Broken(commit) => commit,
+        Fails(p, _) => number(p),
+        Passes(p, _) => number(p),
+    };
+    if URGENT_FIRST { rank(n) * 10 + within } else { (2 - rank(n)) * 10 + within }
+}
+
+// What one message has room for.
+fn first_of(notices: Set<Notice>) -> Set<Notice> {
+    {n for n in notices if {m for m in notices if place(m) < place(n)}.len() < ROOM}
+}
+
+fn has(q: Seq<Set<Notice>>, message: Set<Notice>) -> Bool {
+    if q.len() == 0 { false } else { q.head() == message || has(q.tail(), message) }
+}
+
+impl World {
+    action init() -> World {
+        World {
+            broken: 0,
+            one: Head { n: 0, fails: false },
+            two: Head { n: 0, fails: false },
+            vacant: false,
+            told: {},
+            wakes: 0,
+            tries: [],
+            taken: None,
+            late: {},
+            heard: {},
+            got: 0,
+            lost: false,
+            twice: false,
+            stale: false,
+            disordered: false,
+        }
+    }
+
+    // ─── GitHub, the project and time ──────────────────────────────────────
+
+    fn news_of(p: Pull, head: Head) -> Set<Notice> {
+        if head.n == 0 {
+            {}
+        } else {
+            if head.fails { {Fails(p, head.n)} } else { {Passes(p, head.n)} }
+        }
+    }
+
+    fn is_true(self) -> Set<Notice> {
+        {Broken(commit) for commit in 1..=self.broken} | World::news_of(
+            One,
+            self.one
+        ) | World::news_of(Two, self.two)
+    }
+
+    fn pending(self) -> Set<Notice> {
+        self.is_true() - self.told
+    }
+
+    action branch_breaks(self) -> World {
+        require self.broken < COMMITS;
+        Self {
+            ..self,
+            broken: self.broken + 1,
+        }
+    }
+
+    action push(self, p: Pull, fails: Bool) -> World {
+        let head = if p == One { self.one } else { self.two };
+        require head.n < HEADS;
+        let new = Head { n: head.n + 1, fails: fails };
+        let now = if p == One {
+            Self {
+                ..self,
+                one: new,
+            }
+        } else {
+            Self {
+                ..self,
+                two: new,
+            }
+        };
+        Self {
+            ..now,
+            told: self.told & now.is_true(),
+        }
+    }
+
+    action hour_passes(self) -> World {
+        require self.wakes > 0 || self.got > 0;
+        Self {
+            ..self,
+            wakes: 0,
+            got: 0,
+        }
+    }
+
+    action holder_ends(self) -> World {
+        require !self.vacant;
+        Self {
+            ..self,
+            vacant: true,
+        }
+    }
+
+    // What the last one may have got under the current ID is told to this one too.
+    action successor_comes(self) -> World {
+        require self.vacant;
+        Self {
+            ..self,
+            vacant: false,
+            tries: [],
+            taken: None,
+            late: {},
+            heard: {},
+            got: 0,
+        }
+    }
+
+    // ─── ono-worker ────────────────────────────────────────────────────────
+
+    fn arrives(self, message: Set<Notice>) -> World {
+        if self.taken != None {
+            self
+        } else {
+            Self {
+                ..self,
+                taken: Some(message),
+                late: {},
+                heard: self.heard | message,
+                twice: self.twice || (self.heard & message) != {},
+                got: if self.got > CAP { self.got } else { self.got + 1 },
+            }
+        }
+    }
+
+    // An earlier message comes after pr-watch has given up waiting for its answer.
+    action comes_late(self, message: Set<Notice>) -> World {
+        require message in self.late;
+        Self {
+            ..self,
+            late: self.late - {message},
+        }.arrives(message)
+    }
+
+    // ─── pr-watch ──────────────────────────────────────────────────────────
+
+    // What goes out now.
+    fn message(self) -> Set<Notice> {
+        let fresh = first_of(self.pending());
+        let is_full = self.tries.len() >= TRIES && !has(self.tries, fresh);
+        if self.tries.len() > 0 && (is_full || !TELLS_IT_AS_IT_IS) {
+            self.tries[self.tries.len() - 1]
+        } else {
+            fresh
+        }
+    }
+
+    fn is_silent(self) -> Bool {
+        self.pending() == {} || self.vacant || self.wakes >= CAP
+    }
+
+    fn writes_down(self, message: Set<Notice>) -> World {
+        let left = self.pending() - message;
+        let is_new = !has(self.tries, message);
+        Self {
+            ..self,
+            tries: if is_new { self.tries.push(message) } else { self.tries },
+            stale: self.stale || (self.tries.len() < TRIES && !(message <= self.pending())),
+            disordered:
+                self.disordered
+                || (
+                    is_new
+                    && exists waits in left,
+                    goes in message {
+                        rank(waits) < rank(goes)
+                    }
+                ),
+        }
+    }
+
+    // ono-worker has something under the ID, and pr-watch knows what.
+    fn settles(self, message: Set<Notice>, had: Set<Notice>) -> World {
+        let known = if SETTLES_WHAT_WAS_TAKEN { had } else { message };
+        let noted = if SETTLES_ONLY_WHAT_FITS { known } else { known | self.pending() };
+        Self {
+            ..self,
+            told: self.told | (noted & self.is_true()),
+            lost: self.lost || !(noted <= self.heard),
+            wakes: if COUNTS_ITS_WAKES { self.wakes + 1 } else { self.wakes },
+            tries: [],
+            taken: None,
+            late: {},
+        }
+    }
+
+    // Nobody knows what became of it. Without its ID, the next message would be another one to ono-worker.
+    fn doubts(self, is_kept: Bool) -> World {
+        if is_kept {
+            self
+        } else {
+            Self {
+                ..self,
+                tries: [],
+                taken: None,
+                late: {},
+            }
+        }
+    }
+
+    fn sends(self, message: Set<Notice>, fate: Fate, stops: Bool) -> World {
+        let sent = self.writes_down(message);
+        let is_kept = KEEPS_THE_ID && (WRITES_BEFORE_IT_SENDS || !stops);
+        match fate {
+            Answered => {
+                let there = sent.arrives(message);
+                match there.taken {
+                    Some(had) => there.settles(message, had),
+                    None => there,
+                }
+            },
+            AnswerLost => sent.arrives(message).doubts(is_kept),
+            NeverCame => sent.doubts(is_kept),
+            Delayed => (
+                if self.taken == None {
+                    Self {
+                        ..sent,
+                        late: sent.late | {message},
+                    }
+                } else {
+                    sent
+                }
+            ).doubts(is_kept),
+            // It looks for the ID first, so what it has it does not refuse.
+            Refused => match self.taken {
+                Some(had) => sent.settles(message, had),
+                None => Self {
+                    ..sent,
+                    tries: self.tries,
+                },
+            },
+        }
+    }
+
+    action look(self, fate: Fate) -> World {
+        if self.is_silent() { self } else { self.sends(self.message(), fate, false) }
+    }
+
+    // It has been stopped when the answer would come, and starts again with the state file.
+    action look_and_stop(self, arrives: Bool) -> World {
+        if self.is_silent() {
+            self
+        } else {
+            self.sends(self.message(), if arrives { AnswerLost } else { NeverCame }, true)
+        }
+    }
+
+    action next(self) -> World {
+        any {
+            self.branch_breaks(),
+            any p: Pull,
+            fails: Bool {
+                self.push(p, fails)
+            },
+            self.hour_passes(),
+            self.holder_ends(),
+            self.successor_comes(),
+            any message in self.late {
+                self.comes_late(message)
+            },
+            any fate: Fate {
+                self.look(fate)
+            },
+            any arrives: Bool {
+                self.look_and_stop(arrives)
+            },
+        }
+    }
+
+    // ─── What has to hold ──────────────────────────────────────────────────
+
+    fn nothing_is_lost(self) -> Bool {
+        !self.lost
+    }
+
+    fn nobody_is_told_twice(self) -> Bool {
+        !self.twice
+    }
+
+    // Unless so many messages are in doubt that the last one is repeated.
+    fn nothing_out_of_date_is_told_as_news(self) -> Bool {
+        !self.stale
+    }
+
+    fn the_most_urgent_goes_first(self) -> Bool {
+        !self.disordered
+    }
+
+    // However many notices they have.
+    fn no_more_messages_than_allowed(self) -> Bool {
+        self.got <= CAP
+    }
+
+    // So a conflict can always be resolved.
+    fn what_was_taken_is_written_down(self) -> Bool {
+        match self.taken {
+            None => true,
+            Some(message) => has(self.tries, message),
+        }
+    }
+
+    fn all_is_told(self) -> Bool {
+        self.pending() == {}
+    }
+
+    // Whatever went wrong, it can all still be told.
+    fn it_never_gets_stuck() -> Temporal {
+        always(possibly(World::all_is_told))
+    }
+
+    // Witnesses.
+    fn no_conflict_comes(self) -> Bool {
+        match self.taken {
+            None => true,
+            Some(had) => self.is_silent() || self.message() == had,
+        }
+    }
+
+    fn never_are_two_in_doubt(self) -> Bool {
+        self.tries.len() < 2
+    }
+}
+
+model bundles {
+    const COMMITS = 1;
+    const HEADS = 2;
+    const ROOM = 2;
+    const CAP = 2;
+    const TRIES = 2;
+    const WRITES_BEFORE_IT_SENDS = true;
+    const KEEPS_THE_ID = true;
+    const SETTLES_WHAT_WAS_TAKEN = true;
+    const SETTLES_ONLY_WHAT_FITS = true;
+    const TELLS_IT_AS_IT_IS = true;
+    const URGENT_FIRST = true;
+    const COUNTS_ITS_WAKES = true;
+    init = World::init;
+    next = World::next;
+    invariants = [
+        World::nothing_is_lost,
+        World::nobody_is_told_twice,
+        World::nothing_out_of_date_is_told_as_news,
+        World::the_most_urgent_goes_first,
+        World::no_more_messages_than_allowed,
+        World::what_was_taken_is_written_down,
+    ];
+    deadlock = false;
+}
+
+// Two broken commits, which fill a message.
+model broken_branch {
+    ..bundles;
+    const COMMITS = 2;
+    const HEADS = 1;
+}
+
+model recovers {
+    ..bundles;
+    const HEADS = 1;
+    invariants = [];
+    properties = [World::it_never_gets_stuck];
+}
+
+// Controls. Each one has to fail.
+model writes_it_down_afterwards {
+    ..bundles;
+    const WRITES_BEFORE_IT_SENDS = false;
+    invariants = [World::nobody_is_told_twice];
+    expect = invariant(World::nobody_is_told_twice);
+}
+
+model takes_a_new_id_each_time {
+    ..bundles;
+    const KEEPS_THE_ID = false;
+    invariants = [World::nobody_is_told_twice];
+    expect = invariant(World::nobody_is_told_twice);
+}
+
+model takes_a_conflict_for_a_yes {
+    ..bundles;
+    const SETTLES_WHAT_WAS_TAKEN = false;
+    invariants = [World::nothing_is_lost];
+    expect = invariant(World::nothing_is_lost);
+}
+
+model forgets_what_had_no_room {
+    ..bundles;
+    const SETTLES_ONLY_WHAT_FITS = false;
+    invariants = [World::nothing_is_lost];
+    expect = invariant(World::nothing_is_lost);
+}
+
+model repeats_it_word_for_word {
+    ..bundles;
+    const TELLS_IT_AS_IT_IS = false;
+    invariants = [World::nothing_out_of_date_is_told_as_news];
+    expect = invariant(World::nothing_out_of_date_is_told_as_news);
+}
+
+model passes_go_first {
+    ..bundles;
+    const URGENT_FIRST = false;
+    invariants = [World::the_most_urgent_goes_first];
+    expect = invariant(World::the_most_urgent_goes_first);
+}
+
+model counts_no_wakes {
+    ..bundles;
+    const COUNTS_ITS_WAKES = false;
+    invariants = [World::no_more_messages_than_allowed];
+    expect = invariant(World::no_more_messages_than_allowed);
+}
+
+// Witnesses: the interesting states are reachable.
+model a_conflict_comes {
+    ..bundles;
+    invariants = [World::no_conflict_comes];
+    expect = invariant(World::no_conflict_comes);
+}
+
+model two_are_in_doubt {
+    ..bundles;
+    invariants = [World::never_are_two_in_doubt];
+    expect = invariant(World::never_are_two_in_doubt);
+}
+
+// ─── The real code ─────────────────────────────────────────────────────────
+
+test bundles_drive {
+    model = bundles;
+    mode = drive;
+    runtime = node;
+    entry = "tools/pr-watch/drive/bundles.mjs";
+    args = ["bundles"];
+    seeds = 2048;
+    steps = 60;
+    coverage = strict;
+    disabled_every = 4;
+    expect = ok;
+}
+
+test broken_branch_drive {
+    ..bundles_drive;
+    model = broken_branch;
+    args = ["broken_branch"];
+    seeds = 512;
+}
+
+// Copies of the code with one rule broken: tools/pr-watch/drive/mutations.mjs.
+test writes_it_down_afterwards {
+    ..bundles_drive;
+    args = ["bundles", "writes_it_down_afterwards"];
+    expect = diverges;
+}
+
+test takes_a_new_id_each_time {
+    ..bundles_drive;
+    args = ["bundles", "takes_a_new_id_each_time"];
+    expect = diverges;
+}
+
+test takes_a_conflict_for_a_yes {
+    ..bundles_drive;
+    args = ["bundles", "takes_a_conflict_for_a_yes"];
+    expect = diverges;
+}
+
+test guesses_which_was_taken {
+    ..bundles_drive;
+    args = ["bundles", "guesses_which_was_taken"];
+    expect = diverges;
+}
+
+test takes_a_doubt_for_a_refusal {
+    ..bundles_drive;
+    args = ["bundles", "takes_a_doubt_for_a_refusal"];
+    expect = diverges;
+}
+
+test keeps_a_refused_try {
+    ..bundles_drive;
+    args = ["bundles", "keeps_a_refused_try"];
+    expect = diverges;
+}
+
+test keeps_the_tries_of_another {
+    ..bundles_drive;
+    args = ["bundles", "keeps_the_tries_of_another"];
+    expect = diverges;
+}
+
+test forgets_what_had_no_room {
+    ..bundles_drive;
+    args = ["bundles", "forgets_what_had_no_room"];
+    expect = diverges;
+}
+
+test repeats_it_word_for_word {
+    ..bundles_drive;
+    args = ["bundles", "repeats_it_word_for_word"];
+    expect = diverges;
+}
+
+test tries_without_end {
+    ..bundles_drive;
+    args = ["bundles", "tries_without_end"];
+    expect = diverges;
+}
+
+test passes_go_first {
+    ..bundles_drive;
+    args = ["bundles", "passes_go_first"];
+    expect = diverges;
+}
+
+test counts_every_notice {
+    ..bundles_drive;
+    args = ["bundles", "counts_every_notice"];
+    expect = diverges;
+}

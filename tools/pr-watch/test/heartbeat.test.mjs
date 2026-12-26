@@ -30,8 +30,8 @@ test("a heartbeat that is older than five minutes is told once, to its own proje
   assert.equal(await polls(5), 0, "five minutes are not more than five");
   assert.equal(await polls(1), 0, "the first look at which it is too old");
   assert.equal(await polls(1), 1);
-  const [{ requestId, text }] = watch.ono.prompts;
-  assert.equal(requestId, `pr-watch:host-watch:${watch.beat}:silent`);
+  const [{ text }] = watch.ono.prompts;
+  assert.equal(watch.log[0].notice, `pr-watch:host-watch:${watch.beat}:silent`);
   assert.equal(text, "host-watch has given no sign of life for 7 minutes. Until it runs again, nobody is told when this machine runs out of "
     + "memory or disk. Notice from pr-watch — look at its launchd job and its log before acting.");
   assert.deepEqual([watch.log[0].repo, watch.log[0].projectId, watch.log[0].result], ["host-watch", "p2", "delivered"]);
@@ -73,7 +73,7 @@ test("a file that is not there is told after five minutes, and again if it disap
   await polls(1);
   watch.beat = null;
   assert.equal(await polls(9), 2);
-  const [first, second] = watch.ono.prompts.map(({ requestId }) => requestId);
+  const [first, second] = watch.log.map(({ notice }) => notice);
   assert.notEqual(first, second);
 });
 
@@ -81,7 +81,9 @@ test("a crash right after the prompt about a missing file repeats it with the sa
   const watch = setup({ hostWatch });
   const polls = async count => { for (let one = 0; one < count; one += 1) await watch.poll(); return watch.ono.prompts.length; };
   assert.equal(await polls(7), 0);
-  const before = watch.saved;
+  let before;
+  const { prompt } = watch.ono;
+  watch.ono.prompt = (...args) => { before ??= watch.saved; return prompt(...args); };
   assert.equal(await polls(1), 1);
   watch.restart(before);
   assert.equal(await polls(10), 2);
@@ -101,7 +103,7 @@ test("a trouble that comes back after a notice went out is said again", async ()
   watch.beat += 60;
   watch.ono.prompt = fails;
   await polls(9);
-  assert.equal(watch.said.filter(line => line === "host-watch: no answer").length, 2);
+  assert.equal(watch.said.filter(line => line === "project p2: no answer").length, 2);
 });
 
 test("it is told while GitHub fails, and waits for an orchestrator", async () => {

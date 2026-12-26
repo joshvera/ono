@@ -29,7 +29,7 @@ Write `~/.config/ono-pr-watch/config.json`:
 | `mcpTokenFile` | `~/.config/ono/tokens.json` | A JSON file with the token under `mcp` |
 | `mcpTokenEnv` | | The environment variable that has the token, instead of a file |
 | `intervalSeconds` | 60 | The pause between two looks |
-| `maxWakesPerHour` | 30 | For each project, over all its repositories |
+| `maxWakesPerHour` | 30 | How many [messages](#delivery) each project gets, over all its repositories. One message can have many notices |
 | `hostWatch` | | Whether [host-watch](#host-watch) is looked at, and whose orchestrator to tell |
 | `repos.*.projectId` | | Whose orchestrator to tell. Several repositories can share one |
 | `repos.*.trustedActors` | nobody | GitHub logins. Everybody else is an outsider, bots too |
@@ -68,9 +68,19 @@ All open pull requests of a repository are watched, and those that were merged o
   the next push.
 - Only the newest 200 open pull requests of a repository are watched.
 
-A notice about a pull request is one line:
+A notice about a pull request is one line. Alone, it is the whole message:
 
 > joshvera/ono-sendai#47 at 1a2b3c4: checks passed (15/15 passed). Mergeable: yes. Notice from pr-watch — verify live state with `gh` before acting.
+
+If there is more to tell, all of it is [one message](#delivery):
+
+```text
+pr-watch has 3 notices, the most urgent first:
+- joshvera/ono-sendai default branch at 7639bc1: checks failed (2 failed, 9 passed).
+- joshvera/ono-sendai#51 at 9f8e7d6: conflicts with its base branch.
+- joshvera/ono-sendai#47 at 1a2b3c4: checks passed (15/15 passed). Mergeable: yes.
+Notice from pr-watch — verify live state with `gh` before acting.
+```
 
 **It has nothing in it that a stranger can write**: no titles, branches, names of checks, logins or comments. An orchestrator reads a prompt as your
 words, and it can start other agents. What it then reads with `gh` is still a stranger's text.
@@ -151,7 +161,7 @@ long, at two looks in a row, that is told once, also across restarts, until host
 > host-watch has given no sign of life for 7 minutes. Until it runs again, nobody is told when this machine runs out of memory or disk. Notice from pr-watch — look at its launchd job and its log before acting.
 
 - One look is not enough, because the file is old right after the machine slept. So `--once` and `--dry-run` never tell it.
-- It does not need GitHub, and is told while `gh` fails.
+- It does not need GitHub, and is told while `gh` fails. If its project has repositories too, the message waits until `gh` has answered or given up, a minute for each call.
 - That it runs again is no news.
 - If pr-watch has stopped too, nobody tells either.
 
@@ -207,13 +217,21 @@ update to the first version with run-watch, restart pr-watch once. Until then `a
 
 ## Delivery
 
-- The orchestrator is looked up right before each prompt. While the role is vacant, at the cap, or if anything fails, the news waits
-  for the next look, and is then told **as it is by then**. So a week of vacancy is not a week of messages.
-- The request ID is `pr-watch:<owner>:<repo>:<number>:<short SHA>:<event>`, and for the default branch
-  `pr-watch:<owner>:<repo>:default:<short SHA>:checks-fail`. For host-watch it is `pr-watch:host-watch:<last heartbeat>:silent`. `ono-worker` takes no `/` or `#` in it. A second try with the same ID
-  is not a second prompt.
+- **Each look sends a project one message at most**, with everything that is pending in all its repositories. It is one wake for `maxWakesPerHour`,
+  however much is in it. It goes out once all repositories of the project were read. One that cannot be read holds up only its own news.
+- **The most urgent comes first**: failures of the default branch, then everything else that failed, is missing or conflicts (and a silent host-watch), then passes,
+  and last comments, merges and closes.
+- A message has at most 10,000 characters, about 100 notices. `agents_prompt` takes 100,000, but the orchestrator pays for each. What has no room is counted in
+  the message, and comes with the next one.
+- The orchestrator is looked up right before each message. While the role is vacant, at the cap, or if anything fails, the news waits
+  for the next look, and is then told **as it is by then**. So a week of vacancy is not a week of messages, and what a push has made out of date is not told any more.
+- **The cap holds up everything**, also a failure of the default branch. Where nearly every look has news, 30 messages are used up in half an hour.
+- **Nothing is told twice because an answer was lost.** The message and its random request ID, `pr-watch:bundle:<UUID>`, are written to `state.json` before it is sent.
+  Until it is known that `ono-worker` has a message under that ID, whatever is sent next has the same one, and `ono-worker` takes only one. If it already has
+  an earlier one, that one counts as told, and the rest comes with the next look. Only after ten different messages without an answer is the last one repeated as it was.
 - That holds for one orchestrator. If an answer is lost and the role changes hands before the next look, both can be told. If it changes hands between
   lookup and prompt, the old one is told. Only `ono-sendai` could prevent that, by taking a prompt for the role itself.
+- [The rules](../../specs/pr-bundles.spock) are replayed against this code. `run-watch` has nothing to do with them: it prompts whoever asked, once for each request, and no cap counts that.
 - The token can do whatever an agent can, also start agents on your machines. **Do not put pr-watch and its token on a CI machine.**
 
 `state.json`, `wakes.jsonl` and `runs/` are beside the configuration. Without `state.json` the next look is a baseline again. If it cannot be read, pr-watch stops,
@@ -222,14 +240,15 @@ because starting over would lose what happened meanwhile without a word.
 ## Is it worth it?
 
 `wakes.jsonl` has a line for each notice, with `result`: `delivered`, `duplicate` or `conflict` (it was known already), `vacant`, `capped` or `failed`. What did
-not go out is tried at each look, and logged once until pr-watch restarts.
+not go out is tried at each look, and logged once until pr-watch restarts. `notice` names the notice, and all that went out in one message have the same `requestId`.
+Older lines have the name of the notice as `requestId`.
 
 ```sh
 jq -r '[.result, (.event | sub("-[0-9a-f]{8}$"; ""))] | @tsv' ~/.config/ono-pr-watch/wakes.jsonl | sort | uniq -c
 ```
 
 The log cannot know whether the orchestrator did anything about it. For that, look at the turn of each `delivered` line, for example with `agents_submission`, which
-takes its `orchestrator` and `requestId`. If fewer than about one in three led to something, stop.
+takes its `orchestrator` and `requestId`. Count each `requestId` once. If fewer than about one in three led to something, stop.
 
 ## At every login, on macOS
 

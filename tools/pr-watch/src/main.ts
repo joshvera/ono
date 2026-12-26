@@ -1,9 +1,11 @@
 #!/usr/bin/env node
+import { randomUUID } from "node:crypto";
 import { appendFile, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import process from "node:process";
 import { parseArgs } from "node:util";
 import { expand, parseConfig, readToken } from "#pr-watch/config";
+import type { Entry } from "#pr-watch/deliver";
 import { gh } from "#pr-watch/github";
 import { readHeartbeat } from "#pr-watch/heartbeat";
 import { connect } from "#pr-watch/ono";
@@ -15,7 +17,6 @@ import { runWatcher } from "#pr-watch/runs";
 import type { RunEntry } from "#pr-watch/runs";
 import { loadState, saveState } from "#pr-watch/state";
 import { watcher } from "#pr-watch/watch";
-import type { Entry } from "#pr-watch/watch";
 
 const USAGE = `usage: node tools/pr-watch/src/main.ts [--config FILE] [--once] [--dry-run]
 
@@ -30,7 +31,7 @@ branch has a failed check. Also tells agents about the workflow runs that they a
 const printer: Ono = {
   orchestrator: async () => "nobody",
   async prompt(_agentId, requestId, text) {
-    console.log(`${requestId}\n  ${text}`);
+    console.log(`${requestId}\n  ${text.replaceAll("\n", "\n  ")}`);
     return "delivered";
   },
 };
@@ -51,7 +52,7 @@ async function main(): Promise<void> {
     log: async (entry: Entry | RunEntry) => { if (!isDry) await appendFile(logPath, `${JSON.stringify(entry)}\n`, { mode: 0o600 }); },
   };
   const { poll } = watcher(config, await loadState(statePath), {
-    ...deps, heartbeat: readHeartbeat, save: async state => { if (!isDry) await saveState(statePath, state); },
+    ...deps, heartbeat: readHeartbeat, newId: randomUUID, save: async state => { if (!isDry) await saveState(statePath, state); },
   });
   const files = requestsIn(join(dirname(path), "runs"));
   const requests: Requests = isDry ? { ...files, remove: async () => true, saveLooks: async () => {} } : files;

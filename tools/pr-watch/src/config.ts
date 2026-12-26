@@ -30,7 +30,7 @@ export type Config = {
 
 const KEYS = ["workerUrl", "mcpTokenEnv", "mcpTokenFile", "intervalSeconds", "maxWakesPerHour", "repos", "hostWatch"];
 const REPO = /^[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+$/;
-/** A request ID has at most 128 characters, and up to 50 of them are not the repository. */
+/** So that every notice stays one short line. */
 const LONGEST_REPO = 78;
 
 export const expand = (path: string): string => path.startsWith("~/") ? join(homedir(), path.slice(2)) : path;

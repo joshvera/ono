@@ -25,6 +25,16 @@ async function watching(t) {
   return { ...it, hub: watch.hub, watch, results };
 }
 
+/** Ends the turn of each prompt, so that the next one can come, and shows that there are no more. */
+async function readsOn(tab, count) {
+  for (let read = 1; read <= count; read++) {
+    await eventually(() => tab.texts.length === read, `prompt ${read}`);
+    tab.finish();
+  }
+  await quiet();
+  assert.equal(tab.texts.length, count);
+}
+
 test("the orchestrator gets the notice as one prompt", async t => {
   const { boss, crew, hub, watch, project } = await watching(t);
   hub.open(7, { mergeable: "CONFLICTING" });
@@ -37,7 +47,7 @@ test("the orchestrator gets the notice as one prompt", async t => {
   assert.deepEqual(crew[0].texts, []);
   assert.deepEqual(watch.log.map(({ at, ...entry }) => entry), [{
     repo: REPO, pr: 7, headSha: "1".repeat(40), event: "conflicting", projectId: project.id,
-    requestId: "pr-watch:joshvera:ono-sendai:7:1111111:conflicting", orchestrator: boss.agentId, result: "delivered",
+    notice: "pr-watch:joshvera:ono-sendai:7:1111111:conflicting", requestId: watch.log[0].requestId, orchestrator: boss.agentId, result: "delivered",
   }]);
 });
 
@@ -92,21 +102,67 @@ test("after a handover the new orchestrator is told", async t => {
   assert.deepEqual(boss.texts, []);
 });
 
-test("a crash before the state is saved leads to no second prompt, also if the counts changed", async t => {
-  const { boss, hub, watch, results } = await watching(t);
+test("a crash after the message leads to no second prompt, also if the counts changed", async t => {
+  const { worker, project, boss } = await team(t);
+  const ono = connect(MCP, TOKEN, through(worker));
+  let sent;
+  const watch = setup({ projectId: project.id, ono: { ...ono, prompt: (...args) => { sent = watch.saved; return ono.prompt(...args); } } });
+  const { hub } = watch;
+  await watch.poll();
   hub.open(7);
   hub.checks(7, { a: "FAILURE", b: null });
-  const before = watch.saved;
   await watch.poll();
-  watch.restart(before);
+  const crashed = sent;
+  watch.restart(crashed);
   await watch.poll();
   hub.checks(7, { a: "FAILURE", b: "SUCCESS" });
-  watch.restart(before);
+  watch.restart(crashed);
   await watch.poll();
   await watch.poll();
-  assert.deepEqual(results(), ["delivered", "duplicate", "conflict"]);
+  assert.deepEqual(watch.log.map(({ result }) => result), ["delivered", "duplicate", "duplicate"]);
+  assert.equal(new Set(watch.log.map(({ requestId }) => requestId)).size, 1);
   await quiet();
   assert.equal(boss.texts.length, 1);
+});
+
+test("of several messages whose answers were lost, the one that was taken is settled, and the rest is told once", async t => {
+  const { worker, project, boss } = await team(t);
+  const post = through(worker);
+  let lost = null;
+  const watch = setup({ projectId: project.id, ono: connect(MCP, TOKEN, async (url, init) => {
+    if (lost === null || !init.body.includes("agents_prompt")) return post(url, init);
+    if (lost === "answer") await post(url, init);
+    throw new Error("the connection was closed");
+  }) });
+  const { hub } = watch;
+  hub.open(7);
+  hub.open(8);
+  await watch.poll();
+  // The first never comes, the second does, the third would have been another one.
+  for (const [number, how] of [[7, "message"], [8, "answer"], [7, "answer"]]) {
+    lost = how;
+    if (hub.prs.get(number).statusCheckRollup.length > 0) hub.push(number, 2);
+    hub.checks(number, { a: "FAILURE" });
+    await watch.poll();
+    watch.restart();
+  }
+  lost = null;
+  for (let polls = 0; polls < 3; polls++) await watch.poll();
+  await readsOn(boss, 2);
+  assert.deepEqual(boss.texts.map(text => text.match(/#\d at \d{7}/g)), [["#7 at 1111111", "#8 at 1111111"], ["#7 at 2222222"]]);
+});
+
+test("the largest message is taken by ono-worker, and by nobody twice", async t => {
+  const { boss, hub, watch } = await watching(t);
+  for (let number = 1; number <= 120; number++) {
+    hub.open(number);
+    hub.checks(number, { a: "FAILURE" });
+  }
+  for (let polls = 0; polls < 4; polls++) await watch.poll();
+  await readsOn(boss, 2);
+  const told = boss.texts.flatMap(text => text.match(/#\d+/g));
+  assert.equal(told.length, 120);
+  assert.equal(new Set(told).size, 120);
 });
 
 test("a worker that refuses or fails is tried again at the next poll", async t => {
@@ -190,7 +246,7 @@ test("the program: a baseline, a dry run that leaves no trace, then one prompt",
   await show([{ ...pr, mergeable: "CONFLICTING" }]);
   const baseline = await readFile(join(directory, "state.json"), "utf8");
   const dry = await run("--dry-run");
-  assert.match(dry.stdout, /^pr-watch:joshvera:ono-sendai:7:aaaaaaa:conflicting\n  joshvera\/ono-sendai#7 at aaaaaaa: conflicts/);
+  assert.match(dry.stdout, /^pr-watch:bundle:[0-9a-f-]{36}\n  joshvera\/ono-sendai#7 at aaaaaaa: conflicts/);
   assert.equal(await readFile(join(directory, "state.json"), "utf8"), baseline);
   assert.equal((await readdir(directory)).includes("wakes.jsonl"), false);
   assert.deepEqual(boss.texts, []);

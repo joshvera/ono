@@ -15,6 +15,8 @@ export const AGENT = "mac:worker";
 export class Desk {
   live = new Set([AGENT]);
   reachable = true;
+  /** The orchestrator of every project, or null. */
+  holder = null;
   /** By request ID, the text. */
   taken = new Map();
   /** What agents got, in order. */
@@ -26,6 +28,7 @@ export class Desk {
     const refuse = (code, retry) => ({ isError: true, structuredContent: { error: { code, message: "no", retry } } });
     const take = structuredContent => ({ structuredContent });
     if (name === "hosts_list") return take({ hosts: [{ hostId: "linux" }, { hostId: "mac" }] });
+    if (name === "projects_get") return take({ project: { orchestrator: this.holder === null ? "vacant" : { id: this.holder } } });
     if (name === "agents_get") {
       if (this.live.has(args.agentId)) return take({ agent: { status: "working" } });
       return args.agentId === AGENT ? take({ agent: { status: "unavailable" } }) : refuse("unknownAgent", "never");

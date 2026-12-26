@@ -17,24 +17,28 @@ export type Snapshot = {
   /** Comments and reviews. */
   trusted: number;
   outsiders: number;
-  /** The results of checks that were told for headSha. */
+  /** What was told about headSha and is not told again: the results of its checks, a conflict, and that it was closed. */
   announced: readonly string[];
 };
 
+/** What a notice changes in the snapshot of its pull request once it is delivered, besides `announced`. */
+export type Settles = Partial<Pick<Snapshot, "state" | "mergeable" | "trusted" | "outsiders">>;
+
 export type Notice = {
-  /** Same news, same ID, so a retry is not a second prompt. */
-  requestId: string;
+  /** Same news, same ID. For the log: a message has an ID of its own. */
+  id: string;
+  kind: Kind | "default-checks-fail" | "host-watch-silent";
   event: string;
-  text: string;
+  /** Nothing in it was written by a stranger. */
+  facts: string;
+  /** Where it is from, and what to look at before acting on it. */
+  note: string;
 };
 
-export type Wake = Notice & {
-  kind: Kind;
-  /** To be merged into the snapshot once it is delivered. */
-  settles: Partial<Snapshot>;
-};
+/** News about a pull request. */
+export type Wake = Notice & { kind: Kind; headSha: string; settles: Settles };
 
-const NOTE = "Notice from pr-watch — verify live state with `gh` before acting.";
+export const NOTE = "Notice from pr-watch — verify live state with `gh` before acting.";
 const MERGEABLE_TEXT: Record<Mergeable, string> = { MERGEABLE: "yes", CONFLICTING: "no, conflicts", UNKNOWN: "unknown" };
 
 const unseen = (headSha: string): Snapshot => ({
@@ -54,10 +58,9 @@ const muting = (mute: ReadonlySet<Kind>, { snapshot, wakes }: Result): Result =>
 /** `last` is null for a pull request that is new. */
 export function diff(repo: string, last: Snapshot | null, pr: Pr, mute: ReadonlySet<Kind> = new Set()): Result {
   const short = pr.headSha.slice(0, 7);
-  const wake = (kind: Kind, event: string, facts: string, settles: Wake["settles"]): Wake => ({
-    // ono-worker takes letters, digits and _.:- only, so no "/" or "#".
-    requestId: ["pr-watch", ...repo.split("/"), pr.number, short, event].join(":"),
-    kind, event, text: `${repo}#${pr.number} at ${short}: ${facts} ${NOTE}`, settles,
+  const wake = (kind: Kind, event: string, facts: string, settles: Settles): Wake => ({
+    id: ["pr-watch", ...repo.split("/"), pr.number, short, event].join(":"),
+    kind, event, facts: `${repo}#${pr.number} at ${short}: ${facts}`, note: NOTE, headSha: pr.headSha, settles,
   });
 
   const before = last ?? unseen(pr.headSha);
@@ -66,14 +69,18 @@ export function diff(repo: string, last: Snapshot | null, pr: Pr, mute: Readonly
     // Nothing else about it matters any more.
     const facts = pr.state === "MERGED" ? "merged." : "closed without a merge.";
     const kind = pr.state === "MERGED" ? "merged" : "closed";
-    return muting(mute, { snapshot: before, wakes: [wake(kind, kind, facts, { state: pr.state, headSha: pr.headSha })] });
+    const end = wake(kind, kind, facts, { state: pr.state });
+    // It was reopened since, and closed again as it was.
+    if (before.headSha === pr.headSha && before.announced.includes(kind)) return { snapshot: settle(before, [end]), wakes: [] };
+    return muting(mute, { snapshot: before, wakes: [end] });
   }
 
   const { checks, activity, reviewState } = pr;
   // GitHub says UNKNOWN while it works it out, also after every push to the base.
   const mergeable = pr.mergeable === "UNKNOWN" ? before.mergeable : pr.mergeable;
-  // After a baseline that did not know it, the first answer is no news either.
-  const conflicts = mergeable === "CONFLICTING" && before.mergeable === "MERGEABLE";
+  const announced = before.headSha === pr.headSha ? before.announced : [];
+  // After a baseline that did not know it, the first answer is no news either. Nor is a conflict that went away and came back.
+  const conflicts = mergeable === "CONFLICTING" && before.mergeable === "MERGEABLE" && !announced.includes("conflicting");
   // By the total, so that a change of trustedActors is no news.
   const grew = activity.trusted + activity.outsiders > before.trusted + before.outsiders;
   const snapshot: Snapshot = {
@@ -81,14 +88,14 @@ export function diff(repo: string, last: Snapshot | null, pr: Pr, mute: Readonly
     mergeable: conflicts ? before.mergeable : mergeable,
     trusted: grew ? before.trusted : activity.trusted,
     outsiders: grew ? before.outsiders : activity.outsiders,
-    announced: before.headSha === pr.headSha ? before.announced : [],
+    announced,
   };
 
   const wakes: Wake[] = [];
-  const result = resultOf(pr, snapshot.announced);
-  if (result !== null && !snapshot.announced.includes(result.event)) {
+  const result = resultOf(pr, announced);
+  if (result !== null && !announced.includes(result.event)) {
     const { kind, event, facts } = result;
-    wakes.push(wake(kind, event, `${facts} Mergeable: ${MERGEABLE_TEXT[pr.mergeable]}.`, { announced: [...snapshot.announced, event] }));
+    wakes.push(wake(kind, event, `${facts} Mergeable: ${MERGEABLE_TEXT[pr.mergeable]}.`, {}));
   }
   if (conflicts) wakes.push(wake("conflicting", "conflicting", "conflicts with its base branch.", { mergeable }));
   if (grew) {
@@ -150,9 +157,10 @@ export function broken(repo: string, head: string, { sha, checks }: BrokenCommit
   const running = checks.running > 0 ? `, ${checks.running} still running` : "";
   const newer = sha === head ? "" : " The branch has newer commits.";
   return {
-    requestId: ["pr-watch", ...repo.split("/"), "default", short, "checks-fail"].join(":"),
-    event: "default-checks-fail",
-    text: `${repo} default branch at ${short}: checks failed (${checks.failed} failed, ${checks.passed} passed${running}).${newer} ${NOTE}`,
+    id: ["pr-watch", ...repo.split("/"), "default", short, "checks-fail"].join(":"),
+    kind: "default-checks-fail", event: "default-checks-fail",
+    facts: `${repo} default branch at ${short}: checks failed (${checks.failed} failed, ${checks.passed} passed${running}).${newer}`,
+    note: NOTE,
   };
 }
 
@@ -163,5 +171,15 @@ export function baseline(repo: string, pr: Pr): Snapshot {
   return pr.state === "OPEN" ? { ...settled, mergeable: pr.mergeable } : settled;
 }
 
-export const settle = (snapshot: Snapshot, wakes: readonly Wake[]): Snapshot =>
-  wakes.reduce((settled, wake) => ({ ...settled, ...wake.settles }), snapshot);
+/** The snapshot can have moved on since the news was sent, for example to another head. */
+export const settle = (snapshot: Snapshot, wakes: readonly Pick<Wake, "headSha" | "event" | "settles">[]): Snapshot =>
+  wakes.reduce((settled, { headSha, event, settles }) => {
+    const isEnd = settles.state !== undefined;
+    const announced = settled.headSha === headSha ? settled.announced : isEnd ? [] : null;
+    // Of comments only the number counts, and it is in `settles`.
+    const isCounted = settles.trusted !== undefined;
+    return {
+      ...settled, ...settles, ...(isEnd ? { headSha } : {}),
+      announced: announced === null || isCounted || announced.includes(event) ? settled.announced : [...announced, event],
+    };
+  }, snapshot);
