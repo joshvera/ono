@@ -1,97 +1,121 @@
 import { World } from "./world.ts";
 
-const MOST = 2;
+const MOST = 3;
 const QUEUE = 3;
 const TURNS = { queued: "Asked", busy: "Busy", delivered: "Delivered" };
+const MAIL = { queued: "Waiting", delivered: "Read" };
+const some = value => value === null ? "None" : { Some: value };
 
-/** The tab, onod and the connection belong to the driver. The turn, whether it was asked about and whether the tab is ready are ono-otp's. */
+/**
+ * The tab, onod and the connection belong to the driver. The rest is read from ono-otp's state, and what it sends from its effects.
+ */
 export function oneCopy() {
   const w = new World();
   // No time goes by, so an alarm finds nothing due and only asks again.
   w.tick = 0;
   w.online();
   const session = w.open(null);
-  let works = false, other = false, typed = false, taken = false, up = true;
-  let down = 0, words = [], events = 0, key = null;
+  const keys = {};
+  let works = true, typing = null, up = true, unsaid = false, crossed = false;
+  let down = [], words = [], events = 0;
+  const taken = new Set();
+
+  const submission = name => [...w.state.submissions.values()].find(({ requestId }) => requestId === name);
+  const pending = name => w.state.inFlight.find(({ mail }) => mail.source.requestId === name);
+  const nameOf = ({ message }) => ["Now", "Later"].find(name => w.state.inFlight.some(({ key, mail }) =>
+    key.message === message && mail.source.requestId === name) || keys[name]?.message === message);
+  const wasAsked = () => pending("Now")?.asked === true;
 
   const input = value => {
+    // A new connection has no answer to come, so nothing can be sent before it.
+    const isEarly = wasAsked() && value.type !== "connection";
+    const isKnown = pending("Later") !== undefined && pending("Later").refused !== true;
     w.must(value);
     for (const effect of w.effects) {
+      if (effect.type === "confirm") down.push({ order: "Confirm", name: nameOf(effect.key) });
       if (effect.type !== "deliver") continue;
-      down += 1;
-      const { message, attempt } = effect.delivery;
-      key ??= { message, session, attempt };
-      if (key.attempt !== attempt) throw new Error("another attempt");
+      const { text: _text, ...key } = effect.delivery;
+      const name = nameOf(key);
+      keys[name] ??= key;
+      if (keys[name].attempt !== key.attempt) throw new Error("another attempt");
+      down.push({ order: "Deliver", name });
+      // An answer to the turn ends the wait, and what goes out with it is not early.
+      if (name === "Later" && isEarly && !isKnown && wasAsked()) crossed = true;
     }
   };
-  const turn = () => {
-    const status = [...w.state.submissions.values()][0]?.status;
-    return status === undefined ? "Unsent" : TURNS[status] ?? status;
-  };
-  const isAtRest = () => !works && !other && !typed;
+  const prompt = (name, delivery) => input({
+    type: "command", command: { name: "agents_prompt", args: { agentId: session, requestId: name, text: name, delivery } },
+  });
+  const isOpen = () => !works && typing === null;
   const isFull = () => words.length >= QUEUE;
-  const says = (word, value) => { if (up) words.push({ word, value }); };
-  const isSubmitted = attempt => says("Submitted", { type: "tab_hold", state: "submitted", key: { session, attempt } });
-  const answers = (word, result) => says(word, { type: "reply", key, result });
+  const isJammed = () => down.length >= MOST;
+  const says = (word, value) => {
+    if (up) words.push({ word, value });
+    else unsaid ||= word === "Ready";
+  };
+  const answers = (word, name, result) => says({ [word]: name }, { type: "reply", key: keys[name], result });
 
   const steps = {
     agent_works() {
-      if (!isAtRest()) return false;
+      if (works) return false;
       works = true;
     },
     agent_rests() {
       if (!works || isFull()) return false;
       works = false;
-      says("Ready");
+      if (isOpen()) says("Ready");
     },
-    other_is_typed() {
-      if (!isAtRest()) return false;
-      other = true;
-    },
-    other_is_taken() {
-      if (!other || isFull()) return false;
-      other = false;
+    prompt_is_taken() {
+      if (typing === null || works || isFull()) return false;
+      const name = typing;
+      typing = null;
+      taken.add(name);
       works = true;
-      isSubmitted("other");
+      says({ Submitted: name }, { type: "tab_hold", state: "submitted", key: { session, attempt: keys[name].attempt } });
     },
-    turn_is_taken() {
-      if (!typed || taken || isFull()) return false;
-      taken = true;
-      isSubmitted(key.attempt);
-    },
-    // The order of Log::deliver in onod.
+    // The order of Log::deliver in onod: the receipt, then the slot, then the program.
     onod_answers() {
-      if (!up || down === 0 || isFull()) return false;
-      down -= 1;
-      if (taken) answers("Took", { type: "delivered" });
-      else if (works) answers("Refused", { type: "busy", state: "working" });
+      if (!up || down.length === 0 || isFull()) return false;
+      const { order, name } = down.shift();
+      if (order === "Confirm") {
+        says({ Confirmed: [name, isOpen()] }, { type: "confirmed", key: keys[name], gateOpen: isOpen() });
+      } else if (taken.has(name)) answers("Took", name, { type: "delivered" });
+      else if (typing !== null) answers("Typing", name, { type: "busy", state: "typing" });
+      else if (works) answers("Refused", name, { type: "busy", state: "working" });
       else {
-        typed ||= !other;
-        answers("Typing", { type: "busy", state: "typing" });
+        typing = name;
+        answers("Typing", name, { type: "busy", state: "typing" });
       }
     },
     connection_breaks() {
       if (!up) return false;
       up = false;
-      down = 0;
+      unsaid ||= words.some(({ word }) => word === "Ready");
+      down = [];
       words = [];
       input({ type: "connection", host: { id: "h", online: false } });
     },
     reconnects() {
       if (up) return false;
       up = true;
+      if (unsaid) says("Ready");
+      unsaid = false;
       input({ type: "connection", host: { id: "h", online: true } });
     },
-    prompt_comes() {
-      if (turn() !== "Unsent" || !up) return false;
-      input({ type: "command", command: { name: "agents_prompt", args: { agentId: session, requestId: "r", text: "r", delivery: "turn" } } });
+    turn_comes() {
+      if (submission("Now") || !up || isJammed()) return false;
+      prompt("Now", "turn");
+    },
+    other_prompt_comes() {
+      if (submission("Later") || isJammed()) return false;
+      prompt("Later", "followUp");
     },
     alarm_comes() {
-      if (turn() !== "Asked" || down >= MOST) return false;
+      if (w.state.inFlight.length === 0 || isJammed()) return false;
       input({ type: "alarm" });
     },
     ono_otp_hears() {
-      if (!up || words.length === 0 || down >= MOST) return false;
+      if (!up || words.length === 0 || isJammed()) return false;
       const { word, value } = words.shift();
       input(word === "Ready" ? { type: "event", event: w.event(session, `e${++events}`, { type: "ready" }) } : value);
     },
@@ -103,9 +127,14 @@ export function oneCopy() {
       return steps[action](...args) !== false;
     },
     snapshot() {
+      const turn = submission("Now")?.status, mail = submission("Later")?.status;
       return {
-        works, other, typed, taken, up, down, words: words.map(({ word }) => word), turn: turn(),
-        asked: w.state.inFlight[0]?.asked === true, ready: w.state.sessions.get(session).ready,
+        works, typing: some(typing), taken: [...taken], up, unsaid, crossed,
+        down: down.map(({ order, name }) => ({ [order]: name })), words: words.map(({ word }) => word),
+        turn: turn === undefined ? "Unsent" : TURNS[turn] ?? turn, mail: mail === undefined ? "Unwritten" : MAIL[mail] ?? mail,
+        flight: w.state.inFlight.map(({ mail }) => mail.source.requestId),
+        asked: wasAsked(), refused: pending("Later")?.refused === true, ready: w.state.sessions.get(session).ready,
+        confirming: w.state.pendingConfirmations.map(nameOf),
       };
     },
   };

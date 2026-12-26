@@ -303,6 +303,9 @@ export function dispatch(draft: Draft): void {
   for (const pending of draft.next.inFlight) {
     if (expired(draft, pending) && isCurrent(draft.next, pending)) abandoned(draft, pending.key);
   }
+  // A turn that has no answer yet goes first. Until then the tab is not ready for anything else, whatever onod says of its gate.
+  const held = new Set(draft.next.inFlight.filter(({ asked }) => asked).map(({ key }) => key.session));
+  for (const session of held) draft.session(session, { ready: false });
   const readers = [
     ...[...draft.next.mailbox].sort(interruptsFirst).map(mail => recipient(draft.next, mail.target)),
     ...unread(draft.next).map(({ reader }) => reader),
@@ -318,12 +321,10 @@ export function dispatch(draft: Draft): void {
   const unanswered = draft.next.inFlight
     .filter(pending => draft.retries.has(pending.key.session) && isCurrent(draft.next, pending))
     .filter(({ key }) => draft.online(key.session) && !sent.has(key.message))
+    // Nor is one that was refused sent again before the turn has its answer. One that may have been typed is asked about.
+    .filter(({ key, asked, refused }) => !asked && !(refused && held.has(key.session)))
     // A message being settled by a person is not asked about.
     .filter(({ key }) => !draft.next.unresolved.some(other => other.key.message === key.message))
     .sort((a, b) => interruptsFirst(a.mail, b.mail));
-  for (const { mail, key, asked } of unanswered) {
-    // The answer decides, so until then this tab is not ready for anything else either.
-    if (asked) draft.session(key.session, { ready: false });
-    else deliver(draft, mail, key.session);
-  }
+  for (const { mail, key } of unanswered) deliver(draft, mail, key.session);
 }

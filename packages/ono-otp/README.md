@@ -24,6 +24,7 @@ context)` is pure: it returns the next state and the effects, or an error and no
   delivered or refused a few seconds late.
 - **A `turn` has one copy on its way at a time.** A refusal is final for the caller, and a second copy could still be typed after it. So while
   `Pending.asked` is set, `ready`, an alarm or a taken prompt sends nothing. Any answer ends that, and so does a new connection, which has no answer to the last copy.
+  Until then no other prompt is sent to that tab either, also if `ready`, `confirmed`, `settled` or `cleared` says that its gate is open. After the answer `onod` says again how the gate is.
 - **A cancel answers `unconfirmed` while an attempt has no final answer**, also after a `Busy` that typed nothing. `Pending.refused`
   does not prove that nothing is typed: a `Busy` can belong to an earlier copy of the same attempt.
 - **`turn_linked` settles an attempt in flight**, as only a confirming hook links a turn. The link often comes before `Delivered`.
@@ -86,7 +87,7 @@ fails if it no longer occurs exactly once.
 | `specs/role-timer.spock` | itself, through `drive/role-timer.mjs` | The runtime's alarm and what `ono-worker` stores about it, handovers during an attempt, a silence that is given up on |
 | `specs/waiting-prompts.spock` | itself, through `drive/waiting.mjs` | The exact words, stuck prompts, wakes that are given up on, a worker that asks a person or rests |
 | `specs/failure-causes.spock` | itself, through `drive/causes.mjs` | Everything onod does to find a cause, failed attempts, wakes that are given up on, a handover while a wake is open |
-| `specs/one-copy.spock` | itself, through `drive/copies.mjs` | Every reason to refuse but `working`, attempts that are given up on, the end of the session, prompts in the mailbox |
+| `specs/one-copy.spock` | itself, through `drive/copies.mjs` | Every reason to refuse but `working`, `settled` and `cleared` (as `confirmed`), a socket that is replaced without a break, attempts that are given up on, links, time, the end of the session |
 | `placement` | `specs/placement.spock` | A person dragging a tab: ono-otp never hears of it |
 
 Each model is a bounded projection, and none covers what crosses two of them:
