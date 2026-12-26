@@ -11,7 +11,7 @@ mod rest;
 mod status;
 
 pub use background::Moved;
-pub use note::{Abandoned, Ignored, Note, Unread};
+pub use note::{Abandoned, Ignored, Note, Refused, Unread};
 pub use parts::{FileId, Part, Sighting, Source};
 pub use rest::Unrest;
 

@@ -1,7 +1,7 @@
 //! What onod's own log says about deliveries that went wrong. It never quotes a prompt:
 //! only the attempt that a marker names. An unknown one is cut short, or has only its tag.
 use crate::delivery::{
-    Session,
+    Session, Unrest,
     marker::{is_closed, openings, starts_with_one},
 };
 use ono_harnesses::event::*;
@@ -84,6 +84,33 @@ impl fmt::Display for Abandoned {
     }
 }
 
+/// Why nothing was typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    Ended,
+    /// `ono restart` is about to close the tab.
+    Restarting,
+    Busy(BusyState),
+    /// The look at the tab before the paste told nothing.
+    Unread(Unread),
+    /// The same of the composer, which counts as one that is not empty.
+    Unseen,
+    /// A turn may have taken an earlier attempt since the person decided to send it again.
+    Outrun,
+}
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ended => f.write_str("the session has ended"),
+            Self::Restarting => f.write_str("the tab is about to be restarted"),
+            Self::Busy(state) => Unrest::Busy(*state).fmt(f),
+            Self::Unread(why) => why.fmt(f),
+            Self::Unseen => f.write_str("Rex did not show the composer"),
+            Self::Outrun => f.write_str("a turn may have taken an earlier attempt"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ignored {
     Repeated,
@@ -115,6 +142,8 @@ pub enum Note {
     },
     /// The prompt of an attempt that had been abandoned. It counts all the same.
     Late { key: Unresolved },
+    /// Nothing of this attempt was typed. The worker may send it again.
+    Refused { key: Unresolved, why: Refused },
     /// A prompt had this marker, and it changed nothing.
     Ignored {
         session: String,
@@ -139,6 +168,11 @@ impl fmt::Display for Note {
             Self::Late { key } => write!(
                 f,
                 "session {}: abandoned attempt {} was taken after all",
+                key.session, key.attempt
+            ),
+            Self::Refused { key, why } => write!(
+                f,
+                "session {}: refused attempt {}: {why}",
                 key.session, key.attempt
             ),
             Self::Ignored {

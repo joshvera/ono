@@ -232,14 +232,16 @@ impl Log {
         if let Some(answer) = s.retry(&key, now) {
             return Ok(answer);
         }
-        if s.ended {
-            return Ok(DeliveryResult::SessionEnded);
-        }
-        if s.held_for_restart {
-            return Ok(busy(BusyState::Closing));
-        }
-        if let Some(reason) = s.busy() {
-            return Ok(busy(reason));
+        let refusal = if s.ended {
+            Some((DeliveryResult::SessionEnded, Refused::Ended))
+        } else if s.held_for_restart {
+            Some((busy(BusyState::Closing), Refused::Restarting))
+        } else {
+            s.busy().map(|state| (busy(state), Refused::Busy(state)))
+        };
+        if let Some((answer, why)) = refusal {
+            self.note(vec![Note::Refused { key, why }]);
+            return Ok(answer);
         }
         let entry = Entry {
             key: key.clone(),
@@ -253,6 +255,8 @@ impl Log {
         };
         if s.is_outrun(&key, d.seen) {
             // It has no turn of its own, so the next decision is about the earlier ones.
+            let why = Refused::Outrun;
+            self.note(vec![Note::Refused { key, why }]);
             return self.update(id, |s| {
                 s.receipts.push(Entry {
                     result: Receipt::Abandoned,
@@ -298,10 +302,15 @@ impl Log {
         text.push('\n');
         text.push_str(&closing);
         // Nothing may come between this look and the write.
-        if !stays || !self.composer_is_empty(id, tab, clock) {
+        let is_empty = if stays {
+            self.sees_empty_composer(id, tab, clock)
+        } else {
+            None
+        };
+        if is_empty != Some(true) {
             self.forget_notes_of(&key);
             let refused_look_at = clock.awake_ms().saturating_add(LOOK_AGAIN_MS);
-            return self.update(id, |s| {
+            let answer = self.update(id, |s| {
                 s.receipts.retain(|r| r.key != key);
                 s.slot = Slot::Free;
                 s.freeing = Freeing::default();
@@ -314,7 +323,16 @@ impl Log {
                     return Ok(DeliveryResult::SessionEnded);
                 }
                 Ok(busy(s.busy().unwrap_or(BusyState::RexUnavailable)))
-            });
+            })?;
+            let why = match (read, answer) {
+                (Err(why), _) => Refused::Unread(why),
+                (_, DeliveryResult::SessionEnded) => Refused::Ended,
+                _ if stays && is_empty.is_none() => Refused::Unseen,
+                (_, DeliveryResult::Busy { state }) => Refused::Busy(state),
+                (_, DeliveryResult::Delivered) => return Ok(answer),
+            };
+            self.note(vec![Note::Refused { key, why }]);
+            return Ok(answer);
         }
         tab.send(&text);
         self.update(id, |s| {

@@ -2,7 +2,9 @@
 //!
 //! Reads and events share a connection, because only its `seq` tells what a read
 //! includes. Keys go over a second one, so that a slow reply to a key does not
-//! hold up the read with which a hook confirms the prompt.
+//! hold up the read with which a hook confirms the prompt. Tabs are closed over a
+//! third: Rex answers a close only once the program has ended, and a connection has
+//! one call at a time (`specs/slow-close.spock`).
 use crate::delivery::{Clock, Tab};
 use crate::names::Write;
 use crate::process::ProcessIdentity;
@@ -208,6 +210,7 @@ struct Item {
 
 pub struct Link {
     driver: Arc<RexDriver>,
+    closer: Arc<RexDriver>,
     /// The Rex server at the other end.
     instance: String,
     reads: Lane,
@@ -259,13 +262,15 @@ impl Link {
         };
         let driver = subscribe(true)?;
         let instance = driver.instance()?;
-        // Its events are the same ones. They have to be read all the same.
+        // The events of the others are the same ones. They have to be read all the same.
         let input = subscribe(false)?;
+        let closer = subscribe(false)?;
         Ok(Self {
             reads: Lane::new(Arc::clone(&driver)),
             keys: Lane::new(Arc::clone(&input)),
             labels: Labels::new(input),
             driver,
+            closer,
             instance,
             queue,
             closed,
@@ -289,6 +294,12 @@ impl Link {
 
     pub fn driver(&self) -> &Arc<RexDriver> {
         &self.driver
+    }
+
+    /// Only to close tabs. Its events are not followed, so the `seq` of what it reads
+    /// means nothing to anybody else.
+    pub fn closer(&self) -> &Arc<RexDriver> {
+        &self.closer
     }
 
     pub fn instance(&self) -> &str {
@@ -609,7 +620,9 @@ pub fn read(driver: &RexDriver, tab: TabId) -> io::Result<Opened> {
     })
 }
 
-/// Closes a tab, also if it has just moved. `NotFound` if it is in no session.
+/// Closes a tab, also if it has just moved. `NotFound` if it is in no session. Rex takes the
+/// tab out of its session at once, and refuses keys and reads from then on. It answers when
+/// the program has ended, which it gives a second.
 pub fn close(driver: &RexDriver, tab: &TabId) -> io::Result<()> {
     match driver.close(tab) {
         Err(gone) if gone.kind() == io::ErrorKind::NotFound => {
