@@ -207,6 +207,18 @@ Object.assign(mutations, {
   an_interrupt_stops_a_turn_at_rest: ["agents", "session.activeTurn !== null && !session.ready", "session.activeTurn !== null"],
 });
 
+Object.assign(mutations, {
+  // one-copy.spock
+  a_turn_is_sent_twice: ["mailbox", "=> !asked && !(refused", "=> !(refused"],
+  only_the_first_copy_is_alone: ["mailbox", 'mail.delivery === "turn" ? { ...rest, asked: true }', 'mail.delivery === "turn" && rest.typingSince === undefined ? { ...rest, asked: true }'],
+  busy_typing_is_no_answer: ["mailbox", "refused: _refused, asked: _asked, ...rest } = pending;", "refused: _refused, ...rest } = pending;"],
+  a_question_outlasts_the_connection: ["host", "  forgetAsked(draft, host.id);\n", ""],
+  only_a_ready_waits_for_the_turn: ["mailbox", "for (const session of held) draft.session", "for (const session of held) if (draft.retries.has(session)) draft.session"],
+  only_a_confirmation_waits_for_the_turn: ["mailbox", "for (const session of held) draft.session", "for (const session of held) if (!draft.retries.has(session)) draft.session"],
+  a_refused_prompt_is_sent_before_the_answer: ["mailbox", " && !(refused && held.has(key.session))", ""],
+  a_confirmation_opens_nothing: ["host", 'gate(draft, input.key.session, input.gateOpen);\n      return undefined;\n    case "turn_linked"', 'return undefined;\n    case "turn_linked"'],
+});
+
 export function breakRule(name) {
   const mutation = mutations[name];
   if (!mutation) throw new Error(`unknown mutation ${name}`);

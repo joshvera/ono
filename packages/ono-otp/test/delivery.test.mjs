@@ -91,6 +91,126 @@ test("an immediate turn never waits in the mailbox", () => {
   assert.deepEqual(account.sent("deliver"), []);
 });
 
+// Each of these can come while the turn is on its way. A second copy would be typed after the first was refused.
+for (const [name, ask] of Object.entries({
+  "a ready": (account, { session }) => account.ready(session),
+  "an alarm": account => account.must({ type: "alarm" }),
+  "the prompt of another attempt": (account, { session }) =>
+    account.must({ type: "tab_hold", state: "submitted", key: { session, attempt: "other" } }),
+})) {
+  test(`${name} sends no second copy of a turn that has no answer yet`, () => {
+    const account = Account.team();
+    account.prompt(account.worker, "now", "turn");
+    const { key } = account.delivery();
+    ask(account, key);
+    assert.deepEqual(account.sent("deliver"), []);
+    // It answers for another attempt, so this one can still be refused.
+    account.busy(key, "typing");
+    ask(account, key);
+    assert.deepEqual(account.delivery().key, key);
+    ask(account, key);
+    assert.deepEqual(account.sent("deliver"), []);
+    account.busy(key, "working");
+    assert.equal(account.status("now"), "busy");
+    ask(account, key);
+    assert.deepEqual(account.sent("deliver"), []);
+  });
+}
+
+test("a prompt waits behind a turn that has no answer yet, also if the tab says ready", () => {
+  const account = Account.team();
+  const { worker } = account;
+  account.prompt(worker, "now", "turn");
+  account.ready(worker);
+  account.prompt(worker, "later");
+  assert.deepEqual(account.sent("deliver"), []);
+  assert.deepEqual(account.texts(), ["later"]);
+});
+
+/** What makes onod say that the gate is open, although the turn that comes after `start` has no answer yet. */
+const openings = {
+  "a ready": () => (account, session) => account.ready(session),
+  "a confirmed prompt": (account, session) => {
+    account.ready(session);
+    account.prompt(session, "a");
+    const { key } = account.delivery();
+    account.answer(key, delivered);
+    return () => account.must({ type: "confirmed", key, gateOpen: true });
+  },
+  "a settled prompt": (account, session) => {
+    account.ready(session);
+    account.prompt(session, "a");
+    const { key } = account.delivery();
+    account.must({ type: "unresolved", key });
+    account.must({ type: "settle", settle: { ...key, action: "read" } });
+    return () => account.must({ type: "settled", key, gateOpen: true });
+  },
+  "a cleared hold": (account, session) => {
+    const key = { session, hold: "h1" };
+    account.must({ type: "tab_hold", state: "held", key });
+    account.must({ type: "clear", clear: key });
+    return () => account.must({ type: "cleared", key, gateOpen: true });
+  },
+};
+for (const [name, start] of Object.entries(openings)) {
+  for (const isQueued of [true, false]) {
+    test(`${name} lets no prompt that ${isQueued ? "waits" : "comes later"} overtake a turn that has no answer yet`, () => {
+      const account = Account.team();
+      const { worker } = account;
+      const opens = start(account, worker);
+      if (isQueued) account.prompt(worker, "later");
+      account.prompt(worker, "now", "turn");
+      const { key } = account.delivery();
+      opens(account, worker);
+      assert.deepEqual(account.sent("deliver"), []);
+      assert.equal(account.state.sessions.get(worker).ready, false);
+      if (!isQueued) account.prompt(worker, "later");
+      assert.deepEqual(account.sent("deliver"), []);
+      // What was kept back is not lost: once the agent has the turn, onod says again that the gate is open.
+      account.answer(key, delivered);
+      assert.deepEqual(account.sent("deliver"), []);
+      account.must({ type: "confirmed", key, gateOpen: true });
+      assert.equal(account.delivery().text, "later");
+    });
+  }
+}
+
+test("a prompt that was refused is not sent again before a turn has its answer, but one that may be typed is asked about", () => {
+  const account = Account.team();
+  const { worker } = account;
+  account.ready(worker);
+  account.prompt(worker, "later");
+  const { key: later } = account.delivery();
+  account.busy(later, "working");
+  account.prompt(worker, "now", "turn");
+  const { key } = account.delivery();
+  account.ready(worker);
+  assert.deepEqual(account.sent("deliver"), []);
+  account.busy(key, "working");
+  account.ready(worker);
+  assert.deepEqual(account.delivery().key, later);
+  account.busy(later, "typing");
+  account.prompt(worker, "again", "turn");
+  account.must({ type: "tab_hold", state: "submitted", key: { session: worker, attempt: later.attempt } });
+  assert.deepEqual(account.delivery().key, later);
+});
+
+test("a turn whose answer was lost with the connection is asked about once on the next one", () => {
+  const account = Account.team();
+  account.prompt(account.worker, "now", "turn");
+  const { key } = account.delivery();
+  for (const reconnect of [() => account.online(), () => { account.offline(); account.online(); }]) {
+    account.online("other");
+    assert.deepEqual(account.sent("deliver"), []);
+    reconnect();
+    assert.deepEqual(account.delivery().key, key);
+    account.ready(account.worker);
+    assert.deepEqual(account.sent("deliver"), []);
+  }
+  account.busy(key, "working");
+  assert.equal(account.status("now"), "busy");
+});
+
 test("busy typing does not refuse a turn, which may be the one being typed", () => {
   const account = Account.team();
   account.prompt(account.worker, "now", "turn");

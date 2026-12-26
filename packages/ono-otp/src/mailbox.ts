@@ -214,7 +214,7 @@ export function busy(draft: Draft, key: Unresolved, stillTyping: boolean): Pendi
   if (!pending) return undefined;
   if (!stillTyping) settleDoubt(draft, key.attempt);
   // An answer to an earlier copy of the attempt can say that nothing was typed, and this one that it is being typed now.
-  const { typingSince = draft.now, refused: _refused, ...rest } = pending;
+  const { typingSince = draft.now, refused: _refused, asked: _asked, ...rest } = pending;
   // If nothing was typed, the attempt is as good as new.
   const now: Pending = stillTyping ? { ...rest, typingSince }
     : { ...rest, startedAt: draft.now, sequence: draft.next.sessions.get(key.session)?.sequence ?? 0, refused: true };
@@ -222,6 +222,15 @@ export function busy(draft: Draft, key: Unresolved, stillTyping: boolean): Pendi
   if (stillTyping) draft.wakeAt = draft.now + TYPING;
   else if (isWake(now) && now.mail.source.waits) wakes.writeAnew(draft, now);
   return now;
+}
+
+/** What was sent over the last connection gets no answer over this one. */
+export function forgetAsked(draft: Draft, host: string): void {
+  draft.next.inFlight = draft.next.inFlight.map(pending => {
+    if (!pending.asked || draft.next.sessions.get(pending.key.session)?.host !== host) return pending;
+    const { asked: _asked, ...rest } = pending;
+    return rest;
+  });
 }
 
 // ─── Dispatch ────────────────────────────────────────────────────────────────
@@ -254,8 +263,9 @@ export function deliver(draft: Draft, mail: Sent, session: string): void {
   const known = draft.next.sessions.get(session);
   const turn = known?.activeTurn ?? null;
   const { atRestIn: old, refused: _refused, ...rest } = pending;
+  const asked: Pending = mail.delivery === "turn" ? { ...rest, asked: true } : rest;
   // Asked again, as after a reconnect, it was still sent at rest in the turn that is open.
-  const now: Pending = turn !== null && (known?.ready || old === turn) ? { ...rest, atRestIn: turn } : rest;
+  const now: Pending = turn !== null && (known?.ready || old === turn) ? { ...asked, atRestIn: turn } : asked;
   draft.next.inFlight = draft.next.inFlight.map(other => other === pending ? now : other);
   if (mail.source.type === "prompt") doubt(draft, pending.key.attempt, session);
   draft.session(session, { ready: false });
@@ -293,6 +303,9 @@ export function dispatch(draft: Draft): void {
   for (const pending of draft.next.inFlight) {
     if (expired(draft, pending) && isCurrent(draft.next, pending)) abandoned(draft, pending.key);
   }
+  // A turn that has no answer yet goes first. Until then the tab is not ready for anything else, whatever onod says of its gate.
+  const held = new Set(draft.next.inFlight.filter(({ asked }) => asked).map(({ key }) => key.session));
+  for (const session of held) draft.session(session, { ready: false });
   const readers = [
     ...[...draft.next.mailbox].sort(interruptsFirst).map(mail => recipient(draft.next, mail.target)),
     ...unread(draft.next).map(({ reader }) => reader),
@@ -308,6 +321,8 @@ export function dispatch(draft: Draft): void {
   const unanswered = draft.next.inFlight
     .filter(pending => draft.retries.has(pending.key.session) && isCurrent(draft.next, pending))
     .filter(({ key }) => draft.online(key.session) && !sent.has(key.message))
+    // Nor is one that was refused sent again before the turn has its answer. One that may have been typed is asked about.
+    .filter(({ key, asked, refused }) => !asked && !(refused && held.has(key.session)))
     // A message being settled by a person is not asked about.
     .filter(({ key }) => !draft.next.unresolved.some(other => other.key.message === key.message))
     .sort((a, b) => interruptsFirst(a.mail, b.mail));
