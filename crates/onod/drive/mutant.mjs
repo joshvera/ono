@@ -24,6 +24,7 @@ const files = {
   // The status table that onod asks about turns and the gate.
   report: "crates/onod/src/restarted.rs",
   table: "crates/ono-harnesses/src/status.rs",
+  kinds: "crates/ono-harnesses/src/lib.rs",
 };
 // [module, unique expression, replacement]
 const rules = {
@@ -204,6 +205,9 @@ const rules = {
   ono_uses_an_approval_before_it_refuses: ["prompt", "if !machine.asks_for_a_password()? {", "if pass_on(state, &Decision::new(prompt, action).settle())? {\n        return Ok(settled(action));\n    }\n    if !machine.asks_for_a_password()? {"],
   // drive/resting.spock
   a_rest_counts_as_work: ["table", "(is_over || rests(&state.records, state.doubt))", "is_over"],
+  counted_tasks_are_never_a_rest: ["kinds", "Status::RestingBeside { tasks } => are_jobs(records, tasks),", "Status::RestingBeside { .. } => false,"],
+  a_subagent_counts_as_a_job: ["kinds", "if !is_job(id) {", "if false {"],
+  a_task_without_a_record_counts_as_a_job: ["kinds", "jobs >= tasks", "true"],
   a_prompt_joins_the_resting_turn: ["table", "let is_over = was_resting || state.went_on;", "let is_over = false;"],
   the_turn_that_went_on_takes_the_prompt: ["table", "let is_over = was_resting || state.went_on;", "let is_over = was_resting;"],
   a_job_ends_the_turn: ["table", "Some(Lifecycle::Continued { turn })", "{ drop(turn); Some(end_turn(state, Outcome::Completed, inputs)) }"],
@@ -263,7 +267,7 @@ function copy(path, to = path) {
 const absolute = manifest => manifest.replaceAll('"../ono-', '"' + resolve("crates") + "/ono-");
 let manifest = absolute(read("crates/onod/Cargo.toml"))
   .replace('name = "onod"', 'name = "' + pkg + '"');
-if (moduleName === "table") {
+if (moduleName === "table" || moduleName === "kinds") {
   const table = "crates/ono-harnesses";
   put(table + "/Cargo.toml", absolute(read(table + "/Cargo.toml"))
     .replace('name = "ono-harnesses"', 'name = "table-' + fault + '"') + '\n[lib]\nname = "ono_harnesses"\n');

@@ -45,7 +45,7 @@ pub(crate) fn transition(
         Observation::Prompted { by_itself, is_read } => {
             // Also if that rest was in doubt: a prompt during a turn is queued.
             let main = state.records.get(&RecordId::Main);
-            let was_resting = main.is_some_and(|report| report.status == Status::Resting);
+            let was_resting = main.is_some_and(|report| report.status.is_rest());
             let is_over = was_resting || state.went_on;
             state.went_on = false;
             state.doubt = if is_read {
@@ -80,7 +80,7 @@ pub(crate) fn transition(
                     (false, _) => None,
                     (true, true) => {
                         let rest = match before.get(&RecordId::Main) {
-                            Some(known) if known.status == Status::Resting => Some(rested),
+                            Some(known) if known.status.is_rest() => Some(rested),
                             _ => None,
                         };
                         reported(&mut state, &status, rest, inputs)
@@ -170,13 +170,15 @@ fn reported(
     rest: Option<bool>,
     inputs: TurnInputs,
 ) -> Option<Lifecycle> {
-    if *status == Status::Resting {
+    if status.is_rest() {
         state.went_on = false;
     }
     match (status, &state.turn) {
-        (Status::Working | Status::Resting, Turn::Closed) => Some(open(state, inputs.fresh_id)),
+        (Status::Working | Status::Resting | Status::RestingBeside { .. }, Turn::Closed) => {
+            Some(open(state, inputs.fresh_id))
+        }
         (
-            Status::Working | Status::Resting,
+            Status::Working | Status::Resting | Status::RestingBeside { .. },
             Turn::PossiblyOpen {
                 id,
                 published: false,
@@ -193,7 +195,14 @@ fn reported(
             state.went_on = rest == Some(true);
             Some(Lifecycle::Continued { turn })
         }
-        (Status::Working | Status::Resting | Status::Blocked { .. }, _) | (_, Turn::Closed) => None,
+        (
+            Status::Working
+            | Status::Resting
+            | Status::RestingBeside { .. }
+            | Status::Blocked { .. },
+            _,
+        )
+        | (_, Turn::Closed) => None,
         (Status::Done, _) => Some(end_turn(state, Outcome::Completed, inputs)),
         (Status::Error, _) => Some(end_turn(state, Outcome::Errored, inputs)),
         // Nothing ran that could be interrupted. `/clear` does this.
@@ -224,7 +233,7 @@ fn after_gap(
     }
     state.went_on = false;
     match now.map(|report| &report.status) {
-        Some(Status::Working | Status::Resting) => {
+        Some(Status::Working | Status::Resting | Status::RestingBeside { .. }) => {
             state.turn = Turn::PossiblyOpen {
                 id: inputs.fresh_id,
                 published: true,
@@ -247,9 +256,7 @@ fn after_gap(
 /// A rest is on file as `working`, so that an older onod can read it. It is one report all
 /// the same, about one turn.
 pub fn is_same(read: &Report, known: &Report) -> bool {
-    read.updated_at == known.updated_at
-        && read.status == Status::Resting
-        && known.status == Status::Working
+    read.updated_at == known.updated_at && read.status.is_rest() && known.status == Status::Working
 }
 
 fn open(state: &mut StatusState, id: String) -> Lifecycle {

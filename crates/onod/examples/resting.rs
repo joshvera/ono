@@ -5,7 +5,7 @@
 mod common;
 use common::*;
 use ono_harnesses::{Moment, event::*};
-use ono_rex::{RecordId, Status};
+use ono_rex::{Change, RecordId, Removal, Status};
 use onod::delivery::{Slot, Unrest};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead};
@@ -29,13 +29,37 @@ enum Request {
 enum Argument {
     Is(bool),
     Says(Says),
+    Tasks(Tasks),
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
 enum Says {
     Idle,
     Rests,
+    Counts,
     Works,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
+enum Tasks {
+    Jobs,
+    Subagent,
+    Unknown,
+}
+
+/// IDs that Claude Code gave to such tasks.
+const SHELL: &str = "b71sqdh6s";
+const MCP_TASK: &str = "k4g2knq6r";
+const SUBAGENT: &str = "a0e955207acd75bfe";
+
+impl Tasks {
+    fn records(self) -> &'static [&'static str] {
+        match self {
+            Self::Jobs => &[SHELL, MCP_TASK],
+            Self::Subagent => &[SHELL, MCP_TASK, SUBAGENT],
+            Self::Unknown => &[SHELL],
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -81,6 +105,7 @@ struct Driver {
     /// The last thing that Rex has said, and whether onod has yet to hear of it.
     said: Says,
     is_late: bool,
+    tasks: Tasks,
     /// Claude Code's ID of the last prompt.
     native: Option<String>,
     count: usize,
@@ -92,6 +117,10 @@ impl Driver {
     fn new(beside_shells: bool) -> Self {
         let mut host = Host::new(Harness::Claude);
         host.report(Status::Idle);
+        for id in Tasks::Jobs.records() {
+            host.queue(RecordId::Named((*id).into()), Status::Working);
+        }
+        host.flush();
         if beside_shells {
             host.report(Status::Working);
             host.report(Status::Resting);
@@ -104,6 +133,7 @@ impl Driver {
                 Says::Idle
             },
             is_late: false,
+            tasks: Tasks::Jobs,
             native: None,
             count: 0,
             seen: View {
@@ -162,6 +192,24 @@ impl Driver {
         self.is_late = true;
     }
 
+    /// One by one, and never by way of records that would open the gate for a moment.
+    fn change_records(&mut self, to: Tasks) {
+        let (before, after) = (self.tasks.records(), to.records());
+        for id in before.iter().filter(|id| !after.contains(id)) {
+            let record = RecordId::Named((*id).into());
+            self.host.tab.records.remove(&record);
+            let why = Removal::Cleared;
+            let gone = Change::Removed { record, why };
+            self.host.tab.pending.push_back(gone);
+        }
+        for id in after.iter().rev().filter(|id| !before.contains(id)) {
+            let record = RecordId::Named((*id).into());
+            self.host.queue(record, Status::Working);
+        }
+        self.tasks = to;
+        self.host.flush();
+    }
+
     /// Whether Rex can say this now.
     fn may_say(&self, says: Says) -> bool {
         !self.is_late && (self.said == Says::Works) != (says == Says::Works)
@@ -187,7 +235,7 @@ impl Driver {
         let (events, links) = (self.events(), self.links());
         let is_free = self.seen.slot == Attempt::Free;
         let is_sent = self.seen.slot == Attempt::Sent;
-        let rests = self.said == Says::Rests && !self.is_late;
+        let rests = matches!(self.said, Says::Rests | Says::Counts) && !self.is_late;
         let mut answer = Answer::Silence;
         let mut keeps_the_tab = false;
         match (action, args) {
@@ -197,6 +245,7 @@ impl Driver {
                     match says {
                         Says::Idle => Status::Done,
                         Says::Rests => Status::Resting,
+                        Says::Counts => Status::RestingBeside { tasks: 2 },
                         Says::Works => Status::Working,
                     },
                 );
@@ -205,6 +254,11 @@ impl Driver {
                 }
             }
             ("the_report_comes", []) if self.is_late => self.host.flush(),
+            ("records_change", [Argument::Tasks(to)])
+                if !self.is_late && !is_sent && self.tasks != *to =>
+            {
+                self.change_records(*to)
+            }
             ("person_clears", []) if rests && is_free && self.seen.gate => {
                 self.queue(Says::Idle, Status::Idle);
                 self.host.flush();

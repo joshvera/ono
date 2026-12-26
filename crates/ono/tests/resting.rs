@@ -11,8 +11,7 @@ use serde_json::{Value, json};
 use std::{fs, thread, time::Duration};
 use support::{
     Rig, mail,
-    team::{PATIENCE, Team, session},
-    until,
+    team::{Team, session},
 };
 
 /// A team with one worker, whose model has started this in its first turn.
@@ -31,12 +30,25 @@ fn shell(seconds: u32) -> Value {
     }})
 }
 
-fn until_beside_a_shell(team: &Team, agent: &str) {
-    until("the turn to end beside the shell", PATIENCE, || {
-        let shown = team.rig.screen(session(agent));
-        shown.contains("shell still running").then_some(())
+/// Lasts until `end_mcp_task`.
+fn mcp_call() -> Value {
+    json!({"name": "mcp__slow__wait", "arguments": {}})
+}
+
+fn until_shown(team: &Team, agent: &str, words: &str) {
+    let agent = session(agent);
+    team.rig.wait(agent, words, || {
+        team.rig.screen(agent).contains(words).then_some(())
     });
+}
+
+fn until_beside(team: &Team, agent: &str, jobs: &str) {
+    until_shown(team, agent, &format!("{jobs} still running"));
     team.until_status(agent, "idle");
+}
+
+fn until_beside_a_shell(team: &Team, agent: &str) {
+    until_beside(team, agent, "1 shell");
 }
 
 fn status(team: &Team, agent: &str) -> Value {
@@ -110,6 +122,78 @@ fn a_worker_that_waits_for_its_subagent_is_given_nothing() {
     stays_queued(&team, &agent, "second");
     team.rig.release_model();
     team.until_state(&agent, "second", "completed");
+}
+
+#[test]
+#[ignore = "needs rex, node and claude"]
+fn a_prompt_is_taken_beside_a_monitor_and_a_shell() {
+    // Claude Code offers this tool only once it has been looked up.
+    let find =
+        json!({"name": "ToolSearch", "arguments": {"query": "select:Monitor", "max_results": 5}});
+    let monitor = json!({"name": "Monitor", "arguments": {
+        "command": "sleep 318", "description": "watch", "timeout_ms": 600_000, "persistent": false,
+    }});
+    let (team, agent) = worker_that_calls(&json!([[find], [monitor, shell(319)]]));
+    until_beside(&team, &agent, "1 shell, 1 monitor");
+
+    // Claude Code counts the monitor in later turns too, so each of them ends with the next prompt.
+    for (before, next) in [("first", "second"), ("second", "third")] {
+        team.prompt(&agent, next, &format!("This is the {next}."));
+        team.until_state(&agent, before, "completed");
+        team.rig.wait_for_model(&format!("This is the {next}."));
+        team.until_status(&agent, "idle");
+        assert_eq!(team.submission(&agent, next)["state"], "running");
+    }
+}
+
+#[test]
+#[ignore = "needs rex, node and claude"]
+fn a_prompt_is_taken_beside_tasks_that_are_only_counted() {
+    let team = Team::of(Rig::start(Harness::Claude));
+    team.rig.allow_jobs();
+    team.rig.add_mcp_server();
+    let agent = team.open("worker");
+    team.rig.call_tool(&json!([[shell(321), mcp_call()]]));
+    team.prompt(&agent, "first", "Start both.");
+    until_beside(&team, &agent, "2 background tasks");
+
+    team.prompt(&agent, "second", "And now this.");
+    team.until_state(&agent, "first", "completed");
+    team.rig.wait_for_model("And now this.");
+    team.until_status(&agent, "idle");
+    // Its result gives the agent a turn, and the next prompt waits for that.
+    team.rig.hold_model();
+    team.rig.end_mcp_task();
+    team.until_status(&agent, "working");
+    team.prompt(&agent, "third", "And this.");
+    stays_queued(&team, &agent, "third");
+    team.rig.release_model();
+    team.until_state(&agent, "third", "completed");
+}
+
+#[test]
+#[ignore = "needs rex, node and claude"]
+fn a_worker_whose_subagent_works_beside_other_tasks_is_given_nothing() {
+    let team = Team::of(Rig::start(Harness::Claude));
+    team.rig.allow_jobs();
+    team.rig.add_mcp_server();
+    let agent = team.open("worker");
+    team.rig.hold_model_for("Work of the subagent");
+    let subagent = json!({"name": "Agent", "arguments": {
+        "description": "side job", "prompt": "Work of the subagent.",
+        "subagent_type": "general-purpose", "run_in_background": true,
+    }});
+    team.rig
+        .call_tool(&json!([[shell(322), mcp_call(), subagent]]));
+    team.prompt(&agent, "first", "Start all three.");
+    // Its own turn is over by then.
+    until_shown(&team, &agent, "Waiting for 1 background agent");
+    team.prompt(&agent, "second", "And now this.");
+    stays_queued(&team, &agent, "second");
+    team.rig.release_model();
+    // The turn of the second one does not end either, beside the MCP task.
+    team.until_state(&agent, "first", "completed");
+    team.rig.wait_for_model("And now this.");
 }
 
 /// Claude Code waits for no other hook once one has refused, so onod's can come after the end.

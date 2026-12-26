@@ -1,9 +1,9 @@
-//! Claude Code whose turn is over while shells that it started still run (RFD 0001,
+//! Claude Code whose turn is over while jobs that it started still run (RFD 0001,
 //! section 2). Its order of events is in `specs/resting.spock`.
 mod common;
 use common::*;
 use ono_harnesses::{Moment, event::*};
-use ono_rex::{Change, RecordId, Status};
+use ono_rex::{Change, RecordId, Removal, Status};
 use onod::delivery::{Slot, Unrest};
 
 /// At rest beside a shell, with the turn that started it.
@@ -220,6 +220,40 @@ fn while_a_subagent_runs_nothing_is_typed() {
     h.report(Status::Working);
     assert!(!h.s().gate_open());
     assert_eq!(h.send("a"), busy(BusyState::Working));
+}
+
+#[test]
+fn nothing_is_typed_beside_counted_tasks_while_a_subagent_is_among_them() {
+    let subagent = || RecordId::Named("a0e955207acd75bfe".into());
+    let mut h = Host::new(Harness::Claude);
+    h.report(Status::Idle);
+    h.report(Status::Working);
+    let turn = h.s().turn().unwrap().to_owned();
+    for job in ["b71sqdh6s", "k4g2knq6r"] {
+        h.queue(RecordId::Named(job.into()), Status::Working);
+    }
+    h.queue(subagent(), Status::Working);
+    h.report(Status::RestingBeside { tasks: 2 });
+    assert!(!h.s().gate_open());
+    assert_eq!(h.send("a"), busy(BusyState::Working));
+    // Longer than a rest takes to be told.
+    h.seconds(60);
+    let told = Lifecycle::Resting { turn: turn.clone() };
+    assert!(!events(&h).contains(&told));
+    assert_eq!(h.stop(&turn), StopResult::Unavailable);
+    assert_eq!((h.tab.pastes.len(), h.tab.escapes), (0, 0));
+
+    let ended = Change::Removed {
+        record: subagent(),
+        why: Removal::Cleared,
+    };
+    h.tab.records.remove(&subagent());
+    h.log.change("s", ended, &h.time).unwrap();
+    assert!(h.s().gate_open());
+    assert_eq!(h.send("a"), busy(BusyState::Typing));
+    let text = h.tab.pastes[0].clone();
+    assert!(prompted(&mut h, "p2", &text));
+    assert!(events(&h).contains(&completed(&turn)));
 }
 
 #[test]

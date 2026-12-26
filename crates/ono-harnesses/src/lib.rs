@@ -119,7 +119,7 @@ pub enum Turn {
 pub struct StatusState {
     pub records: Records,
     pub turn: Turn,
-    /// The open turn had come to rest beside its shells, the agent works again, and no
+    /// The open turn had come to rest beside its jobs, the agent works again, and no
     /// prompt hook has said why.
     pub went_on: bool,
     pub doubt: Option<Doubt>,
@@ -139,17 +139,49 @@ pub enum Doubt {
     Any,
 }
 
-/// Whether the agent's turn is over although shells that it started still run.
+/// Whether the agent's turn is over although jobs that it started still run. A subagent
+/// or a workflow is none: Claude Code has not finished while one works.
 pub fn rests(records: &Records, doubt: Option<Doubt>) -> bool {
     let main = records.get(&RecordId::Main);
     main.is_some_and(|report| {
-        report.status == Status::Resting
+        let is_beside_jobs = match report.status {
+            Status::Resting => true,
+            Status::RestingBeside { tasks } => are_jobs(records, tasks),
+            _ => false,
+        };
+        is_beside_jobs
             && match doubt {
                 None => true,
                 Some(Doubt::UpTo(at)) => report.updated_at > at,
                 Some(Doubt::Any) => false,
             }
     })
+}
+
+/// Whether everything that runs is a job of a known kind, if Claude Code counts so many
+/// tasks and does not say which. Each has a record, also those of earlier turns, which it
+/// does not count. The first letter of its ID is the kind: `b` for a shell or a monitor, `k`
+/// for an MCP task. Subagents, teammates and workflows have others.
+fn are_jobs(records: &Records, tasks: u32) -> bool {
+    let is_job = |id: &str| {
+        id.len() == 9
+            && id.starts_with(['b', 'k'])
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+    };
+    let mut jobs = 0;
+    for (id, report) in records {
+        if let RecordId::Named(id) = id
+            && report.status == Status::Working
+        {
+            if !is_job(id) {
+                return false;
+            }
+            jobs += 1;
+        }
+    }
+    jobs >= tasks
 }
 
 /// Only finding the tab on this connection establishes that it was read.
@@ -241,7 +273,7 @@ pub trait HarnessAdapter {
     /// suppresses Ready until resolved. So does a newer idle after a gap,
     /// even without an observed opening. A live /clear at rest ends no turn.
     /// Its hook never overrides an idle. Codex, agy and Pi do not restore text.
-    /// A turn that rests beside its shells stays open with the gate open too. It ends
+    /// A turn that rests beside its jobs stays open with the gate open too. It ends
     /// with a prompt from outside, which gets a turn of its own, and not when the agent
     /// goes on by itself.
     /// After Ended, onod stops feeding this session (including a trailing BlockClosed).

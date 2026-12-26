@@ -382,7 +382,7 @@ pub struct Session {
     expecting: Option<(Unresolved, Option<parts::Spot>)>,
     #[serde(skip)]
     sent: Option<String>,
-    /// What the status table keeps about an agent that rests beside its shells. After a
+    /// What the status table keeps about an agent that rests beside its jobs. After a
     /// restart, Rex is read anew.
     #[serde(skip)]
     went_on: bool,
@@ -853,11 +853,13 @@ impl Session {
         match main(&self.records).map(|r| &r.status) {
             None => Some(BusyState::Starting),
             Some(Status::Working) => Some(BusyState::Working),
-            Some(Status::Resting) => (!self.rests()).then_some(BusyState::Working),
+            Some(Status::Resting | Status::RestingBeside { .. }) => {
+                (!self.rests()).then_some(BusyState::Working)
+            }
             Some(Status::Idle | Status::Done | Status::Error | Status::Blocked { .. }) => None,
         }
     }
-    /// Its turn is over, and shells of its own still run.
+    /// Its turn is over, and jobs of its own still run.
     fn rests(&self) -> bool {
         rests(&self.records, self.doubt)
     }

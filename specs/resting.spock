@@ -1,9 +1,12 @@
-// RFD 0001, section 2, "A turn that rests beside its shells": when a queued prompt may be typed into Claude Code
+// RFD 0001, section 2, "A turn that rests beside its jobs": when a queued prompt may be typed into Claude Code
 // although work of its own still runs, and which turn takes it.
 //
-// `agent` is what really happens in the tab. Rex's record says `working` for three of these: a turn that runs, one that
-// is over while its shells run on, and one that waits for a subagent. For the second it adds "N shells still running",
-// which `onod` reads as `Rests`. `record` is what Rex says now, and `reports` are its records on their way to `onod`. A
+// `agent` is what really happens in the tab. Rex's record says `working` for all of these but `Done`: a turn that runs, one
+// that is over while its jobs run on, and one that waits for a subagent. "Shells" stands for every kind of job that Claude
+// Code does not wait for: shells, monitors and MCP tasks. For these it adds "N shells still running" or the like, which
+// `onod` reads as `Rests`. If their kinds are mixed it can say "N background tasks still running". That is `Rests` too if
+// the records of the tasks show that each is such a job. If not, one can be a subagent for all that `onod` knows, and it is
+// `Counts`. A task has its record before the turn that started it is over, so the two are one step here. `record` is what Rex says now, and `reports` are its records on their way to `onod`. A
 // prompt's hook can come before or after its record, and Claude Code waits for the hook before it goes on, unless another
 // hook refuses the prompt meanwhile (`another_hook_refuses`). `Itself` is a prompt that Claude Code gives itself when
 // something of its own has ended.
@@ -29,6 +32,7 @@ const ASKS: Int;
 const QUEUE: Int;
 const SHELLS_ARE_REST: Bool;
 const SUBAGENTS_ARE_REST: Bool;
+const KINDS_ARE_CHECKED: Bool;
 const STOP_HOOK_IS_REST: Bool;
 const PROMPT_BEGINS_A_TURN: Bool;
 const NOTICE_KEEPS_THE_TURN: Bool;
@@ -52,6 +56,8 @@ type Agent =
     | Done
     | BesideShells
     | AwaitsSubagent
+    // Its turn is over, and Claude Code only counts what runs on. One of those is no job that onod knows.
+    | BesideUnknown
     | Runs
     // Its `Stop` hooks have run. Another tool's can still make it go on.
     | Stopping
@@ -59,6 +65,7 @@ type Agent =
 type Says =
     | Idle
     | Rests
+    | Counts
     | Works
 
 type By =
@@ -158,8 +165,13 @@ impl Rest {
 
     // ─── What onod does with it ──────────────────────────────────────────────
 
+    // Its turn is over, whatever runs on.
+    fn says_rest(self) -> Bool {
+        self.view == Rests || self.view == Counts
+    }
+
     fn rests(self) -> Bool {
-        self.view == Rests && self.doubt == Nothing
+        (self.view == Rests || self.view == Counts && !KINDS_ARE_CHECKED) && self.doubt == Nothing
     }
 
     // `ready` is sent each time the gate opens.
@@ -185,21 +197,24 @@ impl Rest {
         }
     }
 
+    fn comes_to_rest(self) -> Rest {
+        let on = if self.turn == 0 { self.begin() } else { self };
+        Self { ..on, went_on: false }.refresh()
+    }
+
     fn hears(self, says: Says) -> Rest {
         let now = Self {
             ..self, view: says, doubt: if self.doubt == Known { Nothing } else { self.doubt },
-            ran: self.ran || self.slot == Sent && self.view == Rests && says == Works,
+            ran: self.ran || self.slot == Sent && self.says_rest() && says == Works,
         };
         match says {
             Idle => if self.turn == 0 { now.refresh() } else { now.end().refresh() },
-            Rests => {
-                let on = if self.turn == 0 { now.begin() } else { now };
-                Self { ..on, went_on: false }.refresh()
-            },
+            Rests => now.comes_to_rest(),
+            Counts => now.comes_to_rest(),
             Works => if self.turn == 0 {
                 now.begin().refresh()
             } else {
-                if self.view == Rests {
+                if self.says_rest() {
                     if NOTICE_KEEPS_THE_TURN {
                         Self {
                             ..now, went_on: self.rests(), ready: self.ready && !GOING_ON_IS_TOLD,
@@ -237,7 +252,7 @@ impl Rest {
     // A prompt from outside takes a turn of its own if the open one had come to rest, also if that was in doubt: a prompt
     // during a turn is kept. If the read has failed, or one shortly before, onod does not say which turn that is.
     fn takes_a_prompt(self, is_read: Bool) -> Rest {
-        let is_next = (self.view == Rests || self.went_on) && PROMPT_BEGINS_A_TURN;
+        let is_next = (self.says_rest() || self.went_on) && PROMPT_BEGINS_A_TURN;
         let after = if is_next { self.end().doubts(is_read) } else { self.doubts(is_read) };
         if after.turn != 0 {
             // From now on it counts to that turn, also for a stop.
@@ -319,7 +334,7 @@ impl Rest {
         // No report takes that long.
         require self.last_hook != JustLost || self.reports.len() == 0;
         require !(self.hook == None && self.unsaid) && !self.awaits_a_hook();
-        let is_read = self.doubt == Any || self.doubt == Known && self.view == Rests;
+        let is_read = self.doubt == Any || self.doubt == Known && self.says_rest();
         let now = if is_read { self.hears_next().hears_next() } else { self };
         if now.awaits_a_hook() && SO_DOES_WORK_THAT_THE_READ_FINDS {
             now
@@ -363,7 +378,7 @@ impl Rest {
     // onod's own hook can still be on its way. Without shells, the end of such a turn holds the tab for a person.
     action another_hook_refuses(self) -> Rest {
         require self.agent == Runs && (self.hook == Some(Person) || self.hook == Some(Queue)) && !self.unsaid && !self.kept;
-        require (self.view == Rests || self.went_on || self.ran) && self.reports.len() < QUEUE;
+        require (self.says_rest() || self.went_on || self.ran) && self.reports.len() < QUEUE;
         Self { ..self, agent: Done }.says(Idle)
     }
 
@@ -410,6 +425,7 @@ impl Rest {
             Done => Idle,
             BesideShells => if SHELLS_ARE_REST { Rests } else { Works },
             AwaitsSubagent => if SUBAGENTS_ARE_REST { Rests } else { Works },
+            BesideUnknown => Counts,
             Runs => Works,
             Stopping => Works,
         };
@@ -557,6 +573,7 @@ model resting {
     const QUEUE = 2;
     const SHELLS_ARE_REST = true;
     const SUBAGENTS_ARE_REST = false;
+    const KINDS_ARE_CHECKED = true;
     const STOP_HOOK_IS_REST = false;
     const PROMPT_BEGINS_A_TURN = true;
     const NOTICE_KEEPS_THE_TURN = true;
@@ -622,6 +639,13 @@ model a_prompt_waits_for_shells {
 model a_subagent_counts_as_rest {
     ..resting;
     const SUBAGENTS_ARE_REST = true;
+    invariants = [Rest::nothing_is_typed_into_a_turn];
+    expect = invariant(Rest::nothing_is_typed_into_a_turn);
+}
+
+model a_task_of_an_unknown_kind_counts_as_rest {
+    ..resting;
+    const KINDS_ARE_CHECKED = false;
     invariants = [Rest::nothing_is_typed_into_a_turn];
     expect = invariant(Rest::nothing_is_typed_into_a_turn);
 }

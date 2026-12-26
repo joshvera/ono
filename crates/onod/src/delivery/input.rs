@@ -135,7 +135,11 @@ impl Session {
             let has_run = std::mem::take(&mut self.ran_unexplained) && !self.queued;
             let is_over = matches!(
                 report.status,
-                Status::Idle | Status::Resting | Status::Done | Status::Error
+                Status::Idle
+                    | Status::Resting
+                    | Status::RestingBeside { .. }
+                    | Status::Done
+                    | Status::Error
             );
             if report.status == Status::Working {
                 if link && let Some(turn) = self.turn().map(str::to_owned) {
@@ -463,7 +467,7 @@ impl Log {
         Ok(confirmed)
     }
 
-    /// Claude Code can be prompted while its turn is open, if it rests beside its shells.
+    /// Claude Code can be prompted while its turn is open, if it rests beside its jobs.
     /// The others never report that. Returns what the tab said, if this has read it.
     fn takes_prompt(
         &mut self,
@@ -481,7 +485,7 @@ impl Log {
         let read = self.checked_read(id, tab, clock, deadline)?;
         let is_read = read.is_ok();
         let s = self.session(id)?;
-        let is_resting = main(&s.records).is_some_and(|r| r.status == Status::Resting);
+        let is_resting = main(&s.records).is_some_and(|r| r.status.is_rest());
         if s.ended || is_read && s.turn.is_none() && !is_resting {
             return Ok(Some(read));
         }
@@ -499,7 +503,7 @@ impl Log {
         if s.doubt_due.is_none_or(|due| now < due) {
             return Ok(());
         }
-        let is_resting = main(&s.records).is_some_and(|r| r.status == Status::Resting);
+        let is_resting = main(&s.records).is_some_and(|r| r.status.is_rest());
         if s.doubt != Some(Doubt::Any) && (!is_resting || s.rests()) {
             return self.remember(id, |s| (s.doubt_due, s.went_on) = (None, false));
         }

@@ -2,7 +2,8 @@
 // Anthropic Messages, OpenAI Responses and Gemini. Prints its port, then appends
 // each request it understands to the file it is given. While there is a file
 // `hold` beside that one, it gives no answer to requests with the text in that file.
-// A file `call` has a tool call for Codex, `{name, arguments}`, that is made once.
+// A file `call` has a tool call for Codex, `{name, arguments}`, that is made once. For Claude
+// Code it can have a list of answers, each with the calls that are made together.
 // A file `answers` has a list of what to answer next instead: `usage`, `rate`, `drop`,
 // `cut` or `ok`. Each request takes the first one, and the last one stays.
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -108,13 +109,15 @@ function anthropic(res, body, id) {
   };
   const usage = { input_tokens: 10, output_tokens: 5 };
   const text = { type: "text", text: REPLY };
-  const use = toolUse(id, body);
-  if (use) {
+  const uses = toolUses(id, body);
+  if (uses.length) {
     return stream(res, [
       { type: "message_start", message: { ...message, content: [], stop_reason: null, usage } },
-      { type: "content_block_start", index: 0, content_block: { ...use, input: {} } },
-      { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify(use.input) } },
-      { type: "content_block_stop", index: 0 },
+      ...uses.flatMap((use, index) => [
+        { type: "content_block_start", index, content_block: { ...use, input: {} } },
+        { type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: JSON.stringify(use.input) } },
+        { type: "content_block_stop", index },
+      ]),
       { type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 5 } },
       { type: "message_stop" },
     ]);
@@ -136,13 +139,16 @@ function anthropic(res, body, id) {
   ]);
 }
 
-/** The tool call of the file `call`, as Claude Code wants it, made once. */
-function toolUse(id, body) {
-  if (!existsSync(call)) return undefined;
-  const { name, arguments: input } = JSON.parse(readFileSync(call, "utf8"));
-  if (!(body.tools ?? []).some((tool) => tool.name === name)) return undefined;
-  renameSync(call, `${call}.made`);
-  return { type: "tool_use", id: `toolu_${id}`, name, input };
+/** The next tool calls of the file `call`, as Claude Code wants them, each made once. */
+function toolUses(id, body) {
+  if (!existsSync(call)) return [];
+  const planned = JSON.parse(readFileSync(call, "utf8"));
+  const [next, ...rest] = Array.isArray(planned) ? planned : [[planned]];
+  const isOffered = ({ name }) => (body.tools ?? []).some((tool) => tool.name === name);
+  if (!next.every(isOffered)) return [];
+  if (rest.length) writeFileSync(call, JSON.stringify(rest));
+  else renameSync(call, `${call}.made`);
+  return next.map(({ name, arguments: input }, at) => ({ type: "tool_use", id: `toolu_${id}_${at}`, name, input }));
 }
 
 function openai(res, body, id) {

@@ -205,7 +205,7 @@ impl Log {
         if let Some(busy) = s.busy() {
             return Ok(Some(Unrest::Busy(busy)));
         }
-        // Its turn is over, but a close would end the shells.
+        // Its turn is over, but a close would end its jobs.
         if s.rests() {
             return Ok(Some(Unrest::Background));
         }

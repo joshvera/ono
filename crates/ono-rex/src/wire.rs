@@ -199,30 +199,51 @@ pub(crate) fn reporter(record: &Value) -> Reporter {
     u32::try_from(record["owner"]["pid"].as_u64()?).ok()
 }
 
-/// Claude Code's words for a turn that is over while shells of that turn run on. During
+/// Claude Code's words for a turn that is over while jobs of that turn run on. During
 /// a turn it can show what a tool is doing there. So only the whole text counts, and any
-/// other means that it works, as before.
-fn counts_shells(msg: &str) -> bool {
-    let count = match msg.strip_suffix(" still running") {
-        Some("1 shell") => return true,
-        Some(shells) => shells.strip_suffix(" shells"),
-        None => None,
+/// other means that it works, as before. That includes the words for a kind of job that
+/// nobody has seen at rest.
+fn rest(msg: &str) -> Option<Status> {
+    let jobs = msg.strip_suffix(" still running")?;
+    if let Some(tasks) = count(jobs, "background task").filter(|tasks| *tasks > 1) {
+        return Some(Status::RestingBeside { tasks });
+    }
+    let is_known = match jobs.split_once(", ") {
+        Some((shells, monitors)) => {
+            count(shells, "shell").is_some() && count(monitors, "monitor").is_some()
+        }
+        None => ["shell", "monitor", "MCP task"]
+            .iter()
+            .any(|kind| count(jobs, kind).is_some()),
     };
-    count
-        .filter(|count| count.bytes().all(|digit| digit.is_ascii_digit()))
-        .and_then(|count| count.parse::<u32>().ok())
-        .is_some_and(|count| count > 1)
+    is_known.then_some(Status::Resting)
+}
+
+/// The number in "1 shell" or "2 shells".
+fn count(jobs: &str, kind: &str) -> Option<u32> {
+    let (number, name) = jobs.split_once(' ')?;
+    if !number.bytes().all(|digit| digit.is_ascii_digit()) {
+        return None;
+    }
+    let number = number.parse().ok().filter(|number| *number > 0)?;
+    let singular = match number {
+        1 => name,
+        _ => name.strip_suffix('s')?,
+    };
+    (singular == kind).then_some(number)
 }
 
 pub(crate) fn report(value: Value) -> Result<(RecordId, Report)> {
     let record: Record = serde_json::from_value(value)?;
-    let rests = record.id.is_empty()
-        && record.effective_app == "claude-code"
-        && record.msg.as_str().is_some_and(counts_shells);
+    let speaks_for_claude = record.id.is_empty() && record.effective_app == "claude-code";
+    let rest = record
+        .msg
+        .as_str()
+        .filter(|_| speaks_for_claude)
+        .and_then(rest);
     let status = match record.state {
         State::Idle => Status::Idle,
-        State::Working if rests => Status::Resting,
-        State::Working => Status::Working,
+        State::Working => rest.unwrap_or(Status::Working),
         State::Blocked { kind } => Status::Blocked { kind },
         State::Done => Status::Done,
         State::Error => Status::Error,
@@ -268,10 +289,23 @@ mod tests {
     }
 
     #[test]
-    fn claude_code_rests_beside_its_shells_only_in_its_own_words() {
+    fn claude_code_rests_beside_its_jobs_only_in_its_own_words() {
         assert_eq!(reported(json!({})), Status::Resting);
-        let two = json!({ "msg": "2 shells still running" });
-        assert_eq!(reported(two), Status::Resting);
+        for jobs in [
+            "2 shells",
+            "1 monitor",
+            "2 monitors",
+            "1 shell, 1 monitor",
+            "2 shells, 1 monitor",
+            "1 shell, 2 monitors",
+            "1 MCP task",
+            "2 MCP tasks",
+        ] {
+            let msg = json!({ "msg": format!("{jobs} still running") });
+            assert_eq!(reported(msg), Status::Resting, "{jobs}");
+        }
+        let unnamed = json!({ "msg": "3 background tasks still running" });
+        assert_eq!(reported(unnamed), Status::RestingBeside { tasks: 3 });
         for fields in [
             json!({ "msg": null }),
             json!({ "msg": "" }),
@@ -283,8 +317,21 @@ mod tests {
             json!({ "msg": "Check that 1 shell still running" }),
             json!({ "msg": "1 shell still running, 1 agent" }),
             json!({ "msg": "1 agent still running" }),
+            json!({ "msg": "1 background agent still running" }),
+            json!({ "msg": "2 background agents still running" }),
+            json!({ "msg": "1 background dynamic workflow still running" }),
+            json!({ "msg": "1 cloud session still running" }),
+            json!({ "msg": "1 shell, 1 background agent still running" }),
+            json!({ "msg": "1 monitor, 1 shell still running" }),
+            json!({ "msg": "1 shell, 1 monitor, 1 MCP task still running" }),
+            json!({ "msg": "0 monitors still running" }),
+            json!({ "msg": "1 background task still running" }),
+            json!({ "msg": "0 background tasks still running" }),
+            json!({ "msg": "background tasks still running" }),
+            json!({ "msg": "2 background tasks" }),
             // The shell's own record.
             json!({ "id": "b5wsia321" }),
+            json!({ "id": "b5wsia321", "msg": "2 background tasks still running" }),
             json!({ "effective_app": "codex" }),
             json!({ "effective_app": null }),
             json!({ "msg": 1 }),
