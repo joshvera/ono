@@ -20,7 +20,7 @@ stop() {
 }
 
 whose() {
-  if [ ! -s "$1" ] || [ ! -x "$1" ]; then
+  if [ ! -f "$1" ] || [ ! -s "$1" ] || [ ! -x "$1" ]; then
     echo nobody
   elif grep -q ': heavy-waits-for-the-switch' "$1"; then
     echo drain
@@ -60,6 +60,7 @@ check_the_other() {
 left() {
   echo "switch.sh: not yet. $1" >&2
   for pid in $2; do
+    [ "$pid" != "$$" ] || continue
     ps -ww -o pid= -o command= -p "$pid" | cut -c 1-200 >&2
   done
   exit 3
@@ -78,7 +79,8 @@ end() {
 
 [ $# = 2 ] || stop "usage: switch.sh drain|finish|give-up FOLDER"
 scripts=$(CDPATH='' cd "$(dirname "$0")" && pwd)
-CDPATH='' cd "$2" || stop "there is no folder $2"
+# Without links, because a caller can use the real name.
+CDPATH='' cd -P "$2" || stop "there is no folder $2"
 case $PWD in *[[:space:]]*) stop "the look for programs needs a folder without spaces in its name" ;; esac
 mkdir heavy-switching || stop "another switch.sh is at work. If it was killed, remove $PWD/heavy-switching"
 trap end EXIT
@@ -115,7 +117,8 @@ finish)
   case " $(echo $shells) " in *" $$ "*) ;; *) stop "lsof does not work here" ;; esac
   [ "$shells" = "$$" ] || left "These have the script of the queue open:" "$shells"
 
-  # Not all that have the name somewhere in their arguments, as an editor or an agent can.
+  # Not all that have the name somewhere in their arguments, as an agent can. An editor that was started with a heavy.py, or one of
+  # another folder, still counts: to wait for too much is safe.
   case $queue in
     older) programs=$(pgrep -f '^[^ ]+ (-[^ ]+ )*[^ ]*heavy\.py( |$)') || [ $? = 1 ] || stop "pgrep does not work here" ;;
     heavy) programs=$(pgrep -x heavy) || [ $? = 1 ] || stop "pgrep does not work here" ;;
@@ -147,7 +150,7 @@ finish)
   ;;
 give-up)
   case $(whose heavy.sh) in older | heavy) stop "new calls do not wait, so there is nothing to give up" ;; esac
-  [ "$(whose older-heavy.sh)" != drain ] || link closed-heavy.sh older-heavy.sh
+  case $(whose older-heavy.sh)-$(whose closed-heavy.sh) in drain-older | drain-heavy) link closed-heavy.sh older-heavy.sh ;; esac
   case $(whose older-heavy.sh) in older | heavy) ;; *) stop "older-heavy.sh is not the script of a queue" ;; esac
   link older-heavy.sh heavy.sh
   rm -f closed-heavy.sh

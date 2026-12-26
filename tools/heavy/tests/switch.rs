@@ -6,10 +6,10 @@ mod common;
 use common::{Place, Running, errors, runs, signal, until, wait_for};
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
@@ -85,7 +85,7 @@ impl Scripts {
 found=$(/usr/bin/pgrep "$@") || exit
 code=1
 for pid in $found; do
-  case $(ps -ww -o command= -p "$pid") in *"{}"*) echo "$pid" && code=0 ;; esac
+  case $(ps -ww -o command= -p "$pid") in *"{}/"*) echo "$pid" && code=0 ;; esac
 done
 exit $code
 "#,
@@ -392,7 +392,8 @@ fn a_closed_queue_takes_no_call_from_inside_its_jobs() {
     let person = scripts.start_to_finish();
     let second = start("echo $HEAVY_JOB > mark; echo second >> done");
     scripts.let_it_go_on();
-    assert_eq!(person.end().status.code(), Some(0));
+    let output = person.end();
+    assert_eq!(output.status.code(), Some(0), "{}", errors(&output));
     let output = second.end();
     assert!(output.status.success(), "{}", errors(&output));
     assert_eq!(scripts.done(), "first\nsecond\n");
@@ -457,6 +458,7 @@ fn whatever_is_left_of_the_older_queue_holds_up_the_switch() {
     let holds_up = |what: &str| {
         let (code, why) = scripts.try_to("finish");
         assert!(code == 3 && why.contains(what), "{code}: {why}");
+        assert!(!why.contains("switch.sh finish"), "it names itself: {why}");
         assert!(!scripts.has("closed-heavy.sh"), "it is open again");
     };
 
@@ -503,7 +505,7 @@ fn whatever_is_left_of_the_older_queue_holds_up_the_switch() {
     scripts.finish();
 }
 
-/// An editor, or an agent whose task tells of it.
+/// As an agent whose task tells of it.
 #[test]
 fn a_program_that_only_names_the_older_queue_does_not_hold_up_the_switch() {
     let scripts = Scripts::new();
@@ -565,6 +567,13 @@ fn the_switch_stops_at_the_first_doubt() {
     stops("finish", "do not wait");
     stops("give-up", "do not wait");
     stops("turn", "usage");
+    // By a name without spaces, which not every caller has to use.
+    let real = scripts.place.work().join("the bin");
+    fs::rename(&scripts.folder, &real).unwrap();
+    symlink(&real, &scripts.folder).unwrap();
+    stops("drain", "without spaces");
+    fs::remove_file(&scripts.folder).unwrap();
+    fs::rename(&real, &scripts.folder).unwrap();
     scripts.for_the_person("heavy", "#!/bin/sh\nexit 86\n");
     stops("drain", "heavy does not work");
     fs::remove_file(scripts.folder.join("of-the-person/heavy")).unwrap();
@@ -592,6 +601,8 @@ fn the_switch_stops_at_the_first_doubt() {
 
     fs::remove_file(scripts.folder.join("before-heavy.sh")).unwrap();
     stops("drain", "before-heavy.sh is not");
+    fs::remove_file(scripts.folder.join("heavy.sh")).unwrap();
+    stops("give-up", "older-heavy.sh is not the script of a queue");
 }
 
 /// The usual shell of a Mac takes a `#` for an argument when somebody types it.
@@ -622,13 +633,20 @@ fn the_commands_of_the_readme_can_be_pasted() {
         shell.env("PATH", path.unwrap().1.unwrap());
         shell.current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
         shell.stdin(Stdio::piped()).stdout(Stdio::piped());
+        // With a terminal, zsh would read from that and not from here.
+        unsafe {
+            shell.pre_exec(|| match libc::setsid() {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+        }
         let mut shell = shell.stderr(Stdio::piped()).spawn().unwrap();
         let mut input = shell.stdin.take().unwrap();
         input
             .write_all(format!("{line}\nexit $?\n").as_bytes())
             .unwrap();
         drop(input);
-        let output: Output = shell.wait_with_output().unwrap();
+        let output = Running::from(shell).end();
         assert!(output.status.success(), "{line}: {}", errors(&output));
     };
     paste(lines[0]);
@@ -754,6 +772,23 @@ fn a_caller_with_a_short_path_finds_it_where_cargo_installs() {
     let output = run();
     assert!(output.status.success(), "{}", errors(&output));
     assert_eq!(output.stdout, b"/usr/bin:/bin\n", "the job gets the same");
+}
+
+#[test]
+fn a_folder_with_the_name_of_heavy_is_not_heavy() {
+    let scripts = Scripts::new();
+    scripts.replace(include_str!("../switch/heavy.sh"));
+    fs::remove_file(scripts.folder.join("heavy")).unwrap();
+    // Nobody has this name, so it finds no real one in the home of the account.
+    scripts.put("id", "#!/bin/sh\necho nobody-has-this-name\n");
+    let home = scripts.place.work().join("home");
+    fs::create_dir_all(home.join(".cargo/bin/heavy")).unwrap();
+    let mut command = Command::new(scripts.folder.join("heavy.sh"));
+    command.env_clear().env("HOME", &home).arg("true");
+    let path = format!("{}:/usr/bin:/bin", scripts.folder.display());
+    let output = command.env("PATH", path).output().unwrap();
+    assert_eq!(output.status.code(), Some(86), "{}", errors(&output));
+    assert!(errors(&output).contains("heavy is not installed"));
 }
 
 #[test]

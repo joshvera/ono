@@ -6,7 +6,7 @@
 eval "heavy_home=~$(id -un)"
 heavy_program=
 for heavy_at in "$(command -v heavy)" "${HOME-}/.cargo/bin/heavy" "$heavy_home/.cargo/bin/heavy"; do
-  if [ -x "$heavy_at" ]; then
+  if [ -f "$heavy_at" ] && [ -x "$heavy_at" ]; then
     heavy_program=$heavy_at
     break
   fi
