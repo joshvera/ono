@@ -4,6 +4,7 @@ import { compose, type Item } from "#otp/compose";
 import { recipient, sameTarget, type Draft, type Pending, type Queued, type Sent } from "#otp/draft";
 import { isHeld, joined, openWindow } from "#otp/runs";
 import { isOutcome, strike, unitsOf, waiting, withLines, type Unit } from "#otp/units";
+import { besideSilence, isTrue, tell } from "#otp/waiting";
 
 export type WakePending = Pending & { mail: Sent & { source: { type: "wake" } } };
 
@@ -46,18 +47,49 @@ export function assemble(draft: Draft, session: string, mails: readonly Queued[]
   const seen = new Set<string>();
   const items: Item[] = [];
   for (const unit of mails.flatMap(unitsOf)) {
-    if (isMoot(next, unit) || unit.events.some(id => undecided.has(id)) || unit.events.every(id => seen.has(id))) continue;
+    if (isMoot(next, unit) || !isTrue(next, unit.mail) || unit.events.some(id => undecided.has(id)) || unit.events.every(id => seen.has(id))) continue;
     for (const id of unit.events) seen.add(id);
     items.push({ ...unit, isHeld: isHeld(next, session, unit.mail) });
   }
   const tried = triedOn(next, session);
   const isAgain = ({ events }: Item) => events.some(id => tried.has(id));
-  const wake = compose(items.filter(isAgain), items.filter(item => !isAgain(item)));
+  const [again, fresh] = [items.filter(isAgain), items.filter(item => !isAgain(item))].map(some => withWaits(draft, some));
+  const wake = compose(again?.items ?? [], fresh?.items ?? []);
+  const waits = new Set([...again?.waits ?? [], ...fresh?.waits ?? []]);
   return wake && {
     delivery: "followUp", message: draft.id("wake"), target: { session }, text: wake.text, createdAt: draft.now,
-    source: { type: "wake", events: wake.events, workers: wake.workers },
+    source: { type: "wake", events: wake.events, workers: wake.workers, ...(wake.events.some(id => waits.has(id)) && { waits: true }) },
   };
 }
+
+/**
+ * The notices about one worker's prompts are told as one. If the same wake says that the worker is silent, they go with
+ * that. waits: the events whose words speak of prompts.
+ */
+function withWaits(draft: Draft, items: readonly Item[]): { items: readonly Item[]; waits: readonly string[] } {
+  const about = (kind: Item["kind"], worker: string) => items.filter(item => item.kind === kind && item.worker === worker);
+  const changed = new Map<Item, Item>();
+  for (const worker of new Set(items.map(item => item.worker))) {
+    const notices = about("waiting", worker);
+    const silences = about("silent", worker);
+    const [first] = notices;
+    const beside = silences.length ? besideSilence(draft, worker) : null;
+    if (beside !== null) {
+      for (const item of silences) {
+        changed.set(item, { ...item, events: eventsIn([item, ...notices]), detail: `${item.detail}. ${beside}` });
+      }
+    } else if (first) {
+      const detail = tell(draft, worker, notices.map(({ mail }) => mail)) ?? first.detail;
+      changed.set(first, { ...first, events: eventsIn(notices), detail });
+    }
+  }
+  return {
+    items: items.flatMap(item => changed.get(item) ?? (item.kind === "waiting" ? [] : [item])),
+    waits: eventsIn([...changed.values()]),
+  };
+}
+
+const eventsIn = (items: readonly Item[]) => items.flatMap(({ events }) => events);
 
 // ─── Storing ─────────────────────────────────────────────────────────────────
 
@@ -169,6 +201,16 @@ export function giveUp(draft: Draft, pending: WakePending): void {
   });
   if (mine.some(id => tried.has(id))) draft.next.unresolved = [...draft.next.unresolved, withEvents(pending, mine)];
   else draft.settle(key, "release");
+}
+
+/**
+ * onod typed nothing, and by the time it would, prompts that this speaks of can have gone in. Asked again before that, it
+ * can have typed it after all, so a late answer still counts.
+ */
+export function writeAnew(draft: Draft, { key, mail }: WakePending): void {
+  const before = draft.next.past.find(isFor(key));
+  draft.next.inFlight = draft.next.inFlight.filter(other => !isWake(other) || !isFor(key)(other.key));
+  remember(draft, { ...key, events: mail.source.events, again: before?.again ?? [], taken: before?.taken ?? false });
 }
 
 const withEvents = (pending: WakePending, events: readonly string[]): Pending =>

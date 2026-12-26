@@ -5,6 +5,7 @@ import { isCurrent } from "#otp/mailbox";
 import * as silence from "#otp/silence";
 import * as stuck from "#otp/stuck";
 import * as timers from "#otp/timers";
+import * as waiting from "#otp/waiting";
 
 /** After an alarm none of these may still be at or before now, or it would come again at once, for ever. */
 function deadline(state: State): number | null {
@@ -16,6 +17,7 @@ function deadline(state: State): number | null {
     ...Array.from(state.timers.values(), ({ dueAt }) => dueAt),
     ...Array.from(state.supervisions.values(), supervision => silence.dueAt(state, supervision)).filter(at => at !== null),
     ...stuck.deadlines(state),
+    ...waiting.deadlines(state),
   ];
   return times.length ? times.reduce((a, b) => Math.min(a, b)) : null;
 }
@@ -24,8 +26,9 @@ function deadline(state: State): number | null {
 export function wake(draft: Draft): void {
   draft.next.records = new Map([...draft.next.records].filter(([, r]) => r.expiresAt > draft.now));
   draft.next.retained = draft.next.retained.filter(({ expiresAt }) => expiresAt > draft.now);
-  silence.report(draft);
+  const silent = silence.report(draft);
   stuck.wake(draft);
+  waiting.wake(draft, silent);
   timers.fire(draft);
   for (const { key } of draft.next.inFlight) draft.retries.add(key.session);
 }

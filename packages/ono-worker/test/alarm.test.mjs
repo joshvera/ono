@@ -125,6 +125,26 @@ test("a prompt to a worker that is in a turn is never reported as stuck", async 
   assert.deepEqual([await alerts(cloud), boss.texts], [[], []]);
 });
 
+test("prompts that wait behind a long turn are reported by the alarm alone, also if the process was dead when they were due", async t => {
+  const { worker: cloud, onod, project, boss, crew: [worker], works, prompt } = await fast(t);
+  // Only the prompts are to be heard of.
+  await cloud.tool("projects_update", { projectId: project.id, silentAfterMinutes: null });
+  await works(worker);
+  await prompt(worker, "a secret");
+  await prompt(worker, "another");
+  await cloud.restart();
+  await minutes(20);
+  assert.deepEqual(boss.texts, []);
+  await cloud.connect(onod);
+  await got(boss, "waiting");
+  assert.match(boss.texts[0], /\n2 prompts wait behind turn \S+, the oldest for \d+ minutes: request-1, request-2$/);
+  await eventually(() => boss.turn !== null, "the turn that took it");
+  boss.finish();
+  await minutes(25);
+  assert.equal(boss.pasted.length, 1);
+  assert.deepEqual(worker.pasted, []);
+});
+
 test("a host that dies without a word after a prompt was sent is noticed by the alarm alone", async t => {
   const { worker: cloud, onod, crew: [worker], prompt } = await fast(t);
   // As when a laptop is shut: the socket stays open, and what is sent is lost.

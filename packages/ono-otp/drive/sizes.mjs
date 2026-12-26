@@ -53,6 +53,14 @@ export const prompts = {
   reported_to_roles: roles,
 };
 
+/** The same for the driven models of specs/waiting-prompts.spock. */
+export const waits = {
+  driven_waiting: { horizon: 4, limit: 2, hasTrouble: true, hasRoles: false },
+  // As driven_to_a_notice there.
+  told_waiting: { horizon: 4, limit: 2, hasTrouble: true, hasRoles: false, isDirect: true },
+  driven_waiting_roles: { horizon: 3, limit: 1, hasTrouble: false, hasRoles: true },
+};
+
 /** The same for the driven models of specs/failure-causes.spock. */
 export const failures = {
   driven_causes: { turns: 3, handovers: false, times: false },

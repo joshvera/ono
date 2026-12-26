@@ -2,7 +2,7 @@ import type { Command, Input, State, Transition } from "./contract";
 import { adopt } from "#otp/adoption";
 import * as agents from "#otp/agents";
 import { schedule, wake } from "#otp/alarm";
-import { Draft, notFound, type Refusal } from "#otp/draft";
+import { Draft, notFound, submissionKey, type Refusal } from "#otp/draft";
 import { ingest } from "#otp/events";
 import * as host from "#otp/host";
 import { dispatch } from "#otp/mailbox";
@@ -12,13 +12,14 @@ import { submission } from "#otp/queries";
 import * as projects from "#otp/projects";
 import * as stuck from "#otp/stuck";
 import * as timers from "#otp/timers";
+import * as waiting from "#otp/waiting";
 
 export const empty: State = {
   revision: 0, hosts: new Map(), found: new Map(), projects: new Map(), sessions: new Map(), supervisions: new Map(), timers: new Map(),
   unplaced: new Map(), origins: new Map(), records: new Map(), endedTurns: new Map(), seenEvents: new Set(), submissions: new Map(), creations: new Map(), mailbox: [], inFlight: [],
   unresolved: [], uncleared: [], stops: [], pendingHostCommands: new Map(), pendingSettles: [],
   pendingClears: [], failedClears: new Map(), refusals: new Map(), pendingConfirmations: [], retained: [],
-  past: [], runs: new Map(), doubts: new Map(), windows: new Map(), stuck: new Map(),
+  past: [], runs: new Map(), doubts: new Map(), windows: new Map(), stuck: new Map(), waits: new Map(),
 };
 
 /** Pure: the caller persists the state, then carries out the effects in order. */
@@ -28,14 +29,19 @@ export const transition: Transition = (state, input, context) => {
   if (error) return { ok: false, error };
   // Before anything is sent, so that no alert is sent that is over. dispatch then gives up on attempts that are too old.
   stuck.sync(draft);
+  waiting.sync(draft);
   dispatch(draft);
   stuck.sync(draft);
+  waiting.sync(draft);
   pruneTurns(draft);
   if (input.type === "command" && input.command.name === "agents_prompt") {
     const { agentId, requestId } = input.command.args;
     const found = submission(draft.next, agentId, requestId);
     if (!found.ok) return found;
-    draft.response = { submission: found.value, duplicate: submission(state, agentId, requestId).ok };
+    draft.response = {
+      submission: found.value, duplicate: submission(state, agentId, requestId).ok,
+      waitsBehind: waiting.waitsBehind(draft.next, submissionKey(agentId, requestId)),
+    };
   }
   schedule(draft, input.type === "alarm");
   return { ok: true, value: { state: draft.next, effects: draft.effects, ...(draft.response && { response: draft.response }) } };

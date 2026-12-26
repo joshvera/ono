@@ -134,19 +134,22 @@ export const agentTools = [
   define({
     name: "agents_prompt",
     description:
-      "Send a prompt to a managed agent. quiet silences only its linked plain completion. followUp (default) and steer wait until the agent is ready, turn is delivered now or refused as busy, interrupt asks the current turn to stop and goes ahead of other waiting prompts.",
+      "Send a prompt to a managed agent. quiet silences only its linked plain completion. followUp (default) and steer wait until the agent is ready, turn is delivered now or refused as busy, interrupt asks the current turn to stop and goes ahead of other waiting prompts. If waitsBehind is not null, the prompt waits for that turn of the agent to end, and ahead other prompts go in before it. If it is null for a queued prompt, no turn is known to hold it up.",
     family: "agents",
     effect: "write",
     input: object({ agentId, requestId: key, text }, { quiet: boolean, delivery: oneOf(["followUp", "steer", "turn", "interrupt"]) }),
     async run(account, { delivery = "followUp", requestId, ...args }) {
       const session = await account.session(args.agentId);
-      const { submission, duplicate } = await account.command("agents_prompt", await withDigest({
+      const { submission, duplicate, waitsBehind } = await account.command("agents_prompt", await withDigest({
         agentId: session.id, requestId, text: args.text, delivery, quiet: args.quiet ?? false,
       }));
       if (submission.status === "busy") {
         throw new ToolFailure({ type: "contract", error: { code: "busy", state: submission.state } });
       }
-      return { duplicate, submission: wireSubmission(session.host, args.agentId, submission) };
+      return {
+        duplicate, submission: wireSubmission(session.host, args.agentId, submission),
+        waitsBehind: waitsBehind && { turnId: waitsBehind.turn, ahead: waitsBehind.ahead },
+      };
     },
   }),
   define({

@@ -38,6 +38,7 @@ test("one that goes on by itself works again, tells nobody, and can be silent", 
   assert.equal(status(account), "working");
   assert.ok(account.prompt(account.worker, "later"));
   assert.deepEqual(account.sent("deliver"), []);
+  assert.ok(account.run("agents_cancel", { agentId: account.worker, submissionId: "later" }));
   account.pass(29);
   assert.deepEqual(account.given, []);
   account.pass(1);

@@ -5,6 +5,7 @@ import { finish } from "#otp/outcomes";
 import { endRuns } from "#otp/runs";
 import { aboutOf, format } from "#otp/signals";
 import * as stuck from "#otp/stuck";
+import * as waiting from "#otp/waiting";
 
 // ─── The orchestrator is a role ───────────────────────────────────────────────
 
@@ -31,6 +32,7 @@ export function promote(draft: Draft, project: string, session: string): void {
   }
   untell(draft, project, session, old === "vacant" ? null : old.session);
   stuck.untell(draft, project, session);
+  waiting.untell(draft, project, session);
   releaseMisdirected(draft);
   dropOwnMail(draft);
 }

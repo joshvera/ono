@@ -1,0 +1,1054 @@
+// RFD 0012: the orchestrator hears of prompts that wait behind a long turn.
+//
+// Two prompts to one worker, and a role that two other sessions or the worker itself can hold, or nobody. A prompt waits behind a turn if
+// ono-worker knows of an open turn and that nothing of the prompt was typed. Its clock is its age, so there is none to store.
+//
+// Time is a counter. LIMIT is the age at which a prompt is reported, and one tick is also how long a report waits after a reconnect. An alarm
+// can come at any time, since other deadlines use the same one. One of them is that the worker has been silent for too long (RFD 0005): that
+// notice names every prompt that waits, so they count as told with it. What asks for it, and what happens if the runtime gives up on it, is in
+// role-timer.spock and stuck-prompt.spock. Here it is only fair to a deadline of this RFD.
+//
+// turn, up and own are what really happens. known and online are what ono-worker has heard. known is late only while there is no connection, and
+// after that until the log of the host has been sent (late). online is late if a connection dies without a word.
+//
+// History, only to state properties: reads and the flags at the end of State.
+
+const HORIZON: Int;
+const LIMIT: Int;
+const HAS_TROUBLE: Bool;
+const HAS_ROLES: Bool;
+const A_TYPED_PROMPT_IS_NOT_WAITING: Bool;
+const RECONNECT_WAITS: Bool;
+const A_WAIT_IS_USED_UP: Bool;
+const OFFLINE_IS_NOT_BEHIND: Bool;
+const TOLD_ONCE: Bool;
+const ONE_NOTICE_NAMES_ALL: Bool;
+const A_SILENCE_NAMES_THEM_TOO: Bool;
+const OLD_NOTICE_IS_WITHDRAWN: Bool;
+const A_PAUSE_KEEPS_THE_NOTICE: Bool;
+const NOTICE_RESTS_BETWEEN_TURNS: Bool;
+const REFUSED_WAKE_IS_WRITTEN_ANEW: Bool;
+const UNREAD_IS_UNTOLD: Bool;
+const OWN_NOTICE_IS_DROPPED: Bool;
+const NOTICE_IS_THE_ROLES: Bool;
+
+type Time = 0..=HORIZON;
+
+type Due = 0..=HORIZON + LIMIT + 1;
+
+type Who =
+    | First
+    | Second
+    | Worker
+
+type Name =
+    | A
+    | B
+
+// Sent: typed, or perhaps typed. Refused: onod has said that nothing was typed, and is asked again when the worker is free.
+type Prompt =
+    | Unsent
+    | Queued
+    | Sent
+    | Refused
+    | Over
+
+// The text of a wake is fixed when it is sent.
+struct Wake {
+    names: Set<Name>,
+    to: Who,
+    refused: Bool,
+}
+
+struct State {
+    now: Time,
+    turn: Bool,
+    // The prompt that has begun the open turn, if one has.
+    own: Option<Name>,
+    up: Bool,
+    online: Bool,
+    late: Bool,
+    known: Bool,
+    prompts: Map<Name, Prompt>,
+    born: Map<Name, Time>,
+    // What ono-worker stores: until when a report has to wait after a reconnect, and what counts as told.
+    not_before: Map<Name, Option<Due>>,
+    told: Set<Name>,
+    holder: Option<Who>,
+    mailbox: Set<Name>,
+    wake: Option<Wake>,
+    // When the alarm is asked for on behalf of these.
+    due: Option<Due>,
+    // History.
+    reads: Map<Name, 0..=2>,
+    false_notice: Bool,
+    left_out: Bool,
+    said_what_is_over: Bool,
+    heard_of_itself: Bool,
+    alarm_never_rests: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            now: 0,
+            turn: false,
+            own: None,
+            up: true,
+            online: true,
+            late: false,
+            known: false,
+            prompts: {p -> Unsent for p: Name},
+            born: {p -> 0 for p: Name},
+            not_before: {p -> None for p: Name},
+            told: {},
+            holder: Some(First),
+            mailbox: {},
+            wake: None,
+            due: None,
+            reads: {p -> 0 for p: Name},
+            false_notice: false,
+            left_out: false,
+            said_what_is_over: false,
+            heard_of_itself: false,
+            alarm_never_rests: false,
+        }
+    }
+
+    // ─── What waits behind a turn ────────────────────────────────────────────
+
+    fn is_open(self, p: Name) -> Bool {
+        self.prompts[p] == Queued || self.prompts[p] == Sent || self.prompts[p] == Refused
+    }
+
+    // From what ono-worker knows, and nothing else. An attempt without an answer can be what has begun the turn.
+    fn is_behind(self, p: Name) -> Bool {
+        self.known
+        && (self.online || !OFFLINE_IS_NOT_BEHIND)
+        && (
+            self.prompts[p] == Queued || self.prompts[p] == Refused
+            || self.prompts[p] == Sent && !A_TYPED_PROMPT_IS_NOT_WAITING
+        )
+    }
+
+    // The set that agents_prompt and a report of silence speak of.
+    fn waiting(self) -> Set<Name> {
+        {p for p: Name if self.is_behind(p)}
+    }
+
+    fn may_be_told(self, p: Name) -> Bool {
+        self.is_open(p) && (self.holder != Some(Worker) || !OWN_NOTICE_IS_DROPPED)
+    }
+
+    // ─── When there is something to do ───────────────────────────────────────
+
+    fn times_of(at: Option<Due>) -> Set<Int> {
+        {d for d in 0..=HORIZON + LIMIT + 1 if at == Some(d)}
+    }
+
+    // One that waits to be read after a reconnect needs an alarm too, or nobody would send it.
+    fn deadlines_of(self, p: Name) -> Set<Int> {
+        let waits = State::times_of(self.not_before[p]);
+        if !self.is_behind(p) || !self.may_be_told(p) {
+            {}
+        } else {
+            if p in self.told {
+                {d for d in waits if p in self.mailbox}
+            } else {
+                {({self.born[p] + LIMIT} | waits).max()}
+            }
+        }
+    }
+
+    fn deadlines(self) -> Set<Int> {
+        self.deadlines_of(A) | self.deadlines_of(B)
+    }
+
+    fn asked(self) -> State {
+        let all_times = self.deadlines();
+        State { ..self, due: if all_times == {} { None } else { Some(all_times.min()) } }
+    }
+
+    fn is_due(self, p: Name) -> Bool {
+        !(p in self.told)
+        && exists d in self.deadlines_of(p) {
+            d <= self.now
+        }
+    }
+
+    // ─── The end of every input ──────────────────────────────────────────────
+
+    // A notice goes with its prompt. While its prompt only does not wait behind a turn just now, it stays: the next turn may have begun already.
+    fn is_wanted(self, p: Name) -> Bool {
+        (self.may_be_told(p) || !OLD_NOTICE_IS_WITHDRAWN)
+        && (self.is_behind(p) || A_PAUSE_KEEPS_THE_NOTICE)
+    }
+
+    fn done(self) -> State {
+        let kept = {p for p in self.mailbox if self.is_wanted(p)};
+        let gone = self.mailbox - kept;
+        let is_left = match self.wake {
+            Some(w) => w.names & kept != {},
+            None => true,
+        };
+        let told = if UNREAD_IS_UNTOLD { self.told - gone } else { self.told };
+        State {
+            ..self,
+            mailbox: kept,
+            wake: if is_left { self.wake } else { None },
+            told: {p for p in told if self.is_open(p)},
+            not_before: {p -> if self.is_open(p) { self.not_before[p] } else { None } for p: Name},
+        }.asked()
+    }
+
+    // ─── The alarm ───────────────────────────────────────────────────────────
+
+    fn is_really_behind(self, p: Name) -> Bool {
+        self.is_open(p) && self.turn && self.own != Some(p)
+    }
+
+    // Everything that waits is told together, also what is not due yet. The oldest has to be, or the worker is silent.
+    fn tell(self, silent: Bool) -> State {
+        let due = {p for p: Name if self.is_due(p)};
+        let all_waiting = {
+            p for p: Name if self.is_behind(p) && self.may_be_told(p) && !(p in self.told)
+            && self.not_before[p] == None
+        };
+        let named = if due == {} && !(silent && A_SILENCE_NAMES_THEM_TOO) {
+            ({})
+        } else {
+            if ONE_NOTICE_NAMES_ALL { all_waiting } else { due }
+        };
+        let is_true = all p in named {
+            self.is_really_behind(p)
+        }
+        && (named == {} || silent || exists p in named { self.now - self.born[p] >= LIMIT });
+        State {
+            ..self,
+            mailbox: self.mailbox | named,
+            told: if TOLD_ONCE { self.told | named } else { self.told },
+            false_notice: self.false_notice || !is_true,
+            left_out: self.left_out || (silent || named != {}) && all_waiting - named != {},
+        }
+    }
+
+    // First ono-worker drops connections that have died, as Account.alarm does. Then it reports, and asks again about every attempt.
+    action alarm_comes(self, silent: Bool) -> State {
+        // A silence waits after a reconnect as well.
+        require silent ==> self.known && self.online && self.up && !self.late && self.holder != Some(Worker);
+        let looked = State {
+            ..self,
+            online: self.online && self.up,
+            not_before: {
+                p -> if State::times_of(self.not_before[p]) & 0..=self.now != {} && A_WAIT_IS_USED_UP {
+                    None
+                } else {
+                    self.not_before[p]
+                } for p: Name
+            },
+        }.done().tell(silent);
+        let left = looked.deadlines();
+        State {
+            ..looked,
+            prompts: {
+                p -> if looked.online && looked.prompts[p] == Refused { Sent } else { looked.prompts[p] } for p: Name
+            },
+            alarm_never_rests: self.alarm_never_rests || left != {} && left.min() <= self.now,
+        }.asked()
+    }
+
+    // An open connection sends its log at once.
+    action time_passes(self) -> State {
+        require self.now < HORIZON && !(self.up && self.late);
+        Self {
+            ..self,
+            now: self.now + 1,
+        }
+    }
+
+    // ─── The worker ──────────────────────────────────────────────────────────
+
+    fn hears(self) -> State {
+        if self.up && !self.late {
+            State {
+                ..self,
+                known: self.turn,
+            }.done()
+        } else {
+            State {
+                ..self,
+                late: true,
+            }
+        }
+    }
+
+    fn sent(self) -> Set<Name> {
+        {p for p: Name if self.prompts[p] == Sent}
+    }
+
+    // By the prompt that was typed, or by a person who was quicker.
+    action turn_starts(self, by: Option<Name>) -> State {
+        require !self.turn;
+        require by == None || exists p in self.sent() {
+            by == Some(p)
+        };
+        State {
+            ..self,
+            turn: true,
+            own: by,
+        }.hears()
+    }
+
+    // onod answers for every attempt before that.
+    action turn_ends(self) -> State {
+        require self.turn && self.sent() == {};
+        State {
+            ..self,
+            turn: false,
+            own: None,
+        }.hears()
+    }
+
+    // Without a word. Whatever is sent now is lost.
+    action connection_dies(self) -> State {
+        require HAS_TROUBLE && self.up;
+        Self {
+            ..self,
+            up: false,
+        }
+    }
+
+    action disconnects(self) -> State {
+        require HAS_TROUBLE && self.online;
+        State {
+            ..self,
+            up: false,
+            online: false,
+        }.done()
+    }
+
+    // What ono-worker knew before can be over, also if it never noticed that the connection was gone. It asks again about every attempt.
+    action reconnects(self) -> State {
+        require !self.up;
+        State {
+            ..self,
+            up: true,
+            online: true,
+            late: true,
+            prompts: {p -> if self.prompts[p] == Refused { Sent } else { self.prompts[p] } for p: Name},
+            not_before: {
+                p -> if self.is_open(p) && RECONNECT_WAITS {
+                    Some(self.now + 1)
+                } else {
+                    self.not_before[p]
+                } for p: Name
+            },
+        }.done()
+    }
+
+    action log_arrives(self) -> State {
+        require self.up && self.late;
+        State {
+            ..self,
+            late: false,
+        }.hears()
+    }
+
+    // ─── The prompts ─────────────────────────────────────────────────────────
+
+    // In their order. One to the holder of the role is for the role, and is not meant here.
+    action prompt_comes(self, p: Name) -> State {
+        require self.prompts[p] == Unsent && self.holder != Some(Worker);
+        require p == A || self.prompts[A] != Unsent;
+        State {
+            ..self,
+            prompts: self.prompts.update(p, Queued),
+            born: self.born.update(p, self.now),
+        }.done()
+    }
+
+    // The oldest, once the worker is free.
+    action prompt_is_sent(self, p: Name) -> State {
+        require self.prompts[p] == Queued || self.prompts[p] == Refused;
+        require p == A || !self.is_open(A);
+        require self.up && !self.late && !self.turn && self.sent() == {};
+        State {
+            ..self,
+            prompts: self.prompts.update(p, Sent),
+        }.done()
+    }
+
+    // The answer can come after the turn that the prompt has begun.
+    action prompt_is_confirmed(self, p: Name) -> State {
+        require self.prompts[p] == Sent && self.own == Some(p) && self.up && !self.late;
+        State {
+            ..self,
+            prompts: self.prompts.update(p, Over),
+        }.done()
+    }
+
+    // Another turn was quicker. Nothing was typed.
+    action prompt_is_refused(self, p: Name) -> State {
+        require self.prompts[p] == Sent && self.turn && self.own != Some(p) && self.up && !self.late;
+        State {
+            ..self,
+            prompts: self.prompts.update(p, Refused),
+        }.done()
+    }
+
+    // One with an attempt cannot be taken back.
+    action prompt_is_cancelled(self, p: Name) -> State {
+        require self.prompts[p] == Queued;
+        State {
+            ..self,
+            prompts: self.prompts.update(p, Over),
+        }.done()
+    }
+
+    // ─── The role ────────────────────────────────────────────────────────────
+
+    action role_changes(self, to: Option<Who>) -> State {
+        require HAS_ROLES && to != self.holder;
+        State {
+            ..self,
+            holder: to,
+            mailbox: if NOTICE_IS_THE_ROLES { self.mailbox } else { ({}) },
+        }.done()
+    }
+
+    // ─── The wake ────────────────────────────────────────────────────────────
+
+    // A notice whose prompt does not wait behind a turn just now is left for later, and so is one that a reconnect holds up.
+    fn tellable(self) -> Set<Name> {
+        {
+            p for p in self.mailbox if !NOTICE_RESTS_BETWEEN_TURNS
+            || self.is_behind(p) && self.not_before[p] == None
+        }
+    }
+
+    // ono-worker cannot know better while its connection is dead.
+    fn is_over(self, names: Set<Name>) -> Bool {
+        self.up
+        && exists p in names {
+            !self.is_really_behind(p)
+        }
+    }
+
+    // Whenever the holder's tab is free. A busy one is this not happening, for hours if need be.
+    action wake_is_sent(self) -> State {
+        require self.wake == None && self.tellable() != {};
+        require let Some(to) = self.holder;
+        let names = self.tellable();
+        Self {
+            ..self,
+            wake: Some(Wake { names, to, refused: false }),
+            said_what_is_over: self.said_what_is_over || self.is_over(names),
+        }
+    }
+
+    // The holder has begun a turn in between. Nothing was typed, and until it is free again the prompts can go in.
+    action wake_is_refused(self) -> State {
+        require let Some(w) = self.wake;
+        require !w.refused;
+        Self {
+            ..self,
+            wake: if REFUSED_WAKE_IS_WRITTEN_ANEW { None } else { Some(Wake { ..w, refused: true }) },
+        }
+    }
+
+    action wake_is_repeated(self) -> State {
+        require let Some(w) = self.wake;
+        require w.refused && self.holder == Some(w.to);
+        Self {
+            ..self,
+            wake: Some(Wake { ..w, refused: false }),
+            said_what_is_over: self.said_what_is_over || self.is_over(w.names),
+        }
+    }
+
+    // The agent took it. If somebody else holds the role by now, the notices wait for them.
+    action wake_is_read(self) -> State {
+        require let Some(w) = self.wake;
+        require !w.refused;
+        let is_reader = self.holder == Some(w.to);
+        State {
+            ..self,
+            wake: None,
+            mailbox: if is_reader { self.mailbox - w.names } else { self.mailbox },
+            reads: {
+                p -> if p in w.names && is_reader && self.reads[p] < 2 {
+                    self.reads[p] + 1
+                } else {
+                    self.reads[p]
+                } for p: Name
+            },
+            heard_of_itself: self.heard_of_itself || w.to == Worker,
+        }.done()
+    }
+
+    // An attempt whose reader has lost the role, and that nobody asks about any more.
+    action wake_is_dropped(self) -> State {
+        require let Some(w) = self.wake;
+        require self.holder != Some(w.to);
+        Self {
+            ..self,
+            wake: None,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.driven(),
+            any to in {to for to: Who if self.wake != None} {
+                self.role_changes(Some(to))
+            },
+            any b in {b for b: Bool if b && (self.wake != None || self.holder == Some(Worker))} {
+                self.role_changes(None)
+            },
+            self.wake_is_repeated(),
+            self.wake_is_dropped(),
+        }
+    }
+
+    // What the shipped code is driven through. Its driver leaves out a handover during an attempt, for which wake-batching.spock has a drive, and
+    // to take the role from a worker without giving it to another, which no command does.
+    action driven(self) -> State {
+        any {
+            self.time_passes(),
+            any silent: Bool {
+                self.alarm_comes(silent)
+            },
+            self.turn_starts(None),
+            any p: Name {
+                self.turn_starts(Some(p))
+            },
+            self.turn_ends(),
+            self.connection_dies(),
+            self.disconnects(),
+            self.reconnects(),
+            self.log_arrives(),
+            any p: Name {
+                self.prompt_comes(p)
+            },
+            any p: Name {
+                self.prompt_is_sent(p)
+            },
+            any p: Name {
+                self.prompt_is_confirmed(p)
+            },
+            any p: Name {
+                self.prompt_is_refused(p)
+            },
+            any p: Name {
+                self.prompt_is_cancelled(p)
+            },
+            any to in {to for to: Who if self.wake == None} {
+                self.role_changes(Some(to))
+            },
+            any b in {b for b: Bool if b && self.wake == None && self.holder != Some(Worker)} {
+                self.role_changes(None)
+            },
+            self.wake_is_sent(),
+            self.wake_is_refused(),
+            self.wake_is_read(),
+        }
+    }
+
+    // Straight to a notice, and from there on anything. A random run seldom gets that far by itself.
+    action driven_to_a_notice(self) -> State {
+        any {
+            any b in {b for b: Bool if b && self.told != {}} {
+                self.driven()
+            },
+            any b in {b for b: Bool if b && self.told == {}} {
+                any {
+                    self.turn_starts(None),
+                    any p: Name {
+                        self.prompt_comes(p)
+                    },
+                    self.time_passes(),
+                    self.alarm_comes(false),
+                }
+            },
+        }
+    }
+
+    // ─── What has to hold ────────────────────────────────────────────────────
+
+    // Only of prompts that really wait behind a turn that is not their own, and only once one has waited for long.
+    fn a_notice_is_true(self) -> Bool {
+        !self.false_notice
+    }
+
+    fn a_prompt_is_read_of_once(self) -> Bool {
+        all p: Name {
+            self.reads[p] <= 1
+        }
+    }
+
+    // A notice never leaves out a prompt that waits as well, or there would be one for each of them.
+    fn a_notice_names_all(self) -> Bool {
+        !self.left_out
+    }
+
+    // Once the prompt has gone in or is cancelled, or the worker holds the role itself.
+    fn no_old_notice_waits(self) -> Bool {
+        all p in self.mailbox {
+            self.is_open(p) && self.holder != Some(Worker)
+        }
+    }
+
+    // Somebody may have been reading it when it went, and would be told again.
+    fn a_notice_stays(self, next: State) -> Bool {
+        all p in self.mailbox - next.mailbox {
+            self.reads != next.reads || !next.is_open(p) || next.holder == Some(Worker)
+        }
+    }
+
+    // However long it had to wait for the orchestrator.
+    fn a_wake_is_true_when_it_is_sent(self) -> Bool {
+        !self.said_what_is_over
+    }
+
+    fn no_notice_is_lost(self) -> Bool {
+        all p in self.told {
+            p in self.mailbox || self.reads[p] > 0
+        }
+    }
+
+    fn nobody_hears_of_itself(self) -> Bool {
+        !self.heard_of_itself
+    }
+
+    // Otherwise the alarm would come again at once, for ever.
+    fn the_alarm_rests(self) -> Bool {
+        !self.alarm_never_rests
+    }
+
+    // From what happened, not from the rules: somebody could be told, and is not.
+    fn is_owed(self, p: Name) -> Bool {
+        self.is_really_behind(p)
+        && self.prompts[p] != Sent
+        && self.up
+        && !self.late
+        && self.now - self.born[p] >= LIMIT
+        && State::times_of(self.not_before[p]) & (self.now + 1)..=HORIZON + LIMIT + 1 == {}
+        && self.holder != Some(Worker)
+        && !(p in self.mailbox)
+        && self.reads[p] == 0
+    }
+
+    fn a_long_wait_is_noticed() -> Temporal {
+        leads_to(
+            fn(s: State) { s.is_owed(A) || s.is_owed(B) },
+            fn(s: State) { !s.is_owed(A) && !s.is_owed(B) },
+        )
+    }
+
+    // A notice that waits can be sent, or an alarm will make it so.
+    fn a_notice_does_not_get_stuck(self) -> Bool {
+        all p in self.mailbox {
+            self.is_behind(p) && self.may_be_told(p) ==> p in self.tellable() || self.deadlines_of(p) != {}
+        }
+    }
+
+    // ─── Witnesses ───────────────────────────────────────────────────────────
+
+    fn no_two_are_told_together(self) -> Bool {
+        match self.wake {
+            Some(w) => w.names != {A, B},
+            None => true,
+        }
+    }
+
+    fn no_second_notice_comes(self) -> Bool {
+        !(self.reads[A] == 1 && self.reads[B] == 1 && self.prompts[A] != Over)
+    }
+
+    fn no_part_of_a_notice_goes(self, next: State) -> Bool {
+        !(self.mailbox == {A, B} && next.mailbox == {B} && self.reads == next.reads)
+    }
+
+    fn no_notice_waits_for_a_vacant_role(self) -> Bool {
+        !(self.holder == None && self.mailbox != {})
+    }
+
+    fn no_successor_reads_it(self, next: State) -> Bool {
+        !(self.reads != next.reads && self.holder == Some(Second))
+    }
+
+    fn no_notice_outlasts_a_turn(self) -> Bool {
+        !(self.mailbox != {} && !self.known)
+    }
+
+    fn no_refused_prompt_is_told(self) -> Bool {
+        all p in self.mailbox {
+            self.prompts[p] != Refused
+        }
+    }
+}
+
+// ─── What holds ──────────────────────────────────────────────────────────────
+
+model waiting_prompts {
+    const HORIZON = 4;
+    const LIMIT = 2;
+    const HAS_TROUBLE = true;
+    const HAS_ROLES = false;
+    const A_TYPED_PROMPT_IS_NOT_WAITING = true;
+    const RECONNECT_WAITS = true;
+    const A_WAIT_IS_USED_UP = true;
+    const OFFLINE_IS_NOT_BEHIND = true;
+    const TOLD_ONCE = true;
+    const ONE_NOTICE_NAMES_ALL = true;
+    const A_SILENCE_NAMES_THEM_TOO = true;
+    const OLD_NOTICE_IS_WITHDRAWN = true;
+    const A_PAUSE_KEEPS_THE_NOTICE = true;
+    const NOTICE_RESTS_BETWEEN_TURNS = true;
+    const REFUSED_WAKE_IS_WRITTEN_ANEW = true;
+    const UNREAD_IS_UNTOLD = true;
+    const OWN_NOTICE_IS_DROPPED = true;
+    const NOTICE_IS_THE_ROLES = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::a_notice_is_true,
+        State::a_prompt_is_read_of_once,
+        State::a_notice_names_all,
+        State::no_old_notice_waits,
+        State::a_wake_is_true_when_it_is_sent,
+        State::no_notice_is_lost,
+        State::nobody_hears_of_itself,
+        State::the_alarm_rests,
+        State::a_notice_does_not_get_stuck,
+    ];
+    step_properties = [State::a_notice_stays];
+    deadlock = false;
+}
+
+// The role changes hands, is vacant, or is the worker's.
+model waiting_prompts_and_roles {
+    ..waiting_prompts;
+    const HORIZON = 3;
+    const LIMIT = 1;
+    const HAS_TROUBLE = false;
+    const HAS_ROLES = true;
+}
+
+// If an alarm comes at some point while something is due, the role is told.
+model a_long_wait_is_reported {
+    ..waiting_prompts;
+    invariants = [];
+    step_properties = [];
+    properties = [State::a_long_wait_is_noticed];
+    fairness = [weakly_fair(fn(s: State) { s.alarm_comes(false) })];
+}
+
+model a_successor_is_told {
+    ..waiting_prompts_and_roles;
+    invariants = [];
+    step_properties = [];
+    properties = [State::a_long_wait_is_noticed];
+    fairness = [weakly_fair(fn(s: State) { s.alarm_comes(false) })];
+}
+
+// What the shipped code is driven through. See `driven`.
+
+model driven_waiting {
+    ..waiting_prompts;
+    next = State::driven;
+}
+
+model driven_waiting_roles {
+    ..waiting_prompts_and_roles;
+    next = State::driven;
+}
+
+model told_waiting {
+    ..waiting_prompts;
+    next = State::driven_to_a_notice;
+}
+
+// ─── Negative controls: drop one rule, break the property it protects ────────
+
+model a_prompt_waits_behind_its_own_turn {
+    ..waiting_prompts;
+    const A_TYPED_PROMPT_IS_NOT_WAITING = false;
+    invariants = [State::a_notice_is_true];
+    step_properties = [];
+    expect = invariant(State::a_notice_is_true);
+}
+
+model a_reconnect_does_not_wait_for_the_log {
+    ..waiting_prompts;
+    const RECONNECT_WAITS = false;
+    invariants = [State::a_notice_is_true];
+    step_properties = [];
+    expect = invariant(State::a_notice_is_true);
+}
+
+model a_wait_that_is_over_asks_again {
+    ..waiting_prompts;
+    const A_WAIT_IS_USED_UP = false;
+    invariants = [State::the_alarm_rests];
+    step_properties = [];
+    expect = invariant(State::the_alarm_rests);
+}
+
+model an_offline_host_counts_as_busy {
+    ..waiting_prompts;
+    const OFFLINE_IS_NOT_BEHIND = false;
+    invariants = [State::a_notice_is_true];
+    step_properties = [];
+    expect = invariant(State::a_notice_is_true);
+}
+
+model a_notice_comes_again_and_again {
+    ..waiting_prompts;
+    const TOLD_ONCE = false;
+    invariants = [State::a_prompt_is_read_of_once];
+    step_properties = [];
+    expect = invariant(State::a_prompt_is_read_of_once);
+}
+
+model each_prompt_has_a_notice_of_its_own {
+    ..waiting_prompts;
+    const ONE_NOTICE_NAMES_ALL = false;
+    invariants = [State::a_notice_names_all];
+    step_properties = [];
+    expect = invariant(State::a_notice_names_all);
+}
+
+model a_silence_is_followed_by_a_second_notice {
+    ..waiting_prompts;
+    const A_SILENCE_NAMES_THEM_TOO = false;
+    invariants = [State::a_notice_names_all];
+    step_properties = [];
+    expect = invariant(State::a_notice_names_all);
+}
+
+model an_old_notice_stays {
+    ..waiting_prompts;
+    const OLD_NOTICE_IS_WITHDRAWN = false;
+    invariants = [State::no_old_notice_waits];
+    step_properties = [];
+    expect = invariant(State::no_old_notice_waits);
+}
+
+model a_pause_takes_the_notice_back {
+    ..waiting_prompts;
+    const A_PAUSE_KEEPS_THE_NOTICE = false;
+    invariants = [];
+    step_properties = [State::a_notice_stays];
+    expect = step_property(State::a_notice_stays);
+}
+
+model a_notice_is_sent_between_two_turns {
+    ..waiting_prompts;
+    const NOTICE_RESTS_BETWEEN_TURNS = false;
+    invariants = [State::a_wake_is_true_when_it_is_sent];
+    step_properties = [];
+    expect = invariant(State::a_wake_is_true_when_it_is_sent);
+}
+
+model a_refused_wake_is_sent_as_it_was {
+    ..waiting_prompts;
+    const REFUSED_WAKE_IS_WRITTEN_ANEW = false;
+    invariants = [State::a_wake_is_true_when_it_is_sent];
+    step_properties = [];
+    expect = invariant(State::a_wake_is_true_when_it_is_sent);
+}
+
+model an_unread_notice_counts_as_told {
+    ..waiting_prompts_and_roles;
+    const UNREAD_IS_UNTOLD = false;
+    invariants = [State::no_notice_is_lost];
+    step_properties = [];
+    expect = invariant(State::no_notice_is_lost);
+}
+
+model a_worker_hears_of_itself {
+    ..waiting_prompts_and_roles;
+    const OWN_NOTICE_IS_DROPPED = false;
+    invariants = [State::nobody_hears_of_itself];
+    step_properties = [];
+    expect = invariant(State::nobody_hears_of_itself);
+}
+
+model a_notice_goes_with_its_orchestrator {
+    ..waiting_prompts_and_roles;
+    const NOTICE_IS_THE_ROLES = false;
+    invariants = [State::no_notice_is_lost];
+    step_properties = [];
+    expect = invariant(State::no_notice_is_lost);
+}
+
+// ─── Witnesses: the interesting states are reachable ─────────────────────────
+
+model two_are_told_together {
+    ..waiting_prompts;
+    invariants = [State::no_two_are_told_together];
+    step_properties = [];
+    expect = invariant(State::no_two_are_told_together);
+}
+
+model a_later_prompt_has_a_second_notice {
+    ..waiting_prompts;
+    invariants = [State::no_second_notice_comes];
+    step_properties = [];
+    expect = invariant(State::no_second_notice_comes);
+}
+
+model part_of_a_notice_is_withdrawn {
+    ..waiting_prompts;
+    invariants = [];
+    step_properties = [State::no_part_of_a_notice_goes];
+    expect = step_property(State::no_part_of_a_notice_goes);
+}
+
+model a_notice_outlasts_a_turn {
+    ..waiting_prompts;
+    invariants = [State::no_notice_outlasts_a_turn];
+    step_properties = [];
+    expect = invariant(State::no_notice_outlasts_a_turn);
+}
+
+model a_refused_prompt_is_told {
+    ..waiting_prompts;
+    invariants = [State::no_refused_prompt_is_told];
+    step_properties = [];
+    expect = invariant(State::no_refused_prompt_is_told);
+}
+
+model a_notice_waits_for_a_vacant_role {
+    ..waiting_prompts_and_roles;
+    invariants = [State::no_notice_waits_for_a_vacant_role];
+    step_properties = [];
+    expect = invariant(State::no_notice_waits_for_a_vacant_role);
+}
+
+model a_successor_reads_it {
+    ..waiting_prompts_and_roles;
+    invariants = [];
+    step_properties = [State::no_successor_reads_it];
+    expect = step_property(State::no_successor_reads_it);
+}
+
+// ─── The shipped code ────────────────────────────────────────────────────────
+
+test waiting_drive {
+    model = driven_waiting;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-otp/drive/driver.mjs";
+    args = ["driven_waiting"];
+    seeds = 512;
+    steps = 40;
+    coverage = partial;
+    disabled_every = 4;
+    expect = ok;
+}
+
+test waiting_roles_drive {
+    ..waiting_drive;
+    model = driven_waiting_roles;
+    args = ["driven_waiting_roles"];
+}
+
+test waiting_told_drive {
+    ..waiting_drive;
+    model = told_waiting;
+    args = ["told_waiting"];
+}
+
+// Each of these breaks one rule in the shipped code as it loads (packages/ono-otp/drive/mutations.mjs).
+
+test a_prompt_waits_behind_its_own_turn {
+    ..waiting_drive;
+    args = ["driven_waiting", "a_prompt_waits_behind_its_own_turn"];
+    expect = diverges;
+}
+
+test a_refusal_outlasts_the_next_try {
+    ..waiting_drive;
+    args = ["driven_waiting", "a_refusal_outlasts_the_next_try"];
+    expect = diverges;
+}
+
+test a_refused_prompt_does_not_wait {
+    ..waiting_drive;
+    args = ["driven_waiting", "a_refused_prompt_does_not_wait"];
+    expect = diverges;
+}
+
+test a_reconnect_does_not_hold_up_a_notice {
+    ..waiting_drive;
+    args = ["driven_waiting", "a_reconnect_does_not_hold_up_a_notice"];
+    expect = diverges;
+}
+
+test a_wait_that_is_over_asks_again {
+    ..waiting_drive;
+    args = ["driven_waiting", "a_wait_that_is_over_asks_again"];
+    expect = diverges;
+}
+
+test an_offline_host_counts_as_busy {
+    ..waiting_drive;
+    args = ["driven_waiting", "an_offline_host_counts_as_busy"];
+    expect = diverges;
+}
+
+test a_notice_comes_again_and_again {
+    ..waiting_told_drive;
+    args = ["told_waiting", "a_notice_comes_again_and_again"];
+    expect = diverges;
+}
+
+test each_prompt_has_a_notice_of_its_own {
+    ..waiting_told_drive;
+    args = ["told_waiting", "each_prompt_has_a_notice_of_its_own"];
+    expect = diverges;
+}
+
+test a_silence_is_followed_by_a_second_notice {
+    ..waiting_drive;
+    args = ["driven_waiting", "a_silence_is_followed_by_a_second_notice"];
+    expect = diverges;
+}
+
+test an_old_notice_stays {
+    ..waiting_told_drive;
+    args = ["told_waiting", "an_old_notice_stays"];
+    expect = diverges;
+}
+
+test a_pause_takes_the_notice_back {
+    ..waiting_told_drive;
+    args = ["told_waiting", "a_pause_takes_the_notice_back"];
+    expect = diverges;
+}
+
+test a_notice_is_sent_between_two_turns {
+    ..waiting_told_drive;
+    args = ["told_waiting", "a_notice_is_sent_between_two_turns"];
+    expect = diverges;
+}
+
+test a_refused_notice_is_sent_as_it_was {
+    ..waiting_told_drive;
+    args = ["told_waiting", "a_refused_notice_is_sent_as_it_was"];
+    expect = diverges;
+}
+
+test a_dropped_notice_counts_as_told {
+    ..waiting_roles_drive;
+    args = ["driven_waiting_roles", "a_dropped_notice_counts_as_told"];
+    expect = diverges;
+}
+
+test a_worker_has_a_notice_of_itself {
+    ..waiting_roles_drive;
+    args = ["driven_waiting_roles", "a_worker_has_a_notice_of_itself"];
+    expect = diverges;
+}

@@ -14,6 +14,8 @@
 2. **Once for each cause of each prompt**, so an orchestrator role hears of one prompt at most three times.
 3. **It uses the alarm that `ono-worker` has already.** Nothing runs on a machine, and `onod` needs no change to work with it.
 
+[RFD 0012](RFD0012-waiting-prompts.md) adds a notice of another kind for prompts that wait behind a long turn. The rule here stays as it is.
+
 The rule behind 1: **waiting for a turn is normal, and waiting for somebody is not.** A prompt behind a turn goes in when the turn ends. A prompt that is stuck goes in only once somebody does something.
 
 ## 1. When a prompt is stuck

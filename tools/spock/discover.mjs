@@ -24,6 +24,7 @@ export const drives = [
   "specs/settle.spock",
   "specs/stuck-prompt.spock",
   "specs/supervision-v2.spock",
+  "specs/waiting-prompts.spock",
   "specs/wake-batching.spock",
   ...rustDrives,
   ...find("packages/*/drive/*.spock"),

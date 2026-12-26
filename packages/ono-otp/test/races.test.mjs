@@ -389,7 +389,7 @@ test("prompt replay compares normalized arguments across handover and keeps the 
   assert.equal(first.createdAt, first.updatedAt);
   account.promote(projectId, worker);
   assert.ok(account.run("agents_prompt", { ...args, delivery: "followUp" }));
-  assert.deepEqual(account.response, { submission: first, duplicate: true });
+  assert.deepEqual(account.response, { submission: first, duplicate: true, waitsBehind: null });
   assert.equal(account.state.mailbox.length, 1);
   for (const change of [{ delivery: "turn" }, { text: "different" }]) {
     assert.equal(account.run("agents_prompt", { ...args, ...change }), false);

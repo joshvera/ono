@@ -67,4 +67,5 @@ export const SETTLE: Record<SettleAction, { label: string; when: string; does: s
 
 export const SIGNAL: Record<SignalKind, string> = {
   completed: "completed", failed: "failed", blocked: "is blocked", silent: "is silent", stuck: "has a stuck prompt",
+  waiting: "has prompts that wait",
 };

@@ -94,7 +94,7 @@ type Target = { session: string } | { orchestratorOf: string };
 /** What a supervision can ask for. */
 export type Signal = "completed" | "failed" | "blocked" | "silent";
 /** What a wake can tell. */
-export type SignalKind = Signal | "stuck";
+export type SignalKind = Signal | "stuck" | "waiting";
 /** unconfirmed: a person has to say whether the agent got it. composer: the tab takes no prompt until a person has looked. */
 export type StuckCause = "unconfirmed" | "offline" | "composer";
 export type MonitorOptions = { on?: readonly Signal[]; once?: boolean; delivery?: "followUp" | "steer" };
@@ -133,7 +133,8 @@ type Outcomes = Reported & {
   lines?: readonly SignalLine[];
   run?: Run;
 };
-type Wake = { type: "wake"; events: readonly string[]; workers: readonly string[] };
+// waits: it says which prompts wait. If it is refused, it is not sent again as it is, since that can be over by then.
+type Wake = { type: "wake"; events: readonly string[]; workers: readonly string[]; waits?: true };
 /** One that was due. The message has the ID of the timer. */
 type Timer = TimerEntry & { type: "timer"; projectId: string };
 
@@ -152,7 +153,9 @@ export type Mail = Letter & {
   source: Prompt | Timer | Outcomes | (Reported & (
     { kind: "blocked"; record: string | null } | { kind: "silent" }
     // About a prompt, by its message. It goes to the role, whatever the supervisions say.
-    | { kind: "stuck"; prompt: string; cause: StuckCause }));
+    | { kind: "stuck"; prompt: string; cause: StuckCause }
+    // The same, of one that waits behind a long turn.
+    | { kind: "waiting"; prompt: string }));
 };
 // What is typed: a prompt, a timer's message, or a wake. A wake only names signals. They wait in the mailbox until it
 // is confirmed.
@@ -166,6 +169,8 @@ type Pending = {
   typingSince?: number;
   // The turn beside whose background jobs it was sent, if the agent was ready within one.
   atRestIn?: string;
+  // onod has said that it typed nothing, and has not been asked again.
+  refused?: true;
 };
 export type TurnOutcome = Outcome;
 export type SubmissionMeta = {
@@ -179,6 +184,9 @@ export type SubmissionStatus =
   | { status: "unconfirmed"; key: Unresolved }
   // Until linked, cancellation must never guess from the session's current turn.
   | { status: "delivered"; key: Unresolved; turn: string | null; outcome: TurnOutcome | null };
+
+/** turn is null if the worker asks something outside of one. ahead: how many other prompts it gets first. */
+export type WaitsBehind = { turn: string | null; ahead: number };
 
 export type CancelResult =
   // Delivered without a known turn. Press nothing. A later cancel may find a link.
@@ -253,6 +261,9 @@ export type State = {
   readonly stuck: ReadonlyMap<string, {
     worker: string; project: string | null; cause: StuckCause | null; since: number | null; notBefore: number; told: readonly StuckCause[];
   }>;
+  // By message. Prompts in the mailbox of which there is something to remember. told: the project has a notice that it waits
+  // behind a turn, or has read one. A notice waits until an alarm has come at notBefore. That is null if it need not wait.
+  readonly waits: ReadonlyMap<string, { project: string | null; notBefore: number | null; told: boolean }>;
 };
 
 export type ContractError =
@@ -347,7 +358,7 @@ export type Commands = {
   agents_configure: Operation<Agent & { modelId?: string; provider?: string; thinkingLevel?: string }, Session>;
   agents_prompt: Operation<Agent & {
     digest: string; quiet?: boolean; requestId: string; text: string; delivery?: DeliveryMode;
-  }, { submission: Submission; duplicate: boolean }>;
+  }, { submission: Submission; duplicate: boolean; waitsBehind: WaitsBehind | null }>;
   agents_cancel: Operation<Agent & { submissionId?: string }, CancelResult>;
   agents_delete: Operation<Agent & { mode: "archive" | "erase"; projectId?: string }, void>;
   agents_wake: Operation<Agent, Session>;

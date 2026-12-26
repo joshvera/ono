@@ -55,6 +55,15 @@ export function sessionStatus(session: Session): SessionStatus {
   return session.sequence === 0 && session.adoption === null ? "starting" : "idle";
 }
 
+/**
+ * Also while it waits for a person, which is reported as blocked. A turn that is long over shows as open again once the
+ * next delivery has shut the gate. That it was open is remembered by the silence.
+ */
+export function isInTurn(worker: Session): boolean {
+  const status = sessionStatus(worker);
+  return status === "input_required" || (status === "working" && worker.silence !== null);
+}
+
 /** Beside its background jobs a turn stays open although nothing runs that Esc could stop. */
 export function rests(state: State, { session: id, turn }: Stop): boolean {
   const session = state.sessions.get(id);

@@ -91,8 +91,10 @@ export function place(draft: Draft, mail: Mail, fresh = false): boolean {
   return true;
 }
 
+/** There can be a notice for every prompt that waits for any worker. They must not keep prompts from the orchestrator. */
 export function isFull(draft: Draft, target: Mail["target"]): boolean {
-  return draft.next.mailbox.filter(mail => sameTarget(mail.target, target)).length >= draft.mailboxLimit;
+  const counts = ({ source }: Mail) => source.type !== "signal" || source.kind !== "waiting";
+  return draft.next.mailbox.filter(mail => sameTarget(mail.target, target) && counts(mail)).length >= draft.mailboxLimit;
 }
 
 export function dropOwnMail(draft: Draft): void {
@@ -212,12 +214,14 @@ export function busy(draft: Draft, key: Unresolved, stillTyping: boolean): Pendi
   const pending = draft.next.inFlight.find(other => sameKey(other.key, key));
   if (!pending) return undefined;
   if (!stillTyping) settleDoubt(draft, key.attempt);
-  const { typingSince = draft.now, ...rest } = pending;
+  // An answer to an earlier copy of the attempt can say that nothing was typed, and this one that it is being typed now.
+  const { typingSince = draft.now, refused: _refused, ...rest } = pending;
   // If nothing was typed, the attempt is as good as new.
   const now: Pending = stillTyping ? { ...rest, typingSince }
-    : { ...rest, startedAt: draft.now, sequence: draft.next.sessions.get(key.session)?.sequence ?? 0 };
+    : { ...rest, startedAt: draft.now, sequence: draft.next.sessions.get(key.session)?.sequence ?? 0, refused: true };
   draft.next.inFlight = draft.next.inFlight.map(other => other === pending ? now : other);
   if (stillTyping) draft.wakeAt = draft.now + TYPING;
+  else if (isWake(now) && now.mail.source.waits) wakes.writeAnew(draft, now);
   return now;
 }
 
@@ -250,7 +254,7 @@ export function deliver(draft: Draft, mail: Sent, session: string): void {
   }
   const known = draft.next.sessions.get(session);
   const turn = known?.activeTurn ?? null;
-  const { atRestIn: old, ...rest } = pending;
+  const { atRestIn: old, refused: _refused, ...rest } = pending;
   // Asked again, as after a reconnect, it was still sent at rest in the turn that is open.
   const now: Pending = turn !== null && (known?.ready || old === turn) ? { ...rest, atRestIn: turn } : rest;
   draft.next.inFlight = draft.next.inFlight.map(other => other === pending ? now : other);

@@ -22,8 +22,8 @@ context)` is pure: it returns the next state and the effects, or an error and no
 - **`Busy { typing }` never refuses a `turn`.** onod's first answer to a paste is always that, and it does not say whose
   attempt is being typed. ono-otp asks again 11 seconds later. So a `turn` that meets another attempt can be
   delivered or refused a few seconds late.
-- **A cancel answers `unconfirmed` while an attempt has no final answer**, also after a `Busy` that typed nothing. `Pending` does not
-  record the last answer, and a `Busy` can belong to an earlier copy of the same attempt.
+- **A cancel answers `unconfirmed` while an attempt has no final answer**, also after a `Busy` that typed nothing. `Pending.refused`
+  does not prove that nothing is typed: a `Busy` can belong to an earlier copy of the same attempt.
 - **`turn_linked` settles an attempt in flight**, as only a confirming hook links a turn. The link often comes before `Delivered`.
 - **A cancel with no open turn answers `not_linked`.**
 - **A link during handover belongs to its attempt.** Persist `Pending.turn` and `Pending.outcome` until an attempt wins.
@@ -56,12 +56,15 @@ orchestrator role that are due later.
 `stuck.ts` (RFD 0007) has an entry for every prompt to a worker that nobody has taken. It is compared with the state after each input, so no other file has to start or
 stop its clock. Two have to help: `connect()` lets a report wait after a reconnect, and `promote()` takes back an alert before it drops the mail.
 
+`waiting.ts` (RFD 0012) is about the prompts that only wait for a turn to end. Their clock is their age, so `waits` has an entry only if one was told
+or a report waits after a reconnect. The words of a notice are made with the wake, and a wake with such words is dropped on `Busy` and not repeated.
+
 ## Drive models
 
 From the repository root:
 
 ```sh
-"$(node tools/spock/ensure-spock.mjs)" test packages/ono-otp/drive/*.spock specs/supervision-v2.spock specs/wake-batching.spock specs/role-timer.spock specs/stuck-prompt.spock specs/failure-causes.spock
+"$(node tools/spock/ensure-spock.mjs)" test packages/ono-otp/drive/*.spock specs/supervision-v2.spock specs/wake-batching.spock specs/role-timer.spock specs/stuck-prompt.spock specs/waiting-prompts.spock specs/failure-causes.spock
 ```
 
 Spock picks steps, `drive/fixtures.ts` turns them into inputs, and every field is read back from the state or the effects.
@@ -78,6 +81,7 @@ fails if it no longer occurs exactly once.
 | `blocks` | none | Several records in one tab. `mailbox` replaces blocks by worker, like the design. Every wake is given up on. |
 | `specs/wake-batching.spock` | itself, through `drive/wakes.mjs` | Texts and their length, prompts for the reader, and time |
 | `specs/role-timer.spock` | itself, through `drive/role-timer.mjs` | The runtime's alarm and what `ono-worker` stores about it, handovers during an attempt, a silence that is given up on |
+| `specs/waiting-prompts.spock` | itself, through `drive/waiting.mjs` | Words, when the runtime's alarm comes, handovers while a wake is open |
 | `specs/failure-causes.spock` | itself, through `drive/causes.mjs` | Everything onod does to find a cause, failed attempts, wakes that are given up on, a handover while a wake is open |
 | `placement` | `specs/placement.spock` | A person dragging a tab: ono-otp never hears of it |
 

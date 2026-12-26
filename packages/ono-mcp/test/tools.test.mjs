@@ -231,6 +231,16 @@ test("agents_prompt defaults to followUp and reports a queued submission", async
   assert.deepEqual(last(otp, "agents_prompt"), await withDigest({ quiet: false, agentId: "w1", requestId: "request-1", text: "go", delivery: "followUp" }));
 });
 
+test("agents_prompt says which turn a prompt waits for and how many go first, or null", async () => {
+  const otp = account();
+  otp.add({ id: "w1", ready: false, activeTurn: "w1:7" });
+  const send = async (agentId, requestId) => (await ok(otp, "agents_prompt", { agentId, requestId, text: "go" })).waitsBehind;
+  assert.deepEqual(await send("mac:w1", "request-1"), { turnId: "w1:7", ahead: 0 });
+  assert.deepEqual(await send("mac:w1", "request-2"), { turnId: "w1:7", ahead: 1 });
+  otp.add({ id: "w2", ready: true, activeTurn: null });
+  assert.equal(await send("mac:w2", "request-3"), null);
+});
+
 test("a refused turn and a full mailbox are busy and safe to retry", async () => {
   const otp = account();
   otp.add({ id: "w1", ready: false });
