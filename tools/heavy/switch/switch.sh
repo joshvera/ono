@@ -35,11 +35,11 @@ whose() {
 
 # At once, because a shell reads a script as it goes. A link stays the same file, so `finish` can ask who has it open.
 link() {
+  # Some mv refuse to put a file in its own place.
+  if [ "$1" -ef "$2" ]; then return; fi
   rm -f new-heavy.sh
   ln "$1" new-heavy.sh
   mv -f new-heavy.sh "$2"
-  # If both were the same file, mv does nothing.
-  rm -f new-heavy.sh
 }
 
 copy() {
