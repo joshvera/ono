@@ -188,6 +188,23 @@ test("a session stored before it had a request, a count of renames or an adoptio
   same([...loaded.sessions.keys()], [...account.state.sessions.keys()]);
 });
 
+test("a project stored before it had instructions for a role goes on as it was, and can get some", () => {
+  const account = Account.team();
+  const { projectId, orchestrator, worker } = account;
+  account.run("projects_update", { projectId, instructions: "Keep builds green." });
+  const storage = persisted(account);
+  const { value } = storage.db.prepare("SELECT value FROM entries WHERE field = 'projects' AND key = ?").get(projectId);
+  assert.doesNotMatch(value, /orchestratorInstructions|workerInstructions/);
+  account.state = new Store(storage).load();
+  const told = id => account.state.sessions.get(id).assignment.instructions;
+  account.run("projects_orchestrate", { projectId, session: worker });
+  assert.deepEqual([told(orchestrator), told(worker)], ["Keep builds green.", "Keep builds green."]);
+  account.run("projects_update", { projectId, orchestratorInstructions: "Merge." });
+  assert.deepEqual(account.sent("assign").map(({ session }) => session), [worker]);
+  assert.match(told(worker), /^Keep builds green\.\n\n.*orchestrator only:\nMerge\.$/);
+  assert.equal(told(orchestrator), "Keep builds green.");
+});
+
 test("a prompt that was stuck before there was a clock for it is reported after a deploy, and its clock survives the next", () => {
   const account = Account.team();
   const { worker, orchestrator } = account;

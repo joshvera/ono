@@ -140,6 +140,51 @@ test("projects refuse a taken name and instructions that hooks could not carry",
   account.run("projects_update", { projectId, instructions: "x".repeat(room) });
 });
 
+test("the texts for each role have to fit together with the shared one, whoever has the role now", () => {
+  const account = Account.team();
+  const { projectId } = account;
+  account.end(account.orchestrator);
+  const shared = "s".repeat(4_000);
+  account.run("projects_update", { projectId, instructions: shared });
+  for (const [role, field, heading] of [
+    ["orchestrator", "orchestratorInstructions", "For this project's orchestrator only:"],
+    ["worker", "workerInstructions", "For this project's workers only:"],
+  ]) {
+    const error = {
+      code: "invalid_argument", field,
+      reason: `The name, the shared instructions and those for the ${role} must fit in 8000 characters together.`,
+    };
+    const room = 8_000 - JSON.stringify({ name: "Ono", instructions: `${shared}\n\n${heading}\n` }).length;
+    refuses(account, command("projects_update", { projectId, [field]: "x".repeat(room + 1) }), error);
+    refuses(account, command("projects_create", { name: "New", instructions: shared, [field]: "x".repeat(room + 1) }), error);
+    // Each has the room to itself.
+    account.run("projects_update", { projectId, [field]: "x".repeat(room) });
+    refuses(account, command("projects_update", { projectId, instructions: `${shared}s` }), {
+      ...error, field: "orchestratorInstructions", reason: error.reason.replace(role, "orchestrator"),
+    });
+  }
+});
+
+test("blank texts count towards the limit too, and so does a longer name", () => {
+  const account = Account.team();
+  const { projectId } = account;
+  for (const role of ["orchestrator", "worker"]) {
+    const field = `${role}Instructions`;
+    const error = {
+      code: "invalid_argument", field,
+      reason: `The name, the shared instructions and those for the ${role} must fit in 8000 characters together.`,
+    };
+    refuses(account, command("projects_update", { projectId, [field]: " ".repeat(8_000) }), error);
+    refuses(account, command("projects_create", { name: "New", [field]: "\n".repeat(4_000) }), error);
+    refuses(account, command("projects_update", { projectId, instructions: " ".repeat(4_000), [field]: "x".repeat(4_000) }), error);
+    const heading = role === "worker" ? "For this project's workers only:" : "For this project's orchestrator only:";
+    const room = 8_000 - JSON.stringify({ name: "Ono", instructions: `${heading}\n` }).length;
+    account.run("projects_update", { projectId, [field]: "x".repeat(room) });
+    refuses(account, command("projects_update", { projectId, name: "Onos" }), error);
+    account.run("projects_update", { projectId, [field]: "" });
+  }
+});
+
 test("an archived project takes no sessions", () => {
   const account = Account.team();
   const { projectId } = account;

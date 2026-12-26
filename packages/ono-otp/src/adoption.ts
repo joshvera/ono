@@ -1,6 +1,7 @@
 // Taking over an agent that a person has started (RFD 0003, section 1). An adoption names an agent and
 // not a tab: the session that onod gave it stands for its process.
 import type { Commands, Project, Session, Supervision } from "./contract";
+import { assignmentFor } from "#otp/assignment";
 import { command, isRefusal, live, monitor } from "#otp/agents";
 import { invalid, notFound, sameTarget, type Draft, type Refusal, type Target } from "#otp/draft";
 import { readLabel } from "#otp/label";
@@ -29,10 +30,7 @@ export function adopt(draft: Draft, args: Args): Refusal {
     // Nobody asked ono for either.
     requested: { model: null, effort: null }, placement: null, resumedFrom: null, adoption: "pending", renamesTaken: 0,
     sequence: 0, ready: false, activeTurn: null, awaitingSubagents: new Map(), blocks: new Map(), ended: null, archived: false,
-    assignment: {
-      role: "worker", projectId: project?.id ?? null, projectName: project?.name ?? null,
-      instructions: project?.instructions ?? "", revision: 0,
-    },
+    assignment: { ...assignmentFor(project, "worker"), revision: 0 },
   };
   draft.next.sessions = new Map(draft.next.sessions).set(agentId, session);
   // It is not offered again before the next list, also if this fails.

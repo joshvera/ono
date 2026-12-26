@@ -1,4 +1,5 @@
 import type { Commands, Project, State } from "./contract";
+import { ASSIGNMENT_LIMIT, assignmentFor, fitsFor, fitsShared } from "#otp/assignment";
 import { invalid, nameKey, notFound, sameTarget, type Draft, type Refusal } from "#otp/draft";
 import { releaseMisdirected } from "#otp/mailbox";
 import { isOrchestrator, promote, superviseByRole, unsupervise, vacate } from "#otp/roles";
@@ -6,24 +7,26 @@ import * as timers from "#otp/timers";
 
 type Args<K extends keyof Commands> = Commands[K]["args"];
 
-// Claude Code takes at most 10,000 characters of hook context. The rest is for the framing
-// and the orchestrator's contract, which onod adds.
-export const ASSIGNMENT_LIMIT = 8_000;
-
 function checkRevision(draft: Draft, revision: number | undefined): Refusal {
   const current = draft.next.revision;
   return revision === undefined || revision === current ? undefined : { code: "revision_conflict", current };
 }
 
-function checkText(state: State, project: Pick<Project, "id" | "name" | "instructions">): Refusal {
+function checkText(state: State, project: Project): Refusal {
   if (!project.name.trim()) return invalid("name", "A project needs a name.");
   const taken = [...state.projects.values()]
     .some(other => other.id !== project.id && nameKey(other.name) === nameKey(project.name));
   if (taken) return { code: "already_exists" };
-  // onod sends both as JSON, so count what escaping adds.
-  const { name, instructions } = project;
-  return JSON.stringify({ name, instructions }).length > ASSIGNMENT_LIMIT
-    ? invalid("instructions", `The name and instructions must fit in ${ASSIGNMENT_LIMIT} characters.`) : undefined;
+  if (!fitsShared(project)) {
+    return invalid("instructions", `The name and instructions must fit in ${ASSIGNMENT_LIMIT} characters.`);
+  }
+  // Any member can get the role, so both have to fit now and not at the handover.
+  for (const role of ["orchestrator", "worker"] as const) {
+    if (fitsFor(project, role)) continue;
+    return invalid(`${role}Instructions`,
+      `The name, the shared instructions and those for the ${role} must fit in ${ASSIGNMENT_LIMIT} characters together.`);
+  }
+  return undefined;
 }
 
 export function create(draft: Draft, args: Args<"projects_create">): Refusal {
@@ -48,10 +51,12 @@ export function update(draft: Draft, args: Args<"projects_update">): Refusal {
   draft.project(projectId, project);
   draft.next.revision += 1;
   if (project.archived) timers.archive(draft, projectId);
-  if (project.name === old.name && project.instructions === old.instructions) return undefined;
-  for (const session of draft.next.sessions.values()) {
-    if (session.assignment.projectId !== projectId) continue;
-    draft.assign(session.id, { projectName: project.name, instructions: project.instructions });
+  for (const { id, assignment } of draft.next.sessions.values()) {
+    if (assignment.projectId !== projectId) continue;
+    const next = assignmentFor(project, assignment.role);
+    // A text for the other role does not concern it, and it is not to read its own again.
+    if (next.projectName === assignment.projectName && next.instructions === assignment.instructions) continue;
+    draft.assign(id, next);
   }
   return undefined;
 }
@@ -71,9 +76,7 @@ function refile(draft: Draft, sessions: readonly string[], projectId: string | n
     const old = session.assignment.projectId;
     if (old === projectId) continue;
     const vacates = old !== null && isOrchestrator(draft, id);
-    draft.assign(id, {
-      role: "worker", projectId, projectName: project?.name ?? null, instructions: project?.instructions ?? "",
-    });
+    draft.assign(id, assignmentFor(project, "worker"));
     const watchers = [...draft.next.supervisions.values()].filter(({ worker }) => worker === id);
     if (old !== null) {
       const role = { orchestratorOf: old };

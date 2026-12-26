@@ -1,6 +1,7 @@
 import type {
   Command, Commands, HostCommand, MonitorOptions, Opening, Placement, Project, Requested, Session, Signal,
 } from "./contract";
+import { assignmentFor } from "#otp/assignment";
 import { labelOf } from "#otp/label";
 import { submissionKey, invalid, notFound, recipient, type Draft, type Mail, type Refusal, type Sent, type Target } from "#otp/draft";
 import { erase, requestStop, understands } from "#otp/host";
@@ -52,11 +53,10 @@ function open(draft: Draft, plan: Plan, project: Project | null, opening: Openin
   draft.next.sessions = new Map(draft.next.sessions).set(id, {
     ...plan, id, host, createdAt: draft.now, sequence: 0, ready: false, activeTurn: null, awaitingSubagents: new Map(),
     blocks: new Map(), ended: null, archived: false, renamesTaken: 0, adoption: null,
-    assignment: { role: "worker", projectId: null, projectName: null, instructions: "", revision: 0 },
+    assignment: { ...assignmentFor(project, "worker"), revision: 0 },
   });
   draft.next.revision += 1;
-  draft.assign(id, project
-    ? { projectId: project.id, projectName: project.name, instructions: project.instructions } : {});
+  draft.assign(id, {});
   command(draft, {
     type: "host_command", request: draft.id("request"), host, session: id, command: opening,
     harness: plan.harness, workspace: plan.workspace, placement: plan.placement, resumedFrom: plan.resumedFrom,

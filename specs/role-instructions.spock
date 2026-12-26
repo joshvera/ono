@@ -1,0 +1,519 @@
+// RFD 0001, "Project context": a project has instructions for everybody, and some that only its orchestrator or only its workers get.
+//
+// `ono-otp` puts the text for a session together, so `onod` gets one text and does not know of the difference. What a session is told is
+// right if it holds its project's present texts for the role that the session has now. `has` is what its `onod` was sent last, over a
+// connection that can be gone. How it gets from there into the conversation is `assignment.spock`, which goes by the revision.
+//
+// `onod` acts on each message as it comes, and the connection can break after any of them. So the order within a step counts: `sent` has all
+// that a session was sent in the last step, and `opened` what `onod` had when it was told to open the tab.
+//
+// Two sessions on one host and two projects. Each can go from one project to the other, or to none, and end and be resumed as a new
+// session. A text is a number, and 0 is none. The texts of `There` never change. `fresh` has the sessions whose revision rose in the last
+// step: the next prompt brings each of them its text again.
+//
+// Not modeled: the project's name, which is told like the shared text, the limit on the length, and an adoption.
+
+const TEXTS: Int;
+// The rules.
+const HANDOVER_TAKES_THE_TEXT: Bool;
+const PROMOTION_BRINGS_THE_TEXT: Bool;
+const NEW_MEMBERS_GET_THE_WORKERS_TEXT: Bool;
+const RESUMED_SESSIONS_GET_THE_WORKERS_TEXT: Bool;
+const ONLY_WHO_IS_CONCERNED_IS_TOLD: Bool;
+const RECONNECT_TELLS_AGAIN: Bool;
+const ONE_ASSIGNMENT_FOR_ONE_STEP: Bool;
+
+// The last one is only in `There`.
+type Text = 0..=TEXTS + 1;
+
+type Who =
+    | First
+    | Second
+
+type Place =
+    | Here
+    | There
+
+type Role =
+    | Orchestrator
+    | Worker
+
+type Kind =
+    | Shared
+    | ForOrchestrator
+    | ForWorkers
+
+struct Assignment {
+    role: Role,
+    place: Option<Place>,
+    shared: Text,
+    for_orchestrator: Text,
+    for_workers: Text,
+}
+
+struct Account {
+    // The texts of `Here`.
+    shared: Text,
+    for_orchestrator: Text,
+    for_workers: Text,
+    holder: Map<Place, Option<Who>>,
+    open: Set<Who>,
+    // Of one that has ended only the role and the project count, and no text.
+    told: Map<Who, Assignment>,
+    has: Map<Who, Option<Assignment>>,
+    up: Bool,
+    fresh: Set<Who>,
+    sent: Map<Who, Seq<Assignment>>,
+    opened: Map<Who, Option<Assignment>>,
+    // History, only to state a property: which text the last step has changed.
+    changed: Option<Kind>,
+}
+
+fn nothing() -> Assignment {
+    Assignment {
+        role: Worker,
+        place: None,
+        shared: 0,
+        for_orchestrator: 0,
+        for_workers: 0,
+    }
+}
+
+impl Account {
+    action init() -> Account {
+        let told = Assignment { ..nothing(), place: Some(Here) };
+        Account {
+            shared: 0,
+            for_orchestrator: 0,
+            for_workers: 0,
+            holder: {p -> None for p: Place},
+            open: {First, Second},
+            told: {w -> told for w: Who},
+            has: {w -> Some(told) for w: Who},
+            up: true,
+            fresh: {},
+            sent: {w -> [] for w: Who},
+            opened: {w -> None for w: Who},
+            changed: None,
+        }
+    }
+
+    fn text_for(self, place: Place, role: Role) -> Assignment {
+        let is_here = place == Here;
+        Assignment {
+            role: role,
+            place: Some(place),
+            shared: if is_here { self.shared } else { TEXTS + 1 },
+            for_orchestrator: if role == Worker { 0 } else { if is_here { self.for_orchestrator } else { TEXTS + 1 } },
+            for_workers: if role == Orchestrator { 0 } else { if is_here { self.for_workers } else { TEXTS + 1 } },
+        }
+    }
+
+    fn holds(self, w: Who) -> Bool {
+        match self.told[w].place {
+            Some(p) => self.holder[p] == Some(w),
+            None => false,
+        }
+    }
+
+    fn begin(self) -> Account {
+        Account {
+            ..self,
+            fresh: {},
+            sent: {w -> [] for w: Who},
+            opened: {w -> None for w: Who},
+            changed: None,
+        }
+    }
+
+    // The revision rises, and it is sent if the host is there. A second one in the same step takes the place of the first.
+    fn tell(self, w: Who, next: Assignment) -> Account {
+        let is_second = ONE_ASSIGNMENT_FOR_ONE_STEP && w in self.fresh;
+        Account {
+            ..self,
+            told: {o -> if o == w { next } else { self.told[o] } for o: Who},
+            has: {o -> if o == w && self.up { Some(next) } else { self.has[o] } for o: Who},
+            fresh: self.fresh | {w},
+            sent: {
+                o -> if o != w || !self.up {
+                    self.sent[o]
+                } else {
+                    if is_second { [next] } else { self.sent[o].push(next) }
+                } for o: Who
+            },
+            opened: {o -> if o == w && is_second && self.opened[o] != None { Some(next) } else { self.opened[o] } for o: Who},
+        }
+    }
+
+    fn tell_after_edit(self, w: Who) -> Account {
+        let next = self.text_for(Here, self.told[w].role);
+        let concerns = self.told[w] != next || !ONLY_WHO_IS_CONCERNED_IS_TOLD;
+        if w in self.open && self.told[w].place == Some(Here) && concerns { self.tell(w, next) } else { self }
+    }
+
+    // projects_update. Also with the text that is there already.
+    action edit(self, kind: Kind, text: Text) -> Account {
+        require text <= TEXTS;
+        let before = match kind {
+            Shared => self.shared,
+            ForOrchestrator => self.for_orchestrator,
+            ForWorkers => self.for_workers,
+        };
+        let now = Account {
+            ..self.begin(),
+            shared: if kind == Shared { text } else { self.shared },
+            for_orchestrator: if kind == ForOrchestrator { text } else { self.for_orchestrator },
+            for_workers: if kind == ForWorkers { text } else { self.for_workers },
+            changed: if text == before { None } else { Some(kind) },
+        };
+        now.tell_after_edit(First).tell_after_edit(Second)
+    }
+
+    fn joins(self, w: Who, p: Place) -> Account {
+        let next = self.text_for(p, Worker);
+        self.tell(w, if NEW_MEMBERS_GET_THE_WORKERS_TEXT { next } else { Assignment { ..next, for_workers: 0 } })
+    }
+
+    fn takes_the_role(self, w: Who, p: Place) -> Account {
+        let next = if PROMOTION_BRINGS_THE_TEXT {
+            self.text_for(p, Orchestrator)
+        } else {
+            Assignment { ..self.told[w], role: Orchestrator }
+        };
+        Account { ..self.tell(w, next), holder: {o -> if o == p { Some(w) } else { self.holder[o] } for o: Place} }
+    }
+
+    fn loses_the_role(self, w: Who, p: Place) -> Account {
+        self.tell(w, if HANDOVER_TAKES_THE_TEXT { self.text_for(p, Worker) } else { Assignment { ..self.told[w], role: Worker } })
+    }
+
+    fn vacates(self, w: Who) -> Map<Place, Option<Who>> {
+        {p -> if self.holder[p] == Some(w) { None } else { self.holder[p] } for p: Place}
+    }
+
+    // projects_orchestrate. One that is in no project joins this one first, and one in the other project is refused.
+    action promote(self, w: Who, p: Place) -> Account {
+        require w in self.open && self.holder[p] != Some(w);
+        require self.told[w].place == Some(p) || self.told[w].place == None;
+        let member = if self.told[w].place == None { self.begin().joins(w, p) } else { self.begin() };
+        let now = member.takes_the_role(w, p);
+        match self.holder[p] {
+            Some(old) => now.loses_the_role(old, p),
+            None => now,
+        }
+    }
+
+    // projects_move, also from one project to the other. The role stays behind.
+    action move_to(self, w: Who, to: Option<Place>) -> Account {
+        require w in self.open && self.told[w].place != to;
+        let left = Account { ..self.begin(), holder: self.vacates(w) };
+        match to {
+            Some(p) => left.joins(w, p),
+            None => left.tell(w, nothing()),
+        }
+    }
+
+    // The role is vacant then. The session's own record keeps it, for `ono restart`.
+    action end(self, w: Who) -> Account {
+        require w in self.open && self.up;
+        let last = Assignment { ..nothing(), role: self.told[w].role, place: self.told[w].place };
+        Account {
+            ..self.begin(),
+            open: self.open - {w},
+            holder: self.vacates(w),
+            told: {o -> if o == w { last } else { self.told[o] } for o: Who},
+            has: {o -> if o == w { None } else { self.has[o] } for o: Who},
+        }
+    }
+
+    // First what it is told, and then the command for the tab.
+    fn opens(self, w: Who) -> Account {
+        let now = Account { ..self.begin(), open: self.open | {w} };
+        let next = match self.told[w].place {
+            Some(p) => if RESUMED_SESSIONS_GET_THE_WORKERS_TEXT {
+                self.text_for(p, Worker)
+            } else {
+                Assignment { ..self.text_for(p, Worker), for_workers: 0 }
+            },
+            None => nothing(),
+        };
+        let told = now.tell(w, next);
+        Account { ..told, opened: {o -> if o == w { Some(next) } else { None } for o: Who} }
+    }
+
+    // agents_wake: a new session, and always a worker.
+    action resume(self, w: Who) -> Account {
+        require !(w in self.open) && self.up;
+        self.opens(w)
+    }
+
+    // `ono restart`: it gets the role back, unless somebody has it by now.
+    action restart(self, w: Who) -> Account {
+        require !(w in self.open) && self.up && self.told[w].role == Orchestrator;
+        let now = self.opens(w);
+        match self.told[w].place {
+            Some(p) => if self.holder[p] == None { now.takes_the_role(w, p) } else { now },
+            None => now,
+        }
+    }
+
+    action host_goes(self) -> Account {
+        require self.up;
+        Account { ..self.begin(), up: false }
+    }
+
+    action host_comes_back(self) -> Account {
+        require !self.up;
+        Account {
+            ..self.begin(),
+            up: true,
+            has: {w -> if w in self.open && RECONNECT_TELLS_AGAIN { Some(self.told[w]) } else { self.has[w] } for w: Who},
+            sent: {w -> if w in self.open && RECONNECT_TELLS_AGAIN { [self.told[w]] } else { [] } for w: Who},
+        }
+    }
+
+    action next(self) -> Account {
+        any {
+            any kind: Kind, text: Text { self.edit(kind, text) },
+            any w: Who, p: Place { self.promote(w, p) },
+            any w: Who, to: Option<Place> { self.move_to(w, to) },
+            any w: Who { self.end(w) },
+            any w: Who { self.resume(w) },
+            any w: Who { self.restart(w) },
+            self.host_goes(),
+            self.host_comes_back(),
+        }
+    }
+
+    // ─── Properties ──────────────────────────────────────────────────────────
+
+    fn right_for(self, w: Who) -> Assignment {
+        match self.told[w].place {
+            Some(p) => self.text_for(p, if self.holds(w) { Orchestrator } else { Worker }),
+            None => nothing(),
+        }
+    }
+
+    fn everybody_is_told_what_holds(self) -> Bool {
+        all w in self.open { self.told[w] == self.right_for(w) }
+    }
+
+    // Also of a session that had the role before, and of the one that it was resumed from.
+    fn no_worker_has_the_orchestrators_text(self) -> Bool {
+        all w in self.open { !self.holds(w) ==> self.told[w].for_orchestrator == 0 }
+    }
+
+    fn onod_has_it_while_the_host_is_there(self) -> Bool {
+        self.up ==> all w in self.open { self.has[w] == Some(self.told[w]) }
+    }
+
+    // Not even for a moment, since the connection can end there, or the tab begin.
+    fn nothing_else_is_sent_on_the_way(self) -> Bool {
+        all w: Who { self.sent[w] == [] || self.sent[w] == [self.told[w]] }
+    }
+
+    fn a_tab_opens_with_what_holds(self) -> Bool {
+        all w: Who { self.opened[w] == None || self.opened[w] == Some(self.right_for(w)) }
+    }
+
+    fn an_edit_reaches_only_whom_it_concerns(self) -> Bool {
+        all w in self.fresh {
+            (self.changed != None ==> self.told[w].place == Some(Here))
+                && (self.changed == Some(ForOrchestrator) ==> self.holds(w))
+                && (self.changed == Some(ForWorkers) ==> !self.holds(w))
+        }
+    }
+
+    // Witnesses.
+    fn nobody_has_an_old_text(self) -> Bool {
+        all w in self.open { self.has[w] == Some(self.told[w]) }
+    }
+
+    fn no_former_orchestrator_works_on(self) -> Bool {
+        !(self.for_orchestrator != 0 && self.for_workers != 0 && self.fresh == {First, Second} && self.holder[Here] == Some(Second))
+    }
+
+    fn no_tab_opens_with_the_role(self) -> Bool {
+        all w: Who { self.opened[w] == None || !self.holds(w) }
+    }
+}
+
+model role_instructions {
+    const TEXTS = 2;
+    const HANDOVER_TAKES_THE_TEXT = true;
+    const PROMOTION_BRINGS_THE_TEXT = true;
+    const NEW_MEMBERS_GET_THE_WORKERS_TEXT = true;
+    const RESUMED_SESSIONS_GET_THE_WORKERS_TEXT = true;
+    const ONLY_WHO_IS_CONCERNED_IS_TOLD = true;
+    const RECONNECT_TELLS_AGAIN = true;
+    const ONE_ASSIGNMENT_FOR_ONE_STEP = true;
+    init = Account::init;
+    next = Account::next;
+    invariants = [
+        Account::everybody_is_told_what_holds,
+        Account::no_worker_has_the_orchestrators_text,
+        Account::onod_has_it_while_the_host_is_there,
+        Account::nothing_else_is_sent_on_the_way,
+        Account::a_tab_opens_with_what_holds,
+        Account::an_edit_reaches_only_whom_it_concerns,
+    ];
+    deadlock = false;
+}
+
+// ─── Negative controls: drop one rule, break the property it protects ────────
+
+model a_former_orchestrator_keeps_the_text {
+    ..role_instructions;
+    const HANDOVER_TAKES_THE_TEXT = false;
+    invariants = [Account::no_worker_has_the_orchestrators_text];
+    expect = invariant(Account::no_worker_has_the_orchestrators_text);
+}
+
+model a_new_orchestrator_lacks_the_text {
+    ..role_instructions;
+    const PROMOTION_BRINGS_THE_TEXT = false;
+    invariants = [Account::everybody_is_told_what_holds];
+    expect = invariant(Account::everybody_is_told_what_holds);
+}
+
+model a_new_member_lacks_the_text {
+    ..role_instructions;
+    const NEW_MEMBERS_GET_THE_WORKERS_TEXT = false;
+    invariants = [Account::everybody_is_told_what_holds];
+    expect = invariant(Account::everybody_is_told_what_holds);
+}
+
+model a_resumed_session_lacks_the_text {
+    ..role_instructions;
+    const RESUMED_SESSIONS_GET_THE_WORKERS_TEXT = false;
+    invariants = [Account::everybody_is_told_what_holds];
+    expect = invariant(Account::everybody_is_told_what_holds);
+}
+
+model an_edit_reaches_both_roles {
+    ..role_instructions;
+    const ONLY_WHO_IS_CONCERNED_IS_TOLD = false;
+    invariants = [Account::an_edit_reaches_only_whom_it_concerns];
+    expect = invariant(Account::an_edit_reaches_only_whom_it_concerns);
+}
+
+model a_reconnect_tells_nothing {
+    ..role_instructions;
+    const RECONNECT_TELLS_AGAIN = false;
+    invariants = [Account::onod_has_it_while_the_host_is_there];
+    expect = invariant(Account::onod_has_it_while_the_host_is_there);
+}
+
+// As it was: the text of a worker came first, and the command for the tab between the two.
+model a_restarted_orchestrator_starts_as_a_worker {
+    ..role_instructions;
+    const ONE_ASSIGNMENT_FOR_ONE_STEP = false;
+    invariants = [Account::a_tab_opens_with_what_holds];
+    expect = invariant(Account::a_tab_opens_with_what_holds);
+}
+
+model a_promoted_session_is_a_worker_for_a_moment {
+    ..role_instructions;
+    const ONE_ASSIGNMENT_FOR_ONE_STEP = false;
+    invariants = [Account::nothing_else_is_sent_on_the_way];
+    expect = invariant(Account::nothing_else_is_sent_on_the_way);
+}
+
+// ─── Witnesses: the interesting states are reachable ─────────────────────────
+
+model an_offline_host_has_an_old_text {
+    ..role_instructions;
+    invariants = [Account::nobody_has_an_old_text];
+    expect = invariant(Account::nobody_has_an_old_text);
+}
+
+model a_handover_with_both_texts {
+    ..role_instructions;
+    invariants = [Account::no_former_orchestrator_works_on];
+    expect = invariant(Account::no_former_orchestrator_works_on);
+}
+
+model a_tab_opens_with_the_role {
+    ..role_instructions;
+    invariants = [Account::no_tab_opens_with_the_role];
+    expect = invariant(Account::no_tab_opens_with_the_role);
+}
+
+// ─── The shipped code ────────────────────────────────────────────────────────
+
+// packages/ono-otp/drive/role-instructions.mjs plays `onod`, and reads the texts out of what ono-otp sends, one
+// effect after the other.
+test role_instructions_drive {
+    model = role_instructions;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-otp/drive/driver.mjs";
+    args = ["role_instructions"];
+    seeds = 1024;
+    steps = 60;
+    coverage = strict;
+    disabled_every = 4;
+    expect = ok;
+}
+
+// Each of these breaks one rule in the shipped code as it loads (packages/ono-otp/drive/mutations.mjs).
+
+test a_handover_leaves_the_text {
+    ..role_instructions_drive;
+    args = ["role_instructions", "a_handover_leaves_the_text"];
+    expect = diverges;
+}
+
+test a_promotion_brings_no_text {
+    ..role_instructions_drive;
+    args = ["role_instructions", "a_promotion_brings_no_text"];
+    expect = diverges;
+}
+
+test a_move_brings_no_text {
+    ..role_instructions_drive;
+    args = ["role_instructions", "a_move_brings_no_text"];
+    expect = diverges;
+}
+
+test a_wake_brings_no_text {
+    ..role_instructions_drive;
+    args = ["role_instructions", "a_wake_brings_no_text"];
+    expect = diverges;
+}
+
+test every_edit_is_told_to_all {
+    ..role_instructions_drive;
+    args = ["role_instructions", "every_edit_is_told_to_all"];
+    expect = diverges;
+}
+
+test an_edit_takes_everybody_for_a_worker {
+    ..role_instructions_drive;
+    args = ["role_instructions", "an_edit_takes_everybody_for_a_worker"];
+    expect = diverges;
+}
+
+test everybody_gets_both_texts {
+    ..role_instructions_drive;
+    args = ["role_instructions", "everybody_gets_both_texts"];
+    expect = diverges;
+}
+
+test a_connection_brings_no_assignment {
+    ..role_instructions_drive;
+    args = ["role_instructions", "a_connection_brings_no_assignment"];
+    expect = diverges;
+}
+
+test a_step_sends_every_assignment {
+    ..role_instructions_drive;
+    args = ["role_instructions", "a_step_sends_every_assignment"];
+    expect = diverges;
+}
+
+test a_moved_orchestrator_keeps_its_role {
+    ..role_instructions_drive;
+    args = ["role_instructions", "a_moved_orchestrator_keeps_its_role"];
+    expect = diverges;
+}

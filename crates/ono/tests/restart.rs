@@ -129,6 +129,9 @@ fn an_approved_restart_resumes_the_conversation_with_the_role_once() {
     team.until_state(&boss, "first", "completed");
     team.until_acknowledged();
 
+    let started = || fs::read_to_string(team.rig.file("started.txt")).unwrap();
+    let before = started().len();
+
     let candidates = plan(&team);
     assert_eq!(candidates.len(), 1, "{candidates:?}");
     assert_eq!(candidates[0].session, old);
@@ -156,6 +159,13 @@ fn an_approved_restart_resumes_the_conversation_with_the_role_once() {
     let sessions = team.rig.with(|e| Ok(e.sessions()));
     let resumed = sessions.iter().find(|s| s.id == new).unwrap();
     assert_eq!(resumed.resumed_from.as_deref(), Some(old.as_str()));
+    // It has the role from its first hook on, and is never told that it is a worker.
+    let told = until("the first hook of the new tab", PATIENCE, || {
+        let told = started()[before..].to_owned();
+        told.contains("</ono-assignment>").then_some(told)
+    });
+    assert!(told.contains("Role: orchestrator"), "{told}");
+    assert!(!told.contains("Role: worker"), "{told}");
 
     // The same approval, which the file still says, also after onod has started again.
     let again = restart(&team, "one");

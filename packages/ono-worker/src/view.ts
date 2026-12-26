@@ -155,7 +155,9 @@ export function view(state: State, questions: readonly Question[]): View {
   return {
     revision: state.revision,
     hosts: [...state.hosts.values()].map(({ id, online }) => ({ id, online })),
-    projects: [...state.projects.values()].map(({ orchestrator, silentAfterMinutes: _limit, ...project }) => ({
+    projects: [...state.projects.values()].map(({
+      orchestrator, silentAfterMinutes: _limit, orchestratorInstructions: _orchestrators, workerInstructions: _workers, ...project
+    }) => ({
       ...project,
       orchestrator: orchestrator === "vacant" ? null : orchestrator.session,
       waiting: state.mailbox.filter(({ target }) => "orchestratorOf" in target && target.orchestratorOf === project.id).length,

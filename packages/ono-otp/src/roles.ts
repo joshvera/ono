@@ -1,4 +1,5 @@
 import type { EndReason, Lifecycle, MonitorOptions, Run, Session, Signal, Supervision } from "./contract";
+import { assignmentFor } from "#otp/assignment";
 import { recipient, sameTarget, without, type Draft, type Mail, type Target } from "#otp/draft";
 import { dropOwnMail, forget, place, promptOf, releaseMisdirected } from "#otp/mailbox";
 import { finish } from "#otp/outcomes";
@@ -22,11 +23,14 @@ export function vacate(draft: Draft, project: string, reason: EndReason | "moved
 
 /** Fill the role or hand it over. Waiting mail follows the role, except mail about its new holder. */
 export function promote(draft: Draft, project: string, session: string): void {
-  const old = draft.next.projects.get(project)?.orchestrator ?? "vacant";
+  const found = draft.next.projects.get(project);
+  if (!found) return;
+  const old = found.orchestrator;
   draft.project(project, { orchestrator: { session }, vacancyReason: null });
-  draft.assign(session, { role: "orchestrator" });
+  draft.assign(session, assignmentFor(found, "orchestrator"));
   if (old !== "vacant") {
-    draft.assign(old.session, { role: "worker" });
+    // Also takes back what only the orchestrator is told.
+    draft.assign(old.session, assignmentFor(found, "worker"));
     superviseByRole(draft, old.session, project);
   }
   untell(draft, project, session, old === "vacant" ? null : old.session);

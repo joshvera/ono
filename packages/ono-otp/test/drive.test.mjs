@@ -9,6 +9,7 @@ test("every broken rule has a control that expects a divergence", () => {
     ...readdirSync(drive).filter(name => name.endsWith(".spock")).map(name => new URL(name, drive)),
     new URL("../../../specs/failure-causes.spock", import.meta.url),
     new URL("../../../specs/one-copy.spock", import.meta.url),
+    new URL("../../../specs/role-instructions.spock", import.meta.url),
     new URL("../../../specs/role-timer.spock", import.meta.url),
     new URL("../../../specs/stuck-prompt.spock", import.meta.url),
     new URL("../../../specs/waiting-prompts.spock", import.meta.url),
