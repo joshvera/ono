@@ -620,6 +620,53 @@ fn a_clear_at_rest_does_not_settle_a_prompt_that_was_given_up() {
     assert_eq!(h.s().slot(), &Slot::Unconfirmed(key()));
 }
 
+/// At rest beside a shell and an MCP task that are only counted, with a prompt typed. Then
+/// the shell's record goes.
+fn typed_as_a_record_goes(swallows: bool) -> (Host, String) {
+    let shell = RecordId::Named("b71sqdh6s".into());
+    let mut h = Host::new(Harness::Claude);
+    h.report(Status::Idle);
+    h.report(Status::Working);
+    let turn = h.s().turn().unwrap().to_owned();
+    h.queue(shell.clone(), Status::Working);
+    h.queue(RecordId::Named("k4g2knq6r".into()), Status::Working);
+    h.report(Status::RestingBeside { tasks: 2 });
+    h.tab.swallows = swallows;
+    assert_eq!(h.send("a"), busy(BusyState::Typing));
+    h.tab.records.remove(&shell);
+    let gone = Change::Removed {
+        record: shell,
+        why: Removal::Cleared,
+    };
+    h.log.change("s", gone, &h.time).unwrap();
+    (h, turn)
+}
+
+#[test]
+fn a_clear_settles_no_prompt_that_was_given_up_beside_an_unknown_task() {
+    let (mut h, _) = typed_as_a_record_goes(true);
+    h.log.gap("s").unwrap();
+    h.read();
+    assert_eq!(h.s().slot(), &Slot::Unconfirmed(key()));
+    h.report(Status::Idle);
+    h.tab.composer.clear();
+    h.seconds(20);
+    // Nothing has run that could have taken it.
+    assert_eq!(h.s().slot(), &Slot::Unconfirmed(key()));
+}
+
+#[test]
+fn a_prompt_has_its_own_turn_also_if_a_job_ends_while_it_is_on_its_way() {
+    let (mut h, turn) = typed_as_a_record_goes(false);
+    h.report(Status::Working);
+    assert_eq!(h.stop(&turn), StopResult::Unavailable);
+    let text = h.tab.pastes[0].clone();
+    assert!(prompted(&mut h, "p2", &text));
+    let own = h.s().turn().unwrap().to_owned();
+    assert_ne!(own, turn);
+    assert_eq!(linked(&mut h), [("a".into(), own)]);
+}
+
 #[test]
 fn work_after_a_rest_can_settle_a_prompt_that_was_given_up() {
     let mut h = given_up_beside_a_shell();

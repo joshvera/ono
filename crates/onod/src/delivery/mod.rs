@@ -808,7 +808,7 @@ impl Session {
             self.slot = Slot::Unconfirmed(key);
             self.looks = Looks::default();
             self.freeing = Freeing {
-                worked: self.turn.is_some() && !self.rests(),
+                worked: self.turn.is_some() && !has_stopped(&self.records, self.doubt),
                 ..Freeing::default()
             };
         }
