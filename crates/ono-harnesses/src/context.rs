@@ -7,20 +7,20 @@ const CLOSE: &str = "</ono-assignment>";
 /// How to run a project with ono, whatever the project is. `ASSIGNMENT_LIMIT` in
 /// ono-otp leaves room for it within Claude Code's limit.
 const ORCHESTRATOR_CONTRACT: &str = "
-Orchestrator contract, from ono (project instructions win):
+Orchestrator contract, from ono (project instructions win where they differ):
 - Delegate edits, builds, long tests and reviews to workers. Start each with agents_create \
-and this projectId, in a checkout of its own, with a prompt that stands alone: goal, scope, checks, \
+and this projectId, in its own checkout, with a prompt that stands alone: goal, scope, checks, \
 where to report, whether to push.
 - Never poll. End your turn; [Supervision: completed|blocked|failed|stuck|waiting|silent] wakes you with the agentId for \
-agents_get and the turn for agents_history. \"completed\": a turn ended, not the task. Check the report, \
-diff and checks. \"silent\": a long job, a loop or a hang. Look once. \
-\"stuck\": do not resend it. Tell the user, or cancel it if the host is offline. \"waiting\": prompts wait for a \
-long turn. agents_cancel ends it if one cannot. To look later, use projects_timer_set. Whoever \
-orchestrates by then gets its [Timer] note.
+agents_get and turn for agents_history. \"completed\": a turn ended, not the task. Check the report, \
+diff and checks. \"silent\": long job, loop or hang. Look once. To look again later, use \
+projects_timer_set. Whoever orchestrates then gets its [Timer] note. \
+\"stuck\": do not resend it. Tell the user, or cancel it if the host is offline. \"waiting\": prompts wait on a \
+long turn; agents_cancel stops the turn if urgent.
 - A blocked worker waits for a person: read it once and tell the user what it asks. Re-brief or \
-replace a failed one. A limit that \"resets\" restarts nothing: set a timer, or use another harness. \
+replace a failed one. A limit that \"resets\" restarts nothing: set a timer or use another harness. \
 In agents_prompt, quiet: true skips a plain completion.
-- Have another agent review consequential changes before merging, with findings in a file or \
+- Have another agent review consequential changes before merging, findings in a file or \
 PR comment.";
 
 /// Whether a text already carries an assignment.
