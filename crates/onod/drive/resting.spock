@@ -1,10 +1,21 @@
-// What onod makes of the hooks and reports of a Claude Code session whose turn can end while its shells run on, in any
+// What onod makes of the hooks and reports of a Claude Code session whose turn can end while its jobs run on, in any
 // order in which they can come. What really happens in the tab, and why these rules are safe, is in specs/resting.spock.
 
 type Says =
     | Idle
     | Rests
+    // That its turn is over and two tasks run on, but not what they are.
+    | Counts
     | Works
+
+// What the records of the tasks tell.
+type Tasks =
+    // A shell and an MCP task.
+    | Jobs
+    // A subagent is at work too.
+    | Subagent
+    // Only the shell has one.
+    | Unknown
 
 type Slot =
     | Free
@@ -32,6 +43,7 @@ struct Tab {
     // The last report that onod has handled, and one on its way.
     view: Says,
     late: Option<Says>,
+    tasks: Tasks,
     doubt: Doubt,
     went_on: Bool,
     // How many more times two and a half seconds may pass before what Rex says holds.
@@ -64,7 +76,7 @@ struct Tab {
 impl Tab {
     fn at_first() -> Tab {
         Tab {
-            view: Idle, late: None, doubt: Nothing, went_on: false, left: 0, expecting: false, ran: false, draft: false,
+            view: Idle, late: None, tasks: Jobs, doubt: Nothing, went_on: false, left: 0, expecting: false, ran: false, draft: false,
             refused: false, heard: false, turn: false, stopped: false, gate: true, slot: Free, answer: Silence, began: false,
             goes_on: false, ended: false, ready: false, linked: false, keeps_the_tab: false,
         }
@@ -86,8 +98,17 @@ impl Tab {
         }
     }
 
+    // Whatever it is that runs on.
+    fn says_rest(self) -> Bool {
+        self.view == Rests || self.view == Counts
+    }
+
+    fn has_stopped(self) -> Bool {
+        self.says_rest() && self.doubt == Nothing
+    }
+
     fn rests(self) -> Bool {
-        self.view == Rests && self.doubt == Nothing
+        self.has_stopped() && (self.view == Rests || self.tasks == Jobs)
     }
 
     fn refresh(self) -> Tab {
@@ -109,7 +130,12 @@ impl Tab {
     // The hook that says why the agent works has five seconds to come.
     fn hears(self, says: Says) -> Tab {
         let now = self.takes_in(says);
-        if self.view == Rests && says == Works && (now.went_on || now.doubt == Any) { Self { ..now, left: 2 } } else { now }
+        if self.says_rest() && says == Works && (now.went_on || now.doubt == Any) { Self { ..now, left: 2 } } else { now }
+    }
+
+    fn comes_to_rest(self) -> Tab {
+        let on = if self.turn { self } else { self.begin() };
+        Self { ..on, went_on: false }.refresh()
     }
 
     // Any later `working` is the turn of a prompt that was taken.
@@ -117,19 +143,17 @@ impl Tab {
         let now = Self {
             ..self, view: says, late: None, doubt: if self.doubt == Known { Nothing } else { self.doubt },
             slot: if self.slot == Taken && says == Works { Free } else { self.slot },
-            ran: self.ran || self.slot == Sent && self.view == Rests && says == Works,
+            ran: self.ran || self.slot == Sent && self.says_rest() && says == Works,
         };
         match says {
             Idle => if self.turn { now.end().refresh() } else { now.refresh() },
-            Rests => {
-                let on = if self.turn { now } else { now.begin() };
-                Self { ..on, went_on: false }.refresh()
-            },
+            Rests => now.comes_to_rest(),
+            Counts => now.comes_to_rest(),
             Works => if !self.turn {
                 now.begin().refresh()
             } else {
-                if self.view == Rests {
-                    Self { ..now, went_on: self.rests(), goes_on: true, gate: false, refused: false }.refresh()
+                if self.says_rest() {
+                    Self { ..now, went_on: self.has_stopped(), goes_on: true, gate: false, refused: false }.refresh()
                 } else {
                     now.refresh()
                 }
@@ -150,7 +174,14 @@ impl Tab {
             Works => self.view != Works,
             Idle => self.view == Works,
             Rests => self.view == Works,
+            Counts => self.view == Works,
         }
+    }
+
+    // Nothing is said if that shuts the gate. A prompt then gets `Busy`.
+    action records_change(self, to: Tasks) -> Tab {
+        require self.late == None && self.slot != Sent && self.tasks != to;
+        Self { ..self.after(), tasks: to }.refresh()
     }
 
     action rex_says(self, says: Says) -> Tab {
@@ -170,7 +201,7 @@ impl Tab {
 
     // `idle` at once, and nothing goes back to the composer.
     action person_clears(self) -> Tab {
-        require self.late == None && self.view == Rests && self.gate;
+        require self.late == None && self.says_rest() && self.gate;
         self.after().hears(Idle)
     }
 
@@ -190,10 +221,10 @@ impl Tab {
     fn takes_a_prompt(self, by_itself: Bool, is_read: Bool) -> Tab {
         let new = Self { ..self.after(), expecting: false, ran: self.ran && !by_itself };
         let now = if is_read { new.reads() } else { new };
-        if is_read && !now.turn && now.view != Rests {
+        if is_read && !now.turn && !now.says_rest() {
             now
         } else {
-            let is_over = now.turn && !by_itself && (now.view == Rests || now.went_on);
+            let is_over = now.turn && !by_itself && (now.says_rest() || now.went_on);
             let doubted = Self { ..now, went_on: false, doubt: if is_read { Known } else { Any }, left: 2 };
             if is_over {
                 let over = doubted.end();
@@ -290,7 +321,7 @@ impl Tab {
     // of that has its time too.
     fn settles(self) -> Tab {
         let now = Self { ..self, left: 0 };
-        if self.doubt == Any || self.doubt == Known && self.view == Rests {
+        if self.doubt == Any || self.says_rest() && !self.has_stopped() {
             let read = now.reads();
             if read.left != 0 { read } else { Self { ..read, went_on: false, doubt: Nothing }.refresh() }
         } else {
@@ -325,7 +356,7 @@ impl Tab {
             Some(says) => {
                 let new = Self {
                     ..now, late: None, view: says, went_on: false, doubt: if doubt == Known { Nothing } else { doubt },
-                    left: if self.view == Rests && says == Works && doubt == Any { 2 } else { now.left },
+                    left: if self.says_rest() && says == Works && doubt == Any { 2 } else { now.left },
                 };
                 if says == Idle { new.end().refresh() } else { new.begin().refresh() }
             },
@@ -356,6 +387,7 @@ impl Tab {
             self.stop_comes(), self.onod_loses_rex(), self.onod_starts_again(), self.looks_whether_to_close(),
             self.prompt_is_refused(), self.person_drafts(), self.person_deletes_that(),
             any half: Bool { self.time_passes(half) },
+            any to: Tasks { self.records_change(to) },
             any says: Says { self.rex_says(says), self.rex_will_say(says) },
             any is_read: Bool {
                 self.person_prompts(is_read), self.a_job_prompts(is_read), self.prompt_is_taken(is_read),
@@ -376,6 +408,10 @@ impl Tab {
 
     fn nothing_is_typed_during_work(self) -> Bool {
         self.answer == Typed ==> self.view == Idle || self.rests()
+    }
+
+    fn nothing_is_typed_beside_an_unknown_task(self) -> Bool {
+        self.answer == Typed && self.view == Counts ==> self.tasks == Jobs
     }
 
     fn an_open_gate_is_told(self) -> Bool {
@@ -399,7 +435,8 @@ model resting {
     init = Tab::init;
     next = Tab::next;
     invariants = [
-        Tab::nothing_is_typed_during_work, Tab::an_open_gate_is_told, Tab::a_link_names_a_new_turn,
+        Tab::nothing_is_typed_during_work, Tab::nothing_is_typed_beside_an_unknown_task,
+        Tab::an_open_gate_is_told, Tab::a_link_names_a_new_turn,
         Tab::esc_follows_no_unexplained_work, Tab::a_doubt_ends,
     ];
     deadlock = false;
@@ -439,6 +476,26 @@ test a_rest_counts_as_work {
     entry = "drive/mutant.mjs";
     args = ["resting", "a_rest_counts_as_work"];
     expect = diverges;
+}
+
+test counted_tasks_are_never_a_rest {
+    ..a_rest_counts_as_work;
+    args = ["resting", "counted_tasks_are_never_a_rest"];
+}
+
+test a_subagent_counts_as_a_job {
+    ..a_rest_counts_as_work;
+    args = ["resting", "a_subagent_counts_as_a_job"];
+}
+
+test a_task_without_a_record_counts_as_a_job {
+    ..a_rest_counts_as_work;
+    args = ["resting", "a_task_without_a_record_counts_as_a_job"];
+}
+
+test an_unknown_task_keeps_the_turn_going {
+    ..a_rest_counts_as_work;
+    args = ["resting", "an_unknown_task_keeps_the_turn_going"];
 }
 
 test a_prompt_joins_the_resting_turn {
@@ -514,6 +571,7 @@ test a_hook_looks_twice {
 test a_person_gets_the_turn_of_a_prompt {
     ..a_rest_counts_as_work;
     args = ["resting", "a_person_gets_the_turn_of_a_prompt"];
+    seeds = 512;
 }
 
 // These take several steps in one order.

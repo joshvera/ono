@@ -94,14 +94,26 @@ pub enum RecordId {
 pub enum Status {
     Idle,
     Working,
-    /// Its turn is over, and only shells that it started in it still run. Rex says
-    /// `working`, and Claude Code adds how many there are.
+    /// Its turn is over, and only shells, monitors or MCP tasks that it started still run.
+    /// Rex says `working`, and Claude Code adds how many there are of each.
     Resting,
+    /// The same, but Claude Code gives only the number of its tasks and not their kinds.
+    /// The records of the tasks can tell those.
+    RestingBeside {
+        tasks: u32,
+    },
     Blocked {
         kind: String,
     },
     Done,
     Error,
+}
+
+impl Status {
+    /// Whether the agent says that its turn is over although something of its own runs.
+    pub fn is_rest(&self) -> bool {
+        matches!(self, Self::Resting | Self::RestingBeside { .. })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

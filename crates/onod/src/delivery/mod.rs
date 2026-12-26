@@ -20,7 +20,7 @@ use crate::{
     names::{Label, Names},
     process::ProcessIdentity,
 };
-use ono_harnesses::{Doubt, Moment, Observation, event::*, rests};
+use ono_harnesses::{Doubt, Moment, Observation, event::*, has_stopped, rests};
 use ono_harnesses::{Screen, Typed};
 use ono_rex::{
     Change, RecordId, Records, Removal, Report, Reporter, Reporters, Status, TabId, TabRead,
@@ -382,7 +382,7 @@ pub struct Session {
     expecting: Option<(Unresolved, Option<parts::Spot>)>,
     #[serde(skip)]
     sent: Option<String>,
-    /// What the status table keeps about an agent that rests beside its shells. After a
+    /// What the status table keeps about an agent that rests beside its jobs. After a
     /// restart, Rex is read anew.
     #[serde(skip)]
     went_on: bool,
@@ -812,7 +812,7 @@ impl Session {
             self.slot = Slot::Unconfirmed(key);
             self.looks = Looks::default();
             self.freeing = Freeing {
-                worked: self.turn.is_some() && !self.rests(),
+                worked: self.turn.is_some() && !has_stopped(&self.records, self.doubt),
                 ..Freeing::default()
             };
         }
@@ -857,11 +857,13 @@ impl Session {
         match main(&self.records).map(|r| &r.status) {
             None => Some(BusyState::Starting),
             Some(Status::Working) => Some(BusyState::Working),
-            Some(Status::Resting) => (!self.rests()).then_some(BusyState::Working),
+            Some(Status::Resting | Status::RestingBeside { .. }) => {
+                (!self.rests()).then_some(BusyState::Working)
+            }
             Some(Status::Idle | Status::Done | Status::Error | Status::Blocked { .. }) => None,
         }
     }
-    /// Its turn is over, and shells of its own still run.
+    /// Its turn is over, and jobs of its own still run.
     fn rests(&self) -> bool {
         rests(&self.records, self.doubt)
     }

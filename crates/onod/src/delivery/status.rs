@@ -39,7 +39,9 @@ pub(super) mod records {
                     match &r.status {
                         Status::Idle => Value::Idle,
                         // An older onod would not start over a new one. Rex is read anyway.
-                        Status::Working | Status::Resting => Value::Working,
+                        Status::Working | Status::Resting | Status::RestingBeside { .. } => {
+                            Value::Working
+                        }
                         Status::Blocked { kind } => Value::Blocked(kind.clone()),
                         Status::Done => Value::Done,
                         Status::Error => Value::Error,
@@ -341,7 +343,10 @@ impl Session {
         let at_work = |r: &Report| {
             matches!(
                 r.status,
-                Status::Working | Status::Resting | Status::Blocked { .. }
+                Status::Working
+                    | Status::Resting
+                    | Status::RestingBeside { .. }
+                    | Status::Blocked { .. }
             )
         };
         let by_hand = self.by_hand().is_some();
@@ -412,8 +417,8 @@ impl Session {
         };
         let (next, events) = transition(self.harness, self.status(), observation, inputs, shut);
         let held = sets_hold(self.harness, &next, &events);
-        let shows = |records, status| main(records).is_some_and(|r| r.status == status);
-        if shows(&self.records, Status::Resting) && shows(&next.records, Status::Working) {
+        let had_rested = main(&self.records).is_some_and(|r| r.status.is_rest());
+        if had_rested && main(&next.records).is_some_and(|r| r.status == Status::Working) {
             self.ran_unexplained |= matches!(self.slot, Slot::Typing { .. });
             if next.went_on || next.doubt == Some(Doubt::Any) {
                 // The hook that says why has five seconds as well.
@@ -620,7 +625,11 @@ impl Session {
             || gap
                 && matches!(
                     report.status,
-                    Status::Resting | Status::Blocked { .. } | Status::Done | Status::Error
+                    Status::Resting
+                        | Status::RestingBeside { .. }
+                        | Status::Blocked { .. }
+                        | Status::Done
+                        | Status::Error
                 );
         if let Slot::Submitted {
             after: Some(after), ..

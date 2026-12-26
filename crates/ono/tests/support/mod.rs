@@ -579,11 +579,41 @@ impl Rig {
         let file = self.config().join("settings.json");
         let mut settings: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         settings["permissions"] = json!({
-            "defaultMode": "default", "disableAutoMode": "disable", "allow": ["Bash(sleep:*)", "Agent"],
+            "defaultMode": "default", "disableAutoMode": "disable",
+            "allow": ["Bash(sleep:*)", "Agent", "Monitor", "mcp__slow__wait"],
         });
         fs::write(&file, settings.to_string()).unwrap();
     }
-    /// The model of Codex or Claude Code calls this tool in its next answer.
+    /// Claude Code has the tool `mcp__slow__wait`, and lets a call of it go on in the
+    /// background after a second. It ends with `end_mcp_task`.
+    pub fn add_mcp_server(&self) {
+        let set = |name: &str, change: &dyn Fn(&mut Value)| {
+            let file = self.config().join(name);
+            let mut value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            change(&mut value);
+            fs::write(&file, value.to_string()).unwrap();
+        };
+        let program = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/mcp.mjs");
+        set(".claude.json", &|all| {
+            all["mcpServers"]["slow"] = json!({
+                "type": "stdio", "command": "node", "args": [program, self.file("answer")], "alwaysLoad": true,
+            });
+        });
+        set("settings.json", &|all| {
+            all["env"]["CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS"] = json!("1000");
+        });
+    }
+    /// Before that the model is not offered the tool, and calls nothing.
+    pub fn until_mcp_server(&self, id: &str) {
+        self.wait(id, "the MCP server", || {
+            self.file("answer.offered").exists().then_some(())
+        });
+    }
+    pub fn end_mcp_task(&self) {
+        fs::write(self.file("answer"), "").unwrap();
+    }
+    /// The model of Codex or Claude Code calls this tool in its next answer. For Claude Code
+    /// it can also be a list of answers, each a list of calls.
     pub fn call_tool(&self, call: &Value) {
         write(&self.root.0.join("call"), call);
     }

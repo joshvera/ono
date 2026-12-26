@@ -1068,3 +1068,116 @@ fn a_rest_on_file_as_working_is_the_same_turn_and_a_newer_one_is_another() {
     );
     assert_ne!(session.state.turn, turn);
 }
+
+/// Records that Claude Code 2.1.358 had for its tasks.
+const SHELL: &str = "b71sqdh6s";
+const MCP_TASK: &str = "k4g2knq6r";
+const NOT_JOBS: [&str; 5] = [
+    // A subagent, a workflow and a teammate.
+    "a0e955207acd75bfe",
+    "w8r5yvcwx",
+    "tgev6222v",
+    // Kinds that nobody has measured.
+    "r8r5yvcwx",
+    "build",
+];
+
+#[test]
+fn tasks_that_are_only_counted_are_a_rest_if_each_is_a_known_job() {
+    let mut session = Session::resting(ALL[0]);
+    session.main(Status::Working, 2);
+    let turn = session.state.turn.clone();
+    session.report(named(MCP_TASK), Status::Working, 3);
+    let beside_two = Status::RestingBeside { tasks: 2 };
+    // One of the two has no record, so nobody can say what it is.
+    assert_eq!(session.main(beside_two, 4), []);
+    assert!(!session.state.gate_open);
+    assert_eq!(
+        session.report(named(SHELL), Status::Working, 5),
+        [Lifecycle::Ready]
+    );
+    assert_eq!(session.state.turn, turn);
+    assert_eq!(session.see(prompt(false)).len(), 1);
+    assert!(!session.state.gate_open);
+}
+
+#[test]
+fn a_task_of_another_kind_shuts_the_gate_for_as_long_as_it_runs() {
+    for other in NOT_JOBS {
+        let mut session = Session::resting(ALL[0]);
+        session.main(Status::Working, 2);
+        for (at, record) in [(3, SHELL), (4, MCP_TASK), (5, other)] {
+            session.report(named(record), Status::Working, at);
+        }
+        let beside_two = Status::RestingBeside { tasks: 2 };
+        assert_eq!(session.main(beside_two, 6), [], "{other}");
+        assert!(!session.state.gate_open, "{other}");
+        let ends = session.remove(named(other), Removal::Cleared);
+        assert_eq!(ends, [Lifecycle::Ready], "{other}");
+        session.report(named(other), Status::Working, 7);
+        assert!(!session.state.gate_open, "{other}");
+    }
+}
+
+#[test]
+fn a_rest_beside_counted_tasks_that_is_on_file_as_working_is_the_same_turn() {
+    let mut session = Session::resting(ALL[0]);
+    session.main(Status::Working, 3);
+    let turn = session.state.turn.clone();
+    session.see(Observation::ConnectionGap);
+    let found = [
+        (RecordId::Main, Status::RestingBeside { tasks: 2 }, 3),
+        (named(SHELL), Status::Working, 1),
+        (named(MCP_TASK), Status::Working, 2),
+    ];
+    assert_eq!(session.read(&found), [Lifecycle::Ready]);
+    assert_eq!(session.state.turn, turn);
+}
+
+#[test]
+fn a_task_that_has_ended_counts_as_none() {
+    let beside = |other: &str, of_other: Status| {
+        let mut session = Session::resting(ALL[0]);
+        session.main(Status::Working, 2);
+        session.report(named(SHELL), Status::Working, 3);
+        session.report(named(MCP_TASK), Status::Working, 4);
+        session.report(named(other), of_other, 5);
+        session.main(Status::RestingBeside { tasks: 2 }, 6);
+        session.state.gate_open
+    };
+    for ended in [Status::Idle, Status::Done, Status::Error] {
+        assert!(!beside(MCP_TASK, ended.clone()), "{ended:?}");
+        assert!(beside(NOT_JOBS[0], ended.clone()), "{ended:?}");
+    }
+}
+
+#[test]
+fn a_turn_is_over_beside_a_task_of_an_unknown_kind_too() {
+    let beside_an_unknown_one = || {
+        let mut session = Session::resting(ALL[0]);
+        session.main(Status::Working, 2);
+        let Turn::Open { id } = session.state.turn.clone() else {
+            panic!("no turn is open");
+        };
+        assert_eq!(session.main(Status::RestingBeside { tasks: 2 }, 3), []);
+        (session, id)
+    };
+    let (mut session, first) = beside_an_unknown_one();
+    let goes_on = Lifecycle::Continued {
+        turn: first.clone(),
+    };
+    assert_eq!(session.main(Status::Working, 4), [goes_on]);
+    // The hook that says why is still to come, so a stop waits.
+    assert!(session.state.went_on);
+    assert_eq!(
+        session.see(prompt(false)),
+        [completed(&first), Lifecycle::Working]
+    );
+
+    let (mut session, first) = beside_an_unknown_one();
+    assert_eq!(
+        session.main(Status::Idle, 4),
+        [completed(&first), Lifecycle::Ready]
+    );
+    assert_eq!(session.gate.hold, None);
+}

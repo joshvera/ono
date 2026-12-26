@@ -1,9 +1,9 @@
-//! Claude Code whose turn is over while shells that it started still run (RFD 0001,
+//! Claude Code whose turn is over while jobs that it started still run (RFD 0001,
 //! section 2). Its order of events is in `specs/resting.spock`.
 mod common;
 use common::*;
 use ono_harnesses::{Moment, event::*};
-use ono_rex::{Change, RecordId, Status};
+use ono_rex::{Change, RecordId, Removal, Status};
 use onod::delivery::{Slot, Unrest};
 
 /// At rest beside a shell, with the turn that started it.
@@ -220,6 +220,58 @@ fn while_a_subagent_runs_nothing_is_typed() {
     h.report(Status::Working);
     assert!(!h.s().gate_open());
     assert_eq!(h.send("a"), busy(BusyState::Working));
+}
+
+#[test]
+fn nothing_is_typed_beside_counted_tasks_while_a_subagent_is_among_them() {
+    let subagent = || RecordId::Named("a0e955207acd75bfe".into());
+    let mut h = Host::new(Harness::Claude);
+    h.report(Status::Idle);
+    h.report(Status::Working);
+    let turn = h.s().turn().unwrap().to_owned();
+    for job in ["b71sqdh6s", "k4g2knq6r"] {
+        h.queue(RecordId::Named(job.into()), Status::Working);
+    }
+    h.queue(subagent(), Status::Working);
+    h.report(Status::RestingBeside { tasks: 2 });
+    assert!(!h.s().gate_open());
+    assert_eq!(h.send("a"), busy(BusyState::Working));
+    // Longer than a rest takes to be told.
+    h.seconds(601);
+    let told = Lifecycle::Resting { turn: turn.clone() };
+    assert!(!events(&h).contains(&told));
+    assert_eq!(h.stop(&turn), StopResult::Unavailable);
+    assert_eq!((h.tab.pastes.len(), h.tab.escapes), (0, 0));
+
+    let ended = Change::Removed {
+        record: subagent(),
+        why: Removal::Cleared,
+    };
+    h.tab.records.remove(&subagent());
+    h.log.change("s", ended, &h.time).unwrap();
+    assert!(h.s().gate_open());
+    assert_eq!(h.send("a"), busy(BusyState::Typing));
+    let text = h.tab.pastes[0].clone();
+    assert!(prompted(&mut h, "p2", &text));
+    assert!(events(&h).contains(&completed(&turn)));
+}
+
+#[test]
+fn a_stop_beside_an_unknown_task_never_reaches_a_persons_prompt() {
+    let mut h = Host::new(Harness::Claude);
+    h.report(Status::Idle);
+    h.report(Status::Working);
+    let turn = h.s().turn().unwrap().to_owned();
+    // Neither of the two has a record.
+    h.report(Status::RestingBeside { tasks: 2 });
+    assert!(!h.s().gate_open());
+    // A person's prompt runs, and its hook is still to come.
+    h.report(Status::Working);
+    assert_eq!(h.stop(&turn), StopResult::Unavailable);
+    assert_eq!(h.tab.escapes, 0);
+    prompted(&mut h, "p2", "a person's");
+    assert!(events(&h).contains(&completed(&turn)));
+    assert_ne!(h.s().turn(), Some(turn.as_str()));
 }
 
 #[test]
@@ -566,6 +618,53 @@ fn a_clear_at_rest_does_not_settle_a_prompt_that_was_given_up() {
     h.seconds(20);
     // Nothing has run that could have taken it.
     assert_eq!(h.s().slot(), &Slot::Unconfirmed(key()));
+}
+
+/// At rest beside a shell and an MCP task that are only counted, with a prompt typed. Then
+/// the shell's record goes.
+fn typed_as_a_record_goes(swallows: bool) -> (Host, String) {
+    let shell = RecordId::Named("b71sqdh6s".into());
+    let mut h = Host::new(Harness::Claude);
+    h.report(Status::Idle);
+    h.report(Status::Working);
+    let turn = h.s().turn().unwrap().to_owned();
+    h.queue(shell.clone(), Status::Working);
+    h.queue(RecordId::Named("k4g2knq6r".into()), Status::Working);
+    h.report(Status::RestingBeside { tasks: 2 });
+    h.tab.swallows = swallows;
+    assert_eq!(h.send("a"), busy(BusyState::Typing));
+    h.tab.records.remove(&shell);
+    let gone = Change::Removed {
+        record: shell,
+        why: Removal::Cleared,
+    };
+    h.log.change("s", gone, &h.time).unwrap();
+    (h, turn)
+}
+
+#[test]
+fn a_clear_settles_no_prompt_that_was_given_up_beside_an_unknown_task() {
+    let (mut h, _) = typed_as_a_record_goes(true);
+    h.log.gap("s").unwrap();
+    h.read();
+    assert_eq!(h.s().slot(), &Slot::Unconfirmed(key()));
+    h.report(Status::Idle);
+    h.tab.composer.clear();
+    h.seconds(20);
+    // Nothing has run that could have taken it.
+    assert_eq!(h.s().slot(), &Slot::Unconfirmed(key()));
+}
+
+#[test]
+fn a_prompt_has_its_own_turn_also_if_a_job_ends_while_it_is_on_its_way() {
+    let (mut h, turn) = typed_as_a_record_goes(false);
+    h.report(Status::Working);
+    assert_eq!(h.stop(&turn), StopResult::Unavailable);
+    let text = h.tab.pastes[0].clone();
+    assert!(prompted(&mut h, "p2", &text));
+    let own = h.s().turn().unwrap().to_owned();
+    assert_ne!(own, turn);
+    assert_eq!(linked(&mut h), [("a".into(), own)]);
 }
 
 #[test]

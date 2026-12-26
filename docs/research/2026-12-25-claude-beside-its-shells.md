@@ -1,7 +1,7 @@
 # Claude Code at rest beside its shells
 
 Measured on 2026-12-25 with Claude Code 2.1.358 and Rex on macOS, in a private Rex server, with private homes and a model that ran locally. One run of each case, unless it says otherwise. What `onod` does
-about it is in [RFD 0001](../rfds/RFD0001-ono-sendai-architecture.md#a-turn-that-rests-beside-its-shells), and its model is [`specs/resting.spock`](../../specs/resting.spock).
+about it is in [RFD 0001](../rfds/RFD0001-ono-sendai-architecture.md#a-turn-that-rests-beside-its-jobs), and its model is [`specs/resting.spock`](../../specs/resting.spock).
 
 ## What went wrong
 
@@ -36,6 +36,6 @@ The text goes back into the composer. Without a shell the record says `idle` ins
 
 ## Not measured
 
-- Other words in `msg`, such as those for monitors, workflows or another language. `onod` then takes the agent for working, as before.
+- Other words in `msg`, such as those of another language. `onod` then takes the agent for working, as before. Those for monitors, MCP tasks, subagents, workflows and teammates have [a note of their own](2026-12-25-claude-beside-other-jobs.md).
 - Other versions of Claude Code, and `agy` with jobs of its own.
 - A model that describes a tool call as exactly "1 shell still running". `onod` would take that turn for one at rest.
