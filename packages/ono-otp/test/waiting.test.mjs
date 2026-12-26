@@ -196,16 +196,17 @@ test("a prompt that onod has refused because another turn was quicker does wait"
 });
 
 test("a prompt that was refused and is being typed after all does not wait behind its own turn", () => {
-  const account = working({ busy: true });
-  account.ready(account.worker);
+  const account = working();
   account.prompt(account.worker, "next");
+  account.pass(19.95);
+  account.ready(account.worker);
   const { key } = account.delivery();
   // Asked twice, onod was busy for the first and types it for the second.
   account.busy(key, "working");
   account.busy(key, "typing");
   account.tell(account.worker, { type: "working" });
-  account.pass(0.5);
-  assert.deepEqual(deadlines(account.state), []);
+  account.pass(0.1);
+  assert.deepEqual([notices(account), unread(account)], [[], []]);
 });
 
 test("one short turn after the other does not hide a prompt that keeps waiting", () => {
