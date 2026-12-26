@@ -236,6 +236,7 @@ To turn a reader off, say so on each machine, in `config.json` in `onod`'s state
 
 [`tools/pr-watch`](tools/pr-watch/README.md) is a small program on your machine that polls GitHub through `gh` and prompts a project's orchestrator once when checks, reviews, conflicts or merges change.
 It is a probe to find out whether such wakes are worth having, and `ono-sendai` itself knows nothing about it or GitHub.
+With [`run-watch`](tools/pr-watch/README.md#run-watch-when-a-workflow-run-ends) any agent can ask it for one prompt when a workflow run ends, instead of watching the run.
 
 ```sh
 node tools/pr-watch/src/main.ts --dry-run   # what it would send. Needs its configuration first

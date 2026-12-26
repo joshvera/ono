@@ -1,7 +1,8 @@
 # pr-watch
 
 Tells a project's orchestrator when one of its pull requests has news, or, if you [ask for it](#the-default-branch), when the
-default branch breaks, so that nobody has to keep a timer for CI. It can also tell when [host-watch](#host-watch) has stopped.
+default branch breaks, so that nobody has to keep a timer for CI. It can also tell when [host-watch](#host-watch) has stopped, and it
+tells any agent that [asks with `run-watch`](#run-watch-when-a-workflow-run-ends) when a workflow run has ended.
 
 It is a small program on your own machine. It asks GitHub through `gh`, and prompts the orchestrator through the public MCP
 endpoint of `ono-worker` (`projects_get` and `agents_prompt`). `ono-sendai` itself knows nothing about it or about GitHub.
@@ -154,6 +155,53 @@ long, at two looks in a row, that is told once, also across restarts, until host
 - That it runs again is no news.
 - If pr-watch has stopped too, nobody tells either.
 
+## run-watch: when a workflow run ends
+
+An agent that has started a workflow asks to be told, ends its turn, and gets one prompt when the run is over:
+
+```sh
+node /path/to/ono-sendai/tools/pr-watch/src/run-watch.ts add https://github.com/OWNER/REPO/actions/runs/123456
+```
+
+`gh workflow run` prints that URL, or else `gh run list --workflow NAME --limit 1` has the number. The command says whether a
+prompt will come. If the run has ended already, it prints how, and none comes.
+
+| Command | What |
+|---|---|
+| `add RUN` | Asks about a run, by its URL or by its number with `--repo OWNER/REPO` |
+| `add RUN --first-failure` | Tells as soon as a job has failed, or at the end if none does. One prompt, not both |
+| `add RUN --agent ID` | For another agent, or if the command cannot tell who you are |
+| `list` | All requests that are open, and when pr-watch last looked |
+| `cancel REQUEST` | Takes one back |
+| `whoami` | Your own agent ID, as `agents_prompt` takes it |
+
+> joshvera/ono-sendai run 123456, attempt 1: ended: failure. You asked to be told. Notice from run-watch — verify with `gh run view 123456 --attempt 1 --repo joshvera/ono-sendai` before acting.
+
+To tell your agents, put this into their instructions, with your own path:
+
+> Do not watch a workflow run or wait for it. Run `node /path/to/ono-sendai/tools/pr-watch/src/run-watch.ts add <run URL>`. If it says that you get a prompt, end your turn.
+
+pr-watch does the looking, so it has to run, and nothing has to be configured. The repository need not be in `repos`, which can be `{}`. After an
+update to the first version with run-watch, restart pr-watch once. Until then `add` refuses.
+
+- **Whoever asks is told, or hears at once that nobody will.** `add` writes nothing down if pr-watch has not looked for 5 minutes, or if it cannot read the run or
+  find the agent. If the run cannot be read later, at 30 looks in a row (half an hour), that is told, and the request ends.
+- **A request is about one attempt**, the latest one when it was made. If somebody runs it again, the end of the first attempt is still told, and the second needs a new request.
+  Right after `gh run rerun`, see that `add` names the new attempt.
+- A run that waits for an approval has not ended. A cancelled one has.
+- A job with `continue-on-error` that fails is a failed job for `--first-failure`.
+- **Requests are files**, in `runs/` beside the configuration, so they outlast a restart of pr-watch and of the machine. While pr-watch is stopped nobody is told, and it catches up later.
+- The request ID is `run-watch:<request>`, whatever the news. If an answer of `ono-worker` is lost, the second try is not a second prompt.
+- **If the agent has ended, was archived or erased, the request is dropped** and logged as `gone`. Nobody else is told instead. An agent that was woken with `agents_wake` has a new ID and has to ask again.
+- Each request is one prompt, so `maxWakesPerHour` does not count them. They are in `wakes.jsonl` too, with `run` and `agentId`.
+- It costs one request to GitHub for each run and look, and one more for each 100 jobs with `--first-failure`. No look begins another run after 40 of them (at 60 seconds between looks) or after a minute.
+  The runs that are left out come first at the next. If GitHub says that the limit is reached, the look ends.
+- The prompt has only numbers and fixed words, and the repository as it was asked for. Any program of yours can write a request, as it can use the token.
+- `add` finds out who you are from `ono ls`, by the ID that Claude Code and Codex give to their tools, and by the tab for other harnesses. A sandbox that keeps an agent from the network
+  or from `~/.config/ono-pr-watch` keeps it from asking too.
+
+[What GitHub answers](../../docs/research/2026-12-25-workflow-runs.md) and [the rules](../../specs/run-watch.spock), which are replayed against this code.
+
 ## Delivery
 
 - The orchestrator is looked up right before each prompt. While the role is vacant, at the cap, or if anything fails, the news waits
@@ -165,7 +213,7 @@ long, at two looks in a row, that is told once, also across restarts, until host
   lookup and prompt, the old one is told. Only `ono-sendai` could prevent that, by taking a prompt for the role itself.
 - The token can do whatever an agent can, also start agents on your machines. **Do not put pr-watch and its token on a CI machine.**
 
-`state.json` and `wakes.jsonl` are beside the configuration. Without `state.json` the next look is a baseline again. If it cannot be read, pr-watch stops,
+`state.json`, `wakes.jsonl` and `runs/` are beside the configuration. Without `state.json` the next look is a baseline again. If it cannot be read, pr-watch stops,
 because starting over would lose what happened meanwhile without a word.
 
 ## Is it worth it?
@@ -220,4 +268,4 @@ launchctl bootout gui/$(id -u)/dev.ono-sendai.pr-watch         # stop it
 node --test tools/pr-watch/test/*.test.mjs
 ```
 
-`test/delivery.test.mjs` runs the real `ono-worker` in `workerd`, so run `pnpm install` first.
+`test/delivery.test.mjs` and `test/runs-delivery.test.mjs` run the real `ono-worker` in `workerd`, so run `pnpm install` first.

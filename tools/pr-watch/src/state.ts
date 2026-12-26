@@ -65,18 +65,23 @@ export const writeState = ({ repos, wakes, told, silence, missingSince }: State)
   missingSince,
 }, null, 1)}\n`;
 
+/** Whether there is no such file. */
+export const isMissing = (error: unknown): boolean => error instanceof Error && "code" in error && error.code === "ENOENT";
+
 /** Empty if there is no file. Any other trouble is thrown: to start over would silently lose what happened meanwhile. */
 export async function loadState(path: string): Promise<State> {
   try {
     return parseState(await readFile(path, "utf8"), path);
   } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") return empty();
+    if (isMissing(error)) return empty();
     throw error;
   }
 }
 
 /** Whole or not at all. */
-export async function saveState(path: string, state: State): Promise<void> {
-  await writeFile(`${path}.new`, writeState(state), { mode: 0o600 });
+export async function writeWhole(path: string, text: string): Promise<void> {
+  await writeFile(`${path}.new`, text, { mode: 0o600 });
   await rename(`${path}.new`, path);
 }
+
+export const saveState = (path: string, state: State): Promise<void> => writeWhole(path, writeState(state));
