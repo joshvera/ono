@@ -93,8 +93,8 @@ export type Session = {
 type Target = { session: string } | { orchestratorOf: string };
 /** What a supervision can ask for. */
 export type Signal = "completed" | "failed" | "blocked" | "silent";
-/** What a wake can tell. */
-export type SignalKind = Signal | "stuck" | "waiting";
+/** What is stored for a wake to tell. What it says of prompts that wait behind a turn is not. */
+export type SignalKind = Signal | "stuck";
 /** unconfirmed: a person has to say whether the agent got it. composer: the tab takes no prompt until a person has looked. */
 export type StuckCause = "unconfirmed" | "offline" | "composer";
 export type MonitorOptions = { on?: readonly Signal[]; once?: boolean; delivery?: "followUp" | "steer" };
@@ -133,6 +133,7 @@ type Outcomes = Reported & {
   lines?: readonly SignalLine[];
   run?: Run;
 };
+// events has one also for each prompt that this is to tell the role of. No mail has that one: it goes with the prompt.
 // waits: it says which prompts wait. If it is refused, it is not sent again as it is, since that can be over by then.
 type Wake = { type: "wake"; events: readonly string[]; workers: readonly string[]; waits?: true };
 /** One that was due. The message has the ID of the timer. */
@@ -153,9 +154,7 @@ export type Mail = Letter & {
   source: Prompt | Timer | Outcomes | (Reported & (
     { kind: "blocked"; record: string | null } | { kind: "silent" }
     // About a prompt, by its message. It goes to the role, whatever the supervisions say.
-    | { kind: "stuck"; prompt: string; cause: StuckCause }
-    // The same, of one that waits behind a long turn.
-    | { kind: "waiting"; prompt: string }));
+    | { kind: "stuck"; prompt: string; cause: StuckCause }));
 };
 // What is typed: a prompt, a timer's message, or a wake. A wake only names signals. They wait in the mailbox until it
 // is confirmed.
@@ -261,9 +260,10 @@ export type State = {
   readonly stuck: ReadonlyMap<string, {
     worker: string; project: string | null; cause: StuckCause | null; since: number | null; notBefore: number; told: readonly StuckCause[];
   }>;
-  // By message. Prompts in the mailbox of which there is something to remember. told: the project has a notice that it waits
-  // behind a turn, or has read one. A notice waits until an alarm has come at notBefore. That is null if it need not wait.
-  readonly waits: ReadonlyMap<string, { project: string | null; notBefore: number | null; told: boolean }>;
+  // By message. Prompts to workers, with the project whose orchestrator role has read that this one waits behind a turn.
+  readonly toldWaits: ReadonlyMap<string, string>;
+  // By host, after it has connected: until when its onod may still be sending what had happened before.
+  readonly catchingUp: ReadonlyMap<string, number>;
 };
 
 export type ContractError =

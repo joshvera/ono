@@ -1,36 +1,68 @@
-import { deadlines } from "#otp/waiting";
-import { World } from "./world.ts";
+import { waitsBehind } from "#otp/waiting";
+import { completed, World } from "./world.ts";
 
-const LIMIT = 20 * 60_000;
 const MINUTE = 60_000;
-const some = value => value === null ? "None" : { Some: value };
+const LIMIT = 20 * MINUTE;
+const DAY = 24 * 60 * MINUTE;
 const NAMES = ["A", "B"];
+const READERS = ["First", "Second"];
+const some = value => value === null ? "None" : { Some: value };
 
 /**
- * onod, the worker's tab and the connection belong to the driver. The rest is read from ono-otp's state. Fields that only
- * state the spec's properties are left to it. An alarm can come at any time there, and due is what it is asked for.
+ * onod, the tabs, the connection and the runtime's alarm belong to the driver, with what Store.commit and Account.alarm do.
+ * The rest is read from ono-otp's state and effects, and what a wake says from its text. Fields that only state the spec's
+ * properties are left to it. What is stuck is turned off as the code loads (quietStuck): stuck-prompt.spock has that.
  */
-export function waitingPrompts({ horizon, limit, hasTrouble, hasRoles, isDirect = false }) {
+export function waitingPrompts({ horizon, limit, hasTrouble, hasRoles, hasDoubt, hasNews, hasSilence, hasSecondTries, isDirect = false }) {
   const TICK = LIMIT / limit;
-  /** Up, since an alarm must not come early. The minute after a reconnect is a tick for the spec. */
-  const ticks = ms => Math.ceil(ms / TICK);
   const w = new World();
-  w.tick = 0;
+  // Each input comes a moment after the one before, as two silences are told apart by when they began.
+  w.tick = 1;
   w.online("h");
   // On a host of their own, which stays online.
   w.online("h2");
   const project = w.project("p");
-  const ids = { First: w.open(project, "h2"), Second: w.open(project, "h2"), Worker: w.open(project, "h") };
-  /** Of the worker's events nobody is to hear but of its silence, and of the others nothing. */
-  const unwatch = () => {
-    w.state = { ...w.state, supervisions: new Map([...w.state.supervisions].filter(([, { worker }]) => worker === ids.Worker)
-      .map(([id, supervision]) => [id, { ...supervision, on: ["silent"] }])) };
+  const ids = { First: w.open(project, "h2"), Second: w.open(project, "h2") };
+  /** Of a worker nobody is to hear anything else. */
+  const openWorker = (name, host, on) => {
+    w.command({ name: "agents_create", args: {
+      idempotencyKey: name, harness: "claude", workspace: `file://${host}/w`, projectId: project, superviseOn: [on],
+    } });
+    ids[name] = w.response.session.id;
+    for (const { request } of w.state.pendingHostCommands.values()) {
+      w.must({ type: "host_result", request, session: ids[name], result: { type: "ok" } });
+    }
   };
-  w.command({ name: "projects_update", args: { projectId: project, silentAfterMinutes: null } });
+  openWorker("Worker", "h", "silent");
+  openWorker("Other", "h2", "completed");
+  const unwatch = () => {
+    for (const worker of [ids.First, ids.Second]) w.command({ name: "agents_unsupervise", args: { worker } });
+  };
+  /** In minutes. null: no silence is reported. */
+  const reportSilence = silentAfterMinutes => {
+    const { projects } = w.state;
+    w.state = { ...w.state, projects: new Map(projects).set(project, { ...projects.get(project), silentAfterMinutes }) };
+  };
+  reportSilence(null);
   w.promote(project, ids.First);
   unwatch();
 
-  let events = 0, silences = 0, now = 0, up = true, late = false, turn = null, own = null, isRefused = false;
+  let events = 0, now = 0, up = true, late = false, turn = null, own = null, stored = null, otherTurn = null;
+  const news = new Set();
+  /** How often onod was asked about an attempt at a wake and has not answered. */
+  const unanswered = new Map();
+  /** Wakes that were refused, and perhaps typed all the same. */
+  const left = { First: null, Second: null };
+
+  w.hears(ids.Other, otherTurn = `e${++events}`, { type: "working" });
+  // The hosts have caught up, and the spec begins.
+  w.clock += 2 * MINUTE;
+  w.must({ type: "alarm" });
+  const START = w.clock;
+  /** Up, since an alarm must not come early. The minute after a reconnect is a tick for the spec, and some seconds are none. */
+  const ticks = at => Math.ceil((at - START - MINUTE / 2) / TICK);
+  /** The spec ends before anything else is due: an attempt, for example, is kept for a day. */
+  const FAR = START + 20 * TICK;
 
   const nameOf = session => Object.keys(ids).find(name => ids[name] === session);
   const worker = () => w.state.sessions.get(ids.Worker);
@@ -39,40 +71,90 @@ export function waitingPrompts({ horizon, limit, hasTrouble, hasRoles, isDirect 
     return orchestrator === "vacant" ? null : nameOf(orchestrator.session);
   };
   const isOnline = () => w.state.hosts.get("h").online;
-  const submissions = () => new Map([...w.state.submissions].map(([message, { requestId, status }]) => [requestId, { message, status }]));
-  const messageOf = name => submissions().get(name)?.message;
-  const attemptAt = name => w.state.inFlight.find(({ key }) => key.message === messageOf(name));
+  const isKnown = () => worker().activeTurn !== null;
+  const caughtUpAt = () => w.state.catchingUp.get("h") ?? null;
+  const submission = name => {
+    const found = [...w.state.submissions].find(([, { requestId }]) => requestId === name);
+    return found ? { message: found[0], ...found[1] } : null;
+  };
+  const attemptAt = name => w.state.inFlight.find(({ key }) => key.message === submission(name)?.message);
   const prompt = name => {
-    const status = submissions().get(name)?.status;
+    const status = submission(name)?.status;
     if (status === undefined) return "Unsent";
+    if (status === "unconfirmed") return "Undecided";
     if (status !== "queued") return "Over";
     const attempt = attemptAt(name);
     return attempt ? attempt.refused ? "Refused" : "Sent" : "Queued";
   };
-  const isOpen = name => ["Queued", "Sent", "Refused"].includes(prompt(name));
-  const isAnySent = () => NAMES.some(name => prompt(name) === "Sent");
-  const nameIn = eventId => NAMES.find(name => eventId === `${messageOf(name)}.waiting.${project}`);
-  const notices = () => w.state.mailbox.filter(({ source }) => source.kind === "waiting").map(({ source }) => nameIn(source.eventId));
-  const wake = () => w.state.inFlight.find(({ mail }) => mail.source.type === "wake");
+  const isTold = name => w.state.toldWaits.get(submission(name)?.message) === project;
+  const isAny = (...states) => NAMES.some(name => states.includes(prompt(name)));
+  const isAged = name => (attemptAt(name)?.startedAt ?? Infinity) + DAY <= w.clock;
+  const waits = matches => w.state.mailbox.some(({ source }) => source.type === "signal" && matches(source));
+  const isSilenceUnread = () => waits(({ kind }) => kind === "silent");
+  const isOtherUnread = () => waits(source => source.worker === ids.Other);
+  /** What names the silence of this turn, or null between turns. */
+  const silentSince = () => worker().silence?.since ?? null;
+  const isSilenceTold = () => silentSince() !== null && [...w.state.supervisions.values()]
+    .some(({ worker: id, target, toldSilence }) => id === ids.Worker && "orchestratorOf" in target && toldSilence === silentSince());
 
-  /** What only waits for a host is stuck-prompt.spock, and what a silence itself does is role-timer.spock. */
-  const input = value => {
+  // ─── Wakes ─────────────────────────────────────────────────────────────────
+
+  const wakeOf = name => w.state.inFlight.findLast(({ key, mail }) => mail.source.type === "wake" && key.session === ids[name]) ?? null;
+  /** The prompts in the text of a wake, which has to say how long the oldest has waited. */
+  const saysOf = ({ text, createdAt }) => {
+    if (/text of/.test(text)) throw new Error("a wake has the text of a prompt");
+    const found = /\bprompts? (?:has waited|wait, the oldest) for (\d+) minutes?, now behind .+?: ([AB](?:, [AB])*)/.exec(text);
+    if (!found) {
+      if (/prompt/.test(text)) throw new Error(`not understood: ${text}`);
+      return [];
+    }
+    const says = found[2].split(", ");
+    const oldest = Math.min(...says.map(name => submission(name).createdAt));
+    if (Number(found[1]) !== Math.floor((createdAt - oldest) / MINUTE)) throw new Error(`not the age of the oldest: ${text}`);
+    return says;
+  };
+  const describe = ({ key, mail, refused }) => {
+    const { events: named } = mail.source;
+    const says = saysOf(mail);
+    return {
+      names: NAMES.filter(name => named.includes(`${submission(name)?.message}.waiting.${project}`)),
+      says,
+      silence: named.includes(`${ids.Worker}.silent.${silentSince()}`),
+      other: named.some(id => news.has(id)),
+      refused: refused === true,
+      twice: hasSecondTries && says.length > 0 && unanswered.get(key.attempt) > 1,
+    };
+  };
+
+  // ─── Inputs ────────────────────────────────────────────────────────────────
+
+  /** What Store.commit in ono-worker does with the times that were asked for. */
+  const setAlarm = isFired => {
+    const asked = w.effects.flatMap(effect => effect.type === "alarm" && effect.at < FAR ? [effect.at] : []);
+    const times = [...asked, ...(isFired || stored === null ? [] : [stored])];
+    stored = times.length ? Math.min(...times) : null;
+  };
+  const input = (value, isFired = false) => {
     w.must(value);
-    w.state = { ...w.state, stuck: new Map(), mailbox: w.state.mailbox.filter(({ source }) => source.kind !== "silent") };
+    setAlarm(isFired);
+    for (const { type, delivery } of w.effects) {
+      if (type === "deliver") unanswered.set(delivery.attempt, (unanswered.get(delivery.attempt) ?? 0) + 1);
+    }
   };
   const command = (name, args) => input({ type: "command", command: { name, args } });
-  const hears = (session, event) => input({ type: "event", event: w.event(session, `e${++events}`, event) });
+  const hears = (session, event, id = `e${++events}`) => input({ type: "event", event: w.event(session, id, event) });
   const connection = online => input({ type: "connection", host: { id: "h", online } });
-  const answer = (key, result) => input({ type: "reply", key, result });
+  const answer = (key, result) => {
+    input({ type: "reply", key, result });
+    unanswered.set(key.attempt, unanswered.get(key.attempt) - 1);
+  };
 
   /** What onod says of its turns until ono-worker knows of them. */
   const flush = () => {
     late = false;
     const { activeTurn } = worker();
-    if (activeTurn !== null && activeTurn !== turn) {
-      hears(ids.Worker, { type: "turn_ended", turn: activeTurn, outcome: "completed", subagents: 0, asked: false });
-    }
-    if (turn !== null && worker().activeTurn === null) {
+    if (activeTurn !== null && activeTurn !== turn) hears(ids.Worker, completed(activeTurn));
+    if (turn !== null && !isKnown()) {
       turn = `e${events + 1}`;
       hears(ids.Worker, { type: "working" });
     }
@@ -81,28 +163,22 @@ export function waitingPrompts({ horizon, limit, hasTrouble, hasRoles, isDirect 
     if (up && !late) flush();
     else late = true;
   };
+  const isHeard = () => up && !late;
 
   const steps = {
     time_passes() {
       if (now >= horizon || (up && late)) return false;
       now += 1;
-      w.clock = now * TICK;
+      w.clock += TICK;
     },
     alarm_comes(isSilent) {
-      if (isSilent && (worker().activeTurn === null || !isOnline() || !up || late || holder() === "Worker")) return false;
+      const canBeSilent = hasSilence && isKnown() && isOnline() && isHeard() && !isSilenceTold() && holder() !== "Worker"
+        && (caughtUpAt() ?? 0) <= w.clock;
+      if (isSilent && !canBeSilent) return false;
       if (isOnline() && !up) connection(false);
-      if (!isSilent) {
-        input({ type: "alarm" });
-        return true;
-      }
-      // As if the last event had come just so long ago, and each time another one.
-      const { silence } = worker();
-      const patch = change => { w.state = { ...w.state, sessions: new Map(w.state.sessions).set(ids.Worker, { ...worker(), ...change }) }; };
-      command("projects_update", { projectId: project, silentAfterMinutes: 1 });
-      patch({ silence: { since: w.clock - MINUTE - ++silences, notBefore: w.clock } });
-      input({ type: "alarm" });
-      patch({ silence });
-      command("projects_update", { projectId: project, silentAfterMinutes: null });
+      if (isSilent) reportSilence(0);
+      input({ type: "alarm" }, true);
+      reportSilence(null);
     },
     turn_starts(by) {
       const name = by === "None" ? null : by.Some;
@@ -112,7 +188,7 @@ export function waitingPrompts({ horizon, limit, hasTrouble, hasRoles, isDirect 
       does();
     },
     turn_ends() {
-      if (turn === null || isAnySent()) return false;
+      if (turn === null || isAny("Sent")) return false;
       turn = null;
       own = null;
       does();
@@ -139,23 +215,43 @@ export function waitingPrompts({ horizon, limit, hasTrouble, hasRoles, isDirect 
     prompt_comes(name) {
       if (prompt(name) !== "Unsent" || holder() === "Worker" || (name === "B" && prompt("A") === "Unsent")) return false;
       command("agents_prompt", { agentId: ids.Worker, requestId: name, text: `text of ${name}` });
-      // The answer speaks of the same prompts as a notice.
-      const { waitsBehind } = w.response;
-      const isBehind = isOnline() && worker().activeTurn !== null;
-      if ((waitsBehind !== null) !== isBehind) throw new Error(`agents_prompt answered ${JSON.stringify(waitsBehind)}`);
+      const said = JSON.stringify(w.response.waitsBehind);
+      const ahead = name === "B" && ["Queued", "Refused"].includes(prompt("A")) ? 1 : 0;
+      const expected = JSON.stringify(isOnline() && isKnown() ? { turn: worker().activeTurn, ahead } : null);
+      if (said !== expected) throw new Error(`agents_prompt answered ${said} and not ${expected}`);
     },
     prompt_is_sent(name) {
-      if (!["Queued", "Refused"].includes(prompt(name)) || (name === "B" && isOpen("A"))) return false;
-      if (!up || late || turn !== null || isAnySent()) return false;
+      if (!["Queued", "Refused"].includes(prompt(name)) || (name === "B" && !["Unsent", "Over"].includes(prompt("A")))) return false;
+      if (!isHeard() || turn !== null || isAny("Sent", "Undecided") || NAMES.some(isAged)) return false;
       hears(ids.Worker, { type: "ready" });
     },
     prompt_is_confirmed(name) {
-      if (prompt(name) !== "Sent" || own !== name || !up || late) return false;
+      if (prompt(name) !== "Sent" || own !== name || !isHeard()) return false;
       answer(attemptAt(name).key, { type: "delivered" });
     },
     prompt_is_refused(name) {
-      if (prompt(name) !== "Sent" || turn === null || own === name || !up || late) return false;
+      if (prompt(name) !== "Sent" || turn === null || own === name || !isHeard()) return false;
       answer(attemptAt(name).key, { type: "busy", state: "working" });
+    },
+    prompt_is_being_typed(name) {
+      if (!hasDoubt || !["Sent", "Refused"].includes(prompt(name)) || turn !== null || !isHeard()) return false;
+      answer(attemptAt(name).key, { type: "busy", state: "typing" });
+    },
+    prompt_is_given_up(name) {
+      if (!hasDoubt || prompt(name) !== "Sent" || !isHeard()) return false;
+      input({ type: "unresolved", key: attemptAt(name).key });
+    },
+    attempt_ages(name) {
+      if (!hasDoubt || !["Sent", "Refused"].includes(prompt(name)) || isAged(name)) return false;
+      const attempt = attemptAt(name);
+      const old = { ...attempt, startedAt: w.clock - DAY };
+      w.state = { ...w.state, inFlight: w.state.inFlight.map(other => other === attempt ? old : other) };
+    },
+    prompt_is_settled(name, isRead) {
+      if (prompt(name) !== "Undecided") return false;
+      const { key } = w.state.unresolved.find(({ key: { message } }) => message === submission(name).message);
+      if (own === name) own = null;
+      input({ type: "settle", settle: { ...key, action: isRead ? "read" : "release" } });
     },
     prompt_is_cancelled(name) {
       if (prompt(name) !== "Queued") return false;
@@ -163,7 +259,8 @@ export function waitingPrompts({ horizon, limit, hasTrouble, hasRoles, isDirect 
     },
     role_changes(to) {
       const name = to === "None" ? null : to.Some;
-      if (!hasRoles || name === holder() || wake() || (name === null && holder() === "Worker")) return false;
+      if (!hasRoles || name === holder() || (name === null && holder() === "Worker")) return false;
+      if (name === "Worker" && isSilenceUnread()) return false;
       if (name === null) {
         const session = ids[holder()];
         command("projects_move", { sessions: [session], projectId: null });
@@ -171,54 +268,71 @@ export function waitingPrompts({ horizon, limit, hasTrouble, hasRoles, isDirect 
       } else command("projects_orchestrate", { projectId: project, session: ids[name] });
       unwatch();
     },
-    wake_is_sent() {
-      if (wake() || holder() === null || holder() === "Worker") return false;
-      const { state } = w;
-      hears(ids[holder()], { type: "ready" });
-      // Nothing to tell. That the holder is free now is no step of the spec, so it has not happened.
-      if (!wake()) {
-        w.state = state;
-        return false;
-      }
-      isRefused = false;
-      if (/text of/.test(wake().mail.text)) throw new Error("a notice has the text of a prompt");
+    other_news_comes() {
+      if (!hasNews || isOtherUnread()) return false;
+      const id = `e${++events}`;
+      news.add(id);
+      hears(ids.Other, completed(otherTurn), id);
+      otherTurn = `e${events + 1}`;
+      hears(ids.Other, { type: "working" });
     },
-    wake_is_refused() {
-      if (!wake() || isRefused) return false;
-      isRefused = true;
-      answer(wake().key, { type: "busy", state: "working" });
+    tab_is_free(name) {
+      if (name === "Worker" || (name === "Second" && !hasRoles) || w.state.sessions.get(ids[name]).ready) return false;
+      // By now onod has answered for what it was given before.
+      left[name] = null;
+      const open = wakeOf(name);
+      if (open) unanswered.set(open.key.attempt, 0);
+      hears(ids[name], { type: "ready" });
     },
-    wake_is_read() {
-      if (!wake() || isRefused) return false;
-      answer(wake().key, { type: "delivered" });
+    wake_is_refused(name) {
+      const open = wakeOf(name);
+      if (!open || open.refused) return false;
+      const { twice } = describe(open);
+      answer(open.key, { type: "busy", state: "working" });
+      left[name] = twice && wakeOf(name) === null ? { ...open, isTwice: true } : null;
+    },
+    wake_is_read(name) {
+      const open = wakeOf(name);
+      if (!open || open.refused) return false;
+      left[name] = null;
+      answer(open.key, { type: "delivered" });
+    },
+    refused_wake_is_read(name) {
+      const refused = left[name] ?? null;
+      if (!refused) return false;
+      left[name] = null;
+      answer(refused.key, { type: "delivered" });
     },
   };
+
+  const isSaid = () => NAMES.some(isTold)
+    || READERS.some(name => left[name] !== null || (wakeOf(name) !== null && saysOf(wakeOf(name).mail).length > 0));
+  /** As next_to_a_notice in the spec. */
+  const isStraight = (action, [first]) => ["time_passes", "alarm_comes", "prompt_comes"].includes(action)
+    || (action === "turn_starts" && first === "None") || (action === "tab_is_free" && first === "First");
+  const byReader = of => ["First", "Second", "Worker"].map(name => [name, some(name === "Worker" ? null : of(name))]);
 
   return {
     step(action, args) {
       if (!steps[action]) throw new Error(action);
-      const isAside = ![...w.state.waits.values()].some(({ told }) => told)
-        && !["time_passes", "prompt_comes"].includes(action)
-        && !(action === "turn_starts" && args[0] === "None") && !(action === "alarm_comes" && !args[0]);
-      if (isDirect && isAside) return false;
+      if (isDirect && !isSaid() && !isStraight(action, args)) return false;
       return steps[action](...args) !== false;
     },
-    snapshot() {
-      const open = wake();
-      const asked = deadlines(w.state);
-      return {
-        now, turn: turn !== null, own: some(own), up, online: isOnline(), late, known: worker().activeTurn !== null,
-        prompts: NAMES.map(name => [name, prompt(name)]),
-        not_before: NAMES.map(name => {
-          const at = w.state.waits.get(messageOf(name))?.notBefore ?? null;
-          return [name, some(at === null ? null : ticks(at))];
-        }),
-        told: NAMES.filter(name => w.state.waits.get(messageOf(name))?.told),
-        holder: some(holder()),
-        mailbox: notices(),
-        wake: some(open ? { names: open.mail.source.events.map(nameIn), to: nameOf(open.key.session), refused: isRefused } : null),
-        due: some(asked.length ? ticks(Math.min(...asked)) : null),
-      };
-    },
+    snapshot: () => ({
+      now, turn: turn !== null, own: some(own), up, online: isOnline(), late, known: isKnown(),
+      over: isKnown() && worker().activeTurn !== turn,
+      prompts: NAMES.map(name => [name, prompt(name)]),
+      born: NAMES.map(name => [name, submission(name) ? ticks(submission(name).createdAt) : 0]),
+      aged: NAMES.filter(isAged),
+      catching_up: some(caughtUpAt() === null ? null : ticks(caughtUpAt())),
+      told: NAMES.filter(isTold),
+      behind: NAMES.filter(name => submission(name) && waitsBehind(w.state, submission(name).message) !== null),
+      holder: some(holder()),
+      silence: isSilenceUnread(), told_silence: isSilenceTold(), other: isOtherUnread(),
+      free: READERS.filter(name => w.state.sessions.get(ids[name]).ready),
+      wakes: byReader(name => wakeOf(name) && describe(wakeOf(name))),
+      left: byReader(name => left[name] && { ...describe(left[name]), twice: true }),
+      stored: some(stored === null ? null : ticks(stored)),
+    }),
   };
 }

@@ -137,7 +137,7 @@ test("prompts that wait behind a long turn are reported by the alarm alone, also
   assert.deepEqual(boss.texts, []);
   await cloud.connect(onod);
   await got(boss, "waiting");
-  assert.match(boss.texts[0], /\n2 prompts wait behind turn \S+, the oldest for \d+ minutes: request-1, request-2$/);
+  assert.match(boss.texts[0], /\n2 prompts wait, the oldest for \d+ minutes, now behind turn \S+: request-1, request-2$/);
   await eventually(() => boss.turn !== null, "the turn that took it");
   boss.finish();
   await minutes(25);

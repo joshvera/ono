@@ -53,12 +53,25 @@ export const prompts = {
   reported_to_roles: roles,
 };
 
+const waiting = {
+  horizon: 4, limit: 2, hasTrouble: true, hasRoles: false, hasDoubt: false, hasNews: false, hasSilence: true, hasSecondTries: true,
+};
+const waitingRoles = { ...waiting, horizon: 2, limit: 1, hasTrouble: false, hasRoles: true, hasSecondTries: false };
+const waitingInDoubt = { ...waiting, horizon: 3, hasTrouble: false, hasDoubt: true, hasNews: true };
+
 /** The same for the driven models of specs/waiting-prompts.spock. */
 export const waits = {
-  driven_waiting: { horizon: 4, limit: 2, hasTrouble: true, hasRoles: false },
-  // As driven_to_a_notice there.
-  told_waiting: { horizon: 4, limit: 2, hasTrouble: true, hasRoles: false, isDirect: true },
-  driven_waiting_roles: { horizon: 3, limit: 1, hasTrouble: false, hasRoles: true },
+  waiting_prompts: waiting,
+  // As next_to_a_notice there.
+  told_waiting: { ...waiting, isDirect: true },
+  told_without_a_silence: { ...waiting, hasSilence: false, isDirect: true },
+  told_to_roles: { ...waitingRoles, hasSilence: false, hasSecondTries: true, isDirect: true },
+  told_in_doubt: { ...waitingInDoubt, hasNews: false, hasSilence: false, isDirect: true },
+  waiting_prompts_and_roles: waitingRoles,
+  late_answers_and_roles: { ...waitingRoles, hasSilence: false, hasSecondTries: true },
+  waiting_prompts_with_trouble_and_roles: { ...waitingRoles, horizon: 1, hasTrouble: true, hasSilence: false },
+  waiting_prompts_in_doubt: waitingInDoubt,
+  waiting_prompts_in_doubt_and_trouble: { ...waitingInDoubt, horizon: 2, limit: 1, hasTrouble: true, hasNews: false },
 };
 
 /** The same for the driven models of specs/failure-causes.spock. */

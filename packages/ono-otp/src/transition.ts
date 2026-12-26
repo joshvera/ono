@@ -19,7 +19,7 @@ export const empty: State = {
   unplaced: new Map(), origins: new Map(), records: new Map(), endedTurns: new Map(), seenEvents: new Set(), submissions: new Map(), creations: new Map(), mailbox: [], inFlight: [],
   unresolved: [], uncleared: [], stops: [], pendingHostCommands: new Map(), pendingSettles: [],
   pendingClears: [], failedClears: new Map(), refusals: new Map(), pendingConfirmations: [], retained: [],
-  past: [], runs: new Map(), doubts: new Map(), windows: new Map(), stuck: new Map(), waits: new Map(),
+  past: [], runs: new Map(), doubts: new Map(), windows: new Map(), stuck: new Map(), toldWaits: new Map(), catchingUp: new Map(),
 };
 
 /** Pure: the caller persists the state, then carries out the effects in order. */
@@ -29,10 +29,9 @@ export const transition: Transition = (state, input, context) => {
   if (error) return { ok: false, error };
   // Before anything is sent, so that no alert is sent that is over. dispatch then gives up on attempts that are too old.
   stuck.sync(draft);
-  waiting.sync(draft);
   dispatch(draft);
   stuck.sync(draft);
-  waiting.sync(draft);
+  waiting.tidy(draft);
   pruneTurns(draft);
   if (input.type === "command" && input.command.name === "agents_prompt") {
     const { agentId, requestId } = input.command.args;

@@ -133,8 +133,9 @@ export function waiting(requests: readonly string[], minutes: number, behind: st
   const time = `${minutes} minute${minutes === 1 ? "" : "s"}`;
   const ids = requests.slice(0, IDS).map(id => clip(inline(id), 60)).join(", ")
     + (requests.length > IDS ? ` and ${requests.length - IDS} more` : "");
-  return requests.length === 1 ? `1 prompt has waited for ${time} behind ${behind}: ${ids}`
-    : `${requests.length} prompts wait behind ${behind}, the oldest for ${time}: ${ids}`;
+  // It can have waited behind other turns before, or for its host.
+  return requests.length === 1 ? `1 prompt has waited for ${time}, now behind ${behind}: ${ids}`
+    : `${requests.length} prompts wait, the oldest for ${time}, now behind ${behind}: ${ids}`;
 }
 
 export const aboutOf = ({ host, emoji, name }: Session): About => ({ host, label: inline(`${emoji} ${name}`) });

@@ -1,7 +1,6 @@
 // The text of a wake: who gets a place in it, and what is left for the next one.
-import { address, clip } from "#otp/signals";
-import type { About } from "./contract";
-import type { Kind, Unit } from "#otp/units";
+import { clip } from "#otp/signals";
+import type { Unit } from "#otp/units";
 
 const WORKERS = 8;
 /** In characters. A first worker with much to tell can take more. */
@@ -9,10 +8,18 @@ const ROOM = 1_500;
 const REASON = 200;
 
 // The most urgent first. A failure that is held is worth no wake, so its worker comes after all others.
-const RANK: Record<Kind, number> = { blocked: 0, failed: 1, stuck: 2, waiting: 3, silent: 4, completed: 5 };
+const RANK: Record<Item["kind"], number> = { blocked: 0, failed: 1, stuck: 2, waiting: 3, silent: 4, completed: 5 };
 const HELD = 6;
 
-export type Item = Unit & { isHeld: boolean };
+/**
+ * A signal, or what is to be said of the prompts to one worker, which is stored nowhere. name is what the worker is called,
+ * with the agentId that the agents_* tools take.
+ */
+export type Item = Omit<Unit, "mail" | "kind"> & {
+  kind: Unit["kind"] | "waiting"; name: string; isHeld: boolean;
+  /** Its words speak of prompts, and those can be over at any time. */
+  isAboutPrompts?: true;
+};
 type Entry = { worker: string; items: readonly Item[]; rank: number };
 export type Composed = { text: string; events: readonly string[]; workers: readonly string[] };
 
@@ -66,10 +73,10 @@ function choose(entries: readonly Entry[], fits: (shown: readonly Entry[]) => bo
 // ─── Words ───────────────────────────────────────────────────────────────────
 
 const plural = (count: number, one: string) => `${count} more ${one}${count === 1 ? "" : "s"}`;
-const KINDS: readonly Kind[] = ["blocked", "failed", "stuck", "waiting", "silent", "completed"];
-const kindsOf = (items: readonly Unit[]) => KINDS.filter(kind => items.some(item => item.kind === kind));
+const KINDS: readonly Item["kind"][] = ["blocked", "failed", "stuck", "waiting", "silent", "completed"];
+const kindsOf = (items: readonly Item[]) => KINDS.filter(kind => items.some(item => item.kind === kind));
 
-const words = ({ kind, detail }: Unit) => kind === "blocked" ? clip(detail, REASON) : detail;
+const words = ({ kind, detail }: Item) => kind === "blocked" ? clip(detail, REASON) : detail;
 
 function render(shown: readonly Entry[], all: readonly Item[], isAgain: boolean): string {
   const kinds = `[Supervision: ${kindsOf(shown.flatMap(({ items }) => items)).join(", ")}]`;
@@ -101,16 +108,10 @@ function remainder(shown: readonly Entry[], all: readonly Item[]): readonly stri
   return [`+${parts.join(" and ")} in the next wake.${elsewhere.length ? " agents_list shows who is idle or blocked now." : ""}`];
 }
 
-function nameOf({ worker, items }: Entry): string {
-  const source = items.at(-1)?.mail.source;
-  if (source?.type === "signal" && source.about) return address(source.about, worker);
-  // Stored before a signal had the name apart from its text.
-  const [first = ""] = items[0]?.mail.text.split("\n", 1) ?? [];
-  return first.replace(/^\[Supervision: \w+\] /, "");
-}
+const nameOf = ({ worker, items }: Entry) => items.at(-1)?.name ?? worker;
 
 /** Completions next to each other share their words. Every turn keeps its number. */
-function brief(items: readonly Unit[]): readonly string[] {
+function brief(items: readonly Item[]): readonly string[] {
   const parts: { turns: string[]; requests: string[] | null; text: string }[] = [];
   for (const item of items) {
     const text = words(item);

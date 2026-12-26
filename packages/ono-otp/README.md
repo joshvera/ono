@@ -56,8 +56,9 @@ orchestrator role that are due later.
 `stuck.ts` (RFD 0007) has an entry for every prompt to a worker that nobody has taken. It is compared with the state after each input, so no other file has to start or
 stop its clock. Two have to help: `connect()` lets a report wait after a reconnect, and `promote()` takes back an alert before it drops the mail.
 
-`waiting.ts` (RFD 0012) is about the prompts that only wait for a turn to end. Their clock is their age, so `waits` has an entry only if one was told
-or a report waits after a reconnect. The words of a notice are made with the wake, and a wake with such words is dropped on `Busy` and not repeated.
+`waiting.ts` (RFD 0012) is about the prompts that only wait for a turn to end. Their clock is their age, and no notice is stored: whenever a
+wake is written, `withPrompts()` adds what is true then. An event `<message>.waiting.<project>` in a wake stands for a prompt it names. `toldWaits` has those of which
+the role's holder has taken a wake, and `catchingUp` the hosts that have just come back. A wake with such words is dropped on `Busy` and written anew.
 
 ## Drive models
 
@@ -81,7 +82,7 @@ fails if it no longer occurs exactly once.
 | `blocks` | none | Several records in one tab. `mailbox` replaces blocks by worker, like the design. Every wake is given up on. |
 | `specs/wake-batching.spock` | itself, through `drive/wakes.mjs` | Texts and their length, prompts for the reader, and time |
 | `specs/role-timer.spock` | itself, through `drive/role-timer.mjs` | The runtime's alarm and what `ono-worker` stores about it, handovers during an attempt, a silence that is given up on |
-| `specs/waiting-prompts.spock` | itself, through `drive/waiting.mjs` | Words, when the runtime's alarm comes, handovers while a wake is open |
+| `specs/waiting-prompts.spock` | itself, through `drive/waiting.mjs` | The exact words, stuck prompts, wakes that are given up on, a worker that asks a person or rests |
 | `specs/failure-causes.spock` | itself, through `drive/causes.mjs` | Everything onod does to find a cause, failed attempts, wakes that are given up on, a handover while a wake is open |
 | `placement` | `specs/placement.spock` | A person dragging a tab: ono-otp never hears of it |
 

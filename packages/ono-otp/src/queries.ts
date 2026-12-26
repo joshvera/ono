@@ -3,6 +3,7 @@ import type {
 } from "./contract";
 import { submissionKey, invalid, nameKey, notFound, recipient } from "#otp/draft";
 import { timersOf } from "#otp/timers";
+import { waiting } from "#otp/units";
 
 type Lookup<T> = Result<T>;
 
@@ -31,9 +32,18 @@ export function project(state: Directory & Schedule, by: { projectId: string } |
   return { ok: true, value: { revision: state.revision, project: found, members, timers: timersOf(state, found.id) } };
 }
 
-/** Whether mail waits for this session, itself or as an orchestrator. */
-export const waitsFor = (state: State, session: string) =>
-  state.mailbox.some(({ target }) => recipient(state, target) === session);
+/**
+ * Whether anything waits for this session's tab, itself or as an orchestrator: mail, or a wake that it was sent and has not
+ * taken. That can speak only of prompts to a worker, for which there is no mail.
+ */
+export function waitsFor(state: State, session: string): boolean {
+  const sent = [
+    ...state.inFlight.filter(({ key }) => key.session === session).flatMap(({ mail }) => mail.source.type === "wake" ? mail.source.events : []),
+    ...state.past.filter(wake => wake.session === session && !wake.taken).flatMap(({ events }) => events),
+  ];
+  return state.mailbox.some(({ target }) => recipient(state, target) === session)
+    || waiting(state, sent).some(({ reader }) => reader === session);
+}
 
 export type SessionStatus = "starting" | "idle" | "working" | "input_required" | "unavailable" | "archived";
 

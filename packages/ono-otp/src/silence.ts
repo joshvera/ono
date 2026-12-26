@@ -1,7 +1,7 @@
 // A worker that is in a turn and has given no event for long (RFD 0005, section 1), nor written to its transcript
 // (RFD 0009). That is a fact about what was heard: a long job can look the same as a hang.
 import type { HostReport, Session, State, Supervision } from "./contract";
-import { recipient, sameTarget, type Draft } from "#otp/draft";
+import { recipient, type Draft } from "#otp/draft";
 import { forget } from "#otp/mailbox";
 import { sessionStatus, SILENT_AFTER_MINUTES } from "#otp/queries";
 import { store } from "#otp/roles";
@@ -95,12 +95,8 @@ export function dueAt(state: State, { worker, target, on, toldSilence }: Supervi
   return Math.max(Math.min(lastSign(session.silence) + limit, since + Math.max(limit, LONGEST)), notBefore);
 }
 
-/**
- * On an alarm. Every supervision that is due counts as told, also one whose reader has the message already. Returns the
- * workers that their project's role hears of.
- */
-export function report(draft: Draft): ReadonlySet<string> {
-  const told = new Set<string>();
+/** On an alarm. Every supervision that is due counts as told, also one whose reader has the message already. */
+export function report(draft: Draft): void {
   const due = [...draft.next.supervisions.values()].filter(supervision => {
     const at = dueAt(draft.next, supervision);
     return at !== null && at <= draft.now;
@@ -125,8 +121,5 @@ export function report(draft: Draft): ReadonlySet<string> {
     }, mine);
     draft.next.supervisions = new Map([...draft.next.supervisions].map(([key, supervision]) =>
       [key, mine.includes(supervision) ? { ...supervision, toldSilence: since } : supervision]));
-    const { projectId } = worker.assignment;
-    if (projectId !== null && mine.some(({ target }) => sameTarget(target, { orchestratorOf: projectId }))) told.add(id);
   }
-  return told;
 }

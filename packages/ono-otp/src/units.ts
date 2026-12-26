@@ -1,6 +1,7 @@
 import type { SignalLine, State } from "./contract";
 import { recipient, type Draft, type Queued } from "#otp/draft";
 import { repeated } from "#otp/signals";
+import { unread } from "#otp/waiting";
 
 type Reported = Extract<Queued["source"], { type: "signal" }>;
 export type Kind = Reported["kind"];
@@ -63,10 +64,13 @@ export function strike(draft: Draft, isGone: (unit: Unit) => boolean): void {
   if (hasChanged) draft.next.mailbox = mailbox;
 }
 
-/** Those of these signals that still wait, with the session that each is for now. */
-export function waiting(state: State, events: readonly string[]): readonly { unit: Unit; reader: string | null }[] {
+/** Those of these events that still wait to be read, of a signal or of a prompt, with the session that is to read them now. */
+export function waiting(state: State, events: readonly string[]): readonly { events: readonly string[]; reader: string | null }[] {
   const named = new Set(events);
-  return state.mailbox.flatMap(mail => unitsOf(mail)
-    .filter(unit => unit.events.some(id => named.has(id)))
-    .map(unit => ({ unit, reader: recipient(state, mail.target) })));
+  return [
+    ...state.mailbox.flatMap(mail => unitsOf(mail)
+      .filter(unit => unit.events.some(id => named.has(id)))
+      .map(unit => ({ events: unit.events, reader: recipient(state, mail.target) }))),
+    ...unread(state).filter(({ event }) => named.has(event)).map(({ event, reader }) => ({ events: [event], reader })),
+  ];
 }
