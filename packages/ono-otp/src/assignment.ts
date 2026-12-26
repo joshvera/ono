@@ -13,12 +13,16 @@ const HEADING = {
 
 type Texts = Pick<Project, "name" | "instructions" | "orchestratorInstructions" | "workerInstructions">;
 
+const ownOf = ({ orchestratorInstructions, workerInstructions }: Texts, role: Role) =>
+  (role === "orchestrator" ? orchestratorInstructions : workerInstructions) ?? "";
+
+const join = (shared: string, role: Role, own: string) => `${shared && `${shared}\n\n`}${HEADING[role]}\n${own}`;
+
 /** Without a text for the role, the shared one as it is. */
 export function instructionsFor(project: Texts, role: Role): string {
-  const { instructions: shared, orchestratorInstructions, workerInstructions } = project;
-  const own = (role === "orchestrator" ? orchestratorInstructions : workerInstructions) ?? "";
-  if (!own.trim()) return shared;
-  return `${shared.trim() ? `${shared}\n\n` : ""}${HEADING[role]}\n${own}`;
+  const { instructions: shared } = project;
+  const own = ownOf(project, role);
+  return own.trim() ? join(shared.trim() && shared, role, own) : shared;
 }
 
 export function assignmentFor(project: Project | null, role: Role): Omit<Assignment, "revision"> {
@@ -28,5 +32,13 @@ export function assignmentFor(project: Project | null, role: Role): Omit<Assignm
 }
 
 /** onod sends both as JSON, so count what escaping adds. */
-export const fits = (name: string, instructions: string): boolean =>
-  JSON.stringify({ name, instructions }).length <= ASSIGNMENT_LIMIT;
+const fits = (name: string, instructions: string) => JSON.stringify({ name, instructions }).length <= ASSIGNMENT_LIMIT;
+
+/** Blank texts count too. Nobody is told of them, but they are stored. */
+export function fitsFor(project: Texts, role: Role): boolean {
+  const { name, instructions: shared } = project;
+  const own = ownOf(project, role);
+  return fits(name, own ? join(shared, role, own) : shared);
+}
+
+export const fitsShared = ({ name, instructions }: Texts): boolean => fits(name, instructions);

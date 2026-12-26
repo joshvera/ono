@@ -165,6 +165,26 @@ test("the texts for each role have to fit together with the shared one, whoever 
   }
 });
 
+test("blank texts count towards the limit too, and so does a longer name", () => {
+  const account = Account.team();
+  const { projectId } = account;
+  for (const role of ["orchestrator", "worker"]) {
+    const field = `${role}Instructions`;
+    const error = {
+      code: "invalid_argument", field,
+      reason: `The name, the shared instructions and those for the ${role} must fit in 8000 characters together.`,
+    };
+    refuses(account, command("projects_update", { projectId, [field]: " ".repeat(8_000) }), error);
+    refuses(account, command("projects_create", { name: "New", [field]: "\n".repeat(4_000) }), error);
+    refuses(account, command("projects_update", { projectId, instructions: " ".repeat(4_000), [field]: "x".repeat(4_000) }), error);
+    const heading = role === "worker" ? "For this project's workers only:" : "For this project's orchestrator only:";
+    const room = 8_000 - JSON.stringify({ name: "Ono", instructions: `${heading}\n` }).length;
+    account.run("projects_update", { projectId, [field]: "x".repeat(room) });
+    refuses(account, command("projects_update", { projectId, name: "Onos" }), error);
+    account.run("projects_update", { projectId, [field]: "" });
+  }
+});
+
 test("an archived project takes no sessions", () => {
   const account = Account.team();
   const { projectId } = account;

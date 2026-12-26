@@ -1,5 +1,5 @@
 import type { Commands, Project, State } from "./contract";
-import { ASSIGNMENT_LIMIT, assignmentFor, fits, instructionsFor } from "#otp/assignment";
+import { ASSIGNMENT_LIMIT, assignmentFor, fitsFor, fitsShared } from "#otp/assignment";
 import { invalid, nameKey, notFound, sameTarget, type Draft, type Refusal } from "#otp/draft";
 import { releaseMisdirected } from "#otp/mailbox";
 import { isOrchestrator, promote, superviseByRole, unsupervise, vacate } from "#otp/roles";
@@ -17,13 +17,12 @@ function checkText(state: State, project: Project): Refusal {
   const taken = [...state.projects.values()]
     .some(other => other.id !== project.id && nameKey(other.name) === nameKey(project.name));
   if (taken) return { code: "already_exists" };
-  const { name, instructions } = project;
-  if (!fits(name, instructions)) {
+  if (!fitsShared(project)) {
     return invalid("instructions", `The name and instructions must fit in ${ASSIGNMENT_LIMIT} characters.`);
   }
   // Any member can get the role, so both have to fit now and not at the handover.
   for (const role of ["orchestrator", "worker"] as const) {
-    if (fits(name, instructionsFor(project, role))) continue;
+    if (fitsFor(project, role)) continue;
     return invalid(`${role}Instructions`,
       `The name, the shared instructions and those for the ${role} must fit in ${ASSIGNMENT_LIMIT} characters together.`);
   }
