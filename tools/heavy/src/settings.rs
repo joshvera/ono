@@ -200,6 +200,23 @@ mod tests {
     }
 
     #[test]
+    fn a_file_may_name_more_than_the_machine_has() {
+        let written =
+            serde_json::from_str(r#"{"memory_gb": 96, "cores": 32, "jobs": 10}"#).unwrap();
+        let settings = Settings::of_machine(64 * GIB, 8).with(written).unwrap();
+        let limits = settings.limits;
+        assert_eq!(
+            (limits.memory, limits.cores, limits.jobs),
+            (96 * GIB, 32, 10)
+        );
+        let of_defaults = Settings::of_machine(64 * GIB, 8);
+        assert_eq!(
+            (settings.job, settings.cargo),
+            (of_defaults.job, of_defaults.cargo)
+        );
+    }
+
+    #[test]
     fn a_file_that_makes_no_sense_is_refused() {
         for text in [
             r#"{"memory": 5}"#,

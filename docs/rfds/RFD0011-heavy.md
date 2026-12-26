@@ -2,7 +2,7 @@
 
 - Status: Built, not yet installed anywhere. It is in [`tools/heavy`](../../tools/heavy/README.md)
 - Date: 2026-12-25
-- Models: [`heavy-queue`](../../specs/heavy-queue.spock) (who may start), [`heavy-guard`](../../specs/heavy-guard.spock) (one job and its guards)
+- Models: [`heavy-queue`](../../specs/heavy-queue.spock) (who may start), [`heavy-guard`](../../specs/heavy-guard.spock) (one job and its guards), [`heavy-switch`](../../specs/heavy-switch.spock) (taking over from an older queue)
 
 ## Summary
 
@@ -138,20 +138,42 @@ A guard that was replaced can still finish a write. That does no harm: it touche
 
 ## 7. Taking over from an older queue
 
-**The two never run jobs at the same time, and `heavy` knows nothing of the older one.** The switch is made once, at a quiet moment, in the script that everybody calls. Both steps replace it by rename, and both scripts are in [`tools/heavy/switch`](../../tools/heavy/switch):
+**The two never run jobs at the same time, and `heavy` knows nothing of the older one.** The switch is made once, in the script that everybody calls. A person makes it with [`switch.sh`](../../tools/heavy/switch/switch.sh), in two steps that both replace that script by rename. How to use it is in the [README](../../tools/heavy/README.md#take-over-from-an-older-queue).
 
-1. **Drain.** The script passes a call from inside an old job (it has the old mark) on to the old queue, so that this job can finish. It refuses every other call with 87 and says why.
-2. Wait until no program of the old queue runs, none of its lock files is held, **and no shell is left that has opened the old script**: one that was about to ask would still start a job. Look only after step 1.
+1. **Drain.** The script passes a call from inside an old job (it has the old mark) on to the old queue, so that this job can finish, and `--status` too, if it stands alone. **Every other call waits,** and says so once.
+2. **Close the old queue, and only then look.** To close it, the drain also takes the place of the old script that it passes calls on to. From then on, nothing passes: a call from inside an old job waits too, and so does `--status`. Then come three looks, in this order, because what one of them misses can only have become something that a later one sees:
+   - who has the old script open: shells that have not asked yet;
+   - which programs of the old queue run: jobs, those that wait for their turn, guards, and those that have just begun and that the queue does not know yet;
+   - what the old queue says itself: it alone knows of a job whose program and guard were killed.
+
+   If anything is left, the queue is opened again, because an old job can be waiting for its own call, and the person tries again later.
 3. **Switch.** The script passes everything on:
 
 ```sh
-case "${1-}" in --status) shift; exec "$heavy" status "$@" ;; esac
-exec "$heavy" run -- "$@"
+case "${1-}" in --status) shift; exec "$heavy_program" status "$@" ;; esac
+exec "$heavy_program" run -- "$@"
 ```
 
 It looks for `heavy` on the `PATH` and then where cargo installs it, in the home folder of the account. Agents and timers often have a short `PATH`. If it is nowhere, the script returns 86 and runs nothing. The `PATH` of the job stays as it was.
 
-Callers notice nothing: `HEAVY_GB`, `HEAVY_CPUS`, `--status` and exit code 88 mean what they did. To go back, do the same the other way round.
+Callers notice nothing: `HEAVY_GB`, `HEAVY_CPUS`, `--status` and exit code 88 mean what they did.
+
+**To look is not enough, however often.** The first version of these steps only looked. The model shows a job that has called the script again and ends without waiting for that call. The call is then in the drain: it has no old script open and is no program of the old queue yet, so every look finds nothing, and after the switch it starts an old job beside the new ones. A process that an old job has left behind can do the same at any time. Once the queue is closed, nothing new can come, so what the looks do not find is not there.
+
+**Nothing may pass a closed queue, not even a question.** The second version still answered `--status`, and passed on whatever came after it. An old queue can take `--status --json` for a command, and would have started it as a job after the last look.
+
+**Why a script does it.** The first two versions were commands to type. They were wrong in ways that only show in use: a comment behind a command is an argument in the usual shell of a Mac, `lsof` prints warnings when it finds nothing, and files that one round had left were in the way of the next. `switch.sh` does one step per call, never two at once in the same folder, and stops with 2 if anything is not as it expects. It holds the old script open while it calls `lsof`, so that an `lsof` that sees nothing is found out. It looks for programs by how they were started and not only by name, or an agent whose task mentions the old queue would hold up the switch. If it is interrupted while the queue is closed, it opens it again. If it is killed, the next call goes on from there.
+
+**A call that waits has asked neither queue.** Once a second, it reads the script that everybody calls, and one that may pass also that of the old queue. When that is no longer the drain, it calls it, with the same process, arguments and streams, as if the caller had only now begun. So it adds no way for both queues to run jobs: whoever makes the switch has closed the old one and seen it empty, and after a switch back or a drain that is given up, it goes to the queue that is in use then.
+
+- **It must not look like a job of the old queue,** or step 2 never ends. The old script and the drain have the same name, and the shell of the caller has that name in its arguments too. So step 2 does not go by the name of the script: it asks who has the *file* of the old script open, which stays the same file under other names, and which programs an interpreter runs from the old one. In a list of processes, a call that waits starts with `/bin/sh -c : heavy-waits-for-the-switch`.
+- **It does not depend on the file that it was started from.** A shell reads a script as it goes, so the waiting is a text of its own.
+- **It takes only a script that looks whole:** not empty, executable, and the same in two looks, a second apart. Another copy of the drain is no switch. If there is none for a minute, it ends with 86. This is no proof: if somebody writes half a script and pauses for longer than a second, waiters run that half, and it can report success. `switch.sh` puts scripts there at once.
+- **If it is interrupted,** it ends by that signal, and nothing has to be cleaned up. A shell drops an INT that is sent to it alone while it waits for `sleep`, and every QUIT, so it catches both. After QUIT it ends with 131, without a crash report.
+- **Their order is lost.** All go on within two or three seconds of the switch.
+- **An old job that clears its environment** and calls the script again waits for a switch that waits for this job. Somebody has to end that call. Before, it was refused.
+
+To go back, do the same again: `switch.sh` sees which queue is in use. The script that the drain passes calls on to always has to be that of the queue that is to end.
 
 ## 8. Code shared with host-watch
 
@@ -161,11 +183,13 @@ Callers notice nothing: `HEAVY_GB`, `HEAVY_CPUS`, `--status` and exit code 88 me
 
 **Models.** Each rule in them can be switched off, and then a model has to fail: 30 such models beside 21 that hold. Two more show known gaps (a process that nobody saw start, and no other `heavy` that looks), and one shows that waiting jobs do pass.
 
-**Drive tests** replay both models against the real code for admission, files and guards, with a made-up process table in place of the system. Each of 40 mutants, copies of the code with one rule broken, has to diverge.
+**Drive tests** replay the first two models against the real code for admission, files and guards, with a made-up process table in place of the system. Each of 40 mutants, copies of the code with one rule broken, has to diverge.
 
 A drive finds only what its made-up system can do, and an earlier one was kinder than a kernel. Now it tells of forks in any order, late, and only below processes that the present guard follows. Parents end before a list shows them, process IDs are used again, and another job in the folder has lost its front. The folder cannot be written for a while, and the machine sleeps. The guards that choose who goes when memory is low are the real ones, and those that should not go decide first.
 
 Building them changed the guard's model in four places: the command is there, halted, before it runs; a front whose guards all fail refuses a job that has not begun; a guard decides about a budget only by what it has noted; and a process ID can be used again at any time. The review of the code added a fifth: the state folder can become impossible to write, for a while or for good, and what a front and the guards do then (section 6).
+
+**The switch** has a model of its own. 13 models in which one rule is switched off have to fail. Two show that calls do get to the other queue and back, and two show known gaps (a job that clears its environment, and somebody who pauses while writing the script). Its drive runs the real scripts in real shells, with the real `lsof` and `pgrep`, and holds each shell, each program and `switch.sh` at the points that the model names. It also stops and kills `switch.sh` there. 19 mutants of the scripts have to diverge. Both queues are played by small programs. They take `--status` for a question only if it stands alone, run a call from inside a job only while the command of that job runs, refuse it while a guard looks after what is left, and take it for a new job after that.
 
 **End to end,** with the real program, on Linux in CI and on macOS at the head of the pull request. The models do not cover these:
 
@@ -181,7 +205,7 @@ Building them changed the guard's model in four places: the command is there, ha
 | Caller | streams, signals, a terminal, Ctrl-C also before the command runs, Ctrl-Z and `fg`, exit codes, `HEAVY_GB` and `HEAVY_CPUS`, twenty jobs at once |
 | Inside a job | without its mark, under a dead guard, after the command has ended |
 | What is stopped | its name and process ID are on stderr and in the log |
-| Switch-over | against a stand-in for the older queue, with a running job that calls the script again and one that was about to ask; a caller with a short `PATH` |
+| Switch-over | `switch.sh` against a stand-in for the older queue and the real `heavy`: a running job that calls the script again and one that waits for its turn; a shell that has not asked yet, what a job has left behind, and a job whose program was killed; an agent that only mentions the older queue; calls from inside a job, and questions, while the older queue is closed; there and back twice, each time given up once; `switch.sh` stopped, killed and called twice at once, and each of its doubts; the commands of the README, pasted into an interactive shell; waiters that are interrupted; a script that is missing, empty, half written, not executable or the drain again; a caller with a short `PATH`; a folder with the name of `heavy` |
 
 Limits are a few hundred MB, and "memory is low" is read from a file. No test puts the machine under pressure.
 
