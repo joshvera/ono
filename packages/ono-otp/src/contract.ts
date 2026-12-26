@@ -164,6 +164,10 @@ type Pending = {
   sequence?: number;
   // Since when onod has answered nothing but Busy(typing). It waits as long as the agent works or asks.
   typingSince?: number;
+  // How often it was sent over this connection without an answer yet. onod answers each time.
+  asks?: number;
+  // Since when onod has not typed this turn because Rex did not answer.
+  rexGoneSince?: number;
   // The turn beside whose background jobs it was sent, if the agent was ready within one.
   atRestIn?: string;
 };
@@ -207,7 +211,8 @@ export type State = {
   readonly creations: ReadonlyMap<string, { session: string; digest: string }>;
   // Oldest first except interrupt, which goes ahead of that session's mail.
   // Queued mail stays counted while in flight until the final answer, and a signal also while a person decides.
-  // Immediate turns never queue. Busy refuses one without typing. A pasted
+  // Immediate turns never queue. Busy refuses one without typing, and one that only Rex
+  // keeps from being typed is asked about again for a few seconds. A pasted
   // but unconfirmed attempt still requires a person's decision.
   // Resend of an unconfirmed turn queues a fresh followUp for the same
   // session so it waits for the tab to clear.

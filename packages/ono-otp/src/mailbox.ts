@@ -1,5 +1,5 @@
 import { linkedOutcome } from "#otp/outcomes";
-import type { SettleAction, State, Unresolved } from "./contract";
+import type { BusyState, SettleAction, State, Unresolved } from "./contract";
 import {
   DAY, recipient, sameKey, sameTarget,
   type Draft, type Mail, type Pending, type Queued, type Sent,
@@ -13,6 +13,8 @@ const RETAIN = 7 * DAY;
 // onod answers a new paste with Busy(typing) and pushes nothing if it gives up. Unless it has to wait
 // for the agent, it has given up or been confirmed within two such times.
 const TYPING = 11_000;
+// How long a turn waits for Rex. onod reads the tab again four times a second, and says when that works.
+const REX_PATIENCE = 3_000;
 
 export const isCurrent = (state: State, pending: Pending) => isWake(pending) ? wakes.tellsItsReader(state, pending)
   : recipient(state, pending.mail.target) === pending.key.session;
@@ -208,17 +210,41 @@ function release(draft: Draft, { key }: Pending): void {
   if (pending) resolve(draft, pending, "release");
 }
 
-export function busy(draft: Draft, key: Unresolved, stillTyping: boolean): Pending | undefined {
+export function busy(draft: Draft, key: Unresolved, state: BusyState): Pending | undefined {
   const pending = draft.next.inFlight.find(other => sameKey(other.key, key));
   if (!pending) return undefined;
+  const stillTyping = state === "typing";
   if (!stillTyping) settleDoubt(draft, key.attempt);
-  const { typingSince = draft.now, ...rest } = pending;
+  const { typingSince = draft.now, ...known } = pending;
+  const rest: Pending = { ...known, asks: Math.max((known.asks ?? 0) - 1, 0) };
+  if (state === "rex_unavailable" && rest.mail.delivery === "turn") rest.rexGoneSince ??= draft.now;
   // If nothing was typed, the attempt is as good as new.
   const now: Pending = stillTyping ? { ...rest, typingSince }
     : { ...rest, startedAt: draft.now, sequence: draft.next.sessions.get(key.session)?.sequence ?? 0 };
   draft.next.inFlight = draft.next.inFlight.map(other => other === pending ? now : other);
   if (stillTyping) draft.wakeAt = draft.now + TYPING;
+  if (waitsForRex(draft, now, state)) draft.wakeAt = (now.rexGoneSince ?? draft.now) + REX_PATIENCE;
   return now;
+}
+
+const waitsForRex = (draft: Draft, { rexGoneSince }: Pending, state: BusyState) =>
+  state === "rex_unavailable" && rexGoneSince !== undefined && draft.now < rexGoneSince + REX_PATIENCE;
+
+/**
+ * Whether this answer refuses a turn for good. Busy(typing) does not say whose attempt it is. After any other answer
+ * the attempt can still be typed if it was sent once more, so only the last answer counts.
+ */
+export const refuses = (draft: Draft, pending: Pending, state: BusyState): boolean =>
+  state !== "typing" && !pending.asks && !waitsForRex(draft, pending, state);
+
+/** onod's last word about this turn was that nothing of it is typed. */
+export const isUntyped = ({ rexGoneSince, typingSince, asks }: Pending): boolean =>
+  rexGoneSince !== undefined && typingSince === undefined && !asks;
+
+/** What was sent over the last connection gets no answer over this one. */
+export function forgetAsks(draft: Draft, host: string): void {
+  draft.next.inFlight = draft.next.inFlight.map(pending =>
+    pending.asks && draft.next.sessions.get(pending.key.session)?.host === host ? { ...pending, asks: 0 } : pending);
 }
 
 // ─── Dispatch ────────────────────────────────────────────────────────────────
@@ -251,8 +277,9 @@ export function deliver(draft: Draft, mail: Sent, session: string): void {
   const known = draft.next.sessions.get(session);
   const turn = known?.activeTurn ?? null;
   const { atRestIn: old, ...rest } = pending;
+  const asked: Pending = draft.online(session) ? { ...rest, asks: (rest.asks ?? 0) + 1 } : rest;
   // Asked again, as after a reconnect, it was still sent at rest in the turn that is open.
-  const now: Pending = turn !== null && (known?.ready || old === turn) ? { ...rest, atRestIn: turn } : rest;
+  const now: Pending = turn !== null && (known?.ready || old === turn) ? { ...asked, atRestIn: turn } : asked;
   draft.next.inFlight = draft.next.inFlight.map(other => other === pending ? now : other);
   if (mail.source.type === "prompt") doubt(draft, pending.key.attempt, session);
   draft.session(session, { ready: false });
