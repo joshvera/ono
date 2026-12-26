@@ -863,6 +863,9 @@ restart, `ono-worker` sends the assignments of the host's sessions before any de
   adoption, `agents_wake` and `ono restart`. So a former orchestrator gets a new revision without the orchestrator's text, even if there is
   nothing to put in its place. The old block stays in the conversation, where nobody can delete it. The new one says that it replaces it, and comes ahead of
   the next prompt.
+- **One step sends a session at most one assignment, for the role it ends up with**, and ahead of the command that opens its tab. `ono restart` wakes a
+  conversation and gives it the role in one step, and `projects_orchestrate` can take a session into the project first. `onod` acts on each message at
+  once, so an assignment as a worker in between could be what the new tab begins with.
 - **An edit reaches only those whose own text it changes.** A new text for the workers is no new revision for the orchestrator, and the other way round.
   A new shared text or name is one for everybody. An edit that changes nothing reaches nobody. No edit wakes an agent: it is told with its next prompt.
 - **They are no secret.** The fields decide what is put in front of an agent. Every agent with the MCP tools can read all three.
@@ -939,7 +942,7 @@ the first `PreInvocation` counts as the start.
 In tests, all four passed the hook's text to the model, and it stayed in the conversation on later turns. The
 `CHECKPOINT` was measured too, but not yet this use of it. A project's name and the instructions of one assignment, with the line between the shared
 text and the one for the role, may have 8,000 characters as JSON. `projects_create` and `projects_update` check that for both roles, whoever has them, so no handover can fail
-or be cut off because of it. The rest of Claude Code's limit is for what `onod` puts around them, the contract included.
+or be cut off because of it. Blank texts count too, although nobody is told of them. The rest of Claude Code's limit is for what `onod` puts around them, the contract included.
 
 ### Ending and reopening
 

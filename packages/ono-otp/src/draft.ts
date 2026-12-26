@@ -132,13 +132,21 @@ export class Draft {
     this.send(id, { type: "name", session: id, label: labelOf(session), taken: session.renamesTaken });
   }
 
-  /** The revision rises on every change, and the new assignment goes out before any prompt. */
+  /**
+   * The revision rises with every step that changes it, and the new assignment goes out before any prompt. If a step changes it twice, only the
+   * last one is sent, in the place of the first: onod can open the tab, or the connection break, before a second one comes.
+   */
   assign(id: string, patch: Partial<Omit<Session["assignment"], "revision">>): void {
     const session = this.next.sessions.get(id);
     if (!session) return;
-    const assignment = { ...session.assignment, ...patch, revision: session.assignment.revision + 1 };
+    const revision = (this.before.sessions.get(id)?.assignment.revision ?? 0) + 1;
+    const assignment = { ...session.assignment, ...patch, revision };
     this.session(id, { assignment });
-    if (!session.ended) this.send(id, { type: "assign", session: id, assignment });
+    if (session.ended) return;
+    const effect: Effect = { type: "assign", session: id, assignment };
+    const earlier = this.effects.findIndex(sent => sent.type === "assign" && sent.session === id);
+    if (earlier < 0) this.send(id, effect);
+    else this.effects[earlier] = effect;
   }
 }
 

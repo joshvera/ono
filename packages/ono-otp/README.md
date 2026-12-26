@@ -88,7 +88,7 @@ fails if it no longer occurs exactly once.
 | `specs/waiting-prompts.spock` | itself, through `drive/waiting.mjs` | The exact words, stuck prompts, wakes that are given up on, a worker that asks a person or rests |
 | `specs/failure-causes.spock` | itself, through `drive/causes.mjs` | Everything onod does to find a cause, failed attempts, wakes that are given up on, a handover while a wake is open |
 | `specs/one-copy.spock` | itself, through `drive/copies.mjs` | Every reason to refuse but `working`, `settled` and `cleared` (as `confirmed`), a socket that is replaced without a break, attempts that are given up on, links, time, the end of the session |
-| `specs/role-instructions.spock` | itself, through `drive/role-instructions.mjs` | The exact words, the project's name, a second project, the limit on the length, adoptions, and how `onod` brings the text into the conversation (`specs/assignment.spock`) |
+| `specs/role-instructions.spock` | itself, through `drive/role-instructions.mjs` | The exact words, the project's name, the limit on the length, adoptions, and how `onod` brings the text into the conversation (`specs/assignment.spock`) |
 | `placement` | `specs/placement.spock` | A person dragging a tab: ono-otp never hears of it |
 
 Each model is a bounded projection, and none covers what crosses two of them:

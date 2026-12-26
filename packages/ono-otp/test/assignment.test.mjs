@@ -21,6 +21,8 @@ function briefed() {
   return Object.assign(account, { told, newest });
 }
 const roleAndText = ({ role, instructions }) => [role, instructions];
+/** What onod is sent for one session in one step. Nothing else may come before the assignment, since onod can act on it at once. */
+const stepFor = (account, id) => account.effects.filter(effect => (effect.session ?? effect.delivery?.session) === id);
 const sentTo = account => account.sent("assign").map(({ session }) => session);
 
 test("each role is given the shared instructions and its own", () => {
@@ -93,9 +95,50 @@ test("a resumed orchestrator is a worker with the workers' text, and one that on
     else account.run("agents_wake", { agentId: orchestrator });
     assert.equal(account.state.sessions.get(newest()).resumedFrom, orchestrator);
     assert.deepEqual(roleAndText(told(newest())), isRestart ? ["orchestrator", forOrchestrator] : ["worker", forWorkers]);
-    // onod keeps the last one until the tab is there.
-    assert.deepEqual(account.sent("assign").at(-1).assignment, told(newest()));
+    // onod opens the tab as soon as it hears of it, so the text of another role must not be there before.
+    const [first, second, ...rest] = stepFor(account, newest());
+    assert.deepEqual([first.type, first.assignment], ["assign", told(newest())]);
+    assert.equal(first.assignment.revision, 1);
+    assert.deepEqual([second.type, second.command.name, rest], ["host_command", "agents_wake", []]);
     if (isRestart) assert.equal(restored(account.state, orchestrator).role, "new");
+  }
+});
+
+test("a session in no project that is given the role is never told that it is a worker", () => {
+  const account = briefed();
+  const { projectId, orchestrator, told } = account;
+  const free = account.open(null);
+  const { revision } = told(free);
+  account.run("projects_orchestrate", { projectId, session: free });
+  assert.deepEqual(roleAndText(told(free)), ["orchestrator", forOrchestrator]);
+  assert.deepEqual(stepFor(account, free), [{ type: "assign", session: free, assignment: told(free) }]);
+  assert.equal(told(free).revision, revision + 1);
+  assert.deepEqual(roleAndText(told(orchestrator)), ["worker", forWorkers]);
+});
+
+test("an orchestrator that is moved to another project is a worker there, with nothing of the first one", () => {
+  const otherText = "Elsewhere.\n\nFor this project's workers only:\nBe slow.";
+  const texts = { instructions: "Elsewhere.", orchestratorInstructions: "Lead slowly.", workerInstructions: "Be slow." };
+  for (const isNew of [false, true]) {
+    const account = briefed();
+    const { projectId, orchestrator, worker, told } = account;
+    const untouched = told(worker);
+    if (isNew) account.run("projects_create", { name: "Other", ...texts, sessions: [orchestrator] });
+    else {
+      account.run("projects_create", { name: "Other", ...texts });
+      account.run("projects_move", { sessions: [orchestrator], projectId: [...account.state.projects.keys()].at(-1) });
+    }
+    const other = [...account.state.projects.keys()].at(-1);
+    const { revision: _revision, ...assignment } = told(orchestrator);
+    assert.deepEqual(assignment, { role: "worker", projectId: other, projectName: "Other", instructions: otherText });
+    assert.deepEqual(stepFor(account, orchestrator), [{ type: "assign", session: orchestrator, assignment: told(orchestrator) }]);
+    assert.equal(account.state.projects.get(projectId).orchestrator, "vacant");
+    assert.equal(told(worker), untouched);
+    // It can lead there, and an edit of the first project no longer concerns it.
+    account.run("projects_orchestrate", { projectId: other, session: orchestrator });
+    assert.match(told(orchestrator).instructions, /orchestrator only:\nLead slowly\.$/);
+    account.run("projects_update", { projectId, orchestratorInstructions: "New.", instructions: "New." });
+    assert.deepEqual(sentTo(account), [worker]);
   }
 });
 

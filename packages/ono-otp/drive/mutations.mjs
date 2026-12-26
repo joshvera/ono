@@ -228,6 +228,8 @@ Object.assign(mutations, {
   every_edit_is_told_to_all: ["projects", "if (next.projectName === assignment.projectName && next.instructions === assignment.instructions) continue;", ""],
   an_edit_takes_everybody_for_a_worker: ["projects", "assignmentFor(project, assignment.role)", 'assignmentFor(project, "worker")'],
   everybody_gets_both_texts: ["assignment", '(role === "orchestrator" ? orchestratorInstructions : workerInstructions) ?? ""', '[orchestratorInstructions, workerInstructions].filter(Boolean).join(" ")'],
+  a_step_sends_every_assignment: ["draft", 'this.effects.findIndex(sent => sent.type === "assign" && sent.session === id)', "-1"],
+  a_moved_orchestrator_keeps_its_role: ["projects", 'draft.assign(id, assignmentFor(project, "worker"));', 'draft.assign(id, assignmentFor(project, vacates && project ? "orchestrator" : "worker"));'],
   a_connection_brings_no_assignment: ["host", 'draft.effects.push({ type: "assign", session: id, assignment });', ""],
 });
 

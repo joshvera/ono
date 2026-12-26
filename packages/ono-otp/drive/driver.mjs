@@ -13,7 +13,7 @@ const { fixtures } = await import("./fixtures.ts");
 const make = model === "supervision" || model === "once" ? (await import("./supervision.mjs"))[model]
   : size ? await import("./wakes.mjs").then(({ wakes }) => () => wakes(size))
   : model === "one_copy" ? (await import("./copies.mjs")).oneCopy
-  : model === "role_instructions" ? (await import("./role-instructions.mjs")).roleInstructions
+  : model === "role_instructions" ? await import("./role-instructions.mjs").then(({ roleInstructions }) => () => roleInstructions({ texts: 2 }))
   : alarms[model] ? await import("./role-timer.mjs").then(({ roleTimer }) => () => roleTimer(alarms[model]))
   : prompts[model] ? await import("./stuck.mjs").then(({ stuckPrompt }) => () => stuckPrompt(prompts[model]))
   : waits[model] ? await import("./waiting.mjs").then(({ waitingPrompts }) => () => waitingPrompts(waits[model]))
