@@ -424,6 +424,9 @@ set whatever the delivery state is, and closes the gate too ("Text that comes ba
   stream is down, it does not type. Otherwise the text or the Enter could answer a dialog.
   - **No answer is not a no.** Before the second Enter, a read without an answer, or events that have not caught up with it, only mean that `onod` cannot tell yet. It checks again, for up to ten seconds, and presses
     nothing until a check is good. Reads of two seconds have been seen on a busy machine, and a late one also delays the next. Before the paste nothing is lost, so there one failed check is `Busy`.
+  - **A close does not hold up these reads.** Rex answers a close only when the program has ended, or after about a second, and a connection has one call at a time. So `onod` closes tabs over a connection of its own.
+    A tab whose close has begun gets no prompt, because the close could reach Rex between the read and the paste ([`specs/slow-close.spock`](../../specs/slow-close.spock)). A text that was pasted just before can still be lost, and its attempt ends as unconfirmed.
+    Nor does the tab say `ready`, unless the close fails. `onod.log` has a line with the reason for each refused delivery.
   - **An agent that works or asks is waited for**, without a deadline, because the text stays in the composer meanwhile. This happens when an agent starts a turn by itself. The ten seconds start again when it rests.
     `ono-web` shows a tab that has waited for a minute.
   - **The second Enter needs our text on the screen.** Left of the cursor, the row must end with at least eight characters that end our closing marker, or with the agent's sign for a paste of that size, such as `[Pasted text #1 +41 lines]`.

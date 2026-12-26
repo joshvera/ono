@@ -11,7 +11,7 @@ mod rest;
 mod status;
 
 pub use background::Moved;
-pub use note::{Abandoned, Ignored, Note, Unread};
+pub use note::{Abandoned, Ignored, Note, Refused, Unread};
 pub use parts::{FileId, Part, Sighting, Source};
 pub use rest::Unrest;
 
@@ -595,6 +595,10 @@ impl Session {
     /// Rex did not answer a read that this session still needs.
     pub fn wants_read(&self) -> bool {
         self.unavailable || matches!(self.slot, Slot::Submitted { after: None, .. })
+    }
+    /// Whether it only waits until Rex answers.
+    pub fn is_out_of_reach(&self) -> bool {
+        self.unavailable && self.slot == Slot::Free
     }
     /// Whether the next prompt that onod types has to bring the assignment.
     fn types_in_full(&self) -> bool {

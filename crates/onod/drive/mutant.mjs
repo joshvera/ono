@@ -109,7 +109,7 @@ const rules = {
   resend_ignores_a_late_prompt: ["input","r.key.message == k.message && r.result.is_taken()","r.key == *k && r.result.is_taken()"],
   quoted_marker_confirms: ["input",".filter(|marker| is_closed(prompt, marker))",".filter(|marker| true || is_closed(prompt, marker))"],
   enter_sends_whatever_is_there: ["input","            Check::Changed\n        })","            Check::Unsent\n        })"],
-  paste_joins_a_draft: ["input","if !stays || !self.composer_is_empty(id, tab, clock) {","if !stays {"],
+  paste_joins_a_draft: ["input","self.sees_empty_composer(id, tab, clock)","Some(true)"],
   held_tab_needs_a_clear: ["status","self.freeing.turned = true;","();"],
   read_needs_a_clear: ["held","self.freeing.read |= read;","();"],
   tab_heals_without_a_look: ["held","let good = self.rests(id, tab, clock)? && self.composer_is_empty(id, tab, clock);\n        // An event","let good = self.rests(id, tab, clock)?;\n        // An event"],

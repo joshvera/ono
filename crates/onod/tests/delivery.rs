@@ -5,7 +5,7 @@ use ono_rex::*;
 use onod::config::{Config, HarnessConfig};
 use onod::decision::{Decisions, Restarts};
 use onod::delivery::Place;
-use onod::delivery::{Abandoned, Ignored, Note, Receipt, Slot, Unread, Unrest};
+use onod::delivery::{Abandoned, Ignored, Note, Receipt, Refused, Slot, Unread, Unrest};
 use onod::engine::{Engine, Settings};
 use onod::log::Log;
 use onod::names::Names;
@@ -692,13 +692,14 @@ fn another_prompt_and_a_lost_tab_are_noted_as_reasons() {
     assert_eq!(abandoned(&mut h), (1, Abandoned::Restarted));
 }
 #[test]
-fn an_attempt_that_was_never_pasted_is_not_noted() {
+fn an_attempt_that_was_never_pasted_is_noted_as_refused() {
     let mut h = ready();
     h.tab.home = 1;
     h.send("a");
     assert!(h.tab.pastes.is_empty());
     assert_eq!(h.s().receipt(&key()), None);
-    assert_eq!(h.log.drain_notes(), []);
+    let why = Refused::Unread(Unread::Moved);
+    assert_eq!(h.log.drain_notes(), [Note::Refused { key: key(), why }]);
 }
 #[test]
 fn a_late_prompt_is_noted_and_counts() {
@@ -795,6 +796,41 @@ fn a_note_is_one_line_with_the_attempt_the_enters_and_the_reason() {
             "session s: ignored the marker of attempt z (Enters: unknown): this session has no such attempt",
         ]
     );
+}
+
+#[test]
+fn a_refusal_is_noted_with_its_reason_and_without_the_prompt() {
+    fn told(prepare: impl FnOnce(&mut Host)) -> Vec<String> {
+        let mut h = ready();
+        prepare(&mut h);
+        h.log.drain_notes();
+        h.send("a");
+        let notes = h.log.drain_notes();
+        assert_eq!(notes.is_empty(), !h.tab.pastes.is_empty());
+        notes.iter().map(Note::to_string).collect()
+    }
+    let refused = |why: &str| vec![format!("session s: refused attempt a: {why}")];
+    assert_eq!(
+        told(|h| h.tab.timeout = true),
+        refused("Rex did not answer")
+    );
+    assert_eq!(
+        told(|h| h.tab.blind = true),
+        refused("Rex did not show the composer")
+    );
+    assert_eq!(
+        told(|h| h.report(Status::Working)),
+        refused(&Unrest::Busy(BusyState::Working).to_string())
+    );
+    assert_eq!(
+        told(|h| h.tab.composer = "a draft".into()),
+        refused(&Unrest::Busy(BusyState::Composer).to_string())
+    );
+    assert_eq!(
+        told(|h| h.log.hold_for_restart("s", true).unwrap()),
+        refused("the tab is about to be restarted")
+    );
+    assert_eq!(told(|_| ()), Vec::<String>::new());
 }
 
 /// Through the engine, without a Rex: a restart, and then the hook that came too late.

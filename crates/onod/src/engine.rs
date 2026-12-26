@@ -495,6 +495,10 @@ impl Engine {
 
     fn tick(&mut self, id: &str) -> io::Result<()> {
         let session = self.log.session(id)?;
+        // Rex can still show the tab as open. It would say `ready`, and get no prompt.
+        if session.is_out_of_reach() && self.is_being_closed(id) {
+            return Ok(());
+        }
         let purpose = if session.closing() {
             Purpose::Recover
         } else if session.wants_read() {
@@ -1216,14 +1220,31 @@ impl Engine {
         if !self.known(&delivery.session) {
             return Ok(DeliveryResult::SessionEnded);
         }
-        let caught_up = self.catch_up(&delivery.session, CATCH_UP_MS)?;
-        if !caught_up {
-            // Answers a retry from its receipt and types nothing.
-            return self.without_rex(|engine| engine.deliver(delivery));
-        }
-        self.with_tab(&delivery.session, Purpose::Type, |log, tab, clock| {
-            log.deliver(delivery, tab, clock)
-        })
+        let deliver = |engine: &mut Self| {
+            engine.with_tab(&delivery.session, Purpose::Type, |log, tab, clock| {
+                log.deliver(delivery, tab, clock)
+            })
+        };
+        // The close can reach Rex between the look at the tab and the paste. The text would
+        // be lost, and count as typed.
+        let why = if self.is_being_closed(&delivery.session) {
+            "its tab is being closed"
+        } else if !self.catch_up(&delivery.session, CATCH_UP_MS)? {
+            "the events did not catch up with Rex"
+        } else {
+            return deliver(self);
+        };
+        self.note(&format!(
+            "session {}: typing nothing: {why}",
+            delivery.session
+        ));
+        // Answers a retry from its receipt.
+        self.without_rex(deliver)
+    }
+
+    /// Whether Rex has been asked to close its tab, or is about to be.
+    fn is_being_closed(&self, id: &str) -> bool {
+        self.running.values().any(|r| !r.opens && r.session == id)
     }
 
     pub fn stop(&mut self, stop: &Stop) -> io::Result<StopResult> {
@@ -1368,10 +1389,14 @@ impl Engine {
         let Some(link) = &self.link else {
             return Ok(failed(NOT_CONNECTED.into()));
         };
+        let driver = match call {
+            Call::Open { .. } => link.driver(),
+            Call::Close { .. } => link.closer(),
+        };
         let work = Work {
             request: request.clone(),
             session: session.clone(),
-            driver: Arc::clone(link.driver()),
+            driver: Arc::clone(driver),
             call,
         };
         let running = Running {
@@ -3167,6 +3192,141 @@ mod tests {
         assert_eq!(end(&engine), Some((EndReason::Normal, false, None)));
     }
 
+    /// Rex answers a close only once the program has ended, and that can take seconds.
+    #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+    fn a_slow_close_does_not_hold_up_a_delivery_to_another_tab() {
+        let (mut engine, _server, state) = connected();
+        let slow = state.join("slow");
+        std::fs::create_dir(&slow).unwrap();
+        let script = format!(
+            "#!/bin/sh\ncd '{}'\ntrap 'touch asked; sleep 2; exit 0' HUP TERM\n\
+             printf '\\033]7501;state=idle\\007'\nwhile :; do sleep 0.1; done\n",
+            slow.display()
+        );
+        std::fs::write(state.join("agent"), script).unwrap();
+        let open = work(&mut engine, &command("slow", "o", sleeper(&state))).run();
+        engine.complete(open).unwrap();
+        until(&mut engine, "the slow one", |e| {
+            e.log.session("slow").unwrap().gate_open()
+        });
+        talker(&mut engine, &state);
+        say(&mut engine, &state, "idle", Session::gate_open);
+
+        let delete = command("slow", "d", Action::Delete { erase: false });
+        let closing = work(&mut engine, &delete);
+        let began = Instant::now();
+        let closing = thread::spawn(move || (closing.run(), Instant::now()));
+        until(&mut engine, "the close", |_| slow.join("asked").exists());
+        let delivery = Delivery {
+            message: "m".into(),
+            session: "s".into(),
+            attempt: "a".into(),
+            text: "first".into(),
+            seen: None,
+        };
+        let result = engine.deliver(&delivery).unwrap();
+        let answered = Instant::now();
+        let (finished, closed) = closing.join().unwrap();
+        assert!(closed > answered, "the tab closed before the delivery");
+        assert!(closed - began > Duration::from_secs(1), "it closed at once");
+        let typing = DeliveryResult::Busy {
+            state: BusyState::Typing,
+        };
+        assert_eq!(result, typing);
+        let report = engine.complete(finished).unwrap();
+        assert_eq!(report, Some(super::report("d", "slow", HostResult::Ok)));
+    }
+
+    /// Rex may hear of the close at any moment, so a look at the tab proves nothing.
+    #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+    fn nothing_is_typed_into_a_tab_that_is_being_closed() {
+        let (mut engine, _server, state) = connected();
+        talker(&mut engine, &state);
+        let delete = command("s", "d", Action::Delete { erase: false });
+        let closing = work(&mut engine, &delete);
+        let delivery = Delivery {
+            message: "m".into(),
+            session: "s".into(),
+            attempt: "a".into(),
+            text: "first".into(),
+            seen: None,
+        };
+        let unavailable = DeliveryResult::Busy {
+            state: BusyState::RexUnavailable,
+        };
+        assert_eq!(engine.deliver(&delivery).unwrap(), unavailable);
+        let log = std::fs::read_to_string(state.join("onod.log")).unwrap();
+        let why = "session s: typing nothing: its tab is being closed";
+        assert!(log.contains(why), "{log}");
+        // Rex refuses. The tab stays, and the worker hears that it takes prompts again.
+        let Work {
+            request,
+            session,
+            driver,
+            ..
+        } = closing;
+        let answer = Answer::Close {
+            erase: false,
+            closed: Err(io::Error::other("no")),
+        };
+        let finished = Finished {
+            request,
+            session,
+            driver,
+            answer,
+        };
+        assert!(matches!(
+            engine.complete(finished).unwrap(),
+            Some(HostReport::HostResult {
+                result: HostResult::Failed { .. },
+                ..
+            })
+        ));
+        until(&mut engine, "the gate", |e| {
+            e.log.session("s").unwrap().gate_open()
+        });
+        let last = engine.log.session("s").unwrap().events().back().unwrap();
+        assert_eq!(last.event, Lifecycle::Ready);
+        let typing = DeliveryResult::Busy {
+            state: BusyState::Typing,
+        };
+        assert_eq!(engine.deliver(&delivery).unwrap(), typing);
+    }
+
+    /// Closes wait for each other, and until then Rex still shows the tab as open.
+    #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+    fn a_tab_that_waits_for_its_close_does_not_say_ready() {
+        let (mut engine, _server, state) = connected();
+        talker(&mut engine, &state);
+        let _waits = work(
+            &mut engine,
+            &command("s", "d", Action::Delete { erase: false }),
+        );
+        let delivery = Delivery {
+            message: "m".into(),
+            session: "s".into(),
+            attempt: "a".into(),
+            text: "first".into(),
+            seen: None,
+        };
+        let unavailable = DeliveryResult::Busy {
+            state: BusyState::RexUnavailable,
+        };
+        assert_eq!(engine.deliver(&delivery).unwrap(), unavailable);
+        let before = engine.log.session("s").unwrap().events().len();
+        let end = Instant::now() + Duration::from_millis(4 * RETRY_MS);
+        while Instant::now() < end {
+            engine.step().unwrap();
+            thread::sleep(Duration::from_millis(10));
+        }
+        let session = engine.log.session("s").unwrap();
+        assert_eq!(session.events().len(), before);
+        assert!(!session.gate_open());
+    }
+
     /// What onod has heard of the move by then does not matter.
     #[test]
     #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
@@ -3177,11 +3337,9 @@ mod tests {
             let tab = talker(&mut engine, &state);
             let delete = command("s", "d", Action::Delete { erase: false });
             let Work {
-                request,
-                session,
-                driver,
-                ..
+                request, session, ..
             } = work(&mut engine, &delete);
+            let driver = Arc::clone(engine.link.as_ref().unwrap().driver());
             move_away(&server, tab.session(), tab.block());
             // As if Rex had been asked between the two halves of the move.
             let closed = Err(io::ErrorKind::NotFound.into());

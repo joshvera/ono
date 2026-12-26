@@ -90,9 +90,18 @@ impl Log {
         tab: &mut impl Tab,
         clock: &impl Clock,
     ) -> bool {
-        let harness = self.session(id).map(Session::harness);
-        let screen = tab.screen(clock.awake_ms().saturating_add(READ_MS));
-        harness.is_ok_and(|harness| screen.is_some_and(|s| s.is_empty_composer(harness)))
+        self.sees_empty_composer(id, tab, clock) == Some(true)
+    }
+    /// None if Rex does not show it.
+    pub(super) fn sees_empty_composer(
+        &self,
+        id: &str,
+        tab: &mut impl Tab,
+        clock: &impl Clock,
+    ) -> Option<bool> {
+        let harness = self.session(id).ok()?.harness();
+        let screen = tab.screen(clock.awake_ms().saturating_add(READ_MS))?;
+        Some(screen.is_empty_composer(harness))
     }
     /// Whether the agent rests, with every event up to the read handled.
     fn rests(&mut self, id: &str, tab: &mut impl Tab, clock: &impl Clock) -> io::Result<bool> {
