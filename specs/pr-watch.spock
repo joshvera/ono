@@ -68,8 +68,8 @@ type Kind =
     | Activity
     | Merged
 
-// What is told about one head. The names of `announced` in the state file are the first five. The last two of them have
-// the failure that they come after, because each is news again after another one.
+// What is told about one head. `announced` in the state file has all but comments. IsMissing and IsUnverified have the failure that
+// they come after, because each is news again after another one.
 type Event =
     | Passes
     | Fails(Failing)
@@ -268,9 +268,15 @@ impl World {
     // Into the state file.
     fn writes(self, e: Event) -> World {
         match e {
-            Conflicts => Self { ..self, seen_conflicts: true },
+            Conflicts => Self { ..self, seen_conflicts: true, announced: self.announced | {e} },
             Comments => Self { ..self, seen_comments: self.comments },
-            IsMerged => Self { ..self, seen_merged: true, known: self.head },
+            IsMerged => Self {
+                ..self,
+                seen_merged: true,
+                known: self.head,
+                announced: (if self.known == self.head { self.announced } else { {} }) | {e},
+                failure: if self.known == self.head { self.failure } else { None },
+            },
             Fails(failing) => Self { ..self, announced: self.announced | {e}, failure: Some(failing) },
             _ => Self { ..self, announced: self.announced | {e} },
         }
@@ -370,6 +376,9 @@ impl World {
             Self { ..self, seen_conflicts: false, muted_conflict: false }
         } else if self.seen_conflicts {
             self
+        } else if Conflicts in self.announced {
+            // It went away and came back on this head.
+            Self { ..self, seen_conflicts: true }
         } else {
             self.tells(Conflicts, false)
         }

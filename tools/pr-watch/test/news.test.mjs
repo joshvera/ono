@@ -141,6 +141,25 @@ test("a conflict is news when it appears, and UNKNOWN in between changes nothing
   assert.deepEqual(await it.poll(), ["7 conflicting"]);
 });
 
+test("a conflict that goes away and comes back on the same commit is told once, and so is a second close", async () => {
+  const it = await watching();
+  for (const [mergeable, expected] of [["CONFLICTING", ["7 conflicting"]], ["MERGEABLE", []], ["CONFLICTING", []], ["MERGEABLE", []]]) {
+    it.hub.change(7, { mergeable });
+    assert.deepEqual(await it.poll(), expected);
+    it.restart();
+  }
+  for (const [state, expected] of [["CLOSED", ["7 closed"]], ["OPEN", []], ["CLOSED", []], ["OPEN", []]]) {
+    it.hub.change(7, { state });
+    assert.deepEqual(await it.poll(), expected);
+    it.restart();
+  }
+  it.hub.push(7, 2);
+  it.hub.change(7, { mergeable: "CONFLICTING" });
+  assert.deepEqual(await it.poll(), ["7 conflicting"], "for each head");
+  it.hub.change(7, { state: "CLOSED" });
+  assert.deepEqual(await it.poll(), ["7 closed"]);
+});
+
 test("comments and reviews are counted apart for trusted actors and outsiders", async () => {
   const it = await watching();
   it.hub.comment(7, "JoshVera");
@@ -178,7 +197,7 @@ test("merged and closed are news once, and then nothing else about it is", async
   it.hub.change(7, { state: "MERGED" });
   it.hub.change(8, { state: "CLOSED" });
   assert.deepEqual(await it.poll(), ["7 merged", "8 closed"]);
-  assert.match(it.ono.prompts[1].text, /closed without a merge/);
+  assert.match(it.ono.prompts[0].text, /#7 at 1111111: merged\.\n.*#8 at 1111111: closed without a merge\.\n/);
   it.hub.comment(7, "stranger");
   assert.deepEqual(await it.poll(), []);
   it.hub.change(8, { state: "OPEN" });
@@ -218,10 +237,10 @@ test("nothing that a stranger wrote gets into a prompt, the state or the log", a
   assert.deepEqual(kinds(await it.poll()), ["8 checks-fail", "8 conflicting", "8 activity"]);
   it.hub.change(8, { state: "MERGED" });
   await it.poll();
-  assert.equal(it.ono.prompts.length, 4);
+  assert.equal(it.ono.prompts.length, 2);
   for (const { text, requestId } of it.ono.prompts) {
-    assert.match(text, /^joshvera\/ono-sendai#8 at 1111111: [A-Za-z0-9 ().,:/—]+ Notice from pr-watch — verify live state with `gh` before acting\.$/);
-    assert.ok(text.length <= 300);
+    assert.match(text, /^[A-Za-z0-9 ().,:/#\n—-]+[ \n]Notice from pr-watch — verify live state with `gh` before acting\.$/);
+    assert.ok(text.split("\n").every(line => line.length <= 300));
     assert.match(requestId, /^[A-Za-z0-9_.:-]{8,128}$/);
   }
   assert.doesNotMatch(it.saved + JSON.stringify(it.log) + it.said.join(), /IGNORE|Supervision|assignment/);
@@ -266,8 +285,9 @@ test("news of every kind waits until it is delivered", async () => {
   it.ono.orchestrator = async () => { throw new Error("no network"); };
   assert.deepEqual(await it.poll(), [], "failed");
   it.ono.orchestrator = orchestrator;
-  assert.deepEqual(kinds(await it.poll()), ["7 checks-pass", "7 conflicting", "7 activity", "8 merged"]);
-  assert.match(it.ono.prompts[2].text, /1 new comment or review from trusted actors\. 1 new comment or review from outsiders/);
+  assert.deepEqual(kinds(await it.poll()), ["7 conflicting", "7 checks-pass", "7 activity", "8 merged"]);
+  assert.equal(it.ono.prompts.length, 1);
+  assert.match(it.ono.prompts[0].text, /1 new comment or review from trusted actors\. 1 new comment or review from outsiders/);
   assert.deepEqual(await it.poll(), []);
 });
 

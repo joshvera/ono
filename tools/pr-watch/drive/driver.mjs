@@ -109,18 +109,22 @@ async function world() {
     const isOld = !isFresh(checks.required) && !isFresh(checks.optional);
     const hasRequired = checks.required.result === "Passed" || checks.required.result === "Skipped";
     const count = it.ono.prompts.length;
+    const logged = it.log.length;
 
     await it.watcher.poll();
 
     const after = written();
     const prompts = it.ono.prompts.slice(count);
-    sent = prompts.map(({ requestId }) => eventOf(requestId.split(":")[5]));
-    doubted = prompts.some(({ text }) => text.includes("could not be read"));
+    // All that is sent at once is one message.
+    const lines = prompts.flatMap(({ text }) => text.split("\n").filter(one => one.includes(`#${NUMBER} at `)));
+    sent = it.log.slice(logged).filter(({ result }) => result === "delivered").map(({ event }) => eventOf(event));
+    if (lines.length !== sent.length) throw new Error("the log does not say what was sent");
+    doubted = lines.some(line => line.includes("could not be read"));
     looked = true;
     if (!merged && after.known !== before.known) history.certain = [];
 
     for (const [index, event] of sent.entries()) {
-      const doubt = prompts[index].text.includes("could not be read");
+      const doubt = lines[index].includes("could not be read");
       const wasMuted = event === "Conflicts" ? history.muted_conflict
         : event === "Comments" ? comments <= history.muted_comments
         : history.muted_away.some(([at, one]) => at === head && same(one, event));
@@ -140,7 +144,7 @@ async function world() {
       if (quiet("IsMerged")) away.push("IsMerged");
     } else if (!wasMerged) {
       const known = after.known === before.known ? before.announced : [];
-      away.push(...after.announced.filter(event => !known.some(one => same(one, event)) && quiet(event)));
+      away.push(...after.announced.filter(event => event !== "Conflicts" && !known.some(one => same(one, event)) && quiet(event)));
       if (after.seen_comments > before.seen_comments && quiet("Comments")) history.muted_comments = after.seen_comments;
       if (!conflicts) history.muted_conflict = false;
       else if (!before.seen_conflicts && after.seen_conflicts && quiet("Conflicts")) history.muted_conflict = true;

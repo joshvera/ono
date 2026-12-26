@@ -1,5 +1,5 @@
-// One broken rule each: [source file, expression that occurs once, replacement]. specs/pr-watch.spock and
-// specs/run-watch.spock name them.
+// One broken rule each: [source file, expression that occurs once, replacement]. specs/pr-watch.spock, specs/pr-bundles.spock
+// and specs/run-watch.spock name them.
 // The shipped source is patched as it loads. Nothing on disk changes, and a stale mutation is an error.
 import { registerHooks } from "node:module";
 
@@ -15,6 +15,22 @@ const mutations = {
   skipped_is_not_enough: ["github", "checks.map(check => check.context)", 'checks.filter(check => check.verdict === "passed").map(check => check.context)'],
   sends_what_is_muted: ["diff", "wakes: wakes.filter(wake => !mute.has(wake.kind)),", "wakes,"],
   forgets_what_was_muted: ["diff", "snapshot: settle(snapshot, wakes.filter(wake => mute.has(wake.kind))),", "snapshot,"],
+
+  writes_it_down_afterwards: ["deliver", `      // Before it is sent. Otherwise a crash right after that would leave no trace of it.
+      await deps.save(state);`, ""],
+  takes_a_new_id_each_time: ["deliver", "let message = owed;", "let message = owed === undefined ? undefined : { ...owed, requestId: newRequestId() };"],
+  takes_a_doubt_for_a_yes: ["deliver", `if (takeBack !== null && isCertain) {
+        takeBack();`, "{"],
+  takes_a_doubt_for_a_refusal: ["deliver", "error instanceof Refused && !error.isInDoubt", "true"],
+  keeps_what_was_refused: ["deliver", "takeBack !== null && isCertain", "false"],
+  forgets_what_is_refused_later: ["deliver", `if (takeBack !== null && isCertain) {
+        takeBack();`, `if (isCertain) {
+        takeBack?.();`],
+  tells_the_news_first: ["deliver", "const owed = state.sending.get(projectId);", "const owed = pending.length > 0 ? undefined : state.sending.get(projectId);"],
+  waits_for_news_to_send_it: ["deliver", "if (owed === undefined && pending.length === 0) return true;", "if (pending.length === 0) return true;"],
+  forgets_what_had_no_room: ["deliver", "takeBack = settleIn(state, told);", "takeBack = settleIn(state, pending);"],
+  passes_go_first: ["bundle", "rank(a) - rank(b)", "rank(b) - rank(a)"],
+  counts_every_notice: ["deliver", "[...recent, deps.now()]", "[...recent, ...message.notices.map(() => deps.now())]"],
 
   follows_a_rerun: ["runs", `const path = \`/attempts/\${about.attempt}\`;
   const { at, answer } = await askFor(gh, about, path);

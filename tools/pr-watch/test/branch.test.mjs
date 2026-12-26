@@ -22,12 +22,11 @@ test("a failed check on the head is told once, without waiting for the others", 
   assert.deepEqual(await it.poll(), ["default checks-fail"]);
   assert.equal(it.ono.prompts[0].text,
     `${REPO} default branch at 2222222: checks failed (1 failed, 1 passed, 1 still running). ${NOTICE}`);
-  assert.equal(it.ono.prompts[0].requestId, "pr-watch:joshvera:ono-sendai:default:2222222:checks-fail");
   it.hub.commitChecks(2, { a: "FAILURE", b: "FAILURE", c: "SUCCESS" });
   it.restart();
   assert.deepEqual(await it.poll(), [], "once for each commit");
   assert.deepEqual(it.log.map(({ at, orchestrator, projectId, requestId, ...entry }) => entry),
-    [{ repo: REPO, pr: null, headSha: sha(2), event: "default-checks-fail", result: "delivered" }]);
+    [{ repo: REPO, pr: null, headSha: sha(2), event: "default-checks-fail", notice: "pr-watch:joshvera:ono-sendai:default:2222222:checks-fail", result: "delivered" }]);
 });
 
 test("an older commit that fails after a newer push is told, and so is one that landed between two polls", async () => {
@@ -41,8 +40,8 @@ test("an older commit that fails after a newer push is told, and so is one that 
   it.hub.commitChecks(2, { slow: "FAILURE" });
   it.hub.commitChecks(3, { slow: "TIMED_OUT" });
   await it.poll();
-  assert.deepEqual(it.ono.prompts.map(({ text }) => text), [2, 3].map(digit =>
-    `${REPO} default branch at ${String(digit).repeat(7)}: checks failed (1 failed, 0 passed). The branch has newer commits. ${NOTICE}`));
+  assert.deepEqual(it.ono.prompts.map(({ text }) => text), [["pr-watch has 2 notices, the most urgent first:", ...[2, 3].map(digit =>
+    `- ${REPO} default branch at ${String(digit).repeat(7)}: checks failed (1 failed, 0 passed). The branch has newer commits.`), NOTICE].join("\n")]);
 });
 
 test("what had failed at the first look is no news, what was still running is, also when the pull requests had their baseline long ago", async () => {

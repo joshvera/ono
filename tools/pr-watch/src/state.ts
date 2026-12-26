@@ -1,4 +1,5 @@
 import { readFile, rename, writeFile } from "node:fs/promises";
+import type { Owed, Told } from "#pr-watch/deliver";
 import type { Snapshot } from "#pr-watch/diff";
 import { MERGEABLE, REVIEW_STATES } from "#pr-watch/github";
 import { fields, integer, json, list, map, matching, oneOf, text } from "#pr-watch/parse";
@@ -15,17 +16,22 @@ export type State = {
   silence: number | null;
   /** Since when its file is missing, in milliseconds since 1970. Saved, because a notice about that is named after it. */
   missingSince: number | null;
+  /** By project, the message that is written down as told and that ono-worker may not have yet. */
+  sending: Map<string, Owed>;
 };
 
-export const empty = (): State => ({ repos: new Map(), wakes: new Map(), told: new Map(), silence: null, missingSince: null });
+export const empty = (): State => ({ repos: new Map(), wakes: new Map(), told: new Map(), silence: null, missingSince: null, sending: new Map() });
 
 const count = integer(0);
+
+const STATES = ["OPEN", "MERGED", "CLOSED"] as const;
+const sha = matching(/^[0-9a-f]{40,64}$/);
 
 const snapshot: Parse<Snapshot> = (value, at) => {
   const one = fields(value, at);
   return {
-    state: oneOf("OPEN", "MERGED", "CLOSED")(one.state, `${at}.state`),
-    headSha: matching(/^[0-9a-f]{40,64}$/)(one.headSha, `${at}.headSha`),
+    state: oneOf(...STATES)(one.state, `${at}.state`),
+    headSha: sha(one.headSha, `${at}.headSha`),
     checksState: oneOf("pending", "pass", "fail")(one.checksState, `${at}.checksState`),
     mergeable: oneOf(...MERGEABLE)(one.mergeable, `${at}.mergeable`),
     reviewState: oneOf(...REVIEW_STATES)(one.reviewState, `${at}.reviewState`),
@@ -35,35 +41,51 @@ const snapshot: Parse<Snapshot> = (value, at) => {
   };
 };
 
+const snapshots: Parse<Map<number, Snapshot>> = (value, at) =>
+  new Map([...map(snapshot)(value, at)].map(([number, one]) => [integer(1)(Number(number), at), one]));
+
 const repoState: Parse<RepoState> = (value, at) => {
   const { baselinedAt, prs } = fields(value, at);
-  return {
-    baselinedAt: count(baselinedAt, `${at}.baselinedAt`),
-    prs: new Map([...map(snapshot)(prs, `${at}.prs`)].map(([number, one]) => [integer(1)(Number(number), `${at}.prs`), one])),
-  };
+  return { baselinedAt: count(baselinedAt, `${at}.baselinedAt`), prs: snapshots(prs, `${at}.prs`) };
+};
+
+/** Null stays null. */
+const orNull = <T>(parse: Parse<T>): Parse<T | null> => (value, at) => value === null ? null : parse(value, at);
+
+const told: Parse<Told> = (value, at) => {
+  const one = fields(value, at);
+  const about = oneOf("pull", "branch", "host-watch")(one.about, `${at}.about`);
+  const common = { id: text(one.id, `${at}.id`), event: text(one.event, `${at}.event`), repo: text(one.repo, `${at}.repo`) };
+  switch (about) {
+    case "pull": return { ...common, about, pr: integer(1)(one.pr, `${at}.pr`), headSha: sha(one.headSha, `${at}.headSha`) };
+    case "branch": return { ...common, about, headSha: sha(one.headSha, `${at}.headSha`) };
+    case "host-watch": return { ...common, about };
+  }
+};
+
+const owed: Parse<Owed> = (value, at) => {
+  const one = fields(value, at);
+  return { requestId: text(one.requestId, `${at}.requestId`), text: text(one.text, `${at}.text`), notices: list(told)(one.notices, `${at}.notices`) };
 };
 
 export function parseState(source: string, at: string): State {
-  // A file from before there were `told`, `silence` and `missingSince` does not have them.
-  const { version, repos, wakes, told = {}, silence = null, missingSince = null } = fields(json(source, at), at);
+  // A file from before there were these does not have them.
+  const { version, repos, wakes, told: shas = {}, silence = null, missingSince = null, sending: open = {} } = fields(json(source, at), at);
   integer(1, 1)(version, `${at}: version`);
   return {
     repos: map(repoState)(repos, `${at}: repos`),
     wakes: map(list(count))(wakes, `${at}: wakes`),
-    told: map(list(matching(/^[0-9a-f]{40,64}$/)))(told, `${at}: told`),
-    silence: silence === null ? null : count(silence, `${at}: silence`),
-    missingSince: missingSince === null ? null : count(missingSince, `${at}: missingSince`),
+    told: map(list(sha))(shas, `${at}: told`),
+    silence: orNull(count)(silence, `${at}: silence`),
+    missingSince: orNull(count)(missingSince, `${at}: missingSince`),
+    sending: map(owed)(open, `${at}: sending`),
   };
 }
 
-export const writeState = ({ repos, wakes, told, silence, missingSince }: State): string => `${JSON.stringify({
-  version: 1,
-  repos: Object.fromEntries([...repos].map(([name, { baselinedAt, prs }]) => [name, { baselinedAt, prs: Object.fromEntries(prs) }])),
-  wakes: Object.fromEntries(wakes),
-  told: Object.fromEntries(told),
-  silence,
-  missingSince,
-}, null, 1)}\n`;
+/** Each map becomes an object. */
+const plain = (_key: string, value: unknown): unknown => value instanceof Map ? Object.fromEntries(value) : value;
+
+export const writeState = (state: State): string => `${JSON.stringify({ version: 1, ...state }, plain, 1)}\n`;
 
 /** Whether there is no such file. */
 export const isMissing = (error: unknown): boolean => error instanceof Error && "code" in error && error.code === "ENOENT";

@@ -2,7 +2,7 @@
 // keeps no MCP session, so there is nothing to initialize.
 import { fields, json, list, matching, Malformed, text } from "#pr-watch/parse";
 
-/** duplicate: it had this one already. conflict: it had this ID with other words, so the news is known. */
+/** duplicate: it had this one already. conflict: it has other words under this ID, and so not these. */
 export type Receipt = "delivered" | "duplicate" | "conflict";
 
 export type Ono = {
@@ -23,10 +23,13 @@ export class Refused extends Error {
   readonly code: string;
   /** Whether ono-worker says that the same call will never be taken, for example because the agent has ended. */
   readonly isFinal: boolean;
-  constructor(tool: string, code: string, isFinal: boolean) {
+  /** Whether ono-worker cannot say that nothing was done. */
+  readonly isInDoubt: boolean;
+  constructor(tool: string, code: string, retry: unknown) {
     super(`${tool} was refused: ${code}`);
     this.code = code;
-    this.isFinal = isFinal;
+    this.isFinal = retry === "never";
+    this.isInDoubt = retry !== "never" && retry !== "safe" && retry !== "afterBackoff";
   }
 }
 
@@ -53,7 +56,7 @@ export function connect(url: URL, token: string, post: Post = fetch): Ono & Agen
     const content = fields(result.structuredContent, `${name}.structuredContent`);
     if (result.isError !== true) return content;
     const { code, retry } = fields(content.error, `${name}.error`);
-    throw new Refused(name, matching(/^\w{1,64}$/)(code, `${name}.error.code`), retry === "never");
+    throw new Refused(name, matching(/^\w{1,64}$/)(code, `${name}.error.code`), retry);
   }
 
   return {
