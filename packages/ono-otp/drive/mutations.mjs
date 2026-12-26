@@ -219,6 +219,18 @@ Object.assign(mutations, {
   a_confirmation_opens_nothing: ["host", 'gate(draft, input.key.session, input.gateOpen);\n      return undefined;\n    case "turn_linked"', 'return undefined;\n    case "turn_linked"'],
 });
 
+Object.assign(mutations, {
+  // role-instructions.spock
+  a_handover_leaves_the_text: ["roles", 'draft.assign(old.session, assignmentFor(found, "worker"));', 'draft.assign(old.session, { role: "worker" });'],
+  a_promotion_brings_no_text: ["roles", 'draft.assign(session, assignmentFor(found, "orchestrator"));', 'draft.assign(session, { role: "orchestrator" });'],
+  a_move_brings_no_text: ["projects", 'draft.assign(id, assignmentFor(project, "worker"));', 'draft.assign(id, { ...assignmentFor(project, "worker"), instructions: project?.instructions ?? "" });'],
+  a_wake_brings_no_text: ["agents", '{ ...assignmentFor(project, "worker"), revision: 0 }', '{ ...assignmentFor(project, "worker"), instructions: project?.instructions ?? "", revision: 0 }'],
+  every_edit_is_told_to_all: ["projects", "if (next.projectName === assignment.projectName && next.instructions === assignment.instructions) continue;", ""],
+  an_edit_takes_everybody_for_a_worker: ["projects", "assignmentFor(project, assignment.role)", 'assignmentFor(project, "worker")'],
+  everybody_gets_both_texts: ["assignment", '(role === "orchestrator" ? orchestratorInstructions : workerInstructions) ?? ""', '[orchestratorInstructions, workerInstructions].filter(Boolean).join(" ")'],
+  a_connection_brings_no_assignment: ["host", 'draft.effects.push({ type: "assign", session: id, assignment });', ""],
+});
+
 export function breakRule(name) {
   const mutation = mutations[name];
   if (!mutation) throw new Error(`unknown mutation ${name}`);

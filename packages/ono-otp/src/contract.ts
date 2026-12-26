@@ -25,7 +25,11 @@ export type Host = { id: string; online: boolean; features?: readonly HostFeatur
 export type Project = {
   id: string;
   name: string;
+  // For everybody in the project.
   instructions: string;
+  // Only for the session with the role, and only for the others. Older states do not have them.
+  orchestratorInstructions?: string;
+  workerInstructions?: string;
   placement: Placement | null;
   harness: Harness | null;
   archived: boolean;
@@ -303,7 +307,9 @@ export type HistoryEntry = { id: string; turnId: string | null; submissionId: st
 export type HistoryPage = List<HistoryEntry> & { partial: boolean };
 type MonitorFilter = { supervisor?: string; worker?: string };
 type Revision = { revision?: number };
-type ProjectFields = Partial<Pick<Project, "name" | "instructions" | "placement" | "harness" | "icon" | "pinned" | "silentAfterMinutes">>;
+type ProjectFields = Partial<Pick<
+  Project, "name" | "instructions" | "orchestratorInstructions" | "workerInstructions" | "placement" | "harness" | "icon" | "pinned" | "silentAfterMinutes"
+>>;
 type AgentFields = Partial<Pick<Session, "name" | "emoji">>;
 type Supervised = {
   supervisor?: string | null;

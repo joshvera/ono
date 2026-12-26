@@ -21,6 +21,7 @@ export const drives = [
   "specs/host-watch.spock",
   "specs/one-copy.spock",
   "specs/pr-watch.spock",
+  "specs/role-instructions.spock",
   "specs/role-timer.spock",
   "specs/run-watch.spock",
   "specs/settle.spock",
