@@ -12,7 +12,6 @@ const { fixtures } = await import("./fixtures.ts");
 const make = model === "supervision" || model === "once" ? (await import("./supervision.mjs"))[model]
   : size ? await import("./wakes.mjs").then(({ wakes }) => () => wakes(size))
   : alarms[model] ? await import("./role-timer.mjs").then(({ roleTimer }) => () => roleTimer(alarms[model]))
-  : model === "refused_turn" ? (await import("./refused.mjs")).refusedTurn
   : prompts[model] ? await import("./stuck.mjs").then(({ stuckPrompt }) => () => stuckPrompt(prompts[model]))
   : failures[model] ? await import("./causes.mjs").then(({ failureCauses }) => () => failureCauses(failures[model])) : fixtures[model];
 if (!make) throw new Error(`unknown model ${model}`);

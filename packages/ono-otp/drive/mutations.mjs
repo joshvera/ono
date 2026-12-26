@@ -4,7 +4,7 @@ import { registerHooks } from "node:module";
 
 export const mutations = {
   // mailbox.spock
-  settled_when_busy: ["host", "const pending = busy(draft, key, state);", "taken(draft, key, null); const pending = undefined;"],
+  settled_when_busy: ["host", 'const pending = busy(draft, key, state === "typing");', "taken(draft, key, null); const pending = undefined;"],
   old_orchestrator_settles: ["wakes", "recipient(draft.next, unit.mail.target) === session && unit.events.every", "unit.events.every"],
   blocked_is_not_reported: ["events", "if (heard) {", 'if (heard && heard.kind !== "blocked") {'],
   blocked_arrives_after_the_outcome: ["events", "if (event.sequence !== expected)", "if (false)"],
@@ -184,15 +184,6 @@ Object.assign(mutations, {
   a_late_interrupt_stops_the_last_orchestrator: ["host", " && isCurrent(draft.next, pending);", ";"],
   a_repeated_attempt_forgets_the_rest: ["mailbox", " || old === turn", ""],
   an_interrupt_stops_a_turn_at_rest: ["agents", "session.activeTurn !== null && !session.ready", "session.activeTurn !== null"],
-});
-
-Object.assign(mutations, {
-  // refused-turn.spock
-  rex_refuses_a_turn_at_once: ["mailbox", "&& draft.now < rexGoneSince + REX_PATIENCE;", "&& false;"],
-  a_refused_turn_waits_without_end: ["mailbox", "&& draft.now < rexGoneSince + REX_PATIENCE;", ";"],
-  no_alarm_for_a_waiting_turn: ["mailbox", "if (waitsForRex(draft, now, state)) draft.wakeAt", "if (false) draft.wakeAt"],
-  the_first_answer_refuses_a_turn: ["mailbox", " && !pending.asks && ", " && "],
-  asks_outlast_the_connection: ["host", "  forgetAsks(draft, host.id);\n", ""],
 });
 
 export function breakRule(name) {

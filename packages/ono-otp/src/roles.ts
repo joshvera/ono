@@ -1,6 +1,6 @@
 import type { EndReason, Lifecycle, MonitorOptions, Run, Session, Signal, Supervision } from "./contract";
 import { recipient, sameTarget, without, type Draft, type Mail, type Target } from "#otp/draft";
-import { dropOwnMail, forget, isUntyped, place, promptOf, releaseMisdirected } from "#otp/mailbox";
+import { dropOwnMail, forget, place, promptOf, releaseMisdirected } from "#otp/mailbox";
 import { finish } from "#otp/outcomes";
 import { endRuns } from "#otp/runs";
 import { aboutOf, format } from "#otp/signals";
@@ -162,7 +162,7 @@ export function end(draft: Draft, id: string, ended: Extract<Lifecycle, { type: 
   releaseMisdirected(draft);
 
   // Prompts for this session alone have nobody else to go to. One with an attempt may have been read.
-  const attempted = new Map(draft.next.inFlight.filter(pending => pending.key.session === id && !isUntyped(pending))
+  const attempted = new Map(draft.next.inFlight.filter(({ key }) => key.session === id)
     .map(({ key }) => [key.message, key]));
   const own = [
     ...draft.next.mailbox,

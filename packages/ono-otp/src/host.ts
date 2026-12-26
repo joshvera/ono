@@ -4,7 +4,7 @@ import type {
 import { notFound, sameKey, without, type Draft, type Refusal } from "#otp/draft";
 import { replaceHostHolds } from "#otp/holds";
 import { readRename } from "#otp/label";
-import { abandoned, busy, forget, forgetAsks, isCurrent, receive, refuses, resolve, taken } from "#otp/mailbox";
+import { abandoned, busy, forget, isCurrent, receive, resolve, taken } from "#otp/mailbox";
 import { linkedOutcome } from "#otp/outcomes";
 import { end } from "#otp/roles";
 import { settleDoubt } from "#otp/runs";
@@ -35,8 +35,9 @@ export function reply(draft: Draft, key: Unresolved, result: DeliveryResult): Re
         abandoned(draft, key);
         return undefined;
       }
-      const pending = busy(draft, key, state);
-      if (pending?.mail.delivery === "turn" && refuses(draft, pending, state)) {
+      // Busy(typing) does not say whose attempt it is, so it never refuses a turn.
+      const pending = busy(draft, key, state === "typing");
+      if (pending?.mail.delivery === "turn" && state !== "typing") {
         forget(draft, key.message);
         draft.submission(pending.mail, { status: "busy", state });
       }
@@ -366,7 +367,6 @@ export function connect(draft: Draft, host: Host): Refusal {
   draft.next.hosts = new Map(draft.next.hosts).set(host.id, host);
   // The next list comes with the connection, if at all.
   if (draft.next.found.has(host.id)) draft.next.found = without(draft.next.found, host.id);
-  forgetAsks(draft, host.id);
   if (!host.online) return undefined;
   failUnanswerable(draft, host);
   const here = (session: string) => draft.next.sessions.get(session)?.host === host.id;

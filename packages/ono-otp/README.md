@@ -61,7 +61,7 @@ stop its clock. Two have to help: `connect()` lets a report wait after a reconne
 From the repository root:
 
 ```sh
-"$(node tools/spock/ensure-spock.mjs)" test packages/ono-otp/drive/*.spock specs/supervision-v2.spock specs/wake-batching.spock specs/role-timer.spock specs/stuck-prompt.spock specs/failure-causes.spock specs/refused-turn.spock
+"$(node tools/spock/ensure-spock.mjs)" test packages/ono-otp/drive/*.spock specs/supervision-v2.spock specs/wake-batching.spock specs/role-timer.spock specs/stuck-prompt.spock specs/failure-causes.spock
 ```
 
 Spock picks steps, `drive/fixtures.ts` turns them into inputs, and every field is read back from the state or the effects.
@@ -79,7 +79,6 @@ fails if it no longer occurs exactly once.
 | `specs/wake-batching.spock` | itself, through `drive/wakes.mjs` | Texts and their length, prompts for the reader, and time |
 | `specs/role-timer.spock` | itself, through `drive/role-timer.mjs` | The runtime's alarm and what `ono-worker` stores about it, handovers during an attempt, a silence that is given up on |
 | `specs/failure-causes.spock` | itself, through `drive/causes.mjs` | Everything onod does to find a cause, failed attempts, wakes that are given up on, a handover while a wake is open |
-| `specs/refused-turn.spock` | itself, through `drive/refused.mjs` | Why Rex does not answer, the composer, other prompts, the end of the session |
 | `placement` | `specs/placement.spock` | A person dragging a tab: ono-otp never hears of it |
 
 Each model is a bounded projection, and none covers what crosses two of them:

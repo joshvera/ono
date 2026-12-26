@@ -20,7 +20,6 @@ export const drives = [
   "specs/heavy-switch.spock",
   "specs/host-watch.spock",
   "specs/pr-watch.spock",
-  "specs/refused-turn.spock",
   "specs/role-timer.spock",
   "specs/settle.spock",
   "specs/stuck-prompt.spock",
