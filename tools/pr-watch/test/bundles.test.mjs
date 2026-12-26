@@ -1,7 +1,6 @@
 // One message for all that is pending, and what happens to it if something goes wrong.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { settle } from "../src/diff.ts";
 import { parseState, writeState } from "../src/state.ts";
 import { MINUTE, REPO, sha } from "./support/hub.mjs";
 import { setup } from "./support/watch.mjs";
@@ -59,10 +58,10 @@ test("a message is one wake, however much is in it", async () => {
 });
 
 test("the repositories of a project share a message, and each project has its own", async () => {
-  const it = await watching({ others: { "joshvera/spock": "p2", "joshvera/rex": "p1" }, defaultBranch: false }, [7]);
+  const it = await watching({ others: { "example/one": "p2", "example/two": "p1" }, defaultBranch: false }, [7]);
   it.hub.change(7, { mergeable: "CONFLICTING" });
   await it.poll();
-  assert.deepEqual(it.ono.prompts.map(({ text }) => text.match(/joshvera\/[a-z-]+/g)), [[REPO, "joshvera/rex"], ["joshvera/spock"]]);
+  assert.deepEqual(it.ono.prompts.map(({ text }) => text.match(/[a-z]+\/[a-z-]+/g)), [[REPO, "example/two"], ["example/one"]]);
 });
 
 test("host-watch is in the message of its project, with what to look at", async () => {
@@ -155,13 +154,4 @@ test("a state file from before there were messages is read, and one with a messa
   assert.equal(JSON.parse(it.saved).sending.p1.tries.at(-1).notices.length, 5);
   assert.deepEqual(JSON.parse(writeState(parseState(it.saved, "state"))), JSON.parse(it.saved));
   assert.throws(() => parseState(it.saved.replace('"about": "branch"', '"about": "obey"'), "state"), /sending\.p1\.tries\[\d\]\.notices\[\d\]\.about/);
-});
-
-test("what was told about an older head does not count for the newer one", () => {
-  const snapshot = { state: "OPEN", headSha: sha(2), checksState: "fail", mergeable: "MERGEABLE", reviewState: "NONE", trusted: 0, outsiders: 0, announced: ["checks-pass"] };
-  const told = (event, settles, digit = 1) => settle(snapshot, [{ headSha: sha(digit), event, settles }]);
-  assert.deepEqual(told("checks-fail-01234567", {}), snapshot);
-  assert.deepEqual(told("checks-fail-01234567", {}, 2).announced, ["checks-pass", "checks-fail-01234567"]);
-  assert.deepEqual(told("conflicting", { mergeable: "CONFLICTING" }), { ...snapshot, mergeable: "CONFLICTING" });
-  assert.deepEqual(told("closed", { state: "CLOSED" }), { ...snapshot, state: "CLOSED", headSha: sha(1), announced: ["closed"] });
 });

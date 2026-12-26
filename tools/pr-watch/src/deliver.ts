@@ -5,7 +5,7 @@
 import { bundle, LONGEST } from "#pr-watch/bundle";
 import type { Config } from "#pr-watch/config";
 import { settle } from "#pr-watch/diff";
-import type { Notice, Settles } from "#pr-watch/diff";
+import type { Notice, Settles, Snapshot } from "#pr-watch/diff";
 import { Refused } from "#pr-watch/ono";
 import type { Ono, Receipt } from "#pr-watch/ono";
 import type { State } from "#pr-watch/state";
@@ -14,24 +14,46 @@ const HOUR = 3_600_000;
 /** Many more than the history that is read has. */
 const MOST_TOLD = 200;
 
+type OfPull = { about: "pull"; pr: number; headSha: string };
+type OfBranch = { about: "branch"; headSha: string };
+type OfHostWatch = { about: "host-watch" };
 /** What is written down about a notice while nobody knows whether it was delivered. */
 export type Told = {
   id: string;
   event: string;
   /** Or "host-watch". */
   repo: string;
-} & (
-  | { about: "pull"; pr: number; headSha: string; settles: Settles }
-  | { about: "branch"; headSha: string }
+} & (OfPull | OfBranch | OfHostWatch);
+export type Pending = Notice & { repo: string } & (
+  | OfPull & { settles: Settles }
+  | OfBranch
   /** As in the state. */
-  | { about: "host-watch"; silence: number }
+  | OfHostWatch & { silence: number }
 );
-export type Pending = Notice & Told;
 
+/**
+ * What the state is to say about the pull requests and the host-watch in a message, if it turns out that it was taken. Every look brings this up
+ * to date as it does the state itself. So a late answer finds what it would have led to if it had come at once, whatever has changed since.
+ */
+export type IfTaken = {
+  /** By repository. */
+  prs: Map<string, Map<number, Snapshot>>;
+  /** Null if there is nothing to say about it, or not any more. */
+  silence: number | null;
+};
 /** A message that may have been taken. */
-export type Try = { text: string; notices: readonly Told[] };
+export type Try = { text: string; notices: readonly Told[]; ifTaken: IfTaken };
 /** The tries under one request ID, the last one at the end. */
 export type Sending = { agentId: string; requestId: string; tries: readonly Try[] };
+
+/** What a look has found for a project. */
+export type News = {
+  /** What is news as far as the state says. */
+  pending: Pending[];
+  /** By try, what is news if that one was taken. For example that checks pass, if it said that they failed. */
+  ifTaken: Map<Try, Pending[]>;
+};
+export const noNews = (): News => ({ pending: [], ifTaken: new Map() });
 
 export type Entry = {
   at: string;
@@ -64,14 +86,23 @@ export type DeliverDeps = {
 
 const isTaken = (result: Entry["result"]): boolean => result === "delivered" || result === "duplicate" || result === "conflict";
 
+/**
+ * ono-worker tells messages apart by their words alone. What is new in the words of an earlier try, such as a comment in place of a deleted one,
+ * would be taken for that one.
+ */
+const apart = (text: string, tries: readonly Try[]): string => {
+  const same = tries.filter(one => one.text.startsWith(text)).length;
+  return same === 0 ? text : `${text} (News ${same + 1} in these words.)`;
+};
+
 const idsOf = (notices: readonly Told[]): string => notices.map(({ id }) => id).join(" ");
 
 const toldOf = (one: Pending): Told => {
   const { id, event, repo } = one;
   switch (one.about) {
-    case "pull": return { id, event, repo, about: one.about, pr: one.pr, headSha: one.headSha, settles: one.settles };
+    case "pull": return { id, event, repo, about: one.about, pr: one.pr, headSha: one.headSha };
     case "branch": return { id, event, repo, about: one.about, headSha: one.headSha };
-    case "host-watch": return { id, event, repo, about: one.about, silence: one.silence };
+    case "host-watch": return { id, event, repo, about: one.about };
   }
 };
 
@@ -79,21 +110,26 @@ export function remember(state: State, repo: string, shas: readonly string[]): v
   state.told.set(repo, [...state.told.get(repo) ?? [], ...shas].slice(-MOST_TOLD));
 }
 
-/** Writes down that it was told. The configuration and GitHub can have changed since it was sent. */
-function settleIn(state: State, told: Told): void {
-  switch (told.about) {
-    case "pull": {
-      const prs = state.repos.get(told.repo)?.prs;
-      const snapshot = prs?.get(told.pr);
-      if (snapshot !== undefined) prs?.set(told.pr, settle(snapshot, [told]));
-      return;
-    }
-    case "branch":
-      // Without a baseline there is nothing to add to: it would be taken for one.
-      if (state.told.get(told.repo)?.includes(told.headSha) === false) remember(state, told.repo, [told.headSha]);
-      return;
-    case "host-watch":
-      state.silence = told.silence;
+/** `notices` are from the look that the state is from. */
+function foresee(state: State, notices: readonly Pending[]): IfTaken {
+  const ifTaken: IfTaken = { prs: new Map(), silence: null };
+  for (const one of notices) {
+    if (one.about === "host-watch") ifTaken.silence = one.silence;
+    if (one.about !== "pull") continue;
+    const prs = ifTaken.prs.get(one.repo) ?? new Map<number, Snapshot>();
+    const snapshot = prs.get(one.pr) ?? state.repos.get(one.repo)?.prs.get(one.pr);
+    if (snapshot !== undefined) ifTaken.prs.set(one.repo, prs.set(one.pr, settle(snapshot, [one])));
+  }
+  return ifTaken;
+}
+
+/** Writes down that it was taken, however long ago. */
+function settleIn(state: State, { notices, ifTaken: { prs, silence } }: Try): void {
+  for (const [repo, snapshots] of prs) for (const [number, snapshot] of snapshots) state.repos.get(repo)?.prs.set(number, snapshot);
+  if (silence !== null) state.silence = silence;
+  for (const one of notices) {
+    // Without a baseline there is nothing to add to: it would be taken for one.
+    if (one.about === "branch" && state.told.get(one.repo)?.includes(one.headSha) === false) remember(state, one.repo, [one.headSha]);
   }
 }
 
@@ -105,8 +141,8 @@ export function deliverer(
   const logged = new Set<string>();
 
   /** Sends one message at most. False if it did not work. What is not settled is still pending at the next poll. */
-  return async function deliver(projectId: string, pending: readonly Pending[], trouble: (error: unknown) => void): Promise<boolean> {
-    if (pending.length === 0) return true;
+  return async function deliver(projectId: string, { pending, ifTaken }: News, trouble: (error: unknown) => void): Promise<boolean> {
+    if (pending.length === 0 && ifTaken.size === 0) return true;
     let orchestrator: string | null = null;
     let requestId: string | null = null;
     const log = async (notices: readonly Told[], result: Entry["result"]) => {
@@ -141,11 +177,14 @@ export function deliverer(
     const before = state.sending.get(projectId);
     // Another agent has nothing under this ID, and hears everything that is still pending.
     const open = before?.agentId === orchestrator ? before : { agentId: orchestrator, requestId: `pr-watch:bundle:${deps.newId()}`, tries: [] };
+    // If something is news only if one of the tries was taken, it is sent to find out. Without that, nobody might ever hear of it.
+    const news = pending.length > 0 ? pending : open.tries.map(one => ifTaken.get(one) ?? []).find(({ length }) => length > 0) ?? [];
+    if (news.length === 0) return true;
     requestId = open.requestId;
-    const { text, told } = bundle(pending, longest);
+    const { text, told } = bundle(news, longest);
     // The same notices are the same message, also if a count in them has changed.
     const again = open.tries.find(one => idsOf(one.notices) === idsOf(told)) ?? (open.tries.length >= most ? open.tries.at(-1) : undefined);
-    const sent: Try = again ?? { text, notices: told.map(toldOf) };
+    const sent: Try = again ?? { text: apart(text, open.tries), notices: told.map(toldOf), ifTaken: foresee(state, told) };
     if (again === undefined) {
       state.sending.set(projectId, { ...open, tries: [...open.tries, sent] });
       // Before it is sent. Otherwise a crash right after that would leave no trace of it.
@@ -167,12 +206,11 @@ export function deliverer(
       return false;
     }
     // If it is none of them, state.json is not the one that this ID is from. Then all is told under a new ID: rather twice than never.
-    const notices = had?.notices ?? [];
-    for (const one of notices) settleIn(state, one);
+    if (had !== undefined) settleIn(state, had);
     state.sending.delete(projectId);
     state.wakes.set(projectId, [...recent, deps.now()]);
     await deps.save(state);
-    await log(notices, receipt);
+    await log(had?.notices ?? [], receipt);
     return true;
   };
 

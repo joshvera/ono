@@ -171,15 +171,12 @@ export function baseline(repo: string, pr: Pr): Snapshot {
   return pr.state === "OPEN" ? { ...settled, mergeable: pr.mergeable } : settled;
 }
 
-/** The snapshot can have moved on since the news was sent, for example to another head. */
+/** The wakes are from the same look as the snapshot. What was told at an earlier one is not settled here: see `IfTaken`. */
 export const settle = (snapshot: Snapshot, wakes: readonly Pick<Wake, "headSha" | "event" | "settles">[]): Snapshot =>
   wakes.reduce((settled, { headSha, event, settles }) => {
-    const isEnd = settles.state !== undefined;
-    const announced = settled.headSha === headSha ? settled.announced : isEnd ? [] : null;
+    // The end of a pull request can be news together with another head.
+    const announced = settled.headSha === headSha ? settled.announced : [];
     // Of comments only the number counts, and it is in `settles`.
     const isCounted = settles.trusted !== undefined;
-    return {
-      ...settled, ...settles, ...(isEnd ? { headSha } : {}),
-      announced: announced === null || isCounted || announced.includes(event) ? settled.announced : [...announced, event],
-    };
+    return { ...settled, ...settles, headSha, announced: isCounted || announced.includes(event) ? announced : [...announced, event] };
   }, snapshot);

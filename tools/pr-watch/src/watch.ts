@@ -1,7 +1,8 @@
 import type { Config, HostWatch, Repo } from "#pr-watch/config";
-import { deliverer, remember } from "#pr-watch/deliver";
-import type { DeliverDeps, Pending } from "#pr-watch/deliver";
+import { deliverer, noNews, remember } from "#pr-watch/deliver";
+import type { DeliverDeps, News, Pending } from "#pr-watch/deliver";
 import { baseline, broken, diff } from "#pr-watch/diff";
+import type { Snapshot } from "#pr-watch/diff";
 import { readDefaultBranch, readPrs } from "#pr-watch/github";
 import type { DefaultBranch, Gh, Pr } from "#pr-watch/github";
 import { SILENT_AFTER, silent } from "#pr-watch/heartbeat";
@@ -23,6 +24,12 @@ export function watcher(
   config: Pick<Config, "repos" | "maxWakesPerHour" | "hostWatch">, state: State, deps: Deps, limits: Parameters<typeof deliverer>[3] = {},
 ) {
   const deliver = deliverer(config, state, deps, limits);
+  for (const [projectId, { tries }] of state.sending) for (const { ifTaken } of tries) {
+    // What belongs to another project by now is told to that one, and no answer from this one may undo it.
+    const isElsewhere = (owner: string | undefined) => owner !== undefined && owner !== projectId;
+    for (const name of ifTaken.prs.keys()) if (isElsewhere(config.repos.get(name)?.projectId)) ifTaken.prs.delete(name);
+    if (isElsewhere(config.hostWatch?.projectId)) ifTaken.silence = null;
+  }
   /** By repository, so that an hour without a network is one line. */
   const troubles = new Map<string, string>();
   /** The heartbeat of host-watch at the last look, and whether it was too old then. */
@@ -34,12 +41,14 @@ export function watcher(
     troubles.set(repo, message);
   }
 
-  // Each look adds to `pending` what is news and has not been told. It is false if there was trouble.
+  const triesOf = ({ projectId }: { projectId: string }) => state.sending.get(projectId)?.tries ?? [];
 
-  async function lookAtHostWatch({ heartbeat }: HostWatch, pending: Pending[]): Promise<boolean> {
+  // Each look adds what is news and has not been told. It is false if there was trouble.
+
+  async function lookAtHostWatch(hostWatch: HostWatch, { pending }: News): Promise<boolean> {
     let beat: number | null;
     try {
-      beat = await deps.heartbeat(heartbeat);
+      beat = await deps.heartbeat(hostWatch.heartbeat);
     } catch (error) {
       trouble(HOST_WATCH, error);
       return false;
@@ -50,10 +59,11 @@ export function watcher(
     const isOld = now - (beat === null ? since : beat * 1_000) > SILENT_AFTER;
     lastBeat = { beat, wasOld: isOld };
     const missingSince = beat === null ? since : null;
-    const silence = beat !== null && !isOld ? null : state.silence;
-    if (missingSince !== state.missingSince || silence !== state.silence) {
+    // Once it beats again, nothing that was told about its silence counts any more.
+    const over = beat !== null && !isOld ? [state, ...triesOf(hostWatch).map(({ ifTaken }) => ifTaken)].filter(({ silence }) => silence !== null) : [];
+    if (missingSince !== state.missingSince || over.length > 0) {
       state.missingSince = missingSince;
-      state.silence = silence;
+      for (const one of over) one.silence = null;
       await deps.save(state);
     }
     troubles.delete(HOST_WATCH);
@@ -65,7 +75,7 @@ export function watcher(
     return true;
   }
 
-  async function lookAtDefaultBranch(name: string, repo: Repo, pending: Pending[]): Promise<boolean> {
+  async function lookAtDefaultBranch(name: string, repo: Repo, { pending }: News): Promise<boolean> {
     // Opting in again later starts from a new baseline.
     if (!repo.defaultBranch) {
       state.told.delete(name);
@@ -94,7 +104,7 @@ export function watcher(
     return true;
   }
 
-  async function look(name: string, repo: Repo, pending: Pending[]): Promise<boolean> {
+  async function look(name: string, repo: Repo, news: News): Promise<boolean> {
     const now = deps.now();
     const known = state.repos.get(name);
     const wasOpen = [...known?.prs ?? []].filter(([, { state }]) => state === "OPEN").map(([number]) => number);
@@ -122,9 +132,19 @@ export function watcher(
         if (pr.state === "OPEN") known.prs.set(pr.number, baseline(name, pr));
         continue;
       }
-      const { snapshot, wakes } = diff(name, last, pr, repo.mute);
-      known.prs.set(pr.number, snapshot);
-      for (const wake of wakes) pending.push({ ...wake, repo: name, about: "pull", pr: pr.number });
+      const update = (prs: Map<number, Snapshot>, before: Snapshot | null): Pending[] => {
+        const { snapshot, wakes } = diff(name, before, pr, repo.mute);
+        prs.set(pr.number, snapshot);
+        return wakes.map(wake => ({ ...wake, repo: name, about: "pull", pr: pr.number }));
+      };
+      news.pending.push(...update(known.prs, last));
+      for (const one of triesOf(repo)) {
+        const prs = one.ifTaken.prs.get(name);
+        const before = prs?.get(pr.number);
+        if (prs === undefined || before === undefined) continue;
+        const wakes = update(prs, before);
+        if (wakes.length > 0) news.ifTaken.set(one, [...news.ifTaken.get(one) ?? [], ...wakes]);
+      }
     }
     await deps.save(state);
     return !isBlind;
@@ -151,16 +171,16 @@ export function watcher(
       const { hostWatch, repos } = config;
       let isFine = true;
       for (const projectId of new Set([...hostWatch === null ? [] : [hostWatch.projectId], ...[...repos.values()].map(repo => repo.projectId)])) {
-        const pending: Pending[] = [];
-        if (hostWatch?.projectId === projectId) isFine = await lookAtHostWatch(hostWatch, pending) && isFine;
+        const news = noNews();
+        if (hostWatch?.projectId === projectId) isFine = await lookAtHostWatch(hostWatch, news) && isFine;
         for (const [name, repo] of repos) {
           if (repo.projectId !== projectId) continue;
           // Trouble with one does not stop the other, nor the message about what could be read.
-          isFine = await lookAtDefaultBranch(name, repo, pending) && isFine;
-          isFine = await look(name, repo, pending) && isFine;
+          isFine = await lookAtDefaultBranch(name, repo, news) && isFine;
+          isFine = await look(name, repo, news) && isFine;
         }
         const key = `project ${projectId}`;
-        if (await deliver(projectId, pending, error => trouble(key, error))) troubles.delete(key);
+        if (await deliver(projectId, news, error => trouble(key, error))) troubles.delete(key);
         else isFine = false;
       }
       return isFine;

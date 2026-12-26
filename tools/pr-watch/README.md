@@ -228,7 +228,12 @@ update to the first version with run-watch, restart pr-watch once. Until then `a
 - **The cap holds up everything**, also a failure of the default branch. Where nearly every look has news, 30 messages are used up in half an hour.
 - **Nothing is told twice because an answer was lost.** The message and its random request ID, `pr-watch:bundle:<UUID>`, are written to `state.json` before it is sent.
   Until it is known that `ono-worker` has a message under that ID, whatever is sent next has the same one, and `ono-worker` takes only one. If it already has
-  an earlier one, that one counts as told, and the rest comes with the next look. Only after ten different messages without an answer is the last one repeated as it was.
+  an earlier one, that one counts as told and as a wake, and the rest comes with the next look. Only after ten different messages without an answer is the last one repeated as it was.
+- **However late it is known that a message was taken, the news after it is the same.** With each message, `state.json` has what is to be known if it was taken, and every look
+  brings that up to date. So a conflict that went away meanwhile, a reopening, a deleted comment, a new head, a change of `mute` or a host-watch that ran again is not forgotten.
+- If something is news only if an earlier message was taken, it is sent to find out. For example, checks passed, then failed, which may have been told, and pass again. If the failure
+  was never told, the pass is told twice: rather that than a failure that nobody hears the end of.
+- `ono-worker` tells messages apart by their words. If other news has the words of a message whose answer was lost, `(News 2 in these words.)` is added.
 - That holds for one orchestrator. If an answer is lost and the role changes hands before the next look, both can be told. If it changes hands between
   lookup and prompt, the old one is told. Only `ono-sendai` could prevent that, by taking a prompt for the role itself.
 - [The rules](../../specs/pr-bundles.spock) are replayed against this code. `run-watch` has nothing to do with them: it prompts whoever asked, once for each request, and no cap counts that.

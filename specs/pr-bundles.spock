@@ -1,29 +1,51 @@
 // How pr-watch tells an orchestrator everything that is pending in one message, and tells none of it twice or never.
 //
-// One project with the default branch of a repository and two of its pull requests. Every head of a pull request has checks that failed or
-// passed, so there is one notice for each head, and a new head makes the one before it out of date. A commit of the default branch that broke
-// stays news. What a notice says, and what is news at all, is in pr-watch.spock.
+// One project, with the default branch of a repository, pull requests, and host-watch. What a notice says, and when checks have something to
+// say, is in pr-watch.spock. Here is what becomes of a notice of any kind on its way, and of what is written down about it, while GitHub, the
+// configuration and host-watch go on changing.
 //
-// A message is the set of its notices. `look` is one poll of pr-watch, which sends one message at most. ono-worker takes one message under each request ID, and answers whether it
-// has just taken this one, had it already (duplicate), or had another one under this ID (conflict). A look can go wrong in four ways: the
-// answer is lost, the message never came, it comes later, or it is refused for certain. The process can also stop between the message and the
-// moment at which its answer would be written down.
+// A message is the set of its notices. `look` is one poll of pr-watch, which sends one message at most. ono-worker takes one message under each
+// request ID, and answers whether it has just taken this one, had it already (duplicate), or had another one under this ID (conflict). Then
+// pr-watch sends the earlier ones again, to learn which. A look can go wrong in many ways: the answer is lost, the message never came, it comes
+// later, it is refused for certain, or one of these happens to what is asked after a conflict. The process can also stop between the message and
+// the moment at which its answer would be written down.
 //
-// `told`, `wakes` and `tries` are the state file. A try is a message that was sent under the current request ID and may have been taken. The
-// file is written before a message is sent. `taken` and `late` are ono-worker and the network, for the current ID: once that is known to be
-// taken, the next message has another ID, and whatever still comes under the old one is no second prompt.
+// `told`, `known`, `silence`, `missing`, `wakes` and `tries` are the state file. A try is a message that was sent under the current request ID and may
+// have been taken. The file is written before a message is sent. Most of what is known about a pull request is not only added to: a conflict goes
+// away, a pull request is reopened, comments are deleted, a new head makes what was told about the last one void. So each try has its own copy of
+// what is to be known if it was taken, and every look brings all copies up to date (`Known::looks`). When it turns out that one was taken, however
+// late, its copy is what is known. Nothing is settled onto a state that has moved on.
+//
+// `taken` and `late` are ono-worker and the network, for the current ID: once that is known to be taken, the next message has another ID, and
+// whatever still comes under the old one is no second prompt.
 //
 // The hour is one step that takes all wakes back. A new holder of the role has another agent ID, for which ono-worker has nothing yet.
 //
-// History, only to state properties: `heard` is what this holder of the role got, and `got` how many messages in this hour. `lost` says that
-// something was settled that nobody heard, `twice` that somebody heard it again, `stale` that a message had what was no longer true when it was
-// put together, and `disordered` that something waits although what is less urgent went out.
+// History, only to state properties: `heard` is what this holder of the role got, `past` what those before got, and `hushed` what was muted when it
+// was true, or would have been if a message in doubt was taken. `surely_hushed` is the part that was news without any doubt. `got` is how many
+// messages came in this hour. `watched` and `beat_at` are what the looks have seen, whatever was told. `lost` says that a look
+// had nothing to send although the orchestrators were not told how things are, `twice` that somebody heard something again or that something muted
+// was sent, `stale` that a message had what was no longer true when it was put together, and `disordered` that something waits although what is
+// less urgent went out.
 //
-// The tests at the end replay the same model against the real code: tools/pr-watch/drive/bundles.mjs.
+// The tests at the end replay the same models against the real code: tools/pr-watch/drive/bundles.mjs.
 
+const PULLS: Set<Pull>;
 const COMMITS: Int;
 const HEADS: Int;
-// How many notices one message has room for, and how many messages an hour may have.
+// What the checks of a pull request can say, and whether that can change on one head.
+const CHECKS: Set<Checks>;
+const RERUNS: Bool;
+const CONFLICTS: Bool;
+const ENDS: Set<End>;
+// How many comments are ever written on one pull request, and how often host-watch stops.
+const COMMENTS: Int;
+const OUTAGES: Int;
+const MUTABLE: Set<Kind>;
+const HOLDERS_CHANGE: Bool;
+// Whether `gh` can fail for some of the repositories.
+const GH_FAILS: Bool;
+// How many notices one message has room for, and how many messages an hour may have, or 0 for no limit.
 const ROOM: Int;
 const CAP: Int;
 // How many different messages are tried under one ID. After that, the last one is repeated as it is.
@@ -36,20 +58,191 @@ const SETTLES_ONLY_WHAT_FITS: Bool;
 const TELLS_IT_AS_IT_IS: Bool;
 const URGENT_FIRST: Bool;
 const COUNTS_ITS_WAKES: Bool;
+const KEEPS_TRIES_UP_TO_DATE: Bool;
+const ASKS_IF_A_TRY_HAS_NEWS: Bool;
 
 type Pull =
     | One
     | Two
 
+type Checks =
+    | Running
+    | Red
+    | Green
+    // None failed, but one that is required has not reported for half an hour, or it cannot be read what is required.
+    | Lacking
+    | Unreadable
+
+type End =
+    | Open
+    | Merged
+    | Closed
+
+// Those with a Bool have another name after a failure, because they are news again then.
+type Event =
+    | Fails
+    | Passes(Bool)
+    | Lacks(Bool)
+    | CannotTell(Bool)
+    | Conflicts
+    // By the comments that there are.
+    | Grows(Set<Int>)
+    | Ends(End)
+
 type Notice =
     | Broken(Int)
-    | Fails(Pull, Int)
-    | Passes(Pull, Int)
+    // By the outage, and whether the file is gone.
+    | Silent(Int, Bool)
+    | About(Pull, Int, Event)
 
-// 0 is before the first head with checks.
-struct Head {
-    n: 0..=HEADS,
-    fails: Bool,
+// What a repository can mute.
+type Kind =
+    | Fail
+    | Pass
+    | PassAfter
+    | Missing
+    | Unverified
+    | Conflicting
+    | Activity
+    | Merge
+    | Close
+
+fn kind(e: Event) -> Kind {
+    match e {
+        Fails => Fail,
+        Passes(after) => if after { PassAfter } else { Pass },
+        Lacks(_) => Missing,
+        CannotTell(_) => Unverified,
+        Conflicts => Conflicting,
+        Grows(_) => Activity,
+        Ends(end) => if end == Merged { Merge } else { Close },
+    }
+}
+
+// A pull request on GitHub. Head 0 is that of the baseline.
+struct Live {
+    head: 0..=HEADS,
+    checks: Checks,
+    conflicts: Bool,
+    // Each has a number, the latest the highest. Only the latest is ever deleted.
+    comments: Set<Int>,
+    written: 0..=COMMENTS,
+    end: End,
+}
+
+// What the checks say, if that was not told about this head yet.
+fn result(checks: Checks, announced: Set<Event>) -> Set<Event> {
+    let after = Fails in announced;
+    let passed = Passes(after) in announced;
+    let said: Set<Event> = match checks {
+        Running => ({}),
+        Red => ({Fails}),
+        Green => ({Passes(after)}),
+        // Whatever is required by now, that it passed has been told.
+        Lacking => if passed { {} } else { {Lacks(after)} },
+        Unreadable => if passed { {} } else { {CannotTell(after)} },
+    };
+    said - announced
+}
+
+// What was told about a pull request, or needs no telling.
+struct Known {
+    head: 0..=HEADS,
+    // About this head.
+    announced: Set<Event>,
+    conflicts: Bool,
+    // Only how many.
+    comments: 0..=COMMENTS,
+    end: End,
+}
+
+impl Known {
+    // What a look makes of it before anything is told.
+    fn turns_to(self, live: Live) -> Known {
+        if live.end != Open {
+            // Nothing else about it matters any more. It can have been closed on this head before.
+            let again = self.head == live.head && Ends(live.end) in self.announced;
+            Known {
+                ..self,
+                end: if again { live.end } else { self.end },
+            }
+        } else {
+            let announced: Set<Event> = if self.head == live.head { self.announced } else { {} };
+            let count = live.comments.len();
+            Known {
+                head: live.head,
+                announced: announced,
+                conflicts: live.conflicts && (self.conflicts || Conflicts in announced),
+                comments: if count < self.comments { count } else { self.comments },
+                end: Open,
+            }
+        }
+    }
+
+    // What is to be told, after `turns_to`.
+    fn news(self, live: Live) -> Set<Event> {
+        if live.end != Open {
+            if self.end == live.end { {} } else { {Ends(live.end)} }
+        } else {
+            let conflict: Set<Event> = if live.conflicts && !self.conflicts {
+                {Conflicts}
+            } else {
+                {}
+            };
+            let growth: Set<Event> = if live.comments.len() > self.comments {
+                {Grows(live.comments)}
+            } else {
+                {}
+            };
+            result(live.checks, self.announced) | conflict | growth
+        }
+    }
+
+    // `events` are from the same look.
+    fn settles(self, live: Live, events: Set<Event>) -> Known {
+        if events == {} {
+            self
+        } else {
+            let announced: Set<Event> = if self.head == live.head { self.announced } else { {} };
+            Known {
+                head: live.head,
+                announced: announced | {e for e in events if kind(e) != Activity},
+                conflicts: self.conflicts || Conflicts in events,
+                comments:
+                    if Grows(live.comments) in events {
+                        live.comments.len()
+                    } else {
+                        self.comments
+                    },
+                end: if Ends(live.end) in events { live.end } else { self.end },
+            }
+        }
+    }
+
+    // What is muted is settled at once.
+    fn looks(self, live: Live, muted: Set<Kind>) -> Known {
+        let now = self.turns_to(live);
+        now.settles(live, {e for e in now.news(live) if kind(e) in muted})
+    }
+}
+
+type Heartbeat =
+    | Beats
+    | Stopped
+    // Its file was removed.
+    | Gone
+
+struct Host {
+    is: Heartbeat,
+    outage: 0..=OUTAGES,
+}
+
+// A message that may have been taken, and what is to be known if it was.
+struct Try {
+    notices: Set<Notice>,
+    // Of the pull requests in it.
+    known: Map<Pull, Known>,
+    silence: Option<Int>,
 }
 
 type Fate =
@@ -58,22 +251,49 @@ type Fate =
     | NeverCame
     | Delayed
     | Refused
+    // It is answered. But if it conflicts, the question which one was taken gets no answer, or is refused.
+    | NoAnswerToTheQuestion
+    | QuestionRefused
+    // Nobody says who has the role.
+    | HolderUnknown
+
+// What the looks have seen of a pull request.
+struct Watched {
+    // At which head it was first seen to have ended, or to conflict, as it has at every look since.
+    end: End,
+    ended_at: 0..=HEADS,
+    conflicts_since: Option<Int>,
+    comments: Set<Int>,
+    // Those that came on top, which nobody was told about.
+    owed: Set<Int>,
+}
 
 struct World {
     broken: 0..=COMMITS,
-    one: Head,
-    two: Head,
+    pulls: Map<Pull, Live>,
+    host: Host,
+    muted: Set<Kind>,
     vacant: Bool,
-    // The state file. Of what was told, only what is still true.
-    told: Set<Notice>,
+    // The state file. `silence` is the outage that was told, or 0 if its file was gone, and `missing` the one at which that was first seen.
+    told: Set<Int>,
+    known: Map<Pull, Known>,
+    silence: Option<Int>,
+    missing: 0..=OUTAGES,
     wakes: 0..=CAP,
-    tries: Seq<Set<Notice>>,
+    tries: Seq<Try>,
+    // Only in memory: the heartbeat, if it was too old at the last look. In the words of `silence`.
+    was_old: Option<Int>,
     // ono-worker, and what is still on its way to it.
     taken: Option<Set<Notice>>,
     late: Set<Set<Notice>>,
     // History.
     heard: Set<Notice>,
+    past: Set<Notice>,
+    hushed: Set<Notice>,
+    surely_hushed: Set<Notice>,
     got: 0..=CAP + 1,
+    watched: Map<Pull, Watched>,
+    beat_at: 0..=OUTAGES,
     lost: Bool,
     twice: Bool,
     stale: Bool,
@@ -84,12 +304,20 @@ fn number(p: Pull) -> Int {
     if p == One { 1 } else { 2 }
 }
 
-// Commits of the default branch, then what else failed, then what passed.
+// Commits of the default branch, then what else is wrong, then what passed, then the rest.
 fn rank(n: Notice) -> Int {
     match n {
         Broken(_) => 0,
-        Fails(_, _) => 1,
-        Passes(_, _) => 2,
+        Silent(_, _) => 1,
+        About(_, _, e) => match e {
+            Fails => 1,
+            Lacks(_) => 1,
+            CannotTell(_) => 1,
+            Conflicts => 1,
+            Passes(_) => 2,
+            Grows(_) => 3,
+            Ends(_) => 3,
+        },
     }
 }
 
@@ -97,10 +325,10 @@ fn rank(n: Notice) -> Int {
 fn place(n: Notice) -> Int {
     let within = match n {
         Broken(commit) => commit,
-        Fails(p, _) => number(p),
-        Passes(p, _) => number(p),
+        Silent(_, _) => 0,
+        About(p, _, e) => number(p) * 2 + (if e == Conflicts { 1 } else { 0 }),
     };
-    if URGENT_FIRST { rank(n) * 10 + within } else { (2 - rank(n)) * 10 + within }
+    if URGENT_FIRST { rank(n) * 10 + within } else { (3 - rank(n)) * 10 + within }
 }
 
 // What one message has room for.
@@ -108,24 +336,87 @@ fn first_of(notices: Set<Notice>) -> Set<Notice> {
     {n for n in notices if {m for m in notices if place(m) < place(n)}.len() < ROOM}
 }
 
-fn has(q: Seq<Set<Notice>>, message: Set<Notice>) -> Bool {
-    if q.len() == 0 { false } else { q.head() == message || has(q.tail(), message) }
+fn has(q: Seq<Try>, message: Set<Notice>) -> Bool {
+    if q.len() == 0 { false } else { q.head().notices == message || has(q.tail(), message) }
+}
+
+fn tells(q: Seq<Try>, n: Notice) -> Bool {
+    if q.len() == 0 { false } else { n in q.head().notices || tells(q.tail(), n) }
+}
+
+fn is_about(n: Notice, p: Pull) -> Bool {
+    match n {
+        About(q, _, _) => q == p,
+        _ => false,
+    }
+}
+
+// Not of a notice about anything else than a pull request.
+fn event_of(n: Notice) -> Event {
+    match n {
+        About(_, _, e) => e,
+        _ => Fails,
+    }
+}
+
+fn events_in(message: Set<Notice>, p: Pull) -> Set<Event> {
+    {event_of(n) for n in message if is_about(n, p)}
+}
+
+fn comments_in(e: Event) -> Set<Int> {
+    match e {
+        Grows(comments) => comments,
+        _ => ({}),
+    }
+}
+
+fn outage_in(n: Notice) -> Set<Int> {
+    match n {
+        Silent(outage, gone) => if gone { {0} } else { {outage} },
+        _ => ({}),
+    }
 }
 
 impl World {
     action init() -> World {
+        let live = Live {
+            head: 0,
+            checks: Running,
+            conflicts: false,
+            comments: {},
+            written: 0,
+            end: Open,
+        };
+        let known = Known { head: 0, announced: {}, conflicts: false, comments: 0, end: Open };
+        let nothing = Watched {
+            end: Open,
+            ended_at: 0,
+            conflicts_since: None,
+            comments: {},
+            owed: {},
+        };
         World {
             broken: 0,
-            one: Head { n: 0, fails: false },
-            two: Head { n: 0, fails: false },
+            pulls: {p -> live for p in PULLS},
+            host: Host { is: Beats, outage: 0 },
+            muted: {},
             vacant: false,
             told: {},
+            known: {p -> known for p in PULLS},
+            silence: None,
+            missing: 0,
             wakes: 0,
             tries: [],
+            was_old: None,
             taken: None,
             late: {},
             heard: {},
+            past: {},
+            hushed: {},
+            surely_hushed: {},
             got: 0,
+            watched: {p -> nothing for p in PULLS},
+            beat_at: 0,
             lost: false,
             twice: false,
             stale: false,
@@ -133,26 +424,7 @@ impl World {
         }
     }
 
-    // ─── GitHub, the project and time ──────────────────────────────────────
-
-    fn news_of(p: Pull, head: Head) -> Set<Notice> {
-        if head.n == 0 {
-            {}
-        } else {
-            if head.fails { {Fails(p, head.n)} } else { {Passes(p, head.n)} }
-        }
-    }
-
-    fn is_true(self) -> Set<Notice> {
-        {Broken(commit) for commit in 1..=self.broken} | World::news_of(
-            One,
-            self.one
-        ) | World::news_of(Two, self.two)
-    }
-
-    fn pending(self) -> Set<Notice> {
-        self.is_true() - self.told
-    }
+    // ─── GitHub, host-watch, the project and time ──────────────────────────
 
     action branch_breaks(self) -> World {
         require self.broken < COMMITS;
@@ -162,24 +434,152 @@ impl World {
         }
     }
 
-    action push(self, p: Pull, fails: Bool) -> World {
-        let head = if p == One { self.one } else { self.two };
-        require head.n < HEADS;
-        let new = Head { n: head.n + 1, fails: fails };
-        let now = if p == One {
-            Self {
-                ..self,
-                one: new,
-            }
-        } else {
-            Self {
-                ..self,
-                two: new,
-            }
-        };
+    fn with(self, p: Pull, live: Live) -> World {
         Self {
-            ..now,
-            told: self.told & now.is_true(),
+            ..self,
+            pulls: self.pulls.update(p, live),
+        }
+    }
+
+    action push(self, p: Pull, checks: Checks) -> World {
+        require p in PULLS && checks in CHECKS;
+        let live = self.pulls[p];
+        require live.end == Open && live.head < HEADS;
+        self.with(
+            p,
+            Live {
+                ..live,
+                head: live.head + 1,
+                checks: checks,
+            }
+        )
+    }
+
+    action checks_change(self, p: Pull, checks: Checks) -> World {
+        require RERUNS && p in PULLS && checks in CHECKS;
+        let live = self.pulls[p];
+        require live.end == Open && live.head > 0 && checks != live.checks;
+        self.with(
+            p,
+            Live {
+                ..live,
+                checks: checks,
+            }
+        )
+    }
+
+    action set_conflicts(self, p: Pull, conflicts: Bool) -> World {
+        require CONFLICTS && p in PULLS;
+        let live = self.pulls[p];
+        require live.end == Open && conflicts != live.conflicts;
+        self.with(
+            p,
+            Live {
+                ..live,
+                conflicts: conflicts,
+            }
+        )
+    }
+
+    action comment(self, p: Pull) -> World {
+        require p in PULLS;
+        let live = self.pulls[p];
+        require live.end == Open && live.written < COMMENTS;
+        let written = live.written + 1;
+        self.with(
+            p,
+            Live {
+                ..live,
+                comments: live.comments | {written},
+                written: written,
+            }
+        )
+    }
+
+    action uncomment(self, p: Pull) -> World {
+        require p in PULLS;
+        let live = self.pulls[p];
+        require live.end == Open && live.comments != {};
+        self.with(
+            p,
+            Live {
+                ..live,
+                comments: live.comments - {live.comments.max()},
+            }
+        )
+    }
+
+    action finish(self, p: Pull, end: End) -> World {
+        require p in PULLS && end in ENDS;
+        let live = self.pulls[p];
+        require live.end == Open;
+        self.with(
+            p,
+            Live {
+                ..live,
+                end: end,
+            }
+        )
+    }
+
+    action reopen(self, p: Pull) -> World {
+        require p in PULLS;
+        let live = self.pulls[p];
+        require live.end == Closed;
+        self.with(
+            p,
+            Live {
+                ..live,
+                end: Open,
+            }
+        )
+    }
+
+    action host_stops(self) -> World {
+        require self.host.is == Beats && self.host.outage < OUTAGES;
+        Self {
+            ..self,
+            host: Host { is: Stopped, outage: self.host.outage + 1 },
+        }
+    }
+
+    action heartbeat_goes(self) -> World {
+        require self.host.is == Stopped || (self.host.is == Beats && self.host.outage < OUTAGES);
+        let outage = if self.host.is == Beats { self.host.outage + 1 } else { self.host.outage };
+        Self {
+            ..self,
+            host: Host { is: Gone, outage: outage },
+        }
+    }
+
+    action host_runs(self) -> World {
+        require self.host.is != Beats;
+        Self {
+            ..self,
+            host:
+                Host {
+                    ..self.host,
+                    is: Beats,
+                },
+        }
+    }
+
+    // The configuration is read when pr-watch starts.
+    action mute(self, k: Kind) -> World {
+        require k in MUTABLE && !(k in self.muted);
+        Self {
+            ..self,
+            muted: self.muted | {k},
+            was_old: None,
+        }
+    }
+
+    action unmute(self, k: Kind) -> World {
+        require k in self.muted;
+        Self {
+            ..self,
+            muted: self.muted - {k},
+            was_old: None,
         }
     }
 
@@ -193,7 +593,7 @@ impl World {
     }
 
     action holder_ends(self) -> World {
-        require !self.vacant;
+        require HOLDERS_CHANGE && !self.vacant;
         Self {
             ..self,
             vacant: true,
@@ -210,6 +610,7 @@ impl World {
             taken: None,
             late: {},
             heard: {},
+            past: self.past | self.heard,
             got: 0,
         }
     }
@@ -226,7 +627,22 @@ impl World {
                 late: {},
                 heard: self.heard | message,
                 twice: self.twice || (self.heard & message) != {},
-                got: if self.got > CAP { self.got } else { self.got + 1 },
+                got: if CAP == 0 || self.got > CAP { self.got } else { self.got + 1 },
+                watched:
+                    {
+                        p -> Watched {
+                            ..self.watched[p],
+                            owed:
+                                {
+                                    c for c in self.watched[p].owed if all e in events_in(
+                                        message,
+                                        p
+                                    ) {
+                                        !(c in comments_in(e))
+                                    }
+                                },
+                        } for p in PULLS
+                    },
             }
         }
     }
@@ -240,35 +656,179 @@ impl World {
         }.arrives(message)
     }
 
-    // ─── pr-watch ──────────────────────────────────────────────────────────
+    // ─── What pr-watch finds ───────────────────────────────────────────────
+
+    // Its copies of what is to be known are brought up to date as what is known itself.
+    fn follows(self, tries: Seq<Try>, unread: Set<Pull>) -> Seq<Try> {
+        if tries.len() == 0 {
+            []
+        } else {
+            let one = tries.head();
+            let now = Try {
+                ..one,
+                known:
+                    {
+                        p -> if p in unread {
+                            one.known[p]
+                        } else {
+                            one.known[p].looks(self.pulls[p], self.muted)
+                        } for p in one.known.keys()
+                    },
+                silence: if self.host.is == Beats { None } else { one.silence },
+            };
+            [now] ++ self.follows(tries.tail(), unread)
+        }
+    }
+
+    fn is_old(self) -> Bool {
+        self.host.is == Stopped || (self.host.is == Gone && self.missing > 0)
+    }
+
+    // In the words of `silence`.
+    fn beat(self) -> Int {
+        if self.host.is == Gone { 0 } else { self.host.outage }
+    }
+
+    // It reads what it can, and writes that down before it sends anything.
+    fn reads(self, unread: Set<Pull>) -> World {
+        let runs = self.host.is == Beats;
+        let quiet = {
+            About(p, self.pulls[p].head, e) for p in PULLS - unread,
+            e in self.truths(p) if kind(e) in self.muted
+        };
+        // A failure that is in doubt may have been told.
+        let quiet_if_taken = {
+            About(p, self.pulls[p].head, e) for p in {
+                q for q in PULLS - unread if tells(self.tries, About(q, self.pulls[q].head, Fails))
+            },
+            e in self.truths_if(p, true) if kind(e) in self.muted
+        };
+        Self {
+            ..self,
+            known:
+                {
+                    p -> if p in unread {
+                        self.known[p]
+                    } else {
+                        self.known[p].looks(self.pulls[p], self.muted)
+                    } for p in PULLS
+                },
+            tries:
+                if KEEPS_TRIES_UP_TO_DATE { self.follows(self.tries, unread) } else { self.tries },
+            silence: if runs { None } else { self.silence },
+            missing:
+                if self.host.is != Gone {
+                    0
+                } else {
+                    if self.missing > 0 { self.missing } else { self.host.outage }
+                },
+            was_old: if self.is_old() { Some(self.beat()) } else { None },
+            hushed: self.hushed | quiet | quiet_if_taken,
+            surely_hushed:
+                if self.tries.len() == 0 || self.taken != None {
+                    self.surely_hushed | {n for n in quiet if self.is_news(n)}
+                } else {
+                    self.surely_hushed
+                },
+            watched:
+                {p -> if p in unread { self.watched[p] } else { self.watches(p) } for p in PULLS},
+            beat_at: if runs { self.host.outage } else { self.beat_at },
+        }
+    }
+
+    // All these are of what is there after `reads`.
+    fn news_of(self, known: Map<Pull, Known>, unread: Set<Pull>) -> Set<Notice> {
+        {
+            About(p, self.pulls[p].head, e) for p in known.keys() - unread,
+            e in known[p].news(self.pulls[p])
+        }
+    }
+
+    fn branch_news(self) -> Set<Notice> {
+        {Broken(commit) for commit in 1..=self.broken if !(commit in self.told)}
+    }
+
+    // Right after the machine slept the file is old, though all is well. So it has to be old at two looks in a row.
+    fn host_news(self, was_old: Option<Int>) -> Set<Notice> {
+        let is_gone = self.host.is == Gone;
+        let is_told = self.silence != None && (is_gone || self.silence == Some(self.beat()));
+        if self.was_old != None && self.was_old == was_old && !is_told {
+            {Silent(if is_gone { self.missing } else { self.host.outage }, is_gone)}
+        } else {
+            {}
+        }
+    }
+
+    // Of the first try that would leave anything to tell.
+    fn owed(self, tries: Seq<Try>, unread: Set<Pull>) -> Set<Notice> {
+        if tries.len() == 0 || !ASKS_IF_A_TRY_HAS_NEWS {
+            {}
+        } else {
+            let news = self.news_of(tries.head().known, unread);
+            if news != {} { news } else { self.owed(tries.tail(), unread) }
+        }
+    }
+
+    fn pending(self, was_old: Option<Int>, unread: Set<Pull>) -> Set<Notice> {
+        self.branch_news() | self.host_news(was_old) | self.news_of(self.known, unread)
+    }
+
+    fn is_silent(self) -> Bool {
+        self.vacant || (CAP > 0 && self.wakes >= CAP)
+    }
+
+    // ─── What pr-watch sends ───────────────────────────────────────────────
 
     // What goes out now.
-    fn message(self) -> Set<Notice> {
-        let fresh = first_of(self.pending());
+    fn message(self, news: Set<Notice>) -> Set<Notice> {
+        let fresh = first_of(news);
         let is_full = self.tries.len() >= TRIES && !has(self.tries, fresh);
         if self.tries.len() > 0 && (is_full || !TELLS_IT_AS_IT_IS) {
-            self.tries[self.tries.len() - 1]
+            self.tries[self.tries.len() - 1].notices
         } else {
             fresh
         }
     }
 
-    fn is_silent(self) -> Bool {
-        self.pending() == {} || self.vacant || self.wakes >= CAP
-    }
-
-    fn writes_down(self, message: Set<Notice>) -> World {
-        let left = self.pending() - message;
+    fn writes_down(self, message: Set<Notice>, news: Set<Notice>, asks: Bool) -> World {
         let is_new = !has(self.tries, message);
+        // What is sent to find out can be more than there is to tell: only one of the tries was taken, or none.
+        let is_known = !asks
+        && (
+            (message & self.surely_hushed) != {}
+            || exists p in PULLS {
+                self.tells_only_old_comments(p, message)
+            }
+        );
+        let noted = if SETTLES_ONLY_WHAT_FITS { message } else { news };
+        let new = Try {
+            notices: message,
+            known:
+                {
+                    p -> self.known[p].settles(self.pulls[p], events_in(noted, p)) for p in {
+                        q for q in PULLS if events_in(noted, q) != {}
+                    }
+                },
+            silence:
+                if exists n in noted {
+                    outage_in(n) != {}
+                } {
+                    Some(self.beat())
+                } else {
+                    None
+                },
+        };
         Self {
             ..self,
-            tries: if is_new { self.tries.push(message) } else { self.tries },
-            stale: self.stale || (self.tries.len() < TRIES && !(message <= self.pending())),
+            tries: if is_new { self.tries.push(new) } else { self.tries },
+            // What was muted when it was news is not told later. Nor are comments that were all told, or muted.
+            twice: self.twice || (is_new && self.taken == None && is_known),
+            stale: self.stale || (self.tries.len() < TRIES && !(message <= news)),
             disordered:
                 self.disordered
                 || (
                     is_new
-                    && exists waits in left,
+                    && exists waits in news - message,
                     goes in message {
                         rank(waits) < rank(goes)
                     }
@@ -276,15 +836,43 @@ impl World {
         }
     }
 
+    fn tells_only_old_comments(self, p: Pull, message: Set<Notice>) -> Bool {
+        let told = events_in(self.heard | self.surely_hushed, p);
+        exists e in events_in(message, p) {
+            comments_in(e) != {}
+            && all c in comments_in(e) {
+                exists before in told {
+                    c in comments_in(before)
+                }
+            }
+        }
+    }
+
+    fn try_with(self, tries: Seq<Try>, message: Set<Notice>) -> Try {
+        if tries.len() == 1 || tries.head().notices == message {
+            tries.head()
+        } else {
+            self.try_with(tries.tail(), message)
+        }
+    }
+
     // ono-worker has something under the ID, and pr-watch knows what.
     fn settles(self, message: Set<Notice>, had: Set<Notice>) -> World {
-        let known = if SETTLES_WHAT_WAS_TAKEN { had } else { message };
-        let noted = if SETTLES_ONLY_WHAT_FITS { known } else { known | self.pending() };
+        let one = self.try_with(self.tries, if SETTLES_WHAT_WAS_TAKEN { had } else { message });
         Self {
             ..self,
-            told: self.told | (noted & self.is_true()),
-            lost: self.lost || !(noted <= self.heard),
-            wakes: if COUNTS_ITS_WAKES { self.wakes + 1 } else { self.wakes },
+            told:
+                self.told | {commit for commit in 1..=self.broken if Broken(commit) in one.notices},
+            known:
+                {
+                    p -> if p in one.known.keys() {
+                        one.known[p]
+                    } else {
+                        self.known[p]
+                    } for p in PULLS
+                },
+            silence: if one.silence != None { one.silence } else { self.silence },
+            wakes: if CAP > 0 && COUNTS_ITS_WAKES { self.wakes + 1 } else { self.wakes },
             tries: [],
             taken: None,
             late: {},
@@ -305,18 +893,26 @@ impl World {
         }
     }
 
-    fn sends(self, message: Set<Notice>, fate: Fate, stops: Bool) -> World {
-        let sent = self.writes_down(message);
+    fn sends(self, news: Set<Notice>, asks: Bool, fate: Fate, stops: Bool) -> World {
+        let message = self.message(news);
+        let sent = self.writes_down(message, news, asks);
         let is_kept = KEEPS_THE_ID && (WRITES_BEFORE_IT_SENDS || !stops);
+        let conflicts = self.taken != None && self.taken != Some(message);
+        // For certain, so this one is not a try.
+        let refused = Self {
+            ..sent,
+            tries: self.tries,
+        };
+        let there = sent.arrives(message);
+        let answered = match there.taken {
+            Some(had) => there.settles(message, had),
+            None => there,
+        };
         match fate {
-            Answered => {
-                let there = sent.arrives(message);
-                match there.taken {
-                    Some(had) => there.settles(message, had),
-                    None => there,
-                }
-            },
-            AnswerLost => sent.arrives(message).doubts(is_kept),
+            Answered => answered,
+            NoAnswerToTheQuestion => if conflicts { sent } else { answered },
+            QuestionRefused => if conflicts { refused } else { answered },
+            AnswerLost => there.doubts(is_kept),
             NeverCame => sent.doubts(is_kept),
             Delayed => (
                 if self.taken == None {
@@ -328,27 +924,43 @@ impl World {
                     sent
                 }
             ).doubts(is_kept),
-            // It looks for the ID first, so what it has it does not refuse.
-            Refused => match self.taken {
-                Some(had) => sent.settles(message, had),
-                None => Self {
-                    ..sent,
-                    tries: self.tries,
-                },
-            },
+            // It can look for the agent before it looks for the ID.
+            Refused => refused,
+            HolderUnknown => self,
         }
     }
 
-    action look(self, fate: Fate) -> World {
-        if self.is_silent() { self } else { self.sends(self.message(), fate, false) }
+    fn polls(self, fate: Fate, unread: Set<Pull>, stops: Bool) -> World {
+        let now = self.reads(unread);
+        let pending = now.pending(self.was_old, unread);
+        // If nothing is pending, but something would be if one of the tries was taken, that is sent, to find out.
+        let news = if pending == {} { now.owed(now.tries, unread) } else { pending };
+        if now.is_silent() {
+            now
+        } else if news == {} {
+            // That host-watch is silent takes two looks to see, or three.
+            let has_seen_all = unread == {}
+            && now.was_old == self.was_old
+            && now.missing == self.missing;
+            Self {
+                ..now,
+                lost: now.lost || (has_seen_all && !now.all_was_told()),
+            }
+        } else {
+            now.sends(news, pending == {}, fate, stops)
+        }
+    }
+
+    action look(self, fate: Fate, unread: Set<Pull>) -> World {
+        require unread == {} || GH_FAILS;
+        self.polls(fate, unread, false)
     }
 
     // It has been stopped when the answer would come, and starts again with the state file.
     action look_and_stop(self, arrives: Bool) -> World {
-        if self.is_silent() {
-            self
-        } else {
-            self.sends(self.message(), if arrives { AnswerLost } else { NeverCame }, true)
+        Self {
+            ..self.polls(if arrives { AnswerLost } else { NeverCame }, {}, true),
+            was_old: None,
         }
     }
 
@@ -356,8 +968,38 @@ impl World {
         any {
             self.branch_breaks(),
             any p: Pull,
-            fails: Bool {
-                self.push(p, fails)
+            checks: Checks {
+                self.push(p, checks)
+            },
+            any p: Pull,
+            checks: Checks {
+                self.checks_change(p, checks)
+            },
+            any p: Pull,
+            conflicts: Bool {
+                self.set_conflicts(p, conflicts)
+            },
+            any p: Pull {
+                self.comment(p)
+            },
+            any p: Pull {
+                self.uncomment(p)
+            },
+            any p: Pull,
+            end: End {
+                self.finish(p, end)
+            },
+            any p: Pull {
+                self.reopen(p)
+            },
+            self.host_stops(),
+            self.heartbeat_goes(),
+            self.host_runs(),
+            any k: Kind {
+                self.mute(k)
+            },
+            any k: Kind {
+                self.unmute(k)
             },
             self.hour_passes(),
             self.holder_ends(),
@@ -365,8 +1007,9 @@ impl World {
             any message in self.late {
                 self.comes_late(message)
             },
-            any fate: Fate {
-                self.look(fate)
+            any fate: Fate,
+            unread in PULLS.subsets() {
+                self.look(fate, unread)
             },
             any arrives: Bool {
                 self.look_and_stop(arrives)
@@ -374,8 +1017,142 @@ impl World {
         }
     }
 
+    // ─── What was told, whatever the state file says ───────────────────────
+
+    fn was_told(self, p: Pull, head: Int, e: Event) -> Bool {
+        About(p, head, e) in (self.heard | self.past | self.hushed)
+    }
+
+    // What there would be to say about a pull request now, if nobody had heard anything but of a failure.
+    fn truths(self, p: Pull) -> Set<Event> {
+        self.truths_if(p, self.was_told(p, self.pulls[p].head, Fails))
+    }
+
+    // `after`: whether they had heard of a failure at this head.
+    fn truths_if(self, p: Pull, after: Bool) -> Set<Event> {
+        let live = self.pulls[p];
+        if live.end != Open {
+            {Ends(live.end)}
+        } else {
+            let conflict: Set<Event> = if live.conflicts { {Conflicts} } else { {} };
+            let growth: Set<Event> = if live.comments != {} { {Grows(live.comments)} } else { {} };
+            result(live.checks, if after { {Fails} } else { {} }) | (
+                if live.checks == Red {
+                    {Fails}
+                } else {
+                    {}
+                }
+            ) | conflict | growth
+        }
+    }
+
+    // Whether nobody was told since it is so, though it may have been at an earlier head.
+    fn is_news(self, n: Notice) -> Bool {
+        match n {
+            About(p, _, e) => match e {
+                Conflicts => !self.conflict_was_told(p, self.watches(p)),
+                Ends(_) => !self.end_was_told(p, self.watches(p)),
+                _ => true,
+            },
+            _ => true,
+        }
+    }
+
+    fn conflict_was_told(self, p: Pull, seen: Watched) -> Bool {
+        match seen.conflicts_since {
+            None => true,
+            Some(since) => exists head in since..=self.pulls[p].head {
+                self.was_told(p, head, Conflicts)
+            },
+        }
+    }
+
+    fn end_was_told(self, p: Pull, seen: Watched) -> Bool {
+        seen.end == Open
+        || exists head in seen.ended_at..=self.pulls[p].head {
+            self.was_told(p, head, Ends(seen.end))
+        }
+    }
+
+    fn watches(self, p: Pull) -> Watched {
+        let live = self.pulls[p];
+        let before = self.watched[p];
+        if live.end != Open {
+            Watched {
+                ..before,
+                end: live.end,
+                ended_at: if before.end == live.end { before.ended_at } else { live.head },
+            }
+        } else {
+            let more = live.comments.len() - before.comments.len();
+            let newest = {
+                c for c in live.comments if {d for d in live.comments if d > c}.len() < more
+            };
+            Watched {
+                end: Open,
+                ended_at: 0,
+                conflicts_since:
+                    if !live.conflicts {
+                        None
+                    } else {
+                        if before.conflicts_since == None {
+                            Some(live.head)
+                        } else {
+                            before.conflicts_since
+                        }
+                    },
+                comments: live.comments,
+                owed:
+                    if Activity in self.muted {
+                        {}
+                    } else {
+                        (before.owed & live.comments) | newest
+                    },
+            }
+        }
+    }
+
+    // The same as at the last look is no news, also at another head.
+    fn all_was_told(self) -> Bool {
+        let told = self.heard | self.past | self.hushed;
+        (
+            all commit in 1..=self.broken {
+                Broken(commit) in told
+            }
+        )
+        && (
+            self.host.is == Beats
+            || exists outage in self.beat_at + 1..=self.host.outage {
+                Silent(outage, true) in told || Silent(outage, false) in told
+            }
+        )
+        && all p in PULLS {
+            self.all_was_told_about(p)
+        }
+    }
+
+    fn all_was_told_about(self, p: Pull) -> Bool {
+        let live = self.pulls[p];
+        let seen = self.watched[p];
+        if live.end != Open {
+            self.end_was_told(p, seen)
+        } else {
+            let after = self.was_told(p, live.head, Fails);
+            let passed = self.was_told(p, live.head, Passes(after));
+            let of_checks = match live.checks {
+                Running => true,
+                Red => after,
+                Green => passed,
+                Lacking => passed || self.was_told(p, live.head, Lacks(after)),
+                Unreadable => passed || self.was_told(p, live.head, CannotTell(after)),
+            };
+            of_checks && self.conflict_was_told(p, seen) && seen.owed == {}
+        }
+    }
+
     // ─── What has to hold ──────────────────────────────────────────────────
 
+    // When pr-watch has nothing to send, the orchestrators were told how things are.
     fn nothing_is_lost(self) -> Bool {
         !self.lost
     }
@@ -407,7 +1184,7 @@ impl World {
     }
 
     fn all_is_told(self) -> Bool {
-        self.pending() == {}
+        self.all_was_told() && self.tries.len() == 0
     }
 
     // Whatever went wrong, it can all still be told.
@@ -419,7 +1196,7 @@ impl World {
     fn no_conflict_comes(self) -> Bool {
         match self.taken {
             None => true,
-            Some(had) => self.is_silent() || self.message() == had,
+            Some(had) => self.is_silent() || self.branch_news() == {} || Broken(1) in had,
         }
     }
 
@@ -428,9 +1205,20 @@ impl World {
     }
 }
 
+// Two pull requests, an hourly cap, a role that changes hands, and messages that are full.
 model bundles {
+    const PULLS = {One, Two};
     const COMMITS = 1;
     const HEADS = 2;
+    const CHECKS = {Red, Green};
+    const RERUNS = false;
+    const CONFLICTS = false;
+    const ENDS = {};
+    const COMMENTS = 0;
+    const OUTAGES = 0;
+    const MUTABLE = {};
+    const HOLDERS_CHANGE = true;
+    const GH_FAILS = false;
     const ROOM = 2;
     const CAP = 2;
     const TRIES = 2;
@@ -441,6 +1229,8 @@ model bundles {
     const TELLS_IT_AS_IT_IS = true;
     const URGENT_FIRST = true;
     const COUNTS_ITS_WAKES = true;
+    const KEEPS_TRIES_UP_TO_DATE = true;
+    const ASKS_IF_A_TRY_HAS_NEWS = true;
     init = World::init;
     next = World::next;
     invariants = [
@@ -466,6 +1256,79 @@ model recovers {
     const HEADS = 1;
     invariants = [];
     properties = [World::it_never_gets_stuck];
+}
+
+// From here on, one kind of news at a time, about one pull request, with whatever can happen to it while a message is in doubt. The broken
+// commit is news that has nothing to do with it. Without any, nobody would learn what became of the message.
+model conflicts {
+    ..bundles;
+    const PULLS = {One};
+    const CHECKS = {Running};
+    const CONFLICTS = true;
+    const MUTABLE = {Conflicting};
+    const HOLDERS_CHANGE = false;
+    const GH_FAILS = true;
+    const ROOM = 9;
+    const CAP = 0;
+}
+
+model ends {
+    ..conflicts;
+    const CONFLICTS = false;
+    const ENDS = {Merged, Closed};
+    const MUTABLE = {Merge, Close};
+}
+
+model comments {
+    ..conflicts;
+    const HEADS = 0;
+    const CONFLICTS = false;
+    const COMMENTS = 3;
+    const MUTABLE = {Activity};
+}
+
+// Checks that run again on one head, and all that they can say.
+model reruns {
+    ..conflicts;
+    const HEADS = 1;
+    const CHECKS = {Running, Red, Green, Lacking, Unreadable};
+    const RERUNS = true;
+    const CONFLICTS = false;
+    const MUTABLE = {Pass};
+}
+
+// While a failure is in doubt, so is which pass is muted.
+model muted_failures {
+    ..reruns;
+    const CHECKS = {Red, Green, Lacking};
+    const MUTABLE = {Fail, PassAfter};
+}
+
+model muted_doubts {
+    ..reruns;
+    const CHECKS = {Red, Lacking, Unreadable};
+    const COMMITS = 0;
+    const MUTABLE = {Missing, Unverified};
+}
+
+model silence {
+    ..conflicts;
+    const PULLS = {};
+    const COMMITS = 2;
+    const CONFLICTS = false;
+    const OUTAGES = 2;
+    const MUTABLE = {};
+}
+
+// Several kinds of news about one pull request, which one try has together.
+model all_kinds {
+    ..conflicts;
+    const HEADS = 1;
+    const CHECKS = {Red, Green};
+    const ENDS = {Closed};
+    const COMMENTS = 1;
+    const MUTABLE = {};
+    const GH_FAILS = false;
 }
 
 // Controls. Each one has to fail.
@@ -518,6 +1381,49 @@ model counts_no_wakes {
     expect = invariant(World::no_more_messages_than_allowed);
 }
 
+// A late answer brings back what was so when the message was sent.
+model brings_back_a_conflict {
+    ..conflicts;
+    const KEEPS_TRIES_UP_TO_DATE = false;
+    invariants = [World::nothing_is_lost];
+    expect = invariant(World::nothing_is_lost);
+}
+
+model brings_back_an_end {
+    ..ends;
+    const KEEPS_TRIES_UP_TO_DATE = false;
+    invariants = [World::nothing_is_lost];
+    expect = invariant(World::nothing_is_lost);
+}
+
+model brings_back_a_count {
+    ..comments;
+    const KEEPS_TRIES_UP_TO_DATE = false;
+    invariants = [World::nothing_is_lost];
+    expect = invariant(World::nothing_is_lost);
+}
+
+model brings_back_what_was_muted {
+    ..comments;
+    const KEEPS_TRIES_UP_TO_DATE = false;
+    invariants = [World::nobody_is_told_twice];
+    expect = invariant(World::nobody_is_told_twice);
+}
+
+model brings_back_a_silence {
+    ..silence;
+    const KEEPS_TRIES_UP_TO_DATE = false;
+    invariants = [World::nothing_is_lost];
+    expect = invariant(World::nothing_is_lost);
+}
+
+model waits_for_other_news {
+    ..reruns;
+    const ASKS_IF_A_TRY_HAS_NEWS = false;
+    invariants = [World::nothing_is_lost];
+    expect = invariant(World::nothing_is_lost);
+}
+
 // Witnesses: the interesting states are reachable.
 model a_conflict_comes {
     ..bundles;
@@ -533,15 +1439,16 @@ model two_are_in_doubt {
 
 // ─── The real code ─────────────────────────────────────────────────────────
 
+// Each model has some of the actions, and together they have all.
 test bundles_drive {
     model = bundles;
     mode = drive;
     runtime = node;
     entry = "tools/pr-watch/drive/bundles.mjs";
     args = ["bundles"];
-    seeds = 2048;
+    seeds = 1024;
     steps = 60;
-    coverage = strict;
+    coverage = partial;
     disabled_every = 4;
     expect = ok;
 }
@@ -550,6 +1457,62 @@ test broken_branch_drive {
     ..bundles_drive;
     model = broken_branch;
     args = ["broken_branch"];
+    seeds = 512;
+}
+
+test conflicts_drive {
+    ..bundles_drive;
+    model = conflicts;
+    args = ["conflicts"];
+    seeds = 512;
+}
+
+test ends_drive {
+    ..bundles_drive;
+    model = ends;
+    args = ["ends"];
+    seeds = 512;
+}
+
+test comments_drive {
+    ..bundles_drive;
+    model = comments;
+    args = ["comments"];
+    seeds = 512;
+}
+
+test reruns_drive {
+    ..bundles_drive;
+    model = reruns;
+    args = ["reruns"];
+    seeds = 512;
+}
+
+test muted_failures_drive {
+    ..bundles_drive;
+    model = muted_failures;
+    args = ["muted_failures"];
+    seeds = 512;
+}
+
+test muted_doubts_drive {
+    ..bundles_drive;
+    model = muted_doubts;
+    args = ["muted_doubts"];
+    seeds = 512;
+}
+
+test silence_drive {
+    ..bundles_drive;
+    model = silence;
+    args = ["silence"];
+    seeds = 512;
+}
+
+test all_kinds_drive {
+    ..bundles_drive;
+    model = all_kinds;
+    args = ["all_kinds"];
     seeds = 512;
 }
 
@@ -623,5 +1586,47 @@ test passes_go_first {
 test counts_every_notice {
     ..bundles_drive;
     args = ["bundles", "counts_every_notice"];
+    expect = diverges;
+}
+
+test brings_back_a_conflict {
+    ..conflicts_drive;
+    args = ["conflicts", "brings_back_a_conflict"];
+    expect = diverges;
+}
+
+test brings_back_an_end {
+    ..ends_drive;
+    args = ["ends", "brings_back_an_end"];
+    expect = diverges;
+}
+
+test brings_back_a_count {
+    ..comments_drive;
+    args = ["comments", "brings_back_a_count"];
+    expect = diverges;
+}
+
+test brings_back_a_silence {
+    ..silence_drive;
+    args = ["silence", "brings_back_a_silence"];
+    expect = diverges;
+}
+
+test settles_a_late_answer_as_it_was {
+    ..all_kinds_drive;
+    args = ["all_kinds", "settles_a_late_answer_as_it_was"];
+    expect = diverges;
+}
+
+test waits_for_other_news {
+    ..reruns_drive;
+    args = ["reruns", "waits_for_other_news"];
+    expect = diverges;
+}
+
+test takes_the_same_words_for_the_same_news {
+    ..comments_drive;
+    args = ["comments", "takes_the_same_words_for_the_same_news"];
     expect = diverges;
 }

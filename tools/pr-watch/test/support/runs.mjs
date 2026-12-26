@@ -11,7 +11,10 @@ import { Hub, REPO } from "./hub.mjs";
 
 export const AGENT = "mac:worker";
 
-/** Takes each request ID once for each agent, and looks for that before it looks for the agent, as ono-worker does. */
+/**
+ * Takes each request ID once for each agent, and looks for that before it looks whether the agent still runs. ono-worker does too, but before
+ * both it refuses an agent that it no longer knows. For that see drive/bundles.mjs.
+ */
 export class Desk {
   live = new Set([AGENT]);
   reachable = true;

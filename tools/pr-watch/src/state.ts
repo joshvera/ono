@@ -1,6 +1,6 @@
 import { readFile, rename, writeFile } from "node:fs/promises";
-import type { Sending, Told, Try } from "#pr-watch/deliver";
-import type { Settles, Snapshot } from "#pr-watch/diff";
+import type { IfTaken, Sending, Told, Try } from "#pr-watch/deliver";
+import type { Snapshot } from "#pr-watch/diff";
 import { MERGEABLE, REVIEW_STATES } from "#pr-watch/github";
 import { fields, integer, json, list, map, matching, oneOf, text } from "#pr-watch/parse";
 import type { Parse } from "#pr-watch/parse";
@@ -41,40 +41,36 @@ const snapshot: Parse<Snapshot> = (value, at) => {
   };
 };
 
+const snapshots: Parse<Map<number, Snapshot>> = (value, at) =>
+  new Map([...map(snapshot)(value, at)].map(([number, one]) => [integer(1)(Number(number), at), one]));
+
 const repoState: Parse<RepoState> = (value, at) => {
   const { baselinedAt, prs } = fields(value, at);
-  return {
-    baselinedAt: count(baselinedAt, `${at}.baselinedAt`),
-    prs: new Map([...map(snapshot)(prs, `${at}.prs`)].map(([number, one]) => [integer(1)(Number(number), `${at}.prs`), one])),
-  };
+  return { baselinedAt: count(baselinedAt, `${at}.baselinedAt`), prs: snapshots(prs, `${at}.prs`) };
 };
 
-const settles: Parse<Settles> = (value, at) => {
-  const { state, mergeable, trusted, outsiders } = fields(value, at);
-  return {
-    ...(state === undefined ? {} : { state: oneOf(...STATES)(state, `${at}.state`) }),
-    ...(mergeable === undefined ? {} : { mergeable: oneOf(...MERGEABLE)(mergeable, `${at}.mergeable`) }),
-    ...(trusted === undefined ? {} : { trusted: count(trusted, `${at}.trusted`) }),
-    ...(outsiders === undefined ? {} : { outsiders: count(outsiders, `${at}.outsiders`) }),
-  };
-};
+/** Null stays null. */
+const orNull = <T>(parse: Parse<T>): Parse<T | null> => (value, at) => value === null ? null : parse(value, at);
 
 const told: Parse<Told> = (value, at) => {
   const one = fields(value, at);
   const about = oneOf("pull", "branch", "host-watch")(one.about, `${at}.about`);
   const common = { id: text(one.id, `${at}.id`), event: text(one.event, `${at}.event`), repo: text(one.repo, `${at}.repo`) };
   switch (about) {
-    case "pull": return {
-      ...common, about, pr: integer(1)(one.pr, `${at}.pr`), headSha: sha(one.headSha, `${at}.headSha`), settles: settles(one.settles, `${at}.settles`),
-    };
+    case "pull": return { ...common, about, pr: integer(1)(one.pr, `${at}.pr`), headSha: sha(one.headSha, `${at}.headSha`) };
     case "branch": return { ...common, about, headSha: sha(one.headSha, `${at}.headSha`) };
-    case "host-watch": return { ...common, about, silence: count(one.silence, `${at}.silence`) };
+    case "host-watch": return { ...common, about };
   }
+};
+
+const ifTaken: Parse<IfTaken> = (value, at) => {
+  const { prs, silence } = fields(value, at);
+  return { prs: map(snapshots)(prs, `${at}.prs`), silence: orNull(count)(silence, `${at}.silence`) };
 };
 
 const attempt: Parse<Try> = (value, at) => {
   const one = fields(value, at);
-  return { text: text(one.text, `${at}.text`), notices: list(told)(one.notices, `${at}.notices`) };
+  return { text: text(one.text, `${at}.text`), notices: list(told)(one.notices, `${at}.notices`), ifTaken: ifTaken(one.ifTaken, `${at}.ifTaken`) };
 };
 
 const sending: Parse<Sending> = (value, at) => {
@@ -92,21 +88,16 @@ export function parseState(source: string, at: string): State {
     repos: map(repoState)(repos, `${at}: repos`),
     wakes: map(list(count))(wakes, `${at}: wakes`),
     told: map(list(sha))(shas, `${at}: told`),
-    silence: silence === null ? null : count(silence, `${at}: silence`),
-    missingSince: missingSince === null ? null : count(missingSince, `${at}: missingSince`),
+    silence: orNull(count)(silence, `${at}: silence`),
+    missingSince: orNull(count)(missingSince, `${at}: missingSince`),
     sending: map(sending)(open, `${at}: sending`),
   };
 }
 
-export const writeState = ({ repos, wakes, told, silence, missingSince, sending }: State): string => `${JSON.stringify({
-  version: 1,
-  repos: Object.fromEntries([...repos].map(([name, { baselinedAt, prs }]) => [name, { baselinedAt, prs: Object.fromEntries(prs) }])),
-  wakes: Object.fromEntries(wakes),
-  told: Object.fromEntries(told),
-  silence,
-  missingSince,
-  sending: Object.fromEntries(sending),
-}, null, 1)}\n`;
+/** Each map becomes an object. */
+const plain = (_key: string, value: unknown): unknown => value instanceof Map ? Object.fromEntries(value) : value;
+
+export const writeState = (state: State): string => `${JSON.stringify({ version: 1, ...state }, plain, 1)}\n`;
 
 /** Whether there is no such file. */
 export const isMissing = (error: unknown): boolean => error instanceof Error && "code" in error && error.code === "ENOENT";
