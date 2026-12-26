@@ -125,7 +125,7 @@ test("a crash after the message leads to no second prompt, also if the counts ch
   assert.equal(boss.texts.length, 1);
 });
 
-test("of several messages whose answers were lost, the one that was taken is settled, and the rest is told once", async t => {
+test("a message that is lost and then answered by nobody is taken once, and what happened meanwhile is told once after it", async t => {
   const { worker, project, boss } = await team(t);
   const post = through(worker);
   let lost = null;
@@ -138,7 +138,7 @@ test("of several messages whose answers were lost, the one that was taken is set
   hub.open(7);
   hub.open(8);
   await watch.poll();
-  // The first never comes, the second does, the third would have been another one.
+  // The message about #7 never comes. Then it does, twice, and no answer comes back. All the while there is more news.
   for (const [number, how] of [[7, "message"], [8, "answer"], [7, "answer"]]) {
     lost = how;
     if (hub.prs.get(number).statusCheckRollup.length > 0) hub.push(number, 2);
@@ -149,7 +149,9 @@ test("of several messages whose answers were lost, the one that was taken is set
   lost = null;
   for (let polls = 0; polls < 3; polls++) await watch.poll();
   await readsOn(boss, 2);
-  assert.deepEqual(boss.texts.map(text => text.match(/#\d at \d{7}/g)), [["#7 at 1111111", "#8 at 1111111"], ["#7 at 2222222"]]);
+  assert.deepEqual(boss.texts.map(text => text.match(/#\d at \d{7}/g).sort()), [["#7 at 1111111"], ["#7 at 2222222", "#8 at 1111111"]]);
+  assert.equal(new Set(watch.log.filter(({ pr }) => pr === 8).map(({ requestId }) => requestId)).size, 1);
+  assert.deepEqual(watch.log.map(({ result }) => result), ["failed", "failed", "failed", "duplicate", "delivered", "delivered"]);
 });
 
 test("the largest message is taken by ono-worker, and by nobody twice", async t => {

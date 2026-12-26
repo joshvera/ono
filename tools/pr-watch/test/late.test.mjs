@@ -1,4 +1,4 @@
-// An answer that is lost, and what changes before it is known that the message was taken after all.
+// A message whose answer is lost, or that never comes, and what changes before pr-watch knows that ono-worker has it.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { connect } from "../src/ono.ts";
@@ -37,17 +37,24 @@ const change = (number, fields) => ({ hub }) => hub.change(number, fields);
 const push = (number, digit) => ({ hub }) => hub.push(number, digit);
 const comment = login => ({ hub }) => hub.comment(7, login);
 const uncomment = ({ hub }) => hub.uncomment(7);
-/** News that has nothing to do with the rest. Something has to be sent, or nobody learns what became of the first message. */
+/** News that has nothing to do with the rest. */
 const other = checks(8, { a: "FAILURE" });
 
-/** What agents got, one short line for each notice. */
+/** What agents got, one short line for each notice, in the order in which they got it. */
 const heard = ({ prompts }) => prompts.flatMap(({ text }) =>
   [...text.matchAll(/(?:#\d|default branch) at \d{7}: [\da-z ]+|host-watch has [a-z ]+/g)].map(([line]) => line.trim()));
+/**
+ * By what it is about, in the order in which it came. In which message a notice comes depends on when the answers do. Its place among those
+ * about the same thing must not: a failure that is heard after the pass that followed it leaves the wrong last word.
+ */
+const bySubject = lines => Object.groupBy(lines, line => line.startsWith("host-watch") ? "host-watch" : line.slice(0, line.indexOf(" at ")));
 
 const OTHERS = "#8 at 1111111: checks failed";
+const FAILED = "#7 at 1111111: checks failed";
+const PASSED = "#7 at 1111111: checks passed";
 /**
- * Each step is what changes, and how often pr-watch then looks. After `lost`, no answer to a message comes back until the next step. After `soon`,
- * the next change comes right after the look that finds out what was taken. `told` is what the orchestrator gets, with the answers or without.
+ * Each step is what changes, and how often pr-watch then looks. After `lost`, a message goes wrong in the way of the run until the next step:
+ * its answer does not come back, or it does not come at all. `told` is what the orchestrator gets, in that order for each thing, whatever the way.
  */
 const lost = (...changes) => ({ changes, isLost: true, looks: 1 });
 const soon = (...changes) => ({ changes, isLost: false, looks: 1 });
@@ -99,20 +106,34 @@ const STORIES = {
       lost(checks(7, { a: "FAILURE" })), lost(mutes("checks-fail", "checks-pass-after"), checks(7, { b: "FAILURE" })),
       lost(checks(7, { b: "SUCCESS" }), change(8, { mergeable: "CONFLICTING" })), then(mutes()),
     ],
-    told: ["#7 at 1111111: checks failed", "#8 at 1111111: conflicts with its base branch"],
+    told: [FAILED, "#8 at 1111111: conflicts with its base branch"],
   },
   "a failure of the next head is told, and one of the same head once": {
     steps: [lost(checks(7, { a: "FAILURE" })), lost(checks(8, { a: "FAILURE" })), then(push(7, 2), checks(7, { a: "FAILURE" }))],
-    told: ["#7 at 1111111: checks failed", OTHERS, "#7 at 2222222: checks failed"],
+    told: [FAILED, OTHERS, "#7 at 2222222: checks failed"],
   },
   "that checks pass again is told, though nothing else is news": {
     steps: [then(checks(7, { a: "SUCCESS" })), lost(checks(7, { a: "FAILURE" })), then(checks(7, { a: "SUCCESS" }))],
-    told: ["#7 at 1111111: checks passed", "#7 at 1111111: checks failed", "#7 at 1111111: checks passed"],
+    told: [PASSED, FAILED, PASSED],
   },
   "that checks pass after a failure is told, though a pass alone is muted": {
     options: { mute: ["checks-pass"] },
     steps: [lost(checks(7, { a: "FAILURE" })), then(checks(7, { a: "SUCCESS" }))],
-    told: ["#7 at 1111111: checks failed", "#7 at 1111111: checks passed"],
+    told: [FAILED, PASSED],
+  },
+  // The failure is heard late or not at all, and the checks have passed by the next look. Whoever then hears of the failure has to hear after
+  // it that they pass: the last word is what counts.
+  "that checks pass is the last word, though they failed once more before anybody could be told": {
+    steps: [
+      then(checks(7, { a: "SUCCESS" })), lost(checks(7, { a: "FAILURE" })), soon(checks(7, { a: "SUCCESS" })), soon(checks(7, { a: "FAILURE" })),
+      then(checks(7, { a: "SUCCESS" })),
+    ],
+    told: [PASSED, FAILED, PASSED],
+  },
+  "also where only a pass after a failure is news": {
+    options: { mute: ["checks-pass"] },
+    steps: [lost(checks(7, { a: "FAILURE" })), soon(checks(7, { a: "SUCCESS" })), soon(checks(7, { a: "FAILURE" })), then(checks(7, { a: "SUCCESS" }))],
+    told: [FAILED, PASSED],
   },
   "a host-watch that ran again and then lost its file is told": {
     steps: [{ ...lost(stops), looks: 8 }, soon(beats, other), { ...then(it => { it.beat = null; }), looks: 9 }],
@@ -131,6 +152,8 @@ const STORIES = {
     told: ["default branch at 2222222: checks failed", "default branch at 3333333: checks failed"],
   },
 };
+/** What goes wrong with a message after `lost`: the field of the desk that makes it so. */
+const WAYS = { "with the answers": null, "without the answers": "loses", "without the messages": "drops" };
 
 /** Without `wakes`: when a message counts is another matter. */
 const settled = it => {
@@ -139,23 +162,24 @@ const settled = it => {
 };
 
 for (const [name, { options, steps, told }] of Object.entries(STORIES)) {
-  test(`after a lost answer: ${name}`, async () => {
+  test(`whatever becomes of a message: ${name}`, async () => {
     const ends = [];
-    for (const isLossy of [false, true]) {
+    for (const [way, fault] of Object.entries(WAYS)) {
       const it = await start(options);
       for (const { changes, isLost, looks } of steps) {
         for (const apply of changes) apply(it);
-        it.desk.loses = isLossy && isLost ? BUNDLE : null;
+        Object.assign(it.desk, { loses: null, drops: null }, isLost && fault !== null ? { [fault]: BUNDLE } : {});
         for (let look = 0; look < looks; look++) await it.poll();
       }
-      assert.deepEqual(heard(it.desk).sort(), [...told].sort(), isLossy ? "without the answers" : "with the answers");
+      assert.deepEqual(bySubject(heard(it.desk)), bySubject(told), way);
       ends.push(settled(it));
     }
-    assert.deepEqual(ends[1], ends[0], "and what is written down is the same");
+    for (const end of ends.slice(1)) assert.deepEqual(end, ends[0], "and what is written down is the same");
+    assert.deepEqual(ends[0].sending, {});
   });
 }
 
-test("what the last orchestrator may have been told is no news to the next one", async () => {
+test("the next orchestrator gets what the last one may not have got, and then how things are by then", async () => {
   const it = await start();
   checks(7, { a: "SUCCESS" })(it);
   await it.poll();
@@ -165,10 +189,17 @@ test("what the last orchestrator may have been told is no news to the next one",
   Object.assign(it.desk, { loses: null, holder: "mac:next" });
   it.desk.live.add("mac:next");
   checks(7, { a: "SUCCESS" })(it);
+  for (let look = 0; look < 3; look++) await it.poll();
+  assert.deepEqual(JSON.parse(it.saved).sending, {}, "nothing stays open for the one that is gone");
+  let calls = 0;
+  it.desk.before = () => { calls += 1; };
   await it.poll();
-  await it.poll();
-  assert.deepEqual(it.desk.prompts.map(({ agentId }) => agentId), ["mac:boss", "mac:boss"]);
+  assert.equal(calls, 0, "with nothing owed and nothing pending, ono-worker is not asked");
   assert.equal(it.fine, true);
+  assert.deepEqual(it.desk.prompts.map(({ agentId, text }) => `${agentId} ${text.match(/checks [a-z]+/)}`), [
+    "mac:boss checks passed", "mac:boss checks failed", "mac:next checks failed", "mac:next checks passed",
+  ]);
+  assert.equal(new Set(it.desk.prompts.slice(1, 3).map(({ requestId, text }) => `${requestId} ${text}`)).size, 1, "as it was, under its ID");
 });
 
 test("a repository that now belongs to another project keeps what that one was told", async () => {
@@ -187,4 +218,55 @@ test("a repository that now belongs to another project keeps what that one was t
   for (let look = 0; look < 3; look++) await it.poll();
   const told = it.desk.prompts.flatMap(({ text }) => text.split("\n")).filter(line => line.includes(`${REPO}#7 at 2222222: checks failed`));
   assert.equal(told.length, 1);
+  assert.deepEqual(JSON.parse(it.saved).sending, {});
+});
+
+test("a project that the configuration no longer has still gets the message that is owed to it", async () => {
+  const it = await start({ hostWatch: null });
+  it.desk.drops = BUNDLE;
+  checks(7, { a: "FAILURE" })(it);
+  await it.poll();
+  it.desk.drops = null;
+  it.projectId = "p2";
+  it.restart();
+  await it.poll();
+  assert.deepEqual(heard(it.desk), [FAILED]);
+  assert.deepEqual(it.log.map(({ projectId, result }) => `${projectId} ${result}`), ["p1 failed", "p1 delivered"]);
+  assert.deepEqual(JSON.parse(it.saved).sending, {});
+});
+
+test("a message that ono-worker refuses for certain is taken back, and the next one says how things are by then", async () => {
+  const it = await start();
+  const announced = () => JSON.parse(it.saved).repos[REPO].prs[7].announced;
+  // It says that the agent has ended, and that the same call will never be taken.
+  it.desk.live.delete("mac:boss");
+  checks(7, { a: "FAILURE" })(it);
+  await it.poll();
+  assert.equal(it.fine, false);
+  assert.deepEqual([announced(), JSON.parse(it.saved).sending], [[], {}]);
+  it.desk.live.add("mac:boss");
+  push(7, 2)(it);
+  checks(7, { a: "SUCCESS" })(it);
+  for (let look = 0; look < 3; look++) await it.poll();
+  assert.deepEqual(heard(it.desk), ["#7 at 2222222: checks passed"]);
+  assert.deepEqual(announced(), ["checks-pass"]);
+});
+
+test("a message that was owed before is not taken back when it is refused: too much has happened since", async () => {
+  const it = await start();
+  it.desk.drops = BUNDLE;
+  change(7, { mergeable: "CONFLICTING" })(it);
+  await it.poll();
+  const owed = JSON.parse(it.saved).sending.p1;
+  Object.assign(it.desk, { drops: null });
+  it.desk.live.delete("mac:boss");
+  push(7, 2)(it);
+  await it.poll();
+  assert.deepEqual(JSON.parse(it.saved).sending.p1, owed);
+  it.desk.live.add("mac:boss");
+  change(7, { mergeable: "MERGEABLE" })(it);
+  await it.poll();
+  change(7, { mergeable: "CONFLICTING" })(it);
+  for (let look = 0; look < 3; look++) await it.poll();
+  assert.deepEqual(heard(it.desk), ["#7 at 1111111: conflicts with its base branch", "#7 at 2222222: conflicts with its base branch"]);
 });

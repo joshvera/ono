@@ -1,5 +1,5 @@
 import { readFile, rename, writeFile } from "node:fs/promises";
-import type { IfTaken, Sending, Told, Try } from "#pr-watch/deliver";
+import type { Owed, Told } from "#pr-watch/deliver";
 import type { Snapshot } from "#pr-watch/diff";
 import { MERGEABLE, REVIEW_STATES } from "#pr-watch/github";
 import { fields, integer, json, list, map, matching, oneOf, text } from "#pr-watch/parse";
@@ -16,8 +16,8 @@ export type State = {
   silence: number | null;
   /** Since when its file is missing, in milliseconds since 1970. Saved, because a notice about that is named after it. */
   missingSince: number | null;
-  /** By project, what was sent and may have been taken. */
-  sending: Map<string, Sending>;
+  /** By project, the message that is written down as told and that ono-worker may not have yet. */
+  sending: Map<string, Owed>;
 };
 
 export const empty = (): State => ({ repos: new Map(), wakes: new Map(), told: new Map(), silence: null, missingSince: null, sending: new Map() });
@@ -63,21 +63,9 @@ const told: Parse<Told> = (value, at) => {
   }
 };
 
-const ifTaken: Parse<IfTaken> = (value, at) => {
-  const { prs, silence } = fields(value, at);
-  return { prs: map(snapshots)(prs, `${at}.prs`), silence: orNull(count)(silence, `${at}.silence`) };
-};
-
-const attempt: Parse<Try> = (value, at) => {
+const owed: Parse<Owed> = (value, at) => {
   const one = fields(value, at);
-  return { text: text(one.text, `${at}.text`), notices: list(told)(one.notices, `${at}.notices`), ifTaken: ifTaken(one.ifTaken, `${at}.ifTaken`) };
-};
-
-const sending: Parse<Sending> = (value, at) => {
-  const { agentId, requestId, tries } = fields(value, at);
-  return {
-    agentId: text(agentId, `${at}.agentId`), requestId: text(requestId, `${at}.requestId`), tries: list(attempt)(tries, `${at}.tries`),
-  };
+  return { requestId: text(one.requestId, `${at}.requestId`), text: text(one.text, `${at}.text`), notices: list(told)(one.notices, `${at}.notices`) };
 };
 
 export function parseState(source: string, at: string): State {
@@ -90,7 +78,7 @@ export function parseState(source: string, at: string): State {
     told: map(list(sha))(shas, `${at}: told`),
     silence: orNull(count)(silence, `${at}: silence`),
     missingSince: orNull(count)(missingSince, `${at}: missingSince`),
-    sending: map(sending)(open, `${at}: sending`),
+    sending: map(owed)(open, `${at}: sending`),
   };
 }
 

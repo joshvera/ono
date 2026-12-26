@@ -26,6 +26,8 @@ export class Desk {
   prompts = [];
   /** The answer to a prompt with this in its request ID gets lost. */
   loses = null;
+  /** A prompt with this in its request ID never comes. */
+  drops = null;
 
   #run(name, args) {
     const refuse = (code, retry) => ({ isError: true, structuredContent: { error: { code, message: "no", retry } } });
@@ -50,6 +52,7 @@ export class Desk {
     this.before();
     if (!this.reachable) throw new Error("no network");
     const { id, params: { name, arguments: args } } = JSON.parse(body);
+    if (this.drops !== null && args.requestId?.includes(this.drops)) throw new Error("no network");
     const result = this.#run(name, args);
     if (this.loses !== null && args.requestId?.includes(this.loses)) throw new Error("the connection was closed");
     return { ok: true, status: 200, text: async () => JSON.stringify({ jsonrpc: "2.0", id, result }) };

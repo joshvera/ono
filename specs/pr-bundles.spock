@@ -5,28 +5,32 @@
 // configuration and host-watch go on changing.
 //
 // A message is the set of its notices. `look` is one poll of pr-watch, which sends one message at most. ono-worker takes one message under each
-// request ID, and answers whether it has just taken this one, had it already (duplicate), or had another one under this ID (conflict). Then
-// pr-watch sends the earlier ones again, to learn which. A look can go wrong in many ways: the answer is lost, the message never came, it comes
-// later, it is refused for certain, or one of these happens to what is asked after a conflict. The process can also stop between the message and
-// the moment at which its answer would be written down.
+// request ID, and answers whether it has just taken it or had it already. A look can go wrong in many ways: the answer is lost, the message
+// never came, it comes later, or it is refused for certain. The process can also stop between the message and the moment at which its answer
+// would be written down.
 //
-// `told`, `known`, `silence`, `missing`, `wakes` and `tries` are the state file. A try is a message that was sent under the current request ID and may
-// have been taken. The file is written before a message is sent. Most of what is known about a pull request is not only added to: a conflict goes
-// away, a pull request is reopened, comments are deleted, a new head makes what was told about the last one void. So each try has its own copy of
-// what is to be known if it was taken, and every look brings all copies up to date (`Known::looks`). When it turns out that one was taken, however
-// late, its copy is what is known. Nothing is settled onto a state that has moved on.
+// The rule. What the state file says was told is what the orchestrators heard, in the order in which they heard it, but for one message: the
+// one that is `owed`. A message is written down as told, and as owed, before it is sent, at the look that found its news. Until pr-watch
+// knows that ono-worker has it, every look sends it again, word for word and under its ID, and nothing else. So it is taken once, nothing
+// overtakes it, and no answer changes what is known: whenever an answer comes, what it says is written down already. Only if ono-worker says
+// for certain that it took nothing is a new message taken back, at the same look, as if it had not been sent.
 //
-// `taken` and `late` are ono-worker and the network, for the current ID: once that is known to be taken, the next message has another ID, and
-// whatever still comes under the old one is no second prompt.
+// The price is that a message whose answer was lost is told as it was, however late. The one after it says how things are by then.
 //
-// The hour is one step that takes all wakes back. A new holder of the role has another agent ID, for which ono-worker has nothing yet.
+// `told`, `known`, `silence`, `missing`, `wakes` and `owed` are the state file. `there` and `late` are ono-worker and the network: whether it
+// has the message that is owed under its ID, and which messages are still on their way to it.
 //
-// History, only to state properties: `heard` is what this holder of the role got, `past` what those before got, and `hushed` what was muted when it
-// was true, or would have been if a message in doubt was taken. `surely_hushed` is the part that was news without any doubt. `got` is how many
-// messages came in this hour. `watched` and `beat_at` are what the looks have seen, whatever was told. `lost` says that a look
-// had nothing to send although the orchestrators were not told how things are, `twice` that somebody heard something again or that something muted
-// was sent, `stale` that a message had what was no longer true when it was put together, and `disordered` that something waits although what is
-// less urgent went out.
+// The hour is one step that takes all wakes back. A new holder of the role has another agent ID, for which ono-worker has nothing yet. So it
+// gets what is owed too, whether the last one got it or not.
+//
+// History, only to state properties. `heard` is every message that an orchestrator got, in the order in which they came: what a notice means
+// depends on what was heard before it, so a set would not do. `mine` is what this holder of the role got, and `hushed` what was muted when it
+// was true, or would have been once the message that is owed is heard. `surely_hushed` is the part that was news without any doubt. `got` is
+// how many messages came in this hour. `watched` and `beat_at` are what the looks have seen, whatever was told. `lost` says that a look had
+// nothing to send although the orchestrators were not told how things are, `lost_to_a_set` the same for a history without an order, `twice` that somebody heard something again or that something
+// muted was sent, `strayed` that a message came that was not the one that is owed, `forgot` that pr-watch stopped sending a message that
+// this holder never got, `stale` that a message which was refused for certain was told later as it was, and `disordered` that something
+// waits although what is less urgent went out.
 //
 // The tests at the end replay the same models against the real code: tools/pr-watch/drive/bundles.mjs.
 
@@ -48,18 +52,18 @@ const GH_FAILS: Bool;
 // How many notices one message has room for, and how many messages an hour may have, or 0 for no limit.
 const ROOM: Int;
 const CAP: Int;
-// How many different messages are tried under one ID. After that, the last one is repeated as it is.
-const TRIES: Int;
 // What pr-watch does.
 const WRITES_BEFORE_IT_SENDS: Bool;
 const KEEPS_THE_ID: Bool;
-const SETTLES_WHAT_WAS_TAKEN: Bool;
+const KEEPS_WHAT_IS_IN_DOUBT: Bool;
+const TAKES_BACK_ONLY_WHAT_WAS_REFUSED: Bool;
+const TAKES_BACK_WHAT_WAS_REFUSED: Bool;
+const KEEPS_WHAT_IS_REFUSED_LATER: Bool;
+const OWED_GOES_FIRST: Bool;
+const NEEDS_NO_NEWS_TO_SEND_IT: Bool;
 const SETTLES_ONLY_WHAT_FITS: Bool;
-const TELLS_IT_AS_IT_IS: Bool;
 const URGENT_FIRST: Bool;
 const COUNTS_ITS_WAKES: Bool;
-const KEEPS_TRIES_UP_TO_DATE: Bool;
-const ASKS_IF_A_TRY_HAS_NEWS: Bool;
 
 type Pull =
     | One
@@ -237,23 +241,12 @@ struct Host {
     outage: 0..=OUTAGES,
 }
 
-// A message that may have been taken, and what is to be known if it was.
-struct Try {
-    notices: Set<Notice>,
-    // Of the pull requests in it.
-    known: Map<Pull, Known>,
-    silence: Option<Int>,
-}
-
 type Fate =
     | Answered
     | AnswerLost
     | NeverCame
     | Delayed
     | Refused
-    // It is answered. But if it conflicts, the question which one was taken gets no answer, or is refused.
-    | NoAnswerToTheQuestion
-    | QuestionRefused
     // Nobody says who has the role.
     | HolderUnknown
 
@@ -275,27 +268,32 @@ struct World {
     muted: Set<Kind>,
     vacant: Bool,
     // The state file. `silence` is the outage that was told, or 0 if its file was gone, and `missing` the one at which that was first seen.
+    // `owed` is the message that is written down as told, and that ono-worker may not have yet.
     told: Set<Int>,
     known: Map<Pull, Known>,
     silence: Option<Int>,
     missing: 0..=OUTAGES,
     wakes: 0..=CAP,
-    tries: Seq<Try>,
+    owed: Option<Set<Notice>>,
     // Only in memory: the heartbeat, if it was too old at the last look. In the words of `silence`.
     was_old: Option<Int>,
     // ono-worker, and what is still on its way to it.
-    taken: Option<Set<Notice>>,
+    there: Bool,
     late: Set<Set<Notice>>,
     // History.
-    heard: Set<Notice>,
-    past: Set<Notice>,
+    heard: Seq<Set<Notice>>,
+    mine: Set<Notice>,
     hushed: Set<Notice>,
     surely_hushed: Set<Notice>,
     got: 0..=CAP + 1,
     watched: Map<Pull, Watched>,
     beat_at: 0..=OUTAGES,
+    refused: Bool,
     lost: Bool,
+    lost_to_a_set: Bool,
     twice: Bool,
+    strayed: Bool,
+    forgot: Bool,
     stale: Bool,
     disordered: Bool,
 }
@@ -336,14 +334,6 @@ fn first_of(notices: Set<Notice>) -> Set<Notice> {
     {n for n in notices if {m for m in notices if place(m) < place(n)}.len() < ROOM}
 }
 
-fn has(q: Seq<Try>, message: Set<Notice>) -> Bool {
-    if q.len() == 0 { false } else { q.head().notices == message || has(q.tail(), message) }
-}
-
-fn tells(q: Seq<Try>, n: Notice) -> Bool {
-    if q.len() == 0 { false } else { n in q.head().notices || tells(q.tail(), n) }
-}
-
 fn is_about(n: Notice, p: Pull) -> Bool {
     match n {
         About(q, _, _) => q == p,
@@ -377,6 +367,61 @@ fn outage_in(n: Notice) -> Set<Int> {
     }
 }
 
+fn is_at(n: Notice, p: Pull, head: Int) -> Bool {
+    match n {
+        About(q, at, _) => q == p && at == head,
+        _ => false,
+    }
+}
+
+fn is_a_pass(e: Event) -> Bool {
+    match e {
+        Passes(_) => true,
+        _ => false,
+    }
+}
+
+// Whether it is news only because of a failure before it.
+fn follows_a_failure(e: Event) -> Bool {
+    match e {
+        Passes(after) => after,
+        Lacks(after) => after,
+        CannotTell(after) => after,
+        _ => false,
+    }
+}
+
+fn all_of(q: Seq<Set<Notice>>) -> Set<Notice> {
+    if q.len() == 0 { {} } else { q.head() | all_of(q.tail()) }
+}
+
+// What was heard about the checks of this head after the last failure of them that was heard, or at all if none was.
+fn since_failure(q: Seq<Set<Notice>>, p: Pull, head: Int, so_far: Set<Event>) -> Set<Event> {
+    if q.len() == 0 {
+        so_far
+    } else {
+        let now = {event_of(n) for n in q.head() if is_at(n, p, head)};
+        since_failure(q.tail(), p, head, if Fails in now { {} } else { so_far | now })
+    }
+}
+
+// Whether each notice that follows a failure came after a message with that failure, or after it was muted.
+fn in_order(q: Seq<Set<Notice>>, before: Set<Notice>) -> Bool {
+    if q.len() == 0 {
+        true
+    } else {
+        (
+            all n in q.head() {
+                match n {
+                    About(p, head, e) => !follows_a_failure(e) || About(p, head, Fails) in before,
+                    _ => true,
+                }
+            }
+        )
+        && in_order(q.tail(), before | q.head())
+    }
+}
+
 impl World {
     action init() -> World {
         let live = Live {
@@ -406,19 +451,23 @@ impl World {
             silence: None,
             missing: 0,
             wakes: 0,
-            tries: [],
+            owed: None,
             was_old: None,
-            taken: None,
+            there: false,
             late: {},
-            heard: {},
-            past: {},
+            heard: [],
+            mine: {},
             hushed: {},
             surely_hushed: {},
             got: 0,
             watched: {p -> nothing for p in PULLS},
             beat_at: 0,
+            refused: false,
             lost: false,
+            lost_to_a_set: false,
             twice: false,
+            strayed: false,
+            forgot: false,
             stale: false,
             disordered: false,
         }
@@ -600,54 +649,62 @@ impl World {
         }
     }
 
-    // What the last one may have got under the current ID is told to this one too.
+    // It has heard nothing, and ono-worker has nothing for it under any ID. What was on its way to the last one is no longer to an orchestrator.
     action successor_comes(self) -> World {
         require self.vacant;
         Self {
             ..self,
             vacant: false,
-            tries: [],
-            taken: None,
+            there: false,
             late: {},
-            heard: {},
-            past: self.past | self.heard,
+            mine: {},
             got: 0,
         }
     }
 
     // ─── ono-worker ────────────────────────────────────────────────────────
 
+    // An orchestrator gets it. What the next holder of the role gets again is the same message, in the same place.
+    fn hears(self, message: Set<Notice>) -> World {
+        let is_last = self.heard.len() > 0 && self.heard[self.heard.len() - 1] == message;
+        Self {
+            ..self,
+            heard: if is_last { self.heard } else { self.heard.push(message) },
+            mine: self.mine | message,
+            twice: self.twice || (self.mine & message) != {},
+            strayed: self.strayed || self.owed != Some(message),
+            got: if CAP == 0 || self.got > CAP { self.got } else { self.got + 1 },
+            watched:
+                {
+                    p -> Watched {
+                        ..self.watched[p],
+                        owed:
+                            {
+                                c for c in self.watched[p].owed if all e in events_in(message, p) {
+                                    !(c in comments_in(e))
+                                }
+                            },
+                    } for p in PULLS
+                },
+        }
+    }
+
+    // It comes to ono-worker, which takes what is owed once under its ID. So a copy that is still on its way will be nothing new. Under an ID
+    // of its own it would be.
     fn arrives(self, message: Set<Notice>) -> World {
-        if self.taken != None {
+        let is_owed = self.owed == Some(message);
+        if KEEPS_THE_ID && is_owed && self.there {
             self
         } else {
             Self {
-                ..self,
-                taken: Some(message),
-                late: {},
-                heard: self.heard | message,
-                twice: self.twice || (self.heard & message) != {},
-                got: if CAP == 0 || self.got > CAP { self.got } else { self.got + 1 },
-                watched:
-                    {
-                        p -> Watched {
-                            ..self.watched[p],
-                            owed:
-                                {
-                                    c for c in self.watched[p].owed if all e in events_in(
-                                        message,
-                                        p
-                                    ) {
-                                        !(c in comments_in(e))
-                                    }
-                                },
-                        } for p in PULLS
-                    },
+                ..self.hears(message),
+                there: self.there || is_owed,
+                late: if KEEPS_THE_ID { self.late - {message} } else { self.late },
             }
         }
     }
 
-    // An earlier message comes after pr-watch has given up waiting for its answer.
+    // An earlier copy comes after pr-watch has given up waiting for its answer.
     action comes_late(self, message: Set<Notice>) -> World {
         require message in self.late;
         Self {
@@ -658,28 +715,6 @@ impl World {
 
     // ─── What pr-watch finds ───────────────────────────────────────────────
 
-    // Its copies of what is to be known are brought up to date as what is known itself.
-    fn follows(self, tries: Seq<Try>, unread: Set<Pull>) -> Seq<Try> {
-        if tries.len() == 0 {
-            []
-        } else {
-            let one = tries.head();
-            let now = Try {
-                ..one,
-                known:
-                    {
-                        p -> if p in unread {
-                            one.known[p]
-                        } else {
-                            one.known[p].looks(self.pulls[p], self.muted)
-                        } for p in one.known.keys()
-                    },
-                silence: if self.host.is == Beats { None } else { one.silence },
-            };
-            [now] ++ self.follows(tries.tail(), unread)
-        }
-    }
-
     fn is_old(self) -> Bool {
         self.host.is == Stopped || (self.host.is == Gone && self.missing > 0)
     }
@@ -689,6 +724,13 @@ impl World {
         if self.host.is == Gone { 0 } else { self.host.outage }
     }
 
+    fn owes(self, n: Notice) -> Bool {
+        match self.owed {
+            Some(message) => n in message,
+            None => false,
+        }
+    }
+
     // It reads what it can, and writes that down before it sends anything.
     fn reads(self, unread: Set<Pull>) -> World {
         let runs = self.host.is == Beats;
@@ -696,10 +738,10 @@ impl World {
             About(p, self.pulls[p].head, e) for p in PULLS - unread,
             e in self.truths(p) if kind(e) in self.muted
         };
-        // A failure that is in doubt may have been told.
-        let quiet_if_taken = {
+        // A failure that is owed is heard before anything else is. So what follows it is muted as if it had been heard.
+        let quiet_after_what_is_owed = {
             About(p, self.pulls[p].head, e) for p in {
-                q for q in PULLS - unread if tells(self.tries, About(q, self.pulls[q].head, Fails))
+                q for q in PULLS - unread if self.owes(About(q, self.pulls[q].head, Fails))
             },
             e in self.truths_if(p, true) if kind(e) in self.muted
         };
@@ -713,8 +755,6 @@ impl World {
                         self.known[p].looks(self.pulls[p], self.muted)
                     } for p in PULLS
                 },
-            tries:
-                if KEEPS_TRIES_UP_TO_DATE { self.follows(self.tries, unread) } else { self.tries },
             silence: if runs { None } else { self.silence },
             missing:
                 if self.host.is != Gone {
@@ -723,9 +763,9 @@ impl World {
                     if self.missing > 0 { self.missing } else { self.host.outage }
                 },
             was_old: if self.is_old() { Some(self.beat()) } else { None },
-            hushed: self.hushed | quiet | quiet_if_taken,
+            hushed: self.hushed | quiet | quiet_after_what_is_owed,
             surely_hushed:
-                if self.tries.len() == 0 || self.taken != None {
+                if self.owed == None || self.there {
                     self.surely_hushed | {n for n in quiet if self.is_news(n)}
                 } else {
                     self.surely_hushed
@@ -759,16 +799,6 @@ impl World {
         }
     }
 
-    // Of the first try that would leave anything to tell.
-    fn owed(self, tries: Seq<Try>, unread: Set<Pull>) -> Set<Notice> {
-        if tries.len() == 0 || !ASKS_IF_A_TRY_HAS_NEWS {
-            {}
-        } else {
-            let news = self.news_of(tries.head().known, unread);
-            if news != {} { news } else { self.owed(tries.tail(), unread) }
-        }
-    }
-
     fn pending(self, was_old: Option<Int>, unread: Set<Pull>) -> Set<Notice> {
         self.branch_news() | self.host_news(was_old) | self.news_of(self.known, unread)
     }
@@ -779,65 +809,72 @@ impl World {
 
     // ─── What pr-watch sends ───────────────────────────────────────────────
 
-    // What goes out now.
-    fn message(self, news: Set<Notice>) -> Set<Notice> {
-        let fresh = first_of(news);
-        let is_full = self.tries.len() >= TRIES && !has(self.tries, fresh);
-        if self.tries.len() > 0 && (is_full || !TELLS_IT_AS_IT_IS) {
-            self.tries[self.tries.len() - 1].notices
-        } else {
-            fresh
+    // Whether it is still so, whatever the state file says.
+    fn is_so(self, n: Notice) -> Bool {
+        match n {
+            Broken(_) => true,
+            Silent(_, _) => self.host.is != Beats,
+            About(p, head, e) => self.pulls[p].head == head && self.holds(p, e),
         }
     }
 
-    fn writes_down(self, message: Set<Notice>, news: Set<Notice>, asks: Bool) -> World {
-        let is_new = !has(self.tries, message);
-        // What is sent to find out can be more than there is to tell: only one of the tries was taken, or none.
-        let is_known = !asks
-        && (
-            (message & self.surely_hushed) != {}
-            || exists p in PULLS {
-                self.tells_only_old_comments(p, message)
-            }
-        );
+    fn holds(self, p: Pull, e: Event) -> Bool {
+        let live = self.pulls[p];
+        match e {
+            Ends(end) => live.end == end,
+            Fails => live.end == Open && live.checks == Red,
+            Passes(_) => live.end == Open && live.checks == Green,
+            Lacks(_) => live.end == Open && live.checks == Lacking,
+            CannotTell(_) => live.end == Open && live.checks == Unreadable,
+            Conflicts => live.end == Open && live.conflicts,
+            Grows(comments) => live.end == Open && comments <= live.comments,
+        }
+    }
+
+    // The news is written down as told, and the message as owed. `news` is from this look, so nothing is settled onto a state that has moved on.
+    fn writes_down(self, message: Set<Notice>, news: Set<Notice>) -> World {
         let noted = if SETTLES_ONLY_WHAT_FITS { message } else { news };
-        let new = Try {
-            notices: message,
-            known:
-                {
-                    p -> self.known[p].settles(self.pulls[p], events_in(noted, p)) for p in {
-                        q for q in PULLS if events_in(noted, q) != {}
-                    }
-                },
+        // What was muted when it was news is not told later. Nor are comments that were all told, or muted.
+        let is_known = (message & self.surely_hushed) != {}
+        || exists p in PULLS {
+            self.tells_only_old_comments(p, message)
+        };
+        Self {
+            ..self,
+            told: self.told | {commit for commit in 1..=self.broken if Broken(commit) in noted},
+            known: {p -> self.known[p].settles(self.pulls[p], events_in(noted, p)) for p in PULLS},
             silence:
                 if exists n in noted {
                     outage_in(n) != {}
                 } {
                     Some(self.beat())
                 } else {
-                    None
+                    self.silence
                 },
-        };
-        Self {
-            ..self,
-            tries: if is_new { self.tries.push(new) } else { self.tries },
-            // What was muted when it was news is not told later. Nor are comments that were all told, or muted.
-            twice: self.twice || (is_new && self.taken == None && is_known),
-            stale: self.stale || (self.tries.len() < TRIES && !(message <= news)),
+            owed: Some(message),
+            there: false,
+            refused: false,
+            twice: self.twice || is_known,
+            forgot: self.forgot || self.is_unheard(),
             disordered:
                 self.disordered
-                || (
-                    is_new
-                    && exists waits in news - message,
-                    goes in message {
-                        rank(waits) < rank(goes)
-                    }
-                ),
+                || exists waits in news - message,
+                goes in message {
+                    rank(waits) < rank(goes)
+                },
+        }
+    }
+
+    // Whether this holder has not got the message that is owed.
+    fn is_unheard(self) -> Bool {
+        match self.owed {
+            Some(message) => !(message <= self.mine),
+            None => false,
         }
     }
 
     fn tells_only_old_comments(self, p: Pull, message: Set<Notice>) -> Bool {
-        let told = events_in(self.heard | self.surely_hushed, p);
+        let told = events_in(all_of(self.heard) | self.surely_hushed, p);
         exists e in events_in(message, p) {
             comments_in(e) != {}
             && all c in comments_in(e) {
@@ -848,84 +885,120 @@ impl World {
         }
     }
 
-    fn try_with(self, tries: Seq<Try>, message: Set<Notice>) -> Try {
-        if tries.len() == 1 || tries.head().notices == message {
-            tries.head()
-        } else {
-            self.try_with(tries.tail(), message)
-        }
-    }
-
-    // ono-worker has something under the ID, and pr-watch knows what.
-    fn settles(self, message: Set<Notice>, had: Set<Notice>) -> World {
-        let one = self.try_with(self.tries, if SETTLES_WHAT_WAS_TAKEN { had } else { message });
+    // pr-watch knows that ono-worker has it. That is one wake.
+    fn is_taken(self) -> World {
         Self {
             ..self,
-            told:
-                self.told | {commit for commit in 1..=self.broken if Broken(commit) in one.notices},
-            known:
-                {
-                    p -> if p in one.known.keys() {
-                        one.known[p]
-                    } else {
-                        self.known[p]
-                    } for p in PULLS
-                },
-            silence: if one.silence != None { one.silence } else { self.silence },
             wakes: if CAP > 0 && COUNTS_ITS_WAKES { self.wakes + 1 } else { self.wakes },
-            tries: [],
-            taken: None,
-            late: {},
+            owed: None,
+            there: false,
+            refused: false,
+            forgot: self.forgot || self.is_unheard(),
         }
     }
 
-    // Nobody knows what became of it. Without its ID, the next message would be another one to ono-worker.
-    fn doubts(self, is_kept: Bool) -> World {
-        if is_kept {
-            self
-        } else {
+    // Nobody knows what became of it. `before` is how the state file was before the message was written down.
+    fn doubts(self, before: World) -> World {
+        if !TAKES_BACK_ONLY_WHAT_WAS_REFUSED {
+            self.takes_back(before)
+        } else if !KEEPS_WHAT_IS_IN_DOUBT {
             Self {
                 ..self,
-                tries: [],
-                taken: None,
-                late: {},
+                owed: None,
+                there: false,
+                forgot: self.forgot || self.is_unheard(),
             }
+        } else {
+            self
         }
     }
 
-    fn sends(self, news: Set<Notice>, asks: Bool, fate: Fate, stops: Bool) -> World {
-        let message = self.message(news);
-        let sent = self.writes_down(message, news, asks);
-        let is_kept = KEEPS_THE_ID && (WRITES_BEFORE_IT_SENDS || !stops);
-        let conflicts = self.taken != None && self.taken != Some(message);
-        // For certain, so this one is not a try.
-        let refused = Self {
-            ..sent,
-            tries: self.tries,
-        };
-        let there = sent.arrives(message);
-        let answered = match there.taken {
-            Some(had) => there.settles(message, had),
-            None => there,
+    // As if it had not been sent. Nothing else was looked at since it was written down.
+    fn takes_back(self, before: World) -> World {
+        Self {
+            ..self,
+            told: before.told,
+            known: before.known,
+            silence: before.silence,
+            owed: None,
+            there: false,
+        }
+    }
+
+    // A new message, with what is pending.
+    fn sends(self, news: Set<Notice>, fate: Fate, stops: Bool) -> World {
+        let message = first_of(news);
+        let written = self.writes_down(message, news);
+        // What a process that stops now leaves behind.
+        let sent = if WRITES_BEFORE_IT_SENDS || !stops {
+            written
+        } else {
+            Self {
+                ..written,
+                told: self.told,
+                known: self.known,
+                silence: self.silence,
+                owed: self.owed,
+            }
         };
         match fate {
-            Answered => answered,
-            NoAnswerToTheQuestion => if conflicts { sent } else { answered },
-            QuestionRefused => if conflicts { refused } else { answered },
-            AnswerLost => there.doubts(is_kept),
-            NeverCame => sent.doubts(is_kept),
-            Delayed => (
-                if self.taken == None {
-                    Self {
-                        ..sent,
-                        late: sent.late | {message},
-                    }
-                } else {
-                    sent
+            Answered => sent.arrives(message).is_taken(),
+            AnswerLost => sent.arrives(message).doubts(self),
+            NeverCame => sent.doubts(self),
+            Delayed => Self {
+                ..sent,
+                late: sent.late | {message},
+            }.doubts(self),
+            // For certain.
+            Refused => if TAKES_BACK_WHAT_WAS_REFUSED {
+                sent.takes_back(self)
+            } else {
+                Self {
+                    ..sent,
+                    refused: true,
                 }
-            ).doubts(is_kept),
-            // It can look for the agent before it looks for the ID.
-            Refused => refused,
+            },
+            HolderUnknown => self,
+        }
+    }
+
+    // What is owed, word for word and under its ID. Whatever a look has found since, the state file stays as it is.
+    fn sends_again(self, message: Set<Notice>, fate: Fate) -> World {
+        let sent = Self {
+            ..self,
+            there: KEEPS_THE_ID && self.there,
+            stale:
+                self.stale
+                || (
+                    self.refused
+                    && exists n in message {
+                        !self.is_so(n)
+                    }
+                ),
+        };
+        match fate {
+            Answered => sent.arrives(message).is_taken(),
+            AnswerLost => sent.arrives(message),
+            NeverCame => sent,
+            Delayed => if sent.there {
+                sent
+            } else {
+                Self {
+                    ..sent,
+                    late: sent.late | {message},
+                }
+            },
+            // It stays owed. By now it cannot be taken back, and an earlier copy of it may have come.
+            Refused => if KEEPS_WHAT_IS_REFUSED_LATER {
+                sent
+            } else {
+                Self {
+                    ..sent,
+                    owed: None,
+                    there: false,
+                    forgot: sent.forgot || sent.is_unheard(),
+                }
+            },
             HolderUnknown => self,
         }
     }
@@ -933,21 +1006,28 @@ impl World {
     fn polls(self, fate: Fate, unread: Set<Pull>, stops: Bool) -> World {
         let now = self.reads(unread);
         let pending = now.pending(self.was_old, unread);
-        // If nothing is pending, but something would be if one of the tries was taken, that is sent, to find out.
-        let news = if pending == {} { now.owed(now.tries, unread) } else { pending };
-        if now.is_silent() {
+        // That host-watch is silent takes two looks to see, or three.
+        let has_seen_all = unread == {}
+        && now.was_old == self.was_old
+        && now.missing == self.missing;
+        let idle = Self {
+            ..now,
+            lost: now.lost || (has_seen_all && !now.all_was_told(true)),
+            lost_to_a_set: now.lost_to_a_set || (has_seen_all && !now.all_was_told(false)),
+        };
+        if now.is_silent() || fate == HolderUnknown {
             now
-        } else if news == {} {
-            // That host-watch is silent takes two looks to see, or three.
-            let has_seen_all = unread == {}
-            && now.was_old == self.was_old
-            && now.missing == self.missing;
-            Self {
-                ..now,
-                lost: now.lost || (has_seen_all && !now.all_was_told()),
-            }
         } else {
-            now.sends(news, pending == {}, fate, stops)
+            match now.owed {
+                Some(message) => if pending != {} && !OWED_GOES_FIRST {
+                    now.sends(pending, fate, stops)
+                } else if pending == {} && !NEEDS_NO_NEWS_TO_SEND_IT {
+                    idle
+                } else {
+                    now.sends_again(message, fate)
+                },
+                None => if pending == {} { idle } else { now.sends(pending, fate, stops) },
+            }
         }
     }
 
@@ -1020,7 +1100,7 @@ impl World {
     // ─── What was told, whatever the state file says ───────────────────────
 
     fn was_told(self, p: Pull, head: Int, e: Event) -> Bool {
-        About(p, head, e) in (self.heard | self.past | self.hushed)
+        About(p, head, e) in (all_of(self.heard) | self.hushed)
     }
 
     // What there would be to say about a pull request now, if nobody had heard anything but of a failure.
@@ -1112,9 +1192,10 @@ impl World {
         }
     }
 
-    // The same as at the last look is no news, also at another head.
-    fn all_was_told(self) -> Bool {
-        let told = self.heard | self.past | self.hushed;
+    // The same as at the last look is no news, also at another head. `ordered` is false only for a control: what a history without an order
+    // would say.
+    fn all_was_told(self, ordered: Bool) -> Bool {
+        let told = all_of(self.heard) | self.hushed;
         (
             all commit in 1..=self.broken {
                 Broken(commit) in told
@@ -1127,24 +1208,43 @@ impl World {
             }
         )
         && all p in PULLS {
-            self.all_was_told_about(p)
+            self.all_was_told_about(p, ordered)
         }
     }
 
-    fn all_was_told_about(self, p: Pull) -> Bool {
+    fn all_was_told_about(self, p: Pull, ordered: Bool) -> Bool {
         let live = self.pulls[p];
         let seen = self.watched[p];
         if live.end != Open {
             self.end_was_told(p, seen)
         } else {
             let after = self.was_told(p, live.head, Fails);
-            let passed = self.was_told(p, live.head, Passes(after));
+            // Only what came after the last failure that they heard of says that it is over.
+            let since = if ordered {
+                since_failure(self.heard, p, live.head, {})
+            } else {
+                {event_of(n) for n in all_of(self.heard) if is_at(n, p, live.head)}
+            };
+            let passed = (
+                if ordered {
+                    exists e in since {
+                        is_a_pass(e)
+                    }
+                } else {
+                    Passes(after) in since
+                }
+            )
+            || About(p, live.head, Passes(after)) in self.hushed;
             let of_checks = match live.checks {
                 Running => true,
                 Red => after,
                 Green => passed,
-                Lacking => passed || self.was_told(p, live.head, Lacks(after)),
-                Unreadable => passed || self.was_told(p, live.head, CannotTell(after)),
+                Lacking => passed
+                || Lacks(after) in since
+                || About(p, live.head, Lacks(after)) in self.hushed,
+                Unreadable => passed
+                || CannotTell(after) in since
+                || About(p, live.head, CannotTell(after)) in self.hushed,
             };
             of_checks && self.conflict_was_told(p, seen) && seen.owed == {}
         }
@@ -1152,17 +1252,72 @@ impl World {
 
     // ─── What has to hold ──────────────────────────────────────────────────
 
-    // When pr-watch has nothing to send, the orchestrators were told how things are.
+    // When pr-watch has nothing to send, the orchestrators were told how things are, by what they heard last.
     fn nothing_is_lost(self) -> Bool {
         !self.lost
+    }
+
+    // Only for a control: what `nothing_is_lost` would be if it asked what was heard, and not when.
+    fn nothing_is_lost_to_a_set(self) -> Bool {
+        !self.lost_to_a_set
     }
 
     fn nobody_is_told_twice(self) -> Bool {
         !self.twice
     }
 
-    // Unless so many messages are in doubt that the last one is repeated.
-    fn nothing_out_of_date_is_told_as_news(self) -> Bool {
+    // Nobody hears that checks pass after a failure before hearing of the failure.
+    fn what_follows_a_failure_is_heard_after_it(self) -> Bool {
+        in_order(self.heard, self.hushed)
+    }
+
+    // So nothing overtakes it, and nothing comes that is not written down.
+    fn only_what_is_owed_is_heard(self) -> Bool {
+        !self.strayed
+    }
+
+    fn only_what_is_owed_is_on_its_way(self) -> Bool {
+        (!self.there || self.owed != None)
+        && all message in self.late {
+            self.owed == Some(message)
+        }
+    }
+
+    // pr-watch stops sending a message only once the holder of the role has it, or when it is taken back.
+    fn what_is_owed_is_not_forgotten(self) -> Bool {
+        !self.forgot
+    }
+
+    // What the state file says was told, somebody heard, or it was muted, or it is owed.
+    fn the_file_says_what_was_heard_or_is_owed(self) -> Bool {
+        let said = all_of(self.heard) | self.hushed | (
+            match self.owed {
+                Some(message) => message,
+                None => ({}),
+            }
+        );
+        (
+            all commit in self.told {
+                Broken(commit) in said
+            }
+        )
+        && (
+            all p in PULLS {
+                all e in self.known[p].announced {
+                    About(p, self.known[p].head, e) in said
+                }
+            }
+        )
+        && match self.silence {
+            Some(outage) => exists n in said {
+                outage in outage_in(n)
+            },
+            None => true,
+        }
+    }
+
+    // What ono-worker refused for certain is told as it is by the next look, not as it was.
+    fn nothing_refused_is_told_late(self) -> Bool {
         !self.stale
     }
 
@@ -1175,16 +1330,8 @@ impl World {
         self.got <= CAP
     }
 
-    // So a conflict can always be resolved.
-    fn what_was_taken_is_written_down(self) -> Bool {
-        match self.taken {
-            None => true,
-            Some(message) => has(self.tries, message),
-        }
-    }
-
     fn all_is_told(self) -> Bool {
-        self.all_was_told() && self.tries.len() == 0
+        self.all_was_told(true) && self.owed == None
     }
 
     // Whatever went wrong, it can all still be told.
@@ -1193,15 +1340,18 @@ impl World {
     }
 
     // Witnesses.
-    fn no_conflict_comes(self) -> Bool {
-        match self.taken {
-            None => true,
-            Some(had) => self.is_silent() || self.branch_news() == {} || Broken(1) in had,
+    fn nothing_is_ever_owed_for_long(self) -> Bool {
+        self.owed == None || self.there
+    }
+
+    fn nothing_out_of_date_is_ever_heard(self) -> Bool {
+        all n in self.mine {
+            self.is_so(n) || !self.owes(n)
         }
     }
 
-    fn never_are_two_in_doubt(self) -> Bool {
-        self.tries.len() < 2
+    fn nothing_ever_comes_late(self) -> Bool {
+        self.late == {}
     }
 }
 
@@ -1221,25 +1371,30 @@ model bundles {
     const GH_FAILS = false;
     const ROOM = 2;
     const CAP = 2;
-    const TRIES = 2;
     const WRITES_BEFORE_IT_SENDS = true;
     const KEEPS_THE_ID = true;
-    const SETTLES_WHAT_WAS_TAKEN = true;
+    const KEEPS_WHAT_IS_IN_DOUBT = true;
+    const TAKES_BACK_ONLY_WHAT_WAS_REFUSED = true;
+    const TAKES_BACK_WHAT_WAS_REFUSED = true;
+    const KEEPS_WHAT_IS_REFUSED_LATER = true;
+    const OWED_GOES_FIRST = true;
+    const NEEDS_NO_NEWS_TO_SEND_IT = true;
     const SETTLES_ONLY_WHAT_FITS = true;
-    const TELLS_IT_AS_IT_IS = true;
     const URGENT_FIRST = true;
     const COUNTS_ITS_WAKES = true;
-    const KEEPS_TRIES_UP_TO_DATE = true;
-    const ASKS_IF_A_TRY_HAS_NEWS = true;
     init = World::init;
     next = World::next;
     invariants = [
         World::nothing_is_lost,
         World::nobody_is_told_twice,
-        World::nothing_out_of_date_is_told_as_news,
+        World::what_follows_a_failure_is_heard_after_it,
+        World::only_what_is_owed_is_heard,
+        World::only_what_is_owed_is_on_its_way,
+        World::what_is_owed_is_not_forgotten,
+        World::the_file_says_what_was_heard_or_is_owed,
+        World::nothing_refused_is_told_late,
         World::the_most_urgent_goes_first,
         World::no_more_messages_than_allowed,
-        World::what_was_taken_is_written_down,
     ];
     deadlock = false;
 }
@@ -1258,8 +1413,8 @@ model recovers {
     properties = [World::it_never_gets_stuck];
 }
 
-// From here on, one kind of news at a time, about one pull request, with whatever can happen to it while a message is in doubt. The broken
-// commit is news that has nothing to do with it. Without any, nobody would learn what became of the message.
+// From here on, one kind of news at a time, about one pull request, with whatever can happen to it while a message is owed. The broken commit
+// is news that has nothing to do with it.
 model conflicts {
     ..bundles;
     const PULLS = {One};
@@ -1297,7 +1452,7 @@ model reruns {
     const MUTABLE = {Pass};
 }
 
-// While a failure is in doubt, so is which pass is muted.
+// While a failure is owed, the pass after it can be muted.
 model muted_failures {
     ..reruns;
     const CHECKS = {Red, Green, Lacking};
@@ -1311,6 +1466,17 @@ model muted_doubts {
     const MUTABLE = {Missing, Unverified};
 }
 
+// A failure and the pass after it, while the role changes hands.
+model handover {
+    ..reruns;
+    const HEADS = 2;
+    const CHECKS = {Red, Green};
+    const COMMITS = 0;
+    const MUTABLE = {};
+    const HOLDERS_CHANGE = true;
+    const GH_FAILS = false;
+}
+
 model silence {
     ..conflicts;
     const PULLS = {};
@@ -1320,7 +1486,7 @@ model silence {
     const MUTABLE = {};
 }
 
-// Several kinds of news about one pull request, which one try has together.
+// Several kinds of news about one pull request, which one message has together.
 model all_kinds {
     ..conflicts;
     const HEADS = 1;
@@ -1346,9 +1512,79 @@ model takes_a_new_id_each_time {
     expect = invariant(World::nobody_is_told_twice);
 }
 
-model takes_a_conflict_for_a_yes {
+// After an answer that was lost, the message counts as taken.
+model takes_a_doubt_for_a_yes {
     ..bundles;
-    const SETTLES_WHAT_WAS_TAKEN = false;
+    const KEEPS_WHAT_IS_IN_DOUBT = false;
+    invariants = [World::what_is_owed_is_not_forgotten];
+    expect = invariant(World::what_is_owed_is_not_forgotten);
+}
+
+model loses_what_was_in_doubt {
+    ..takes_a_doubt_for_a_yes;
+    invariants = [World::nothing_is_lost];
+    expect = invariant(World::nothing_is_lost);
+}
+
+model takes_a_doubt_for_a_refusal {
+    ..bundles;
+    const TAKES_BACK_ONLY_WHAT_WAS_REFUSED = false;
+    invariants = [World::nobody_is_told_twice];
+    expect = invariant(World::nobody_is_told_twice);
+}
+
+model forgets_what_is_refused_later {
+    ..bundles;
+    const KEEPS_WHAT_IS_REFUSED_LATER = false;
+    invariants = [World::nothing_is_lost];
+    expect = invariant(World::nothing_is_lost);
+}
+
+model keeps_what_was_refused {
+    ..bundles;
+    const TAKES_BACK_WHAT_WAS_REFUSED = false;
+    invariants = [World::nothing_refused_is_told_late];
+    expect = invariant(World::nothing_refused_is_told_late);
+}
+
+// News goes out while a message is owed. Then a pass after a failure can come to somebody who never heard of the failure, and the failure
+// after it. All of it was heard at some time, so only the order shows that the last word is wrong.
+model tells_the_news_first {
+    ..reruns;
+    const OWED_GOES_FIRST = false;
+    invariants = [World::what_follows_a_failure_is_heard_after_it];
+    expect = invariant(World::what_follows_a_failure_is_heard_after_it);
+}
+
+model overtakes_what_is_owed {
+    ..tells_the_news_first;
+    invariants = [World::only_what_is_owed_is_heard];
+    expect = invariant(World::only_what_is_owed_is_heard);
+}
+
+// Under a new ID every copy is taken, also one that comes late: after the pass that followed the failure, the failure is heard again. Nothing
+// was left out, so only the order shows that the last word is wrong.
+model hears_an_old_failure_last {
+    ..handover;
+    const HEADS = 1;
+    const HOLDERS_CHANGE = false;
+    const KEEPS_THE_ID = false;
+    invariants = [World::nothing_is_lost];
+    expect = invariant(World::nothing_is_lost);
+}
+
+// The same model, in full, for a history that is a set: it finds nothing. That is why `heard` has an order.
+model a_set_does_not_show_it {
+    ..handover;
+    const HEADS = 1;
+    const HOLDERS_CHANGE = false;
+    const KEEPS_THE_ID = false;
+    invariants = [World::nothing_is_lost_to_a_set];
+}
+
+model waits_for_news_to_send_it {
+    ..reruns;
+    const NEEDS_NO_NEWS_TO_SEND_IT = false;
     invariants = [World::nothing_is_lost];
     expect = invariant(World::nothing_is_lost);
 }
@@ -1358,13 +1594,6 @@ model forgets_what_had_no_room {
     const SETTLES_ONLY_WHAT_FITS = false;
     invariants = [World::nothing_is_lost];
     expect = invariant(World::nothing_is_lost);
-}
-
-model repeats_it_word_for_word {
-    ..bundles;
-    const TELLS_IT_AS_IT_IS = false;
-    invariants = [World::nothing_out_of_date_is_told_as_news];
-    expect = invariant(World::nothing_out_of_date_is_told_as_news);
 }
 
 model passes_go_first {
@@ -1381,60 +1610,23 @@ model counts_no_wakes {
     expect = invariant(World::no_more_messages_than_allowed);
 }
 
-// A late answer brings back what was so when the message was sent.
-model brings_back_a_conflict {
-    ..conflicts;
-    const KEEPS_TRIES_UP_TO_DATE = false;
-    invariants = [World::nothing_is_lost];
-    expect = invariant(World::nothing_is_lost);
-}
-
-model brings_back_an_end {
-    ..ends;
-    const KEEPS_TRIES_UP_TO_DATE = false;
-    invariants = [World::nothing_is_lost];
-    expect = invariant(World::nothing_is_lost);
-}
-
-model brings_back_a_count {
-    ..comments;
-    const KEEPS_TRIES_UP_TO_DATE = false;
-    invariants = [World::nothing_is_lost];
-    expect = invariant(World::nothing_is_lost);
-}
-
-model brings_back_what_was_muted {
-    ..comments;
-    const KEEPS_TRIES_UP_TO_DATE = false;
-    invariants = [World::nobody_is_told_twice];
-    expect = invariant(World::nobody_is_told_twice);
-}
-
-model brings_back_a_silence {
-    ..silence;
-    const KEEPS_TRIES_UP_TO_DATE = false;
-    invariants = [World::nothing_is_lost];
-    expect = invariant(World::nothing_is_lost);
-}
-
-model waits_for_other_news {
-    ..reruns;
-    const ASKS_IF_A_TRY_HAS_NEWS = false;
-    invariants = [World::nothing_is_lost];
-    expect = invariant(World::nothing_is_lost);
-}
-
 // Witnesses: the interesting states are reachable.
-model a_conflict_comes {
+model a_message_stays_owed {
     ..bundles;
-    invariants = [World::no_conflict_comes];
-    expect = invariant(World::no_conflict_comes);
+    invariants = [World::nothing_is_ever_owed_for_long];
+    expect = invariant(World::nothing_is_ever_owed_for_long);
 }
 
-model two_are_in_doubt {
+model a_message_is_out_of_date_when_it_is_heard {
+    ..reruns;
+    invariants = [World::nothing_out_of_date_is_ever_heard];
+    expect = invariant(World::nothing_out_of_date_is_ever_heard);
+}
+
+model a_message_comes_late {
     ..bundles;
-    invariants = [World::never_are_two_in_doubt];
-    expect = invariant(World::never_are_two_in_doubt);
+    invariants = [World::nothing_ever_comes_late];
+    expect = invariant(World::nothing_ever_comes_late);
 }
 
 // ─── The real code ─────────────────────────────────────────────────────────
@@ -1502,6 +1694,13 @@ test muted_doubts_drive {
     seeds = 512;
 }
 
+test handover_drive {
+    ..bundles_drive;
+    model = handover;
+    args = ["handover"];
+    seeds = 512;
+}
+
 test silence_drive {
     ..bundles_drive;
     model = silence;
@@ -1529,15 +1728,9 @@ test takes_a_new_id_each_time {
     expect = diverges;
 }
 
-test takes_a_conflict_for_a_yes {
+test takes_a_doubt_for_a_yes {
     ..bundles_drive;
-    args = ["bundles", "takes_a_conflict_for_a_yes"];
-    expect = diverges;
-}
-
-test guesses_which_was_taken {
-    ..bundles_drive;
-    args = ["bundles", "guesses_which_was_taken"];
+    args = ["bundles", "takes_a_doubt_for_a_yes"];
     expect = diverges;
 }
 
@@ -1547,33 +1740,33 @@ test takes_a_doubt_for_a_refusal {
     expect = diverges;
 }
 
-test keeps_a_refused_try {
+test keeps_what_was_refused {
     ..bundles_drive;
-    args = ["bundles", "keeps_a_refused_try"];
+    args = ["bundles", "keeps_what_was_refused"];
     expect = diverges;
 }
 
-test keeps_the_tries_of_another {
+test forgets_what_is_refused_later {
     ..bundles_drive;
-    args = ["bundles", "keeps_the_tries_of_another"];
+    args = ["bundles", "forgets_what_is_refused_later"];
+    expect = diverges;
+}
+
+test tells_the_news_first {
+    ..reruns_drive;
+    args = ["reruns", "tells_the_news_first"];
+    expect = diverges;
+}
+
+test waits_for_news_to_send_it {
+    ..reruns_drive;
+    args = ["reruns", "waits_for_news_to_send_it"];
     expect = diverges;
 }
 
 test forgets_what_had_no_room {
     ..bundles_drive;
     args = ["bundles", "forgets_what_had_no_room"];
-    expect = diverges;
-}
-
-test repeats_it_word_for_word {
-    ..bundles_drive;
-    args = ["bundles", "repeats_it_word_for_word"];
-    expect = diverges;
-}
-
-test tries_without_end {
-    ..bundles_drive;
-    args = ["bundles", "tries_without_end"];
     expect = diverges;
 }
 
@@ -1586,47 +1779,5 @@ test passes_go_first {
 test counts_every_notice {
     ..bundles_drive;
     args = ["bundles", "counts_every_notice"];
-    expect = diverges;
-}
-
-test brings_back_a_conflict {
-    ..conflicts_drive;
-    args = ["conflicts", "brings_back_a_conflict"];
-    expect = diverges;
-}
-
-test brings_back_an_end {
-    ..ends_drive;
-    args = ["ends", "brings_back_an_end"];
-    expect = diverges;
-}
-
-test brings_back_a_count {
-    ..comments_drive;
-    args = ["comments", "brings_back_a_count"];
-    expect = diverges;
-}
-
-test brings_back_a_silence {
-    ..silence_drive;
-    args = ["silence", "brings_back_a_silence"];
-    expect = diverges;
-}
-
-test settles_a_late_answer_as_it_was {
-    ..all_kinds_drive;
-    args = ["all_kinds", "settles_a_late_answer_as_it_was"];
-    expect = diverges;
-}
-
-test waits_for_other_news {
-    ..reruns_drive;
-    args = ["reruns", "waits_for_other_news"];
-    expect = diverges;
-}
-
-test takes_the_same_words_for_the_same_news {
-    ..comments_drive;
-    args = ["comments", "takes_the_same_words_for_the_same_news"];
     expect = diverges;
 }

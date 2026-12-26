@@ -223,19 +223,22 @@ update to the first version with run-watch, restart pr-watch once. Until then `a
   and last comments, merges and closes.
 - A message has at most 10,000 characters, about 100 notices. `agents_prompt` takes 100,000, but the orchestrator pays for each. What has no room is counted in
   the message, and comes with the next one.
-- The orchestrator is looked up right before each message. While the role is vacant, at the cap, or if anything fails, the news waits
+- The orchestrator is looked up right before each message. While the role is vacant or at the cap, the news waits
   for the next look, and is then told **as it is by then**. So a week of vacancy is not a week of messages, and what a push has made out of date is not told any more.
 - **The cap holds up everything**, also a failure of the default branch. Where nearly every look has news, 30 messages are used up in half an hour.
-- **Nothing is told twice because an answer was lost.** The message and its random request ID, `pr-watch:bundle:<UUID>`, are written to `state.json` before it is sent.
-  Until it is known that `ono-worker` has a message under that ID, whatever is sent next has the same one, and `ono-worker` takes only one. If it already has
-  an earlier one, that one counts as told and as a wake, and the rest comes with the next look. Only after ten different messages without an answer is the last one repeated as it was.
-- **However late it is known that a message was taken, the news after it is the same.** With each message, `state.json` has what is to be known if it was taken, and every look
-  brings that up to date. So a conflict that went away meanwhile, a reopening, a deleted comment, a new head, a change of `mute` or a host-watch that ran again is not forgotten.
-- If something is news only if an earlier message was taken, it is sent to find out. For example, checks passed, then failed, which may have been told, and pass again. If the failure
-  was never told, the pass is told twice: rather that than a failure that nobody hears the end of.
-- `ono-worker` tells messages apart by their words. If other news has the words of a message whose answer was lost, `(News 2 in these words.)` is added.
-- That holds for one orchestrator. If an answer is lost and the role changes hands before the next look, both can be told. If it changes hands between
-  lookup and prompt, the old one is told. Only `ono-sendai` could prevent that, by taking a prompt for the role itself.
+- **What `state.json` says was told is what the orchestrators heard, in that order, but for one message of each project.** A message is written down as told,
+  with its words and its random request ID, `pr-watch:bundle:<UUID>`, before it is sent. Until it is known that `ono-worker` has it, every look sends it again,
+  word for word and under that ID, and nothing else to that project. `ono-worker` takes only one message under an ID.
+- **So nothing is told twice because an answer was lost, nothing is lost because a message was, and nothing overtakes a message.** No answer changes what pr-watch
+  knows, however late it comes: what it says is written down already.
+- The price is that **a message whose answer was lost is told as it was**, also if a push or a second run of the checks has made it out of date by then. The news
+  after it comes at the next look and says how things are. A failure that is heard late is followed by the pass, never the other way round.
+- If `ono-worker` says for certain that it took nothing, a message that was sent for the first time is taken back, and its news is told as it is by the next look.
+  One that was sent before stays, because an earlier copy may have come. While it is refused, the project gets nothing else, and stderr says why.
+- That holds for one orchestrator. If the role changes hands while a message is owed, its next holder gets that message too, whether the last one got it or not.
+  If it changes hands between lookup and prompt, the old one is told. Only `ono-sendai` could prevent that, by taking a prompt for the role itself.
+- A project that is taken out of the configuration still gets the message that is owed to it. If the project itself is gone, that fails at every look, until its
+  entry under `sending` is removed from `state.json` while pr-watch is stopped.
 - [The rules](../../specs/pr-bundles.spock) are replayed against this code. `run-watch` has nothing to do with them: it prompts whoever asked, once for each request, and no cap counts that.
 - The token can do whatever an agent can, also start agents on your machines. **Do not put pr-watch and its token on a CI machine.**
 
@@ -244,9 +247,9 @@ because starting over would lose what happened meanwhile without a word.
 
 ## Is it worth it?
 
-`wakes.jsonl` has a line for each notice, with `result`: `delivered`, `duplicate` or `conflict` (it was known already), `vacant`, `capped` or `failed`. What did
+`wakes.jsonl` has a line for each notice, with `result`: `delivered` or `duplicate` (it was known already), `vacant`, `capped` or `failed`. What did
 not go out is tried at each look, and logged once until pr-watch restarts. `notice` names the notice, and all that went out in one message have the same `requestId`.
-Older lines have the name of the notice as `requestId`.
+Older lines have the name of the notice as `requestId`, and can have `conflict` for what was known already.
 
 ```sh
 jq -r '[.result, (.event | sub("-[0-9a-f]{8}$"; ""))] | @tsv' ~/.config/ono-pr-watch/wakes.jsonl | sort | uniq -c

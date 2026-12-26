@@ -94,7 +94,7 @@ test("what has no room is counted, and comes with the next message, and the most
   assert.deepEqual(await it.poll(), []);
 });
 
-test("after a message that failed, the next one has the same ID and says how things are by then", async () => {
+test("a message that may not have come goes out again as it was, under its ID. The next one says how things are by then", async () => {
   const it = await watching();
   const { prompt } = it.ono;
   const tried = [];
@@ -103,27 +103,52 @@ test("after a message that failed, the next one has the same ID and says how thi
   it.hub.checks(8, { a: "FAILURE" });
   await it.poll();
   it.restart();
-  it.ono.prompt = prompt;
   it.hub.push(7, 2);
   it.hub.checks(7, { a: "SUCCESS" });
-  assert.deepEqual(kinds(await it.poll()), ["8 checks-fail", "7 checks-pass"]);
-  const [{ requestId, text }] = it.ono.prompts;
-  assert.equal(requestId, tried[0][1]);
-  assert.doesNotMatch(text, /#7 at 1111111/);
-  it.hub.checks(8, { a: "SUCCESS" });
   await it.poll();
+  assert.deepEqual(tried[1], tried[0], "whatever has changed since");
+  it.ono.prompt = prompt;
+  assert.deepEqual(kinds(await it.poll()).sort(), ["7 checks-fail", "8 checks-fail"]);
+  const [agentId, requestId, text] = tried[0];
+  assert.deepEqual(it.ono.prompts, [{ agentId, requestId, text }]);
+  assert.deepEqual(kinds(await it.poll()), ["7 checks-pass"]);
+  assert.match(it.ono.prompts[1].text, /#7 at 2222222: checks passed/);
   assert.notEqual(it.ono.prompts[1].requestId, requestId, "once it is taken, the next is another message");
+  assert.deepEqual(await it.poll(), []);
 });
 
-test("while messages fail, the state file does not grow for ever", async () => {
-  const it = await watching({ limits: { tries: 3 } });
-  it.ono.prompt = async () => { throw new Error("no network"); };
+test("while a message is owed nothing else is sent, and the state file has that one message, however long it takes", async () => {
+  const it = await watching();
+  const tried = [];
+  it.ono.prompt = async (...args) => { tried.push(args.join("\n")); throw new Error("no network"); };
+  it.hub.checks(7, { a: "FAILURE" });
+  await it.poll();
+  const { sending } = JSON.parse(it.saved);
   for (let digit = 2; digit < 9; digit++) {
     it.hub.push(7, digit);
     it.hub.checks(7, { a: "FAILURE" });
     await it.poll();
+    assert.equal(it.fine, false);
   }
-  assert.equal(JSON.parse(it.saved).sending.p1.tries.length, 3);
+  assert.deepEqual(JSON.parse(it.saved).sending, sending);
+  assert.deepEqual([tried.length, new Set(tried).size], [8, 1]);
+  assert.deepEqual(it.log.map(({ result }) => result), ["failed"], "logged once");
+});
+
+test("if ono-worker has other words under the ID, the message goes out under a new one", async () => {
+  const it = await watching();
+  const { prompt } = it.ono;
+  const tried = [];
+  it.ono.prompt = async (...args) => { tried.push(args); return "conflict"; };
+  it.hub.checks(7, { a: "FAILURE" });
+  await it.poll();
+  assert.equal(it.fine, false);
+  it.ono.prompt = prompt;
+  assert.deepEqual(kinds(await it.poll()), ["7 checks-fail"]);
+  const [{ requestId, text }] = it.ono.prompts;
+  assert.equal(text, tried[0][2]);
+  assert.notEqual(requestId, tried[0][1]);
+  assert.deepEqual(JSON.parse(it.saved).sending, {});
 });
 
 test("a repository that cannot be read does not hold up the rest of the message", async () => {
@@ -136,7 +161,7 @@ test("a repository that cannot be read does not hold up the rest of the message"
   assert.equal(it.fine, false);
 });
 
-test("a state file from before there were messages is read, and one with a message in doubt comes back whole", async () => {
+test("a state file from before there were messages is read, and one with a message that is owed comes back whole", async () => {
   const old = JSON.stringify({ version: 1, repos: { [REPO]: { baselinedAt: 1, prs: { 7: {
     state: "OPEN", headSha: sha(1), checksState: "fail", mergeable: "CONFLICTING", reviewState: "NONE", trusted: 0, outsiders: 0, announced: [],
   } } } }, wakes: { p1: [5] }, told: { [REPO]: [sha(1)] }, silence: null, missingSince: null });
@@ -151,7 +176,8 @@ test("a state file from before there were messages is read, and one with a messa
   it.hub.commitChecks(2, { a: "FAILURE" });
   await it.poll();
   await it.poll();
-  assert.equal(JSON.parse(it.saved).sending.p1.tries.at(-1).notices.length, 5);
+  const { text, notices } = JSON.parse(it.saved).sending.p1;
+  assert.deepEqual([notices.length, text.split("\n").length], [5, 7], text);
   assert.deepEqual(JSON.parse(writeState(parseState(it.saved, "state"))), JSON.parse(it.saved));
-  assert.throws(() => parseState(it.saved.replace('"about": "branch"', '"about": "obey"'), "state"), /sending\.p1\.tries\[\d\]\.notices\[\d\]\.about/);
+  assert.throws(() => parseState(it.saved.replace('"about": "branch"', '"about": "obey"'), "state"), /sending\.p1\.notices\[\d\]\.about/);
 });

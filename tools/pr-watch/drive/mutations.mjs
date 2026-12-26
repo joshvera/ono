@@ -18,27 +18,19 @@ const mutations = {
 
   writes_it_down_afterwards: ["deliver", `      // Before it is sent. Otherwise a crash right after that would leave no trace of it.
       await deps.save(state);`, ""],
-  takes_a_new_id_each_time: ["deliver", "before?.agentId === orchestrator ? before", "false ? before"],
-  takes_a_conflict_for_a_yes: ["deliver", 'if (receipt === "conflict") had = await taken(orchestrator, requestId, open.tries);', ""],
-  guesses_which_was_taken: ["deliver", "had = await taken(orchestrator, requestId, open.tries);", "had = open.tries.at(-1);"],
-  takes_a_doubt_for_a_refusal: ["deliver", " && !error.isInDoubt", ""],
-  keeps_a_refused_try: ["deliver", "again === undefined && error instanceof Refused", "false && error instanceof Refused"],
-  keeps_the_tries_of_another: ["deliver", "before?.agentId === orchestrator ?", "before !== undefined ?"],
-  forgets_what_had_no_room: ["deliver", "notices: told.map(toldOf), ifTaken: foresee(state, told)", "notices: news.map(toldOf), ifTaken: foresee(state, news)"],
-  repeats_it_word_for_word: ["deliver", "open.tries.find(one => idsOf(one.notices) === idsOf(told)) ??", "open.tries.at(-1) ??"],
-  tries_without_end: ["deliver", "open.tries.length >= most", "open.tries.length < 0"],
+  takes_a_new_id_each_time: ["deliver", "let message = owed;", "let message = owed === undefined ? undefined : { ...owed, requestId: newRequestId() };"],
+  takes_a_doubt_for_a_yes: ["deliver", `if (takeBack !== null && isCertain) {
+        takeBack();`, "{"],
+  takes_a_doubt_for_a_refusal: ["deliver", "error instanceof Refused && !error.isInDoubt", "true"],
+  keeps_what_was_refused: ["deliver", "takeBack !== null && isCertain", "false"],
+  forgets_what_is_refused_later: ["deliver", `if (takeBack !== null && isCertain) {
+        takeBack();`, `if (isCertain) {
+        takeBack?.();`],
+  tells_the_news_first: ["deliver", "const owed = state.sending.get(projectId);", "const owed = pending.length > 0 ? undefined : state.sending.get(projectId);"],
+  waits_for_news_to_send_it: ["deliver", "if (owed === undefined && pending.length === 0) return true;", "if (pending.length === 0) return true;"],
+  forgets_what_had_no_room: ["deliver", "takeBack = settleIn(state, told);", "takeBack = settleIn(state, pending);"],
   passes_go_first: ["bundle", "rank(a) - rank(b)", "rank(b) - rank(a)"],
-  counts_every_notice: ["deliver", "[...recent, deps.now()]", "[...recent, ...(had?.notices ?? []).map(() => deps.now())]"],
-  brings_back_a_conflict: ["watch", "const wakes = update(prs, before);", `const wakes = update(prs, before);
-        prs.set(pr.number, { ...prs.get(pr.number) ?? before, mergeable: before.mergeable });`],
-  brings_back_an_end: ["watch", "const wakes = update(prs, before);", `const wakes = update(prs, before);
-        prs.set(pr.number, { ...prs.get(pr.number) ?? before, state: before.state });`],
-  brings_back_a_count: ["watch", "const wakes = update(prs, before);", `const wakes = update(prs, before);
-        prs.set(pr.number, { ...prs.get(pr.number) ?? before, trusted: before.trusted, outsiders: before.outsiders });`],
-  brings_back_a_silence: ["watch", "[state, ...triesOf(hostWatch).map(({ ifTaken }) => ifTaken)]", "[state]"],
-  settles_a_late_answer_as_it_was: ["watch", "const wakes = update(prs, before);", "const wakes: Pending[] = [];"],
-  waits_for_other_news: ["deliver", "open.tries.map(one => ifTaken.get(one) ?? []).find(({ length }) => length > 0) ?? []", "[]"],
-  takes_the_same_words_for_the_same_news: ["deliver", "apart(text, open.tries)", "text"],
+  counts_every_notice: ["deliver", "[...recent, deps.now()]", "[...recent, ...message.notices.map(() => deps.now())]"],
 
   follows_a_rerun: ["runs", `const path = \`/attempts/\${about.attempt}\`;
   const { at, answer } = await askFor(gh, about, path);

@@ -2,7 +2,7 @@
 // keeps no MCP session, so there is nothing to initialize.
 import { fields, json, list, matching, Malformed, text } from "#pr-watch/parse";
 
-/** duplicate: it had this one already. conflict: it had this ID with other words, so the news is known. */
+/** duplicate: it had this one already. conflict: it has other words under this ID, and so not these. */
 export type Receipt = "delivered" | "duplicate" | "conflict";
 
 export type Ono = {

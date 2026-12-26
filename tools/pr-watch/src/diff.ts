@@ -171,7 +171,7 @@ export function baseline(repo: string, pr: Pr): Snapshot {
   return pr.state === "OPEN" ? { ...settled, mergeable: pr.mergeable } : settled;
 }
 
-/** The wakes are from the same look as the snapshot. What was told at an earlier one is not settled here: see `IfTaken`. */
+/** The wakes are from the same look as the snapshot. Nothing is settled later than that: see deliver.ts. */
 export const settle = (snapshot: Snapshot, wakes: readonly Pick<Wake, "headSha" | "event" | "settles">[]): Snapshot =>
   wakes.reduce((settled, { headSha, event, settles }) => {
     // The end of a pull request can be news together with another head.

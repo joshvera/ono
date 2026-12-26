@@ -23,10 +23,10 @@ const SIZES = {
   reruns: { ...RERUNS, checks: ["Running", "Red", "Green", "Lacking", "Unreadable"], mutable: ["Pass"] },
   muted_failures: { ...RERUNS, checks: ["Red", "Green", "Lacking"], mutable: ["Fail", "PassAfter"] },
   muted_doubts: { ...RERUNS, commits: 0, checks: ["Red", "Lacking", "Unreadable"], mutable: ["Missing", "Unverified"] },
+  handover: { ...RERUNS, commits: 0, heads: 2, checks: ["Red", "Green"], holdersChange: true, ghFails: false },
   silence: { ...ONE, pulls: [], commits: 2, outages: 2 },
   all_kinds: { ...ONE, heads: 1, checks: ["Red", "Green"], conflicts: true, ends: ["Closed"], comments: 1, ghFails: false },
 };
-const TRIES = 2;
 const [model, broken] = process.argv.slice(2);
 if (!Object.hasOwn(SIZES, model)) throw new Error(`unknown model ${model}`);
 const size = SIZES[model];
@@ -41,7 +41,7 @@ const HOUR = 60 * MINUTE;
 /** Each pull request is in a repository of its own, both of one project. The default branch is that of the first. */
 const PLACES = { One: { repo: REPO, number: 7 }, Two: { repo: "example/other", number: 8 } };
 /** Two notices always fit, and three never do. */
-const LIMITS = { tries: TRIES, ...(size.room === 2 ? { longest: 470 } : {}) };
+const LIMITS = size.room === 2 ? { longest: 470 } : {};
 const KINDS = {
   Fail: "checks-fail", Pass: "checks-pass", PassAfter: "checks-pass-after", Missing: "checks-missing", Unverified: "checks-unverified",
   Conflicting: "conflicting", Activity: "activity", Merge: "merged", Close: "closed",
@@ -111,8 +111,9 @@ async function world() {
 
   // ─── ono-worker and the network ────────────────────────────────────────────
 
-  /** What happens to the first message of this look, and to what is asked after it. `stopped` is called when the process would hear the answer. */
-  let fate = "Answered", stopped = null, first = null;
+  /** What happens to the message of this look. `stopped` is called when the process would hear the answer. */
+  let fate = "Answered", stopped = null;
+  /** Copies that are still on their way. */
   let late = [];
   const idOf = ({ agentId, requestId }) => `${agentId} ${requestId}`;
   const post = async (url, init) => {
@@ -122,11 +123,6 @@ async function world() {
     const refuse = (code, retry) => ({ ok: true, status: 200, text: async () => JSON.stringify({
       jsonrpc: "2.0", id, result: { isError: true, structuredContent: { error: { code, message: "no", retry } } },
     }) });
-    if (first !== null) {
-      if (fate === "NoAnswerToTheQuestion") throw new Error("no network");
-      return fate === "QuestionRefused" ? refuse("unknownAgent", "never") : desk.post(url, init);
-    }
-    first = args.text;
     remembers(args);
     const isThere = desk.taken.has(idOf(args));
     if (stopped !== null) {
@@ -143,8 +139,8 @@ async function world() {
         if (!isThere) late.push(args);
         throw new Error("the operation timed out");
       case "NeverCame": throw new Error("no network");
-      // It looks for the agent before it looks for the ID.
-      case "Refused": return isThere ? refuse("unknownAgent", "never") : refuse("busy", "safe");
+      // For certain, and whether it has the message or not: it looks for the agent before it looks for the ID.
+      case "Refused": return refuse("unknownAgent", "never");
       default: return desk.post(url, init);
     }
   };
@@ -199,56 +195,53 @@ async function world() {
     return lines.length === notices.length && notices.every(notice => lines.some(line => new RegExp(patternOf(notice)).test(line))) ? notices : [];
   };
 
-  const readTries = ({ tries }) => tries.map(({ text, notices, ifTaken }) => ({ text, notices: agreed(text, notices.map(noticeOf)), ifTaken }));
+  /** The message that the state file says is owed, as the notices that it and its words agree on. */
+  const owedIn = saved => {
+    const owed = saved.sending.p1;
+    return owed === undefined ? null : { id: `${holder} ${owed.requestId}`, text: owed.text, notices: agreed(owed.text, owed.notices.map(noticeOf)) };
+  };
   /** What is written down about a message when it is sent, by its ID and words. In other messages the same words can be about something else. */
   const written = new Map();
   const wordsOf = args => `${idOf(args)} ${args.text}`;
   const remembers = args => {
-    // The first one, which is what ono-worker has if a broken copy gives two the same words. Or it may not have written it down at all.
-    const found = readTries(JSON.parse(it.saved).sending.p1 ?? { tries: [] }).find(({ text }) => text === args.text);
-    written.set(wordsOf(args), found?.notices ?? written.get(wordsOf(args)) ?? []);
+    const owed = owedIn(JSON.parse(it.saved));
+    // A broken copy may not have written it down at all, or not in these words.
+    written.set(wordsOf(args), (owed?.text === args.text ? owed.notices : undefined) ?? written.get(wordsOf(args)) ?? []);
   };
   const noticesIn = args => written.get(wordsOf(args));
 
   const knownOf = ({ headSha, announced, mergeable, trusted, outsiders, state }) => ({
     head: headOf(headSha), announced: announced.map(eventOf), conflicts: mergeable === "CONFLICTING", comments: trusted + outsiders, end: ENDS[state],
   });
-  const knownIn = prsOf => size.pulls.flatMap(pull => {
-    const one = prsOf(PLACES[pull].repo)?.[PLACES[pull].number];
+  const knownIn = prs => size.pulls.flatMap(pull => {
+    const one = prs(PLACES[pull].repo)?.[PLACES[pull].number];
     return one === undefined ? [] : [[pull, knownOf(one)]];
   });
-  const silenceOf = silence => some(silence === null ? null : silence === 0 ? 0 : byBeat.get(silence));
-
-  /** The state file. */
-  function readState() {
-    const saved = JSON.parse(it.saved);
-    const sending = saved.sending.p1;
-    // What another agent was sent is nothing to this one.
-    const isOurs = sending !== undefined && sending.agentId === holder;
-    return {
-      id: isOurs ? idOf(sending) : null,
-      told: Array.from({ length: brokenCommits }, (_, n) => n + 1).filter(commit => saved.told[REPO].includes(sha(commit))),
-      known: knownIn(repo => saved.repos[repo]?.prs),
-      silence: silenceOf(saved.silence),
-      missing: saved.missingSince === null ? 0 : bySince.get(Math.floor(saved.missingSince / 1_000)),
-      wakes: size.cap === 0 ? 0 : (saved.wakes.p1 ?? []).filter(at => clock.now - at < HOUR).length,
-      tries: isOurs ? readTries(sending).map(({ notices, ifTaken }) => ({
-        notices, known: knownIn(repo => ifTaken.prs[repo]), silence: silenceOf(ifTaken.silence),
-      })) : [],
-    };
-  }
+  /** Each once, the first one first. */
+  const distinct = (all, same) => all.filter((one, index) => all.findIndex(other => same(one, other)) === index);
+  /** The copies that ono-worker would still take from this holder of the role. */
+  const onTheirWay = () => late.filter(args => args.agentId === holder && !desk.taken.has(idOf(args)));
 
   function snapshot() {
-    const { id, ...state } = readState();
-    const taken = desk.prompts.find(args => idOf(args) === id);
-    const waiting = taken === undefined ? late.filter(args => idOf(args) === id).map(noticesIn) : [];
-    const heard = desk.prompts.filter(({ agentId }) => agentId === holder);
+    const saved = JSON.parse(it.saved);
+    const owed = owedIn(saved);
+    const mine = desk.prompts.filter(({ agentId }) => agentId === holder);
     return {
       broken: brokenCommits, pulls: Object.entries(pulls), host, muted: Object.keys(KINDS).filter(kind => it.mute.includes(KINDS[kind])),
-      vacant: desk.holder === null, ...state,
-      taken: taken === undefined ? null : { Some: noticesIn(taken) },
-      late: waiting.filter((one, index) => waiting.findIndex(other => sameSet(one, other)) === index),
-      heard: heard.flatMap(noticesIn).filter((one, index, all) => all.findIndex(other => key(other) === key(one)) === index),
+      vacant: desk.holder === null,
+      // The state file.
+      told: Array.from({ length: brokenCommits }, (_, n) => n + 1).filter(commit => saved.told[REPO].includes(sha(commit))),
+      known: knownIn(repo => saved.repos[repo]?.prs),
+      silence: some(saved.silence === null ? null : saved.silence === 0 ? 0 : byBeat.get(saved.silence)),
+      missing: saved.missingSince === null ? 0 : bySince.get(Math.floor(saved.missingSince / 1_000)),
+      wakes: size.cap === 0 ? 0 : (saved.wakes.p1 ?? []).filter(at => clock.now - at < HOUR).length,
+      owed: some(owed?.notices),
+      // ono-worker and the network.
+      there: owed !== null && desk.taken.has(owed.id),
+      late: distinct(onTheirWay().map(noticesIn), sameSet),
+      // Every message that an orchestrator got, in the order in which they came. What its successor gets again is the same message.
+      heard: desk.prompts.map(noticesIn).filter((message, index, all) => index === 0 || !sameSet(message, all[index - 1])),
+      mine: distinct(mine.flatMap(noticesIn), (one, other) => key(one) === key(other)),
       got: size.cap === 0 ? 0 : Math.min(size.cap + 1, desk.prompts.slice(hourBegan).filter(({ agentId }) => agentId === holder).length),
     };
   }
@@ -256,7 +249,7 @@ async function world() {
   // ─── The steps ─────────────────────────────────────────────────────────────
 
   async function look(how, withoutReading, stops) {
-    [fate, first, unread] = [how, null, withoutReading.map(pull => PLACES[pull].repo)];
+    [fate, unread] = [how, withoutReading.map(pull => PLACES[pull].repo)];
     const sawItGone = JSON.parse(it.saved).missingSince !== null;
     if (host.is === "Gone" && !sawItGone) bySince.set(Math.floor(clock.now / 1_000), host.outage);
     if (stops) {
@@ -366,11 +359,10 @@ async function world() {
       holder = desk.holder;
     },
     async comes_late(message) {
-      const { id } = readState();
-      const isIt = args => idOf(args) === id && sameSet(noticesIn(args), message);
-      const found = late.find(isIt);
-      if (found === undefined || desk.taken.has(id)) return false;
-      late = late.filter(args => !isIt(args));
+      const isIt = args => sameSet(noticesIn(args), message);
+      const found = onTheirWay().find(isIt);
+      if (found === undefined) return false;
+      late = late.filter(args => args.agentId !== holder || !isIt(args));
       await desk.post(null, { body: JSON.stringify({ id: 1, params: { name: "agents_prompt", arguments: found } }) });
     },
     async look(how, withoutReading) {
