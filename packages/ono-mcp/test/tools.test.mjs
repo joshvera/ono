@@ -26,7 +26,7 @@ const last = (otp, name) => otp.calls.findLast((call) => call.name === name)?.ar
 
 function account() {
   const otp = new Stub();
-  otp.project({ id: "p1", name: "Ono", icon: "orbit", instructions: "Keep builds green.", pinned: true, orchestrator: { session: "boss" } });
+  otp.project({ id: "p1", name: "Ono", icon: "orbit", instructions: "Keep builds green.", orchestratorInstructions: "Merge.", workerInstructions: "Push.", pinned: true, orchestrator: { session: "boss" } });
   otp.add({ id: "boss", emoji: "🧭" }, "p1");
   otp.add({ id: "w1", harness: "codex", workspace: "file://mac/work" }, "p1");
   otp.add({ id: "loose" });
@@ -358,8 +358,8 @@ test("a project has Axo's shape, with a vacant role spelled out", async () => {
   const otp = account();
   otp.project({ id: "p2", archived: true });
   otp.intercept = name => { if (name === "agents_list") throw new Error("split snapshot"); return null; };
-  const ono = { id: "p1", name: "Ono", icon: "orbit", instructions: "Keep builds green.", pinned: true, archived: false, silentAfterMinutes: 30, orchestrator: ref("boss"), sessions: [ref("boss"), ref("w1")] };
-  const empty = { id: "p2", name: "p2", icon: "folder", instructions: "", pinned: false, archived: true, silentAfterMinutes: 30, orchestrator: "vacant", sessions: [] };
+  const ono = { id: "p1", name: "Ono", icon: "orbit", instructions: "Keep builds green.", orchestratorInstructions: "Merge.", workerInstructions: "Push.", pinned: true, archived: false, silentAfterMinutes: 30, orchestrator: ref("boss"), sessions: [ref("boss"), ref("w1")] };
+  const empty = { id: "p2", name: "p2", icon: "folder", instructions: "", orchestratorInstructions: "", workerInstructions: "", pinned: false, archived: true, silentAfterMinutes: 30, orchestrator: "vacant", sessions: [] };
   assert.deepEqual(await ok(otp, "projects_list"), { revision: 0, projects: [ono, empty] });
   assert.deepEqual(await ok(otp, "projects_list", { includeArchived: false }), { revision: 0, projects: [ono] });
   assert.deepEqual(await ok(otp, "projects_get", { name: " ono " }), { revision: 0, project: ono, timers: [] });
@@ -389,6 +389,24 @@ test("a project says after how long a worker counts as silent, or never", async 
   assert.equal((await update(null)).project.silentAfterMinutes, null);
   for (const silentAfterMinutes of [4, 1441, 7.5, "30"]) {
     assert.deepEqual(await refused(otp, "projects_update", { projectId: project.id, silentAfterMinutes }), ["invalid_argument", "never"]);
+  }
+});
+
+test("a project takes instructions for one role beside those for all, and shows each as it is", async () => {
+  const otp = account();
+  const texts = ({ project: { instructions, orchestratorInstructions, workerInstructions } }) =>
+    [instructions, orchestratorInstructions, workerInstructions];
+  const made = await ok(otp, "projects_create", { name: "New", orchestratorInstructions: "Merge." });
+  assert.deepEqual(texts(made), ["", "Merge.", ""]);
+  const update = fields => ok(otp, "projects_update", { projectId: made.project.id, ...fields });
+  assert.deepEqual(texts(await update({ workerInstructions: "Push." })), ["", "Merge.", "Push."]);
+  assert.deepEqual(texts(await update({ instructions: "Be brief." })), ["Be brief.", "Merge.", "Push."]);
+  assert.deepEqual(texts(await update({ orchestratorInstructions: "" })), ["Be brief.", "", "Push."]);
+  assert.deepEqual(texts(await ok(otp, "projects_get", { projectId: made.project.id })), ["Be brief.", "", "Push."]);
+  for (const field of ["orchestratorInstructions", "workerInstructions"]) {
+    for (const wrong of ["x".repeat(32_769), 7, null]) {
+      assert.deepEqual(await refused(otp, "projects_update", { projectId: made.project.id, [field]: wrong }), ["invalid_argument", "never"]);
+    }
   }
 });
 

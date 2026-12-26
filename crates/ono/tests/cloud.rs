@@ -289,6 +289,68 @@ fn the_longest_instructions_reach_an_orchestrator_with_the_contract() {
     }
 }
 
+/// ono-otp puts the texts together, so onod and the hooks need not know that there are several.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn instructions_for_a_role_reach_only_that_role_and_end_with_it() {
+    const MERGE: &str = "Merge what is green.";
+    const PUSH: &str = "Push to a branch.";
+    let team = Team::new();
+    let update = |field: &str, text: &str| {
+        let args = json!({"projectId": team.project, field: text});
+        team.cloud.tool("projects_update", &args);
+    };
+    let log = || fs::read_to_string(team.rig.file("agent.jsonl")).unwrap_or_default();
+    let prompt = |agent: &str, request: &str| {
+        team.prompt(agent, request, &format!("say {request}"));
+        team.until_state(agent, request, "completed");
+        let line = format!("say {request}");
+        let log = log();
+        log.lines()
+            .find(|l| l.contains(&line))
+            .unwrap_or_else(|| panic!("{line}: {log}"))
+            .to_owned()
+    };
+    update("workerInstructions", PUSH);
+    let boss = team.orchestrator();
+    let worker = team.open("builder");
+    let started = fs::read_to_string(team.rig.file("started.txt")).unwrap();
+    assert_eq!(started.matches(PUSH).count(), 2, "both began as workers");
+    team.rig.until_told(session(&worker));
+
+    // The worker is not told again when only the orchestrator's text changes.
+    update("orchestratorInstructions", MERGE);
+    until("the orchestrator's text", PATIENCE, || {
+        let has_it = |s: &onod::delivery::Session| {
+            s.assignment()
+                .is_some_and(|a| a.instructions.contains(MERGE))
+        };
+        team.rig.session(session(&boss), has_it).then_some(())
+    });
+    let bare = prompt(&worker, "first");
+    assert!(!bare.contains("<ono-assignment"), "{bare}");
+    team.until_given(MERGE);
+
+    team.until_acknowledged();
+    let before = log().lines().count();
+    let role = json!({"projectId": team.project, "session": worker});
+    team.cloud.tool("projects_orchestrate", &role);
+    let demoted = prompt(&boss, "second");
+    assert!(demoted.contains("Role: worker"), "{demoted}");
+    assert!(demoted.contains(PUSH), "{demoted}");
+    // The new orchestrator hears that this turn is over, and gets its assignment with that.
+    let promoted = until("the first wake of the new orchestrator", PATIENCE, || {
+        let log = log();
+        let mut later = log.lines().skip(before);
+        later
+            .find(|l| l.contains("Role: orchestrator"))
+            .map(str::to_owned)
+    });
+    assert!(promoted.contains(MERGE), "{promoted}");
+    assert!(!promoted.contains(PUSH), "{promoted}");
+    assert!(!demoted.contains(MERGE), "{demoted}");
+}
+
 #[test]
 #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
 fn a_prompt_whose_hook_comes_after_onod_gave_up_is_delivered_without_a_person() {

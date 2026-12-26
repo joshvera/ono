@@ -61,6 +61,8 @@ export function wireProject(project: Project, members: readonly Session[]) {
     name: project.name,
     icon: project.icon,
     instructions: project.instructions,
+    orchestratorInstructions: project.orchestratorInstructions ?? "",
+    workerInstructions: project.workerInstructions ?? "",
     pinned: project.pinned,
     archived: project.archived,
     silentAfterMinutes: silentAfter(project),

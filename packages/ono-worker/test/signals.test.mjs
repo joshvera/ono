@@ -94,6 +94,30 @@ test("a promoted worker is not prompted about itself, and its first signal comes
   assert.equal(worker.pasted[0].role, "orchestrator");
 });
 
+test("instructions for a role reach the host with it, and a handover or an edit sends nobody the other role's", async t => {
+  const { worker: cloud, project, boss, crew: [worker, other], promote } = await team(t, 2);
+  const told = tab => tab.assignment.instructions;
+  const update = fields => cloud.tool("projects_update", { projectId: project.id, ...fields });
+  const shown = await update({ orchestratorInstructions: "Merge.", workerInstructions: "Push." });
+  assert.deepEqual([shown.project.orchestratorInstructions, shown.project.workerInstructions], ["Merge.", "Push."]);
+  await eventually(() => /Merge\.$/.test(told(boss)) && [worker, other].every(tab => /Push\.$/.test(told(tab))), "each role to have its text");
+
+  await promote(worker);
+  await eventually(() => worker.assignment.role === "orchestrator" && boss.assignment.role === "worker", "the handover");
+  assert.match(told(worker), /^Keep builds green\.\n\n[^]*Merge\.$/);
+  assert.doesNotMatch(told(worker), /Push\./);
+  assert.equal(told(boss), told(other));
+  assert.doesNotMatch(told(boss), /Merge\./);
+
+  const before = [boss, other].map(tab => tab.assignment);
+  await update({ orchestratorInstructions: "Merge twice." });
+  await eventually(() => /Merge twice\.$/.test(told(worker)), "the new text");
+  await quiet();
+  assert.deepEqual([boss, other].map(tab => tab.assignment), before);
+  // A viewer does not show them.
+  assert.doesNotMatch(JSON.stringify((await cloud.view()).projects), /Merge/);
+});
+
 test("a completed submission issues a bounded final line, only the current reader can strike it", async t => {
   const { worker: cloud, boss, onod, crew: [worker], prompt } = await team(t);
   boss.work();

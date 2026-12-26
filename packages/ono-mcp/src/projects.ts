@@ -22,7 +22,12 @@ const revision = describe(
 );
 const name = string({ min: 1, max: 80, notBlank: true });
 const icon = describe(oneOf(["folder", "orbit", "bolt", "cube", "layers", "cloud"]), "Project icon identifier.");
-const instructions = string({ max: 32_768 });
+const text = string({ max: 32_768 });
+const instructions = describe(text, "Instructions that every session of the project is given.");
+const forRole = (who: string) => describe(text,
+  `Instructions that only ${who} given, after the shared ones. Any agent can read them with projects_get, so put no secrets here. An empty string removes them. The name, the shared instructions and those for one role must fit in 8000 characters together.`);
+const orchestratorInstructions = forRole("the session with the orchestrator role is");
+const workerInstructions = forRole("the project's workers are");
 const silentAfterMinutes = describe(nullable(integer(5, 1440)),
   "After how many minutes without an event or a write to its transcript a worker in a turn is reported to its supervisors as silent, or null for never (default: 30). Unless it is null, one that goes on writing is reported after 3 hours, or after this limit if it is longer.");
 
@@ -67,7 +72,7 @@ function readProject(account: Account, projectId: string) {
 export const projectTools = [
   define({
     name: "projects_list",
-    description: "List all projects on this account with their instructions, orchestrator and member sessions (<host>:<sessionId>).",
+    description: "List all projects on this account with their instructions (shared, orchestrator-only and worker-only), orchestrator and member sessions (<host>:<sessionId>).",
     family: "projects",
     effect: "read",
     input: object({}, { includeArchived: describe(boolean, "Include archived projects (default: true).") }),
@@ -97,11 +102,11 @@ export const projectTools = [
   }),
   define({
     name: "projects_create",
-    description: "Create a new project on this account with optional instructions, icon, pin state, and initial member sessions.",
+    description: "Create a new project on this account with optional instructions (shared, orchestrator-only and worker-only), icon, pin state, and initial member sessions.",
     family: "projects",
     effect: "write",
     input: object({ name }, {
-      icon, instructions, pinned: boolean, revision, silentAfterMinutes,
+      icon, instructions, orchestratorInstructions, workerInstructions, pinned: boolean, revision, silentAfterMinutes,
       sessions: describe(array(selector, 0, MAX_SESSIONS), "Optional initial sessions to file into the new project."),
     }),
     async run(account, { sessions = [], ...fields }) {
@@ -114,10 +119,12 @@ export const projectTools = [
   }),
   define({
     name: "projects_update",
-    description: "Update a project's name, icon, instructions, pinned state, archived state, or how long a worker can be silent. Archiving removes its timers.",
+    description: "Update a project's name, icon, instructions (shared, orchestrator-only and worker-only), pinned state, archived state, or how long a worker can be silent. Archiving removes its timers.",
     family: "projects",
     effect: "write",
-    input: object({ projectId }, { name, icon, instructions, pinned: boolean, archived: boolean, revision, silentAfterMinutes }),
+    input: object({ projectId }, {
+      name, icon, instructions, orchestratorInstructions, workerInstructions, pinned: boolean, archived: boolean, revision, silentAfterMinutes,
+    }),
     async run(account, args) {
       const { projectId: _project, revision: _revision, ...changes } = args;
       if (Object.keys(changes).length === 0) throw invalid("", "must include at least one field to update");
