@@ -62,81 +62,44 @@ macOS and Linux. On macOS, `heavy` relies on a call that Apple does not document
 
 ## Take over from an older queue
 
-The two never run jobs at the same time, and callers notice nothing but a longer wait. The scripts for it are in [`switch`](switch). This
-assumes that everybody calls a script named `heavy.sh`, and that you are in its folder. `$SWITCH` stands for the folder of the two scripts.
+[`switch/switch.sh`](switch/switch.sh) does it. The two queues never run jobs at the same time, and callers notice nothing but a longer wait. It
+assumes that everybody calls a script named `heavy.sh`, and that the older queue is a `heavy.py` beside it. The head of `switch.sh` says what to
+change for another one. `FOLDER` stands for the folder of `heavy.sh`, which may have no spaces in its name.
 
-1. **Install `heavy`** and see that `heavy status` works. Every call that waits goes to it at the moment of the switch.
-2. **Drain.** New calls now wait, and say so once on stderr. Calls from inside a running job, and `--status`, still go to the older queue. A shell
-   reads a script as it goes, so never write into the file: put a new one in its place, all at once.
-
-   ```sh
-   ln heavy.sh older-heavy.sh     # a link, not a copy: step 4 asks who has this very file open
-   install -m 755 "$SWITCH/drain.sh" new && mv new heavy.sh
-   ```
-
-3. **Wait until the older queue looks empty:** `./heavy.sh --status` shows no job, and `pgrep -fl heavy.py` nothing. `heavy.py` stands for the
-   program of your older queue. Do not go by `pgrep -fl heavy`: it also shows the calls that wait for the switch, which start with
-   `/bin/sh -c : heavy-waits-for-the-switch`, and the shells that made them.
-4. **Close it, and only then look for the last time.** However empty it looked, a call from inside a job can still be on its way, or a process that
-   a job has left behind can make one. Once it is closed, such calls wait too.
+1. **Install `heavy`** and see that `heavy status` works.
+2. **Drain.** New calls now wait, and say so once on stderr. Calls from inside a running job, and `--status` alone, still go to the older queue.
 
    ```sh
-   ln older-heavy.sh closed-heavy.sh
-   install -m 755 "$SWITCH/drain.sh" new && mv new older-heavy.sh
+   tools/heavy/switch/switch.sh drain FOLDER
    ```
 
-   Now look in this order, because a shell of the first look can be a program by the second:
+3. **Finish,** once `heavy.sh --status` shows no job. This closes the older queue, so that nothing can come to it any more, and only then looks
+   whether anything of it is left. If so, it opens the queue again, says what is left, and ends with 3: try again later. If not, it switches. The
+   calls that wait go on in the new queue within two or three seconds, in any order.
 
    ```sh
-   lsof closed-heavy.sh             # shells that have started the older script and may not have asked yet
-   pgrep -fl heavy.py               # its program: jobs, and those that wait for their turn
-   ./older-heavy.sh --status        # what it says itself
+   tools/heavy/switch/switch.sh finish FOLDER
    ```
 
-   **If any of them shows something, open it again** and go back to step 3. The calls from inside its jobs go on then:
-
-   ```sh
-   mv closed-heavy.sh older-heavy.sh
-   ```
-
-5. **Switch,** if the first two printed nothing and the third shows no job. Within two or three seconds, the calls that wait go on in the new queue,
-   in any order.
-
-   ```sh
-   install -m 755 "$SWITCH/heavy.sh" new && mv new heavy.sh
-   ```
-
-   This script also finds `heavy` where cargo installs it, for callers with a short `PATH`.
-
-**To give up during the drain,** open the older queue again if it is closed, and put its script back. The calls that wait go on there. To try again
-later, start with the second command of step 2.
+**To give up** before the switch is made. The calls that wait go on in the older queue:
 
 ```sh
-ln older-heavy.sh new && mv new heavy.sh
+tools/heavy/switch/switch.sh give-up FOLDER
 ```
 
-**To go back after the switch,** do the same the other way round. `older-heavy.sh` always has to be the script of the queue that is to end, or calls
-from inside its jobs start jobs in the other one. So these take the place of the first command of step 2:
+**To go back after the switch,** do steps 2 and 3 again. `switch.sh` sees which queue is in use, and has kept the older script.
 
-```sh
-mv closed-heavy.sh before-heavy.sh
-ln heavy.sh new && mv new older-heavy.sh
-```
+What can go wrong:
 
-Then go on with step 2. In steps 3 and 4, `heavy` is the program to look for, and step 5 puts the script of before back:
-
-```sh
-pgrep -x heavy                   # in place of the pgrep above
-mv before-heavy.sh heavy.sh      # to switch
-```
-
-What can go wrong while calls wait:
-
-- **One that is interrupted** ends at once or within a second, by the same signal (131 after QUIT). Its command never runs.
-- **If `heavy.sh` is missing, empty or not executable,** they go on waiting for a minute, and then end with 86. They take a new script only once it has
-  been the same for a second.
+- **`switch.sh` stops at the first doubt** with 2, for instance if `lsof` does not work or it does not know the script. Nothing is switched then.
+- **If `switch.sh` itself is killed,** calls from inside a job can wait too. Remove `FOLDER/heavy-switching` and call it again, to finish or to give up.
+- **A call that waits and is interrupted** ends at once or within a second, by the same signal (131 after QUIT). Its command never runs.
+- **If `heavy.sh` is missing, empty or not executable,** calls go on waiting for a minute, and then end with 86.
+- **Do not write into `heavy.sh` while calls wait.** They take a new script once it has been the same for a second. If somebody writes half of one and
+  then pauses for longer, they run that half, which can do nothing and report success. `switch.sh` puts scripts there at once.
 - **A job of the older queue that clears its environment** and then calls `heavy.sh` waits for a switch that waits for this job. If one does not
-  end, look for a waiting call below it, and end that call.
+  end, look for a waiting call below it, and end that call. In a list of processes it starts with `/bin/sh -c : heavy-waits-for-the-switch`.
+- **Jobs that somebody starts with `heavy` itself,** and not with `heavy.sh`, do not wait. Leave that until after the switch.
 
 ## Tests
 
@@ -147,5 +110,4 @@ node tools/spock/check.mjs --drives-only specs/heavy-*.spock
 ```
 
 The second one checks the models. The third one replays them against the real code, with a made-up process table, and against copies in which one
-rule is broken. For the switch, it runs the scripts and the commands above, so a change to these commands needs one in
-`tools/heavy/drive/switch.mjs` too. All limits are a few hundred MB, and "memory is low" is read from a file: no test puts the machine under pressure.
+rule is broken. For the switch, it runs the scripts in real shells. All limits are a few hundred MB, and "memory is low" is read from a file: no test puts the machine under pressure.

@@ -1,11 +1,11 @@
-// Spock's driver for specs/heavy-switch.spock. The scripts are those in tools/heavy/switch, run by real shells, and the person types
-// the commands of the README. Both queues are played by small programs that only say that they run.
+// Spock's driver for specs/heavy-switch.spock. The scripts are those in tools/heavy/switch, run by real shells, with the real lsof and
+// pgrep. Both queues are played by small programs, which are as strict as real ones in what a caller gets and what a look can find.
 //
 // Every process stops at each point that the model names, until the driver lets it go on. Most of these points are programs that the
-// scripts call anyway (sleep, id). Only just before an exec is a line put into the copy of drain.sh that runs here.
-// The argument is the name of a rule that is broken in that copy, or in the commands.
-import { spawn, spawnSync } from "node:child_process";
-import { accessSync, appendFileSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+// scripts call anyway (sleep, id). For the others, a line is put into the copies of drain.sh and switch.sh that run here.
+// The first argument is the name of a rule that is broken in these copies, or `none`. The second one says how many switches there are.
+import { spawn } from "node:child_process";
+import { accessSync, appendFileSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, closeSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import process from "node:process";
@@ -14,50 +14,67 @@ import { setTimeout as sleep } from "node:timers/promises";
 
 // [file, text that occurs once, replacement]
 const rules = {
-  lets_inner_calls_wait: ["drain.sh", 'if [ -n "$drain_marked" ] || ', "if "],
-  ignores_that_it_is_closed: ["drain.sh", "drain_older=closed-heavy.sh drain_marked=\n", "drain_older=closed-heavy.sh\n"],
-  ignores_that_it_is_open_again: ["drain.sh", "${HEAVY_JOB:+marked}$drain_now", "$drain_now"],
+  lets_inner_calls_wait: ["drain.sh", "drain_passes=${HEAVY_JOB:+yes}", "drain_passes="],
+  passes_long_questions_on: ["drain.sh", 'if [ "$#" = 1 ] && [ "$1" = --status ]', 'if [ "${1-}" = --status ]'],
+  // As it was at first.
+  answers_while_closed: ["drain.sh", 'if [ "$#" = 1 ] && [ "$1" = --status ]; then\n', 'if [ "${1-}" = --status ]; then\n  [ "${0##*/}" != older-heavy.sh ] || exec "$drain_folder/closed-heavy.sh" "$@"\n'],
+  ignores_that_it_is_closed: ["drain.sh", ' && [ "${0##*/}" != older-heavy.sh ]', ' && [ -e "$drain_folder/older-heavy.sh" ]'],
+  ignores_that_it_is_open_again: ["drain.sh", "case $drain_passes$drain_now in", "case $drain_now in"],
   takes_what_it_sees_first: ["drain.sh", '"$drain_seen") ', "*) "],
   takes_another_drain_for_the_switch: ["drain.sh", '    *": heavy-waits-for-the-switch"*) ;;\n', ""],
   takes_what_nobody_may_run: ["drain.sh", ' || [ ! -x "$drain_at" ]', ""],
   waits_for_a_script_for_ever: ["drain.sh", '[ "$drain_left" -gt 0 ] && continue', "continue"],
   ignores_quit: ["drain.sh", 'trap "exit 131" QUIT\n', ""],
-  copies_the_older_script: ["README.md", "ln heavy.sh older-heavy.sh", "cp heavy.sh older-heavy.sh"],
-  only_looks: ["README.md", 'install -m 755 "$SWITCH/drain.sh" new && mv new older-heavy.sh', "true"],
-  looks_only_for_programs: ["README.md", "lsof closed-heavy.sh", "true"],
-  looks_only_for_shells: ["README.md", "pgrep -fl heavy.py", "true"],
-  goes_back_with_the_script_of_the_first: ["README.md", "ln heavy.sh new && mv new older-heavy.sh", "cp before-heavy.sh new && mv new older-heavy.sh"],
+  copies_the_older_script: ["switch.sh", 'ln "$1" new-heavy.sh', 'cp "$1" new-heavy.sh'],
+  only_looks: ["switch.sh", "  copy drain.sh older-heavy.sh\n", ""],
+  ignores_the_shells: ["switch.sh", '[ "$shells" = "$$" ] || left', '[ -n "$shells" ] || left'],
+  ignores_the_programs: ["switch.sh", '[ -z "$programs" ] || left', '[ -z "" ] || left'],
+  ignores_what_the_queue_says: ["switch.sh", "told=$(./closed-heavy.sh --status)", 'told="reserved: 0 "'],
+  goes_back_with_the_script_of_the_first: ["switch.sh", "  link heavy.sh older-heavy.sh\n", "  [ -e older-heavy.sh ] || link heavy.sh older-heavy.sh\n  cmp -s older-heavy.sh \"$scripts/drain.sh\" && link before-heavy.sh older-heavy.sh\n"],
+  stays_closed: ["switch.sh", "    link closed-heavy.sh older-heavy.sh\n    rm", "    rm"],
+  opens_after_the_switch: ["switch.sh", "  # Nobody may open it again now, whatever happens.\n  is_closed=\n", ""],
+  lets_two_work_at_once: ["switch.sh", "mkdir heavy-switching || stop", "mkdir -p heavy-switching || stop"],
 };
 
 const here = resolve(import.meta.dirname, "..");
-const fault = process.argv[2];
+const fault = process.argv[2] === "none" ? undefined : process.argv[2];
+const SWITCHES = Number(process.argv[3] ?? 2);
 if (fault !== undefined && !Object.hasOwn(rules, fault)) throw new Error("no rule is called " + fault);
 function replaceOnce(source, before, after) {
   if (source.split(before).length !== 2) throw new Error("not there, or not once: " + before);
   return source.replace(before, () => after);
 }
-function broken(file, source) {
+function broken(file) {
+  const source = readFileSync(join(here, "switch", file), "utf8");
   const [changed, before, after] = rules[fault] ?? [];
   return changed === file ? replaceOnce(source, before, after) : source;
 }
 
 const MARK = ": heavy-waits-for-the-switch";
-let drain = broken("drain.sh", readFileSync(join(here, "switch/drain.sh"), "utf8"));
-drain = replaceOnce(drain, 'exec "$drain_folder/$drain_older"', 'drive-gate passed; exec "$drain_folder/$drain_older"');
+let drain = broken("drain.sh");
+drain = replaceOnce(drain, 'exec "$drain_folder/older-heavy.sh"', 'drive-gate passed; exec "$drain_folder/older-heavy.sh"');
 drain = replaceOnce(drain, 'exec "$drain_at"', 'drive-gate "goes-to-${drain_at##*/}"; exec "$drain_at"');
+let switching = broken("switch.sh");
+for (const [before, point] of [
+  ["  exec 9< closed-heavy.sh\n", "closed"],
+  ["  # Not all that have the name somewhere", "saw-no-shell"],
+  ["  told=", "saw-no-program"],
+  ["  case $queue in\n    older)\n      link", "saw-nothing"],
+  ['  if [ -n "$is_closed" ]; then\n', undefined],
+]) {
+  const gated = point ? `  drive-gate ${point}\n${before}` : before + "    drive-gate saw-something\n";
+  switching = replaceOnce(switching, before, gated);
+}
 const second = readFileSync(join(here, "switch/heavy.sh"), "utf8");
 const first = `#!/bin/sh
-[ "\${1-}" = --status ] && exec older-program --status
 drive-gate opened-first
-exec older-program "$@"
+exec /bin/sh "$(dirname "$0")/heavy.py" "$@"
 `;
-// As the README has them, without what is said about them there.
-const commands = readFileSync(join(here, "README.md"), "utf8").matchAll(/^ *`{3}sh\n(.*?)^ *`{3}$/gms);
-const known = new Set([...commands].flatMap(([, block]) => block.split("\n")).map(line => line.replace(/\s+#.*/, "").trim()));
 
-// Tells where the call is, and waits until it may go on.
+// Tells where the call is, and waits until it may go on. The person stops at points of switch.sh only.
 const gate = `#!/bin/sh
 [ -n "\${DRIVE_CALL-}" ] || exit 0
+case $DRIVE_CALL:$1 in person*:opened-*) exit 0 ;; esac
 cd "$DRIVE/$DRIVE_CALL" || exit 1
 read -r n < n
 n=$((n + 1))
@@ -67,28 +84,109 @@ mv at.new at
 while read -r go < go && [ "$go" -lt $n ]; do /bin/sleep 0.004; done 2> /dev/null
 exit 0
 `;
+
+/** Each job is a folder with the name of its call. Which processes it has left behind, the driver says in `members`. */
 const program = queue => `
-[ "$1" = --status ] || [ "$1" = status ] && exec grep -l "^runs-${queue} " "$DRIVE"/*/at
-drive-gate runs-${queue}
-echo "ended 0" > "$DRIVE/$DRIVE_CALL/at"
+jobs=$DRIVE/${queue}
+is_there() { kill -0 "$(cat "$1" 2> /dev/null)" 2> /dev/null; }
+is_looked_after() { is_there "$1/program" || is_there "$1/guard"; }
+# What a job has left behind holds its lock too.
+is_held() { is_looked_after "$1" || is_there "$1/command" || [ -n "$(ls "$1/members" 2> /dev/null)" ]; }
+if [ "$#" = 1 ] && [ "$1" = --status ]; then
+  found=
+  for job in "$jobs"/*/; do
+    if is_held "$job"; then found="$found $(basename "$job")"; fi
+  done
+  if [ -z "$found" ]; then echo "reserved: 0 of 9 jobs"; else printf 'reserved: some of 9 jobs\\n%s\\n' "$found"; fi
+  exit
+fi
+drive-gate starts-${queue}
+outer=$jobs/\${HEAVY_JOB#* }
+if [ "\${HEAVY_JOB%% *}" = ${queue} ] && [ -d "$outer" ] && is_held "$outer"; then
+  if [ "$(cat "$outer/state")" = running ] && is_looked_after "$outer"; then exec "$@"; fi
+  exit 86
+fi
+job=$jobs/$DRIVE_CALL
+mkdir "$job" "$job/members"
+echo $$ > "$job/program"
+echo running > "$job/state"
+HEAVY_JOB="${queue} $DRIVE_CALL" "$@" &
+echo $! > "$job/command"
+command=$!
+(
+  while [ -d "$job" ]; do
+    if [ "$(cat "$job/state" 2> /dev/null)" = leftover ] && { [ -e "$job/released" ] || [ -z "$(ls "$job/members")" ]; }; then rm -rf "$job"; fi
+    /bin/sleep 0.01
+  done
+) 2> /dev/null &
+echo $! > "$job/guard"
+wait $command
+code=$?
+if [ -n "$(ls "$job/members")" ]; then echo leftover > "$job/state.new"; mv "$job/state.new" "$job/state"; else rm -rf "$job"; fi
+exit $code
+`;
+// Inside a job, a call has the mark that it came with.
+const job = `#!/bin/sh
+echo "$HEAVY_JOB" > "$DRIVE/$DRIVE_CALL/mark"
+where=runs
+[ "$HEAVY_JOB" != "$DRIVE_MARK" ] || where=inside
+drive-gate $where-\${HEAVY_JOB%% *}
+cd "$DRIVE/$DRIVE_CALL" && echo "ended 0" > at.new && mv at.new at
+`;
+const heavy = `#!/bin/sh
+word=$1
+shift
+if [ "$word" = status ]; then set -- --status; else shift; fi
+${program("second")}`;
+// Real queues can run on this machine, and those here are shell scripts, which have no name of their own on macOS.
+const pgrep = `#!/bin/sh
+[ "$*" != "-x heavy" ] || set -- -f "^/bin/sh $DRIVE_ROOT/programs/heavy run "
+found=$(/usr/bin/pgrep "$@") || exit
+code=1
+for pid in $found; do
+  case $(ps -ww -o command= -p "$pid") in *"\${DRIVE_ROOT##*/}"*) echo "$pid"; code=0 ;; esac
+done
+exit $code
 `;
 
 const names = ["a", "b", "c"];
 const ended = ["Done", "Interrupted", "GaveUp", "Failed"];
 const signals = ["SIGQUIT", "SIGINT", "SIGTERM", "SIGHUP"];
 const LOOKS = 60;
+const queues = { first: "First", second: "Second" };
 const stages = {
   waits: "Waits",
   passed: "Passed",
   "goes-to-older-heavy.sh": "Passed",
   "goes-to-heavy.sh": "Called",
-  "opened-first": { Opened: "First" },
-  "opened-second": { Opened: "Second" },
-  "runs-first": { Runs: "First" },
-  "runs-second": { Runs: "Second" },
+  ...Object.fromEntries(Object.entries(queues).flatMap(([name, queue]) => [
+    ["opened-" + name, { Opened: queue }],
+    ["starts-" + name, { Starts: queue }],
+    ["runs-" + name, { Runs: queue }],
+    ["inside-" + name, { Inside: queue }],
+  ])),
 };
+const persons = { closed: "Closed", "saw-no-shell": "SawNoShell", "saw-no-program": "SawNoProgram", "saw-nothing": "SawNothing", "saw-something": "SawSomething" };
+const words = { Command: ["the", "command"], Question: ["--status"], LongQuestion: ["--status", "--json"] };
 const is = (stage, name) => typeof stage === "object" && Object.hasOwn(stage, name);
 const other = { First: "Second", Second: "First" };
+
+function runs(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function until(what, isSo) {
+  const start = performance.now();
+  while (!isSo()) {
+    if (performance.now() - start > 20_000) throw new Error("never happened: " + what);
+    await sleep(1);
+  }
+}
 
 class World {
   constructor(seed) {
@@ -96,31 +194,39 @@ class World {
     this.root = realpathSync(mkdtempSync(join(tmpdir(), "heavy-switch-")));
     this.bin = join(this.root, "bin");
     this.switch = join(this.root, "switch");
-    // The name is in the arguments of the programs, so pgrep finds those of this run alone.
-    this.programs = join(this.root, "programs-" + basename(this.root));
+    this.programs = join(this.root, "programs");
     this.drive = join(this.root, "calls");
-    for (const folder of [this.bin, this.switch, this.programs, this.drive]) mkdirSync(folder);
+    for (const folder of [this.bin, this.switch, this.programs, this.drive, join(this.drive, "first"), join(this.drive, "second")]) mkdirSync(folder);
     const put = (path, text) => {
       writeFileSync(path, text);
       chmodSync(path, 0o755);
     };
     put(join(this.bin, "heavy.sh"), first);
+    put(join(this.bin, "heavy.py"), program("first"));
     put(join(this.switch, "drain.sh"), drain);
     put(join(this.switch, "heavy.sh"), second);
+    put(join(this.switch, "switch.sh"), switching);
     put(join(this.programs, "drive-gate"), gate);
     put(join(this.programs, "sleep"), "#!/bin/sh\nexec drive-gate waits\n");
     put(join(this.programs, "id"), '#!/bin/sh\ndrive-gate opened-second\nexec /usr/bin/id "$@"\n');
-    put(join(this.programs, "older-program"), "#!/bin/sh" + program("first"));
-    put(join(this.programs, "heavy"), "#!/bin/sh" + program("second"));
-    this.calls = Object.fromEntries(names.map(name => [name, { name, stage: "NotYet", marked: false, holds: "None", seen: "None", missed: false }]));
+    put(join(this.programs, "heavy"), heavy);
+    put(join(this.programs, "pgrep"), pgrep);
+    // The first queue takes a long question for this one.
+    for (const name of ["the", "--status"]) put(join(this.programs, name), job);
+    this.calls = Object.fromEntries(names.map(name => [name, { name, stage: "NotYet", words: "Command", marked: "None", holds: "None", seen: "None", missed: false }]));
     this.present = "First";
     this.person = "Away";
+    this.tries = 0;
     this.switches = 0;
     this.mishaps = 0;
   }
 
   dispose() {
-    for (const { child, exit } of Object.values(this.calls)) if (child && !exit) child.kill("SIGKILL");
+    for (const { child, exit, orphan } of [...Object.values(this.calls), this.switcher ?? {}]) {
+      if (child && !exit) child.kill("SIGKILL");
+      if (orphan && runs(orphan)) process.kill(orphan, "SIGKILL");
+    }
+    // Whatever waits at a point, and each guard, ends without its files.
     rmSync(this.root, { recursive: true, force: true, maxRetries: 5 });
   }
 
@@ -142,39 +248,75 @@ class World {
   }
 
   view() {
-    const calls = Object.values(this.calls).map(({ name, stage, marked, holds, seen, missed }) => [name, { stage, marked, holds, seen, missed }]);
+    const calls = Object.values(this.calls).map(({ name, stage, words, marked, holds, seen, missed }) => [name, { stage, words, marked, holds, seen, missed }]);
     const { present, person, switches, mishaps } = this;
     return { calls: Object.fromEntries(calls), front: this.script("heavy.sh"), inner: this.script("older-heavy.sh"), present, person, switches, mishaps };
   }
 
-  // ─── The calls ───────────────────────────────────────────────────────────
+  // ─── Processes that stop at each point ───────────────────────────────────
+
+  read(call, file) {
+    return readFileSync(join(this.drive, call.folder, file), "utf8").trim();
+  }
 
   at(call) {
-    const [where, count] = readFileSync(join(this.drive, call.name, "at"), "utf8").trim().split(" ");
+    const [where, count] = this.read(call, "at").split(" ");
     return { where, count: Number(count) };
   }
 
-  /** Until it comes to the next point, or has ended. */
-  async settle(call) {
-    const start = performance.now();
-    for (;;) {
+  begin(call, path, args, env = {}) {
+    const folder = join(this.drive, call.folder);
+    mkdirSync(folder);
+    for (const [file, text] of [["n", "0"], ["go", "0"], ["at", "nowhere 0"]]) writeFileSync(join(folder, file), text + "\n");
+    call.released = 0;
+    const output = openSync(join(folder, "output"), "w");
+    const failed = () => (call.exit ??= { code: 127, signal: null });
+    try {
+      call.child = spawn(path, args, {
+        cwd: this.bin,
+        env: { PATH: this.programs + ":/usr/bin:/bin:/usr/sbin:/sbin", HOME: this.root, DRIVE: this.drive, DRIVE_ROOT: this.root, DRIVE_CALL: call.folder, ...env },
+        stdio: ["ignore", output, output],
+      });
+      call.child.on("error", failed);
+      call.child.on("exit", (code, signal) => (call.exit ??= { code, signal }));
+    } catch {
+      // Some of what is no script is told at once.
+      failed();
+    }
+    closeSync(output);
+  }
+
+  release(call, points = 1) {
+    call.released = call.count + points - 1;
+    const go = join(this.drive, call.folder, "go");
+    writeFileSync(go + ".new", call.released + "\n");
+    renameSync(go + ".new", go);
+  }
+
+  /** Where it comes to next, or how it ended. */
+  async arrive(call) {
+    let found;
+    await until(call.folder + " gets on", () => {
       // In this order, because it can still write and then end.
       const { exit } = call;
       const { where, count } = this.at(call);
-      if (exit) {
-        call.stage = this.end(call, exit, where);
-        break;
-      }
-      if (count > call.released) {
-        call.stage = stages[where];
-        call.count = count;
-        break;
-      }
-      if (performance.now() - start > 20_000) throw new Error(`${call.name} hangs after ${where}`);
-      await sleep(1);
-    }
+      if (exit) return (found = { where, exit });
+      if (!(count > call.released)) return false;
+      call.count = count;
+      return (found = { where });
+    });
+    return found;
+  }
+
+  // ─── The calls ───────────────────────────────────────────────────────────
+
+  async settle(call) {
+    const { where, exit } = await this.arrive(call);
+    call.stage = exit ? this.end(call, exit, where) : stages[where];
+    if (call.stage === undefined) throw new Error("the model does not name " + where);
     call.seen = "None";
     call.missed = false;
+    await this.leave(call);
   }
 
   end(call, { code, signal }, where) {
@@ -182,46 +324,96 @@ class World {
       const asked = call.sent === "SIGQUIT" ? code === 131 : signal === call.sent;
       return asked ? "Interrupted" : "Failed";
     }
-    if (where === "ended" && code === 0) return "Done";
-    return code === 86 ? "GaveUp" : "Failed";
+    if (where === "waits" && code === 86) return "GaveUp";
+    if (code !== 0) return "Failed";
+    if (where.startsWith("opened-")) return /^reserved: /m.test(this.read(call, "output")) ? "Done" : "Failed";
+    if (where !== "ended") return "Failed";
+    const queue = Object.keys(queues).find(name => existsSync(this.job(name, call.name)));
+    return queue ? { Leaves: queues[queue] } : "Done";
   }
 
-  async begin(call) {
-    const folder = join(this.drive, call.name);
-    mkdirSync(folder);
-    for (const [file, text] of [["n", "0"], ["go", "0"], ["at", "nowhere 0"]]) writeFileSync(join(folder, file), text + "\n");
-    const env = { PATH: this.programs + ":/usr/bin:/bin", HOME: this.root, DRIVE: this.drive, DRIVE_CALL: call.name };
-    if (call.marked) env.HEAVY_JOB = "of the caller";
-    const path = this.seed % 2 ? "./heavy.sh" : join(this.bin, "heavy.sh");
-    call.released = 0;
-    const failed = () => (call.exit ??= { code: 127, signal: null });
-    try {
-      call.child = spawn(path, ["the", "command"], { cwd: this.bin, env, stdio: "ignore" });
-      call.child.on("error", failed);
-      call.child.on("exit", (code, signal) => (call.exit ??= { code, signal }));
-    } catch {
-      // Some of what is no script is told at once.
-      failed();
-    }
+  job(queue, name) {
+    return join(this.drive, queue, name);
+  }
+
+  /** The guard of the job that it came from sees that it is gone. */
+  async leave(call) {
+    if (!ended.includes(call.stage) || !call.mark) return;
+    const [queue, name] = call.mark.split(" ");
+    const outer = this.job(queue, name);
+    rmSync(join(outer, "members", call.name), { force: true });
+    const { stage } = this.calls[name];
+    if (!(is(stage, "Leaves") || is(stage, "Remains")) || this.hasLeft(outer)) return;
+    if (is(stage, "Leaves")) await until("the guard ends", () => !existsSync(outer));
+    this.calls[name].stage = "Done";
+  }
+
+  hasLeft(job) {
+    return names.some(name => existsSync(join(job, "members", name)));
+  }
+
+  async openScript(call) {
+    call.folder = call.name;
+    const path = this.seed % 2 ? join("..", "..", basename(this.root), "bin", "heavy.sh") : join(this.bin, "heavy.sh");
+    this.begin(call, path, words[call.words], call.mark ? { HEAVY_JOB: call.mark, DRIVE_MARK: call.mark } : { DRIVE_MARK: "none" });
     await this.settle(call);
   }
 
-  async goOn(call, points = 1) {
-    call.released = call.count + points - 1;
-    const go = join(this.drive, call.name, "go");
-    writeFileSync(go + ".new", call.released + "\n");
-    renameSync(go + ".new", go);
+  async goOn(call, points) {
+    this.release(call, points);
     await this.settle(call);
   }
 
   callFromInside(job, call, holds) {
-    if (call.stage === "NotYet" && is(job.stage, "Runs")) Object.assign(call, { stage: "Called", marked: true, holds });
+    const runs = ["Runs", "Inside", "Unguarded"].some(stage => is(job.stage, stage));
+    if (call.stage !== "NotYet" || !runs) return;
+    // What the job has in its environment, which is that of the outer job inside of one.
+    call.mark = this.read(job, "mark");
+    const [queue, name] = call.mark.split(" ");
+    const members = join(this.job(queue, name), "members");
+    if (existsSync(members)) writeFileSync(join(members, call.name), "");
+    Object.assign(call, { stage: "Called", marked: { Some: name }, holds });
+  }
+
+  async endCommand(call) {
+    const isHeld = Object.values(this.calls).some(({ holds, stage }) => holds.Some === call.name && !ended.includes(stage));
+    if (isHeld) return;
+    if (is(call.stage, "Runs") || is(call.stage, "Inside")) return this.goOn(call);
+    if (!is(call.stage, "Unguarded")) return;
+    this.release(call);
+    await until("the command ends", () => this.at(call).where === "ended" && !runs(call.orphan));
+    const { Unguarded: queue } = call.stage;
+    call.stage = this.hasLeft(this.job(queue.toLowerCase(), call.name)) ? { Remains: queue } : "Done";
+    await this.leave(call);
+  }
+
+  async loseProgram(call) {
+    if (!is(call.stage, "Runs")) return;
+    const { Runs: queue } = call.stage;
+    const job = this.job(queue.toLowerCase(), call.name);
+    const pid = name => Number(readFileSync(join(job, name), "utf8"));
+    await until("it has a guard", () => existsSync(join(job, "guard")) && pid("guard") > 0);
+    call.orphan = pid("command");
+    process.kill(pid("guard"), "SIGKILL");
+    call.child.kill("SIGKILL");
+    await until("its program is gone", () => call.exit);
+    call.stage = { Unguarded: queue };
+  }
+
+  async releaseLeftovers(call) {
+    if (!is(call.stage, "Leaves")) return;
+    const job = this.job(call.stage.Leaves.toLowerCase(), call.name);
+    writeFileSync(join(job, "released"), "");
+    await until("the guard ends", () => !existsSync(job));
+    call.stage = "Done";
+    await this.leave(call);
   }
 
   async look(call) {
     if (call.stage !== "Waits") return;
     const front = this.script("heavy.sh");
-    const script = front === "Drain" && call.marked ? this.script("older-heavy.sh") : front;
+    const passes = call.mark || call.words === "Question";
+    const script = front === "Drain" && passes ? this.script("older-heavy.sh") : front;
     // Whoever writes it does so between any two looks.
     if (front === "HalfWritten") appendFileSync(join(this.bin, "heavy.sh"), "# and more\n");
     // One look of the model is the first of a minute, and the next one all others. The drain looks the same however often.
@@ -242,75 +434,69 @@ class World {
 
   // ─── The person ──────────────────────────────────────────────────────────
 
-  type(line) {
-    if (!known.has(line)) throw new Error("not in the README: " + line);
-    const [file, before, after] = rules[fault] ?? [];
-    let command = file === "README.md" && line === before ? after : line;
-    // Real queues can run on this machine.
-    const folder = basename(this.programs);
-    command = command.replace("pgrep -fl heavy.py", `pgrep -fl ${folder}/older-program`).replace("pgrep -x heavy", `pgrep -f ${folder}/heavy`);
-    const env = { PATH: "/usr/bin:/bin:/usr/sbin:/sbin:" + this.programs, HOME: this.root, SWITCH: this.switch, DRIVE: this.drive };
-    // By its input, or pgrep would find this shell too.
-    const { status, stdout, stderr } = spawnSync("/bin/sh", { cwd: this.bin, env, input: command + "\n", encoding: "utf8" });
-    return { isWell: status === 0, told: stdout.trim(), stderr };
-  }
-
-  does(line) {
-    const { isWell, stderr } = this.type(line);
-    if (!isWell) throw new Error(line + ": " + stderr);
-  }
-
-  drain() {
-    if (this.person !== "Away" || this.switches >= 2) return;
-    if (this.script("older-heavy.sh") === "Missing") {
-      this.does("ln heavy.sh older-heavy.sh");
-    } else if (existsSync(join(this.bin, "closed-heavy.sh"))) {
-      this.does("mv closed-heavy.sh before-heavy.sh");
-      this.does("ln heavy.sh new && mv new older-heavy.sh");
+  /** Whether the script does it, or sees by itself that this is not the time for it. */
+  async calls_switch(word) {
+    const switcher = { folder: "person-" + ++this.tries };
+    this.begin(switcher, join(this.switch, "switch.sh"), [word, this.bin]);
+    const { where, exit } = await this.arrive(switcher);
+    if (exit) {
+      return exit.code === 0 || (exit.code !== 2 && this.isLost(switcher));
     }
-    this.does('install -m 755 "$SWITCH/drain.sh" new && mv new heavy.sh');
+    this.switcher = switcher;
+    this.person = persons[where];
+    return true;
+  }
+
+  /** The model knows no such end, so the person is not where it expects them. */
+  isLost(switcher) {
+    console.error("switch.sh:", switcher.exit, this.read(switcher, "output"));
+    return true;
+  }
+
+  async drain() {
+    if (this.switches < SWITCHES && (await this.calls_switch("drain"))) this.person = "Drains";
+  }
+
+  async giveUp() {
+    if (await this.calls_switch("give-up")) this.person = "Away";
+  }
+
+  async goOnWithSwitch(...from) {
+    if (!from.includes(this.person)) return;
+    this.release(this.switcher);
+    const { where, exit } = await this.arrive(this.switcher);
+    if (!exit) {
+      this.person = persons[where];
+    } else if (exit.code === 0) {
+      this.person = "Away";
+      this.present = other[this.present];
+      this.switches += 1;
+    } else if (exit.code === 3) {
+      this.person = "Drains";
+    } else {
+      this.isLost(this.switcher);
+      this.person = "Away";
+    }
+  }
+
+  async stop() {
+    if (!["Closed", "SawNoShell", "SawNoProgram"].includes(this.person)) return;
+    this.switcher.child.kill(signals[1 + (this.seed % 3)]);
+    for (let exit; !exit; ) {
+      this.release(this.switcher);
+      ({ exit } = await this.arrive(this.switcher));
+    }
     this.person = "Drains";
   }
 
-  close() {
-    if (this.person !== "Drains") return;
-    this.does("ln older-heavy.sh closed-heavy.sh");
-    this.does('install -m 755 "$SWITCH/drain.sh" new && mv new older-heavy.sh');
-    this.person = "Closed";
-  }
-
-  lookForShells() {
-    if (this.person !== "Closed") return;
-    this.person = this.type("lsof closed-heavy.sh").told === "" ? "SawNoShell" : "SawSomething";
-  }
-
-  lookForJobs() {
-    if (this.person !== "SawNoShell") return;
-    const byName = this.type(this.present === "First" ? "pgrep -fl heavy.py" : "pgrep -x heavy").told;
-    const byItself = this.type("./older-heavy.sh --status").told;
-    if (fault === undefined && (byName === "") !== (byItself === "")) throw new Error(`pgrep: ${byName}, status: ${byItself}`);
-    this.person = byName === "" ? "SawNothing" : "SawSomething";
-  }
-
-  openAgain() {
-    if (this.person !== "SawSomething") return;
-    this.does("mv closed-heavy.sh older-heavy.sh");
-    this.person = "Drains";
-  }
-
-  switchOver() {
-    if (this.person !== "SawNothing") return;
-    this.does(this.present === "First" ? 'install -m 755 "$SWITCH/heavy.sh" new && mv new heavy.sh' : "mv before-heavy.sh heavy.sh");
-    this.present = other[this.present];
-    this.switches += 1;
-    this.person = "Away";
-  }
-
-  giveUp() {
-    if (this.person === "Away") return;
-    if (this.person !== "Drains") this.does("mv closed-heavy.sh older-heavy.sh");
-    this.does("ln older-heavy.sh new && mv new heavy.sh");
-    this.person = "Away";
+  async kill() {
+    if (!Object.values(persons).includes(this.person)) return;
+    this.switcher.child.kill("SIGKILL");
+    await until("switch.sh is gone", () => this.switcher.exit);
+    this.release(this.switcher);
+    // As the next one says.
+    rmdirSync(join(this.bin, "heavy-switching"));
+    this.person = "LeftClosed";
   }
 
   mishap(happens) {
@@ -328,12 +514,19 @@ class World {
     });
   }
 
+  putItBack() {
+    if (!["Missing", "HalfWritten"].includes(this.script("heavy.sh"))) return;
+    const path = join(this.bin, "heavy.sh");
+    writeFileSync(path + ".new", drain, { mode: 0o755 });
+    renameSync(path + ".new", path);
+  }
+
   async step(action, [one, two]) {
     const [call, inner] = [this.calls[one], this.calls[two]];
     const before = JSON.stringify(this.view());
     switch (action.split("::").at(-1)) {
       case "call":
-        if (call.stage === "NotYet") call.stage = "Called";
+        if (call.stage === "NotYet") Object.assign(call, { stage: "Called", words: two ?? "Command" });
         break;
       case "job_calls_and_waits":
         this.callFromInside(call, inner, { Some: one });
@@ -342,7 +535,7 @@ class World {
         this.callFromInside(call, inner, "None");
         break;
       case "open_script":
-        if (call.stage === "Called") await (call.child ? this.goOn(call) : this.begin(call));
+        if (call.stage === "Called") await (call.child ? this.goOn(call) : this.openScript(call));
         break;
       case "open_inner":
         if (call.stage === "Passed") await this.goOn(call);
@@ -350,11 +543,18 @@ class World {
       case "ask":
         if (is(call.stage, "Opened")) await this.goOn(call);
         break;
-      case "end": {
-        const isHeld = Object.values(this.calls).some(({ holds, stage }) => holds.Some === one && !ended.includes(stage));
-        if (is(call.stage, "Runs") && !isHeld) await this.goOn(call);
+      case "enter":
+        if (is(call.stage, "Starts")) await this.goOn(call);
         break;
-      }
+      case "end":
+        await this.endCommand(call);
+        break;
+      case "release":
+        await this.releaseLeftovers(call);
+        break;
+      case "lose_program":
+        await this.loseProgram(call);
+        break;
       case "interrupt":
         await this.interrupt(call);
         break;
@@ -362,28 +562,34 @@ class World {
         await this.look(call);
         break;
       case "drain":
-        this.drain();
+        await this.drain();
         break;
       case "close":
-        this.close();
+        await this.calls_switch("finish");
         break;
       case "look_for_shells":
-        this.lookForShells();
+        await this.goOnWithSwitch("Closed");
         break;
-      case "look_for_jobs":
-        this.lookForJobs();
+      case "look_for_programs":
+        await this.goOnWithSwitch("SawNoShell");
+        break;
+      case "ask_the_queue":
+        await this.goOnWithSwitch("SawNoProgram");
         break;
       case "open_again":
-        this.openAgain();
-        break;
-      case "look_again":
-        // Only in models of a person who does not open it again.
+        await this.goOnWithSwitch("SawSomething");
         break;
       case "switch":
-        this.switchOver();
+        await this.goOnWithSwitch("SawNothing");
+        break;
+      case "stop":
+        await this.stop();
+        break;
+      case "kill":
+        await this.kill();
         break;
       case "give_up":
-        this.giveUp();
+        await this.giveUp();
         break;
       case "lose_script":
         this.loseScript();
@@ -392,7 +598,7 @@ class World {
         this.mishap(path => writeFileSync(path, "#!/bin/sh\n# The first part\n", { mode: 0o755 }));
         break;
       case "put_it_back":
-        if (["Missing", "HalfWritten"].includes(this.script("heavy.sh"))) this.does('install -m 755 "$SWITCH/drain.sh" new && mv new heavy.sh');
+        this.putItBack();
         break;
       default:
         throw new Error("the driver does not know " + action);

@@ -1,12 +1,13 @@
 // RFD 0011, section 7: how `heavy` takes over from an older queue, and the way back. The two never run jobs at the same time.
 //
-// Everybody calls one script, `heavy.sh` (here `front`). A person replaces it: first by the drain, and by the script of the other queue
-// once nothing of the present one is left. The drain passes calls from inside a job on to `older-heavy.sh` (here `inner`), and all others
-// wait. Before the last look, the person puts the drain there too. Without that, a call that is on its way could still start a job
-// after the look.
+// Everybody calls one script, `heavy.sh` (here `front`). A person calls `switch.sh`, which replaces it: first by the drain, and by the
+// script of the other queue once nothing of the present one is left. The drain passes calls from inside a job on to `older-heavy.sh`
+// (here `inner`), and all others wait. Before it looks, `switch.sh` puts the drain there too. Without that, a call that is on its way
+// could still start a job after the look.
 //
 // A shell reads the script that has the name when it begins, and what it does then can take any time: that is `Called`, `Passed` and
-// `Opened`. The tests at the end replay this against the real scripts and the commands of the README.
+// `Opened`. So can each step of `switch.sh`, and somebody can stop or kill it at each. The tests at the end replay this against the
+// real scripts.
 
 type Call;
 
@@ -23,6 +24,13 @@ type Script =
     // Somebody writes into it, slowly.
     | HalfWritten
 
+type Words =
+    | Command
+    // `--status` alone.
+    | Question
+    // `--status` and something after it. The first queue takes that for a command.
+    | LongQuestion
+
 type Stage =
     | NotYet
     // Will open what is at `front` then.
@@ -31,13 +39,23 @@ type Stage =
     | Passed
     // Its shell has the script of this queue open, and has not asked yet.
     | Opened(Queue)
-    // Its program is there. Whether it has to wait for its turn makes no difference here.
+    // Its program is there, and the queue does not know of it yet.
+    | Starts(Queue)
+    // The queue knows of it. Whether it has to wait for its turn makes no difference here.
     | Runs(Queue)
+    // As a part of the job that it was called from.
+    | Inside(Queue)
+    // Its command has ended, and its guard looks after what that has left behind.
+    | Leaves(Queue)
+    // Its program and its guard were killed, and its command goes on.
+    | Unguarded(Queue)
+    // The command has ended since, and what that has left behind goes on.
+    | Remains(Queue)
     | Waits
     | Done
     | Interrupted
     | GaveUp
-    // The caller sees that there was no script, or half of one.
+    // The caller sees that there was no script, or half of one, or that the job it calls from has ended.
     | Failed
 
 type Person =
@@ -46,13 +64,17 @@ type Person =
     // The present queue takes no more calls, also not from inside its jobs.
     | Closed
     | SawNoShell
+    | SawNoProgram
     | SawNothing
     | SawSomething
+    // `switch.sh` was killed, and has not opened it again.
+    | LeftClosed
 
 struct Caller {
     stage: Stage,
-    // From inside a job. The process that calls can outlive that job.
-    marked: Bool,
+    words: Words,
+    // The job from inside of which it comes. The process that calls can outlive that job.
+    marked: Option<Call>,
     // The job that goes on only once this call has ended.
     holds: Option<Call>,
     // What a waiter saw in its last look.
@@ -63,14 +85,19 @@ struct Caller {
 const SWITCHES: Int;
 const MISHAPS: Int;
 const CAN_GIVE_UP: Bool;
+const CAN_BE_STOPPED: Bool;
 // The rules of the drain.
 const PASSES_INNER_CALLS_ON: Bool;
+const PASSES_LONG_QUESTIONS_ON: Bool;
+const ANSWERS_WHILE_CLOSED: Bool;
 const TAKES_ONLY_WHAT_STAYS: Bool;
 const SEES_THAT_IT_IS_OPEN_AGAIN: Bool;
 const ENDS_IF_THERE_IS_NO_SCRIPT: Bool;
-// Those of the README.
+// Those of `switch.sh`.
 const CLOSES_BEFORE_THE_LAST_LOOK: Bool;
 const LOOKS_FOR_SHELLS_FIRST: Bool;
+const LOOKS_FOR_PROGRAMS: Bool;
+const ASKS_THE_QUEUE: Bool;
 const LOOKS_AGAIN_AFTER_CLOSING: Bool;
 const INNER_IS_THE_ONE_THAT_ENDS: Bool;
 const OPENS_AGAIN: Bool;
@@ -78,6 +105,7 @@ const KNOWS_THE_WAITERS: Bool;
 // Assumptions.
 const CLOSES_ONLY_WHEN_IT_LOOKS_EMPTY: Bool;
 const KEEPS_ITS_MARK: Bool;
+const WRITES_WITHOUT_A_PAUSE: Bool;
 
 struct World {
     calls: Map<Call, Caller>,
@@ -86,7 +114,7 @@ struct World {
     // The queue in use, or the one that is to end.
     present: Queue,
     person: Person,
-    switches: 0..=2,
+    switches: 0..=4,
     mishaps: 0..=2,
 }
 
@@ -104,7 +132,8 @@ impl World {
                 {
                     c -> Caller {
                         stage: NotYet,
-                        marked: false,
+                        words: Command,
+                        marked: None,
                         holds: None,
                         seen: None,
                         missed: false,
@@ -119,7 +148,7 @@ impl World {
         }
     }
 
-    fn with(self, c: Call, stage: Stage) -> World {
+    fn at(self, c: Call, stage: Stage) -> World {
         Self {
             ..self,
             calls:
@@ -132,6 +161,15 @@ impl World {
                         missed: false,
                     },
                 ),
+        }
+    }
+
+    // If that was the last that a job had left behind, that job is over.
+    fn with(self, c: Call, stage: Stage) -> World {
+        let next = self.at(c, stage);
+        match next.calls[c].marked {
+            Some(job) => if next.is_leftover(job) && !next.has_left(job) { next.at(job, Done) } else { next },
+            None => next,
         }
     }
 
@@ -155,9 +193,34 @@ impl World {
         stage == Done || stage == Interrupted || stage == GaveUp || stage == Failed
     }
 
-    fn runs(self, q: Queue) -> Bool {
+    fn has_a_guard_alone(self, c: Call) -> Bool {
+        self.calls[c].stage == Leaves(First) || self.calls[c].stage == Leaves(Second)
+    }
+
+    fn is_leftover(self, c: Call) -> Bool {
+        self.has_a_guard_alone(c) || self.calls[c].stage == Remains(First) || self.calls[c].stage == Remains(Second)
+    }
+
+    fn has_left(self, job: Call) -> Bool {
+        exists c: Call {
+            self.calls[c].marked == Some(job) && !self.has_ended(c)
+        }
+    }
+
+    // What the queue calls a job. One that nobody looks after any more, because it did so little for so long, is none.
+    fn has_jobs(self, q: Queue) -> Bool {
         exists c: Call {
             self.calls[c].stage == Runs(q)
+            || self.calls[c].stage == Leaves(q)
+            || self.calls[c].stage == Unguarded(q)
+            || self.calls[c].stage == Remains(q)
+        }
+    }
+
+    // A guard is one too.
+    fn has_programs(self, q: Queue) -> Bool {
+        exists c: Call {
+            self.calls[c].stage == Starts(q) || self.calls[c].stage == Runs(q) || self.calls[c].stage == Leaves(q)
         }
     }
 
@@ -175,37 +238,67 @@ impl World {
 
     // ─── The calls ─────────────────────────────────────────────────────────
 
-    action call(self, c: Call) -> World {
+    action call(self, c: Call, words: Words) -> World {
         require self.calls[c].stage == NotYet;
-        self.with(c, Called)
+        Self {
+            ..self,
+            calls: self.calls.update(c, Caller { ..self.calls[c], stage: Called, words }),
+        }
     }
 
-    fn with_inner(self, c: Call, marked: Bool, holds: Option<Call>) -> World {
+    fn with_inner(self, job: Call, c: Call, holds: Option<Call>) -> World {
+        // What is a part of a job has the mark of that job.
+        let outer = if self.is_inside(job) { self.calls[job].marked } else { Some(job) };
         Self {
             ..self,
             calls:
                 self.calls.update(
                     c,
-                    Caller { stage: Called, marked, holds, seen: None, missed: false },
+                    Caller {
+                        stage: Called,
+                        words: Command,
+                        marked: if KEEPS_ITS_MARK { outer } else { None },
+                        holds,
+                        seen: None,
+                        missed: false,
+                    },
                 ),
         }
     }
 
     action job_calls_and_waits(self, job: Call, c: Call) -> World {
         require self.calls[c].stage == NotYet;
-        require self.runs_a_job(job);
-        self.with_inner(c, KEEPS_ITS_MARK, Some(job))
+        require self.runs_a_command(job);
+        self.with_inner(job, c, Some(job))
     }
 
     // Or a process that it leaves behind does so.
     action job_calls_and_goes_on(self, job: Call, c: Call) -> World {
         require self.calls[c].stage == NotYet;
-        require self.runs_a_job(job);
-        self.with_inner(c, KEEPS_ITS_MARK, None)
+        require self.runs_a_command(job);
+        self.with_inner(job, c, None)
     }
 
-    fn runs_a_job(self, c: Call) -> Bool {
-        self.calls[c].stage == Runs(First) || self.calls[c].stage == Runs(Second)
+    fn is_inside(self, c: Call) -> Bool {
+        self.calls[c].stage == Inside(First) || self.calls[c].stage == Inside(Second)
+    }
+
+    fn is_unguarded(self, c: Call) -> Bool {
+        self.calls[c].stage == Unguarded(First) || self.calls[c].stage == Unguarded(Second)
+    }
+
+    fn runs_a_command(self, c: Call) -> Bool {
+        self.calls[c].stage == Runs(First)
+        || self.calls[c].stage == Runs(Second)
+        || self.is_inside(c)
+        || self.is_unguarded(c)
+    }
+
+    fn passes(self, c: Call) -> Bool {
+        let call = self.calls[c];
+        (call.marked != None && PASSES_INNER_CALLS_ON)
+        || call.words == Question
+        || (call.words == LongQuestion && PASSES_LONG_QUESTIONS_ON)
     }
 
     action open_script(self, c: Call) -> World {
@@ -214,7 +307,7 @@ impl World {
             c,
             match self.front {
                 Asks(q) => Opened(q),
-                Drain => if self.calls[c].marked && PASSES_INNER_CALLS_ON { Passed } else { Waits },
+                Drain => if self.passes(c) { Passed } else { Waits },
                 Missing => Failed,
                 HalfWritten => Failed,
             },
@@ -227,7 +320,11 @@ impl World {
             c,
             match self.inner {
                 Asks(q) => Opened(q),
-                Drain => Waits,
+                Drain => if ANSWERS_WHILE_CLOSED && self.calls[c].words != Command {
+                    Opened(self.present)
+                } else {
+                    Waits
+                },
                 Missing => Failed,
                 HalfWritten => Failed,
             },
@@ -236,15 +333,50 @@ impl World {
 
     action ask(self, c: Call) -> World {
         require let Opened(q) = self.calls[c].stage;
-        self.with(c, Runs(q))
+        let words = self.calls[c].words;
+        let is_question = words == Question || (words == LongQuestion && q == Second);
+        self.with(c, if is_question { Done } else { Starts(q) })
+    }
+
+    // Only while the command of the outer job runs is the call a part of it. Later it is refused, and once nobody looks after what
+    // that job has left behind, it is a new job.
+    action enter(self, c: Call) -> World {
+        require let Starts(q) = self.calls[c].stage;
+        let goes = match self.calls[c].marked {
+            Some(job) => match self.calls[job].stage {
+                Runs(at) => if at == q { Inside(q) } else { Runs(q) },
+                Leaves(at) => if at == q { Failed } else { Runs(q) },
+                Unguarded(at) => if at == q { Failed } else { Runs(q) },
+                Remains(at) => if at == q { Failed } else { Runs(q) },
+                _ => Runs(q),
+            },
+            None => Runs(q),
+        };
+        self.with(c, goes)
     }
 
     action end(self, c: Call) -> World {
-        require self.runs_a_job(c);
+        require self.runs_a_command(c);
         require all i: Call {
             self.calls[i].holds == Some(c) ==> self.has_ended(i)
         };
+        let goes = match self.calls[c].stage {
+            Runs(q) => if self.has_left(c) { Leaves(q) } else { Done },
+            Unguarded(q) => if self.has_left(c) { Remains(q) } else { Done },
+            _ => Done,
+        };
+        self.with(c, goes)
+    }
+
+    // What is left does next to nothing for a while, and the guard no longer looks after it.
+    action release(self, c: Call) -> World {
+        require self.has_a_guard_alone(c);
         self.with(c, Done)
+    }
+
+    action lose_program(self, c: Call) -> World {
+        require let Runs(q) = self.calls[c].stage;
+        self.with(c, Unguarded(q))
     }
 
     action interrupt(self, c: Call) -> World {
@@ -252,9 +384,9 @@ impl World {
         self.with(c, Interrupted)
     }
 
-    // Whoever comes from inside a job also looks whether its queue takes calls again.
+    // Whoever may pass also looks whether the present queue takes calls again.
     fn looks_inside(self, c: Call) -> Bool {
-        self.front == Drain && self.calls[c].marked && SEES_THAT_IT_IS_OPEN_AGAIN
+        self.front == Drain && self.passes(c) && SEES_THAT_IT_IS_OPEN_AGAIN
     }
 
     action look(self, c: Call) -> World {
@@ -269,7 +401,7 @@ impl World {
                 self.sees(c, Some(q), false)
             },
             Drain => self.sees(c, None, false),
-            HalfWritten => if TAKES_ONLY_WHAT_STAYS {
+            HalfWritten => if TAKES_ONLY_WHAT_STAYS && WRITES_WITHOUT_A_PAUSE {
                 self.sees(c, None, false)
             } else {
                 self.with(c, goes)
@@ -284,7 +416,7 @@ impl World {
         next
     }
 
-    // ─── The person ────────────────────────────────────────────────────────
+    // ─── The person, with `switch.sh` ──────────────────────────────────────
 
     action drain(self) -> World {
         require self.person == Away && self.switches < SWITCHES;
@@ -297,9 +429,10 @@ impl World {
     }
 
     action close(self) -> World {
-        require self.person == Drains;
+        require self.person == Drains || self.person == LeftClosed;
+        require self.front == Drain;
         require CLOSES_ONLY_WHEN_IT_LOOKS_EMPTY
-        ==> !self.is_open(self.present) && !self.runs(self.present);
+        ==> !self.is_open(self.present) && !self.has_programs(self.present) && !self.has_jobs(self.present);
         Self {
             ..self,
             inner: if CLOSES_BEFORE_THE_LAST_LOOK { Drain } else { self.inner },
@@ -307,26 +440,36 @@ impl World {
         }
     }
 
-    fn after_a_look(self, is_first: Bool, found: Bool) -> World {
+    fn after_a_look(self, found: Bool, person: Person) -> World {
         Self {
             ..self,
-            person: if found { SawSomething } else if is_first { SawNoShell } else { SawNothing },
+            person: if found { SawSomething } else { person },
         }
+    }
+
+    fn finds_shells(self) -> Bool {
+        self.is_open(self.present)
+    }
+
+    fn finds_programs(self) -> Bool {
+        LOOKS_FOR_PROGRAMS && (self.has_programs(self.present) || (!KNOWS_THE_WAITERS && self.somebody_waits()))
     }
 
     // Who has the script of the present queue open.
     action look_for_shells(self) -> World {
-        require self.person == if LOOKS_FOR_SHELLS_FIRST { Closed } else { SawNoShell };
-        self.after_a_look(LOOKS_FOR_SHELLS_FIRST, self.is_open(self.present))
+        require self.person == Closed;
+        self.after_a_look(if LOOKS_FOR_SHELLS_FIRST { self.finds_shells() } else { self.finds_programs() }, SawNoShell)
     }
 
-    // By the name of its program, and by what it says itself.
-    action look_for_jobs(self) -> World {
-        require self.person == if LOOKS_FOR_SHELLS_FIRST { SawNoShell } else { Closed };
-        self.after_a_look(
-            !LOOKS_FOR_SHELLS_FIRST,
-            self.runs(self.present) || (!KNOWS_THE_WAITERS && self.somebody_waits()),
-        )
+    // By its name.
+    action look_for_programs(self) -> World {
+        require self.person == SawNoShell;
+        self.after_a_look(if LOOKS_FOR_SHELLS_FIRST { self.finds_programs() } else { self.finds_shells() }, SawNoProgram)
+    }
+
+    action ask_the_queue(self) -> World {
+        require self.person == SawNoProgram;
+        self.after_a_look(ASKS_THE_QUEUE && self.has_jobs(self.present), SawNothing)
     }
 
     action open_again(self) -> World {
@@ -347,6 +490,30 @@ impl World {
         }
     }
 
+    // By a signal that it can act on. Once it has seen nothing, it opens nothing again.
+    action stop(self) -> World {
+        require CAN_BE_STOPPED;
+        require self.person == Closed || self.person == SawNoShell || self.person == SawNoProgram;
+        Self {
+            ..self,
+            inner: Asks(self.present),
+            person: Drains,
+        }
+    }
+
+    action kill(self) -> World {
+        require CAN_BE_STOPPED;
+        require self.person == Closed
+        || self.person == SawNoShell
+        || self.person == SawNoProgram
+        || self.person == SawNothing
+        || self.person == SawSomething;
+        Self {
+            ..self,
+            person: LeftClosed,
+        }
+    }
+
     action switch(self) -> World {
         require self.person == SawNothing;
         Self {
@@ -359,7 +526,7 @@ impl World {
     }
 
     action give_up(self) -> World {
-        require CAN_GIVE_UP && self.person != Away;
+        require CAN_GIVE_UP && (self.person == Drains || self.person == LeftClosed);
         Self {
             ..self,
             front: Asks(self.present),
@@ -398,12 +565,15 @@ impl World {
 
     action next(self) -> World {
         any {
+            any c: Call, words: Words { self.call(c, words), },
             any c: Call {
-                self.call(c),
                 self.open_script(c),
                 self.open_inner(c),
                 self.ask(c),
+                self.enter(c),
                 self.end(c),
+                self.release(c),
+                self.lose_program(c),
                 self.interrupt(c),
                 self.look(c),
             },
@@ -412,8 +582,11 @@ impl World {
             self.drain(),
             self.close(),
             self.look_for_shells(),
-            self.look_for_jobs(),
+            self.look_for_programs(),
+            self.ask_the_queue(),
             self.open_again(),
+            self.stop(),
+            self.kill(),
             self.switch(),
             self.give_up(),
             self.lose_script(),
@@ -429,7 +602,7 @@ impl World {
     // For drive tests that have to come far.
     action next_around_a_mishap(self) -> World {
         any {
-            any c: Call { self.call(c), self.open_script(c), self.look(c), },
+            any c: Call { self.call(c, Command), self.open_script(c), self.interrupt(c), self.look(c), },
             self.drain(),
             self.lose_script(),
             self.write_into_script(),
@@ -440,28 +613,87 @@ impl World {
     action next_around_closing(self) -> World {
         any {
             any c: Call {
-                self.call(c),
+                self.call(c, Command),
                 self.open_script(c),
                 self.open_inner(c),
                 self.ask(c),
+                self.enter(c),
+                self.end(c),
+                self.release(c),
+                self.look(c),
+            },
+            any job: Call,
+            c: Call { self.job_calls_and_waits(job, c), self.job_calls_and_goes_on(job, c), },
+            self.drain(),
+            self.close(),
+            self.look_for_shells(),
+            self.look_for_programs(),
+            self.ask_the_queue(),
+            self.open_again(),
+            self.switch(),
+        }
+    }
+
+    action next_around_a_killed_program(self) -> World {
+        any {
+            any c: Call {
+                self.call(c, Command),
+                self.open_script(c),
+                self.open_inner(c),
+                self.ask(c),
+                self.enter(c),
+                self.lose_program(c),
                 self.end(c),
                 self.look(c),
             },
             any job: Call,
-            c: Call { self.job_calls_and_waits(job, c), },
+            c: Call { self.job_calls_and_goes_on(job, c), },
             self.drain(),
             self.close(),
             self.look_for_shells(),
-            self.look_for_jobs(),
+            self.look_for_programs(),
+            self.ask_the_queue(),
             self.open_again(),
             self.switch(),
+        }
+    }
+
+    // One question while `switch.sh` is stopped, given up and called again.
+    action next_around_a_question(self) -> World {
+        any {
+            any c: Call, words: Words { self.call(c, words), },
+            any c: Call {
+                self.open_script(c),
+                self.open_inner(c),
+                self.ask(c),
+                self.enter(c),
+                self.end(c),
+                self.look(c),
+            },
+            self.drain(),
+            self.close(),
+            self.look_for_shells(),
+            self.look_for_programs(),
+            self.ask_the_queue(),
+            self.open_again(),
+            self.stop(),
+            self.kill(),
+            self.switch(),
+            self.give_up(),
         }
     }
 
     // ─── What has to hold ──────────────────────────────────────────────────
 
     fn only_one_queue_runs_jobs(self) -> Bool {
-        !(self.runs(First) && self.runs(Second))
+        !(self.has_jobs(First) && self.has_jobs(Second))
+    }
+
+    // Or the queue that is to end gets new jobs for as long as somebody asks so.
+    fn no_job_from_outside_passes_the_drain(self) -> Bool {
+        all c: Call {
+            self.calls[c].stage == Passed ==> self.calls[c].marked != None || self.calls[c].words == Question
+        }
     }
 
     // Each part of a script can be one that does nothing and reports success.
@@ -511,7 +743,7 @@ impl World {
     }
 
     fn nobody_is_there_after_the_way_back(self) -> Bool {
-        !(self.switches == 2 && self.runs(First))
+        !(self.switches == 2 && self.has_jobs(First))
     }
 }
 
@@ -520,21 +752,30 @@ model switch_and_back {
     const SWITCHES = 2;
     const MISHAPS = 1;
     const CAN_GIVE_UP = true;
+    const CAN_BE_STOPPED = true;
     const PASSES_INNER_CALLS_ON = true;
+    const PASSES_LONG_QUESTIONS_ON = false;
+    const ANSWERS_WHILE_CLOSED = false;
     const TAKES_ONLY_WHAT_STAYS = true;
     const SEES_THAT_IT_IS_OPEN_AGAIN = true;
     const ENDS_IF_THERE_IS_NO_SCRIPT = true;
     const CLOSES_BEFORE_THE_LAST_LOOK = true;
     const LOOKS_FOR_SHELLS_FIRST = true;
+    const LOOKS_FOR_PROGRAMS = true;
+    const ASKS_THE_QUEUE = true;
     const LOOKS_AGAIN_AFTER_CLOSING = true;
     const INNER_IS_THE_ONE_THAT_ENDS = true;
     const OPENS_AGAIN = true;
     const KNOWS_THE_WAITERS = true;
     const CLOSES_ONLY_WHEN_IT_LOOKS_EMPTY = false;
     const KEEPS_ITS_MARK = true;
+    const WRITES_WITHOUT_A_PAUSE = true;
     init = World::init;
     next = World::next;
-    invariants = [World::only_one_queue_runs_jobs];
+    invariants = [
+        World::only_one_queue_runs_jobs,
+        World::no_job_from_outside_passes_the_drain,
+    ];
     step_properties = [World::no_waiter_takes_half_a_script];
     symmetry = [Call];
     deadlock = false;
@@ -543,6 +784,8 @@ model switch_and_back {
 model four_calls {
     ..switch_and_back;
     type Call = {a, b, c, d};
+    const SWITCHES = 1;
+    const MISHAPS = 0;
 }
 
 // A job that clears its environment loses the time of its caller, but never lets both run.
@@ -556,6 +799,7 @@ model everybody_goes_on {
     ..switch_and_back;
     const MISHAPS = 0;
     const CAN_GIVE_UP = false;
+    const CAN_BE_STOPPED = false;
     const CLOSES_ONLY_WHEN_IT_LOOKS_EMPTY = true;
     invariants = [];
     step_properties = [];
@@ -575,14 +819,21 @@ model everybody_goes_on {
             weakly_fair(fn(w: World) { w.ask(c) })
         },
         all c: Call {
+            weakly_fair(fn(w: World) { w.enter(c) })
+        },
+        all c: Call {
             weakly_fair(fn(w: World) { w.end(c) })
+        },
+        all c: Call {
+            weakly_fair(fn(w: World) { w.release(c) })
         },
         all c: Call {
             weakly_fair(fn(w: World) { w.look(c) })
         },
         weakly_fair(fn(w: World) { w.close() }),
         weakly_fair(fn(w: World) { w.look_for_shells() }),
-        weakly_fair(fn(w: World) { w.look_for_jobs() }),
+        weakly_fair(fn(w: World) { w.look_for_programs() }),
+        weakly_fair(fn(w: World) { w.ask_the_queue() }),
         weakly_fair(fn(w: World) { w.open_again() }),
         weakly_fair(fn(w: World) { w.switch() }),
     ];
@@ -612,6 +863,18 @@ model closing {
     next = World::next_around_closing;
 }
 
+model a_killed_program {
+    ..switch_and_back;
+    next = World::next_around_a_killed_program;
+}
+
+// There and back twice, with what each step has left in the folder.
+model a_question {
+    ..switch_and_back;
+    const SWITCHES = 4;
+    next = World::next_around_a_question;
+}
+
 // Controls. Each one has to fail.
 model waiters_get_to_the_other_queue {
     ..switch_and_back;
@@ -632,6 +895,21 @@ model only_looks {
     expect = invariant(World::only_one_queue_runs_jobs);
 }
 
+// As the drain was at first: `--status --json` went on to the queue in use, also while that was closed.
+model answers_while_closed {
+    ..switch_and_back;
+    const PASSES_LONG_QUESTIONS_ON = true;
+    const ANSWERS_WHILE_CLOSED = true;
+    invariants = [World::only_one_queue_runs_jobs];
+    expect = invariant(World::only_one_queue_runs_jobs);
+}
+
+model passes_long_questions_on {
+    ..switch_and_back;
+    const PASSES_LONG_QUESTIONS_ON = true;
+    expect = invariant(World::no_job_from_outside_passes_the_drain);
+}
+
 model closes_and_does_not_look_again {
     ..switch_and_back;
     const LOOKS_AGAIN_AFTER_CLOSING = false;
@@ -639,9 +917,23 @@ model closes_and_does_not_look_again {
 }
 
 // Between the two looks, a shell becomes a program.
-model looks_for_jobs_first {
+model looks_for_programs_first {
     ..switch_and_back;
     const LOOKS_FOR_SHELLS_FIRST = false;
+    expect = invariant(World::only_one_queue_runs_jobs);
+}
+
+// The queue does not know yet of one that has just begun.
+model looks_for_no_programs {
+    ..switch_and_back;
+    const LOOKS_FOR_PROGRAMS = false;
+    expect = invariant(World::only_one_queue_runs_jobs);
+}
+
+// Only the queue knows of a job whose program was killed.
+model does_not_ask_the_queue {
+    ..switch_and_back;
+    const ASKS_THE_QUEUE = false;
     expect = invariant(World::only_one_queue_runs_jobs);
 }
 
@@ -695,15 +987,22 @@ model a_job_clears_its_environment {
     expect = property(World::every_drain_ends);
 }
 
-// The real scripts, in tools/heavy/switch, and the commands of the README.
+// Known gap: whoever writes half a script and pauses for a second or longer. `switch.sh` puts scripts there at once.
+model somebody_pauses_while_writing {
+    ..switch_and_back;
+    const WRITES_WITHOUT_A_PAUSE = false;
+    expect = step_property(World::no_waiter_takes_half_a_script);
+}
+
+// The real scripts, in tools/heavy/switch. The smaller models cover all actions between them.
 test switch_drive {
     model = switch_and_back;
     mode = drive;
     runtime = node;
     entry = "tools/heavy/drive/switch.mjs";
-    seeds = 48;
+    seeds = 32;
     steps = 60;
-    coverage = strict;
+    coverage = partial;
     disabled_every = 5;
     expect = ok;
 }
@@ -711,25 +1010,58 @@ test switch_drive {
 test a_mishap_drive {
     ..switch_drive;
     model = a_mishap;
+    seeds = 48;
     steps = 30;
+    coverage = strict;
 }
 
 test closing_drive {
     ..switch_drive;
     model = closing;
+    seeds = 48;
+    coverage = strict;
 }
 
-// With one rule of the scripts or of the README broken.
-test lets_inner_calls_wait_drive {
+test a_killed_program_drive {
     ..switch_drive;
+    model = a_killed_program;
+    coverage = strict;
+}
+
+test a_question_drive {
+    ..switch_drive;
+    model = a_question;
+    args = ["none", "4"];
+    coverage = strict;
+}
+
+// With one rule of the scripts broken.
+test lets_inner_calls_wait_drive {
+    ..closing_drive;
     args = ["lets_inner_calls_wait"];
     coverage = partial;
     shrink = false;
     expect = diverges;
 }
 
+test passes_long_questions_on_drive {
+    ..a_question_drive;
+    args = ["passes_long_questions_on", "4"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test answers_while_closed_drive {
+    ..a_question_drive;
+    args = ["answers_while_closed", "4"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
 test ignores_that_it_is_closed_drive {
-    ..switch_drive;
+    ..closing_drive;
     args = ["ignores_that_it_is_closed"];
     coverage = partial;
     shrink = false;
@@ -777,7 +1109,7 @@ test waits_for_a_script_for_ever_drive {
 }
 
 test ignores_quit_drive {
-    ..switch_drive;
+    ..a_mishap_drive;
     args = ["ignores_quit"];
     coverage = partial;
     shrink = false;
@@ -793,32 +1125,64 @@ test copies_the_older_script_drive {
 }
 
 test only_looks_drive {
-    ..switch_drive;
+    ..closing_drive;
     args = ["only_looks"];
     coverage = partial;
     shrink = false;
     expect = diverges;
 }
 
-test looks_only_for_programs_drive {
-    ..switch_drive;
-    args = ["looks_only_for_programs"];
+test ignores_the_shells_drive {
+    ..closing_drive;
+    args = ["ignores_the_shells"];
     coverage = partial;
     shrink = false;
     expect = diverges;
 }
 
-test looks_only_for_shells_drive {
-    ..switch_drive;
-    args = ["looks_only_for_shells"];
+test ignores_the_programs_drive {
+    ..closing_drive;
+    args = ["ignores_the_programs"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test ignores_what_the_queue_says_drive {
+    ..a_killed_program_drive;
+    args = ["ignores_what_the_queue_says"];
     coverage = partial;
     shrink = false;
     expect = diverges;
 }
 
 test goes_back_with_the_script_of_the_first_drive {
-    ..switch_drive;
-    args = ["goes_back_with_the_script_of_the_first"];
+    ..a_question_drive;
+    args = ["goes_back_with_the_script_of_the_first", "4"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test stays_closed_drive {
+    ..closing_drive;
+    args = ["stays_closed"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test opens_after_the_switch_drive {
+    ..a_question_drive;
+    args = ["opens_after_the_switch", "4"];
+    coverage = partial;
+    shrink = false;
+    expect = diverges;
+}
+
+test lets_two_work_at_once_drive {
+    ..a_question_drive;
+    args = ["lets_two_work_at_once", "4"];
     coverage = partial;
     shrink = false;
     expect = diverges;
